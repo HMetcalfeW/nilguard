@@ -1,4 +1,4 @@
-module github.com/HMetcalfe/nilguard
+module github.com/HMetcalfeW/nilguard
 
 go 1.25
 

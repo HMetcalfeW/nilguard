@@ -13,7 +13,7 @@ enforce the absence of a nil guard as a policy. `nilguard` fills that gap.
 ### Go Install
 
 ```bash
-go install github.com/HMetcalfe/nilguard/cmd/nilguard@latest
+go install github.com/HMetcalfeW/nilguard/cmd/nilguard@latest
 ```
 
 ### Homebrew (macOS/Linux)
@@ -26,7 +26,7 @@ brew install nilguard
 ### From Source
 
 ```bash
-git clone https://github.com/HMetcalfe/nilguard
+git clone https://github.com/HMetcalfeW/nilguard
 cd nilguard
 make build
 ```
@@ -42,7 +42,7 @@ nilguard ./...
 ### Via go vet
 
 ```bash
-go install github.com/HMetcalfe/nilguard/cmd/nilguard-vet@latest
+go install github.com/HMetcalfeW/nilguard/cmd/nilguard-vet@latest
 go vet -vettool=$(which nilguard-vet) ./...
 ```
 
@@ -64,7 +64,7 @@ linters-settings:
     nilguard:
       path: ./bin/nilguard.so
       description: "Flags pointer uses without a nil check"
-      original-url: "https://github.com/HMetcalfe/nilguard"
+      original-url: "https://github.com/HMetcalfeW/nilguard"
 ```
 
 ## What It Detects

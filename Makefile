@@ -1,4 +1,4 @@
-MODULE := github.com/HMetcalfe/nilguard
+MODULE := github.com/HMetcalfeW/nilguard
 
 BIN_DIR := bin
 CLI_BIN := $(BIN_DIR)/nilguard

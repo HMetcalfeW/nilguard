@@ -42,7 +42,7 @@ brews:
       owner: HMetcalfeW
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    homepage: "https://github.com/HMetcalfe/nilguard"
+    homepage: "https://github.com/HMetcalfeW/nilguard"
     description: "Go static analyzer that enforces nil-check policy for pointer uses"
     license: "Apache-2.0"
 
