@@ -2,7 +2,7 @@
 package main
 
 import (
-	"github.com/HMetcalfe/nilguard/internal/analyzer"
+	"github.com/HMetcalfeW/nilguard/internal/analyzer"
 	"golang.org/x/tools/go/analysis/singlechecker"
 )
 
