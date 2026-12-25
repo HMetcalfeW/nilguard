@@ -80,11 +80,14 @@ type noLintIndex struct {
 	files map[*token.File]*fileNoLint
 }
 
-// generatedFileKind distinguishes fully generated files from cmd/cgo rewritten
-// files that may contain //line-mapped handwritten Go code.
-type generatedFileKind uint8
-
-const (
-	generatedSkipAll generatedFileKind = iota + 1
-	generatedCgo
-)
+// generatedFileInfo records generated-file classification for a single file.
+type generatedFileInfo struct {
+	// skipByDefault is true for non-cgo generated files and dual-header cgo
+	// files (generated Go code that imports "C"), which are skipped unless
+	// Config.IncludeGenerated is true.
+	skipByDefault bool
+	// cgoRewritten is true for any file carrying a cmd/cgo generated header
+	// before the package clause, enabling cgo AST handling regardless of
+	// Config.IncludeGenerated.
+	cgoRewritten bool
+}

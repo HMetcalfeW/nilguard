@@ -265,11 +265,32 @@ func cgoWrapperMapped(p *S) {
 
 package dualcgo
 
-type S struct{ X int }
+type CData struct{ V int }
+type S struct {
+	X   int
+	ptr *CData
+}
+
+var _Cvar_stdout *CData
+
+func _cgoCheckPointer(any, any) {}
+func _Cfunc_free(*CData) {}
 
 //line bindings.go:10
 func generatedBinding(p *S) {
 	_ = p.X
+}
+
+//line bindings.go:20
+func generatedGuardedCgo(p *S) {
+	if p != nil {
+		func() {
+			_cgo0 := p.ptr
+			_cgoCheckPointer(_cgo0, nil)
+			_Cfunc_free(_cgo0)
+		}()
+	}
+	_ = *_Cvar_stdout
 }
 `, parser.ParseComments)
 		if err != nil {
@@ -316,8 +337,13 @@ func generatedBinding(p *S) {
 		if got := runWith(DefaultConfig()); len(got) != 0 {
 			t.Errorf("default config got %d diagnostics for dual-header cgo1 file, want 0: %+v", len(got), got)
 		}
-		if got := runWith(Config{IncludeGenerated: true}); len(got) != 1 {
-			t.Errorf("IncludeGenerated=true got %d diagnostics for dual-header cgo1 file, want 1: %+v", len(got), got)
+		got := runWith(Config{IncludeGenerated: true})
+		if len(got) != 1 {
+			t.Fatalf("IncludeGenerated=true got %d diagnostics for dual-header cgo1 file, want 1: %+v", len(got), got)
+		}
+		posn := fset.Position(got[0].Pos)
+		if posn.Filename != "bindings.go" || posn.Line != 11 {
+			t.Errorf("IncludeGenerated=true diag pos = %s:%d, want bindings.go:11", posn.Filename, posn.Line)
 		}
 	})
 
@@ -347,35 +373,26 @@ func guardedCall(h *Handle) {
 		_Cfunc_free(_cgo0)
 	}()
 	_ = func() int {
-		return func() int {
-			var _cgo0 = h.ptr
-			_cgoCheckPointer(_cgo0, nil)
-			return _Cfunc_use(_cgo0)
-		}()
+		var _cgo0 = h.ptr
+		_cgoCheckPointer(_cgo0, nil)
+		return _Cfunc_use(_cgo0)
 	}()
 }
 
 //line real.go:30
 func guardedDefer(h *Handle) {
 	if h != nil {
-		defer func() {
-			func() {
-				_cgo0 := h.ptr
-				_cgoCheckPointer(_cgo0, nil)
+		defer func() func() {
+			_cgo0 := h.ptr
+			_cgoCheckPointer(_cgo0, nil)
+			return func() {
 				_Cfunc_free(_cgo0)
-			}()
-		}()
+			}
+		}()()
 		defer func(_cgo0 *CData) {
 			_cgoCheckPointer(_cgo0, nil)
 			_Cfunc_free(_cgo0)
 		}(h.ptr)
-		func() {
-			defer func() {
-				_cgo0 := h.ptr
-				_cgoCheckPointer(_cgo0, nil)
-				_Cfunc_free(_cgo0)
-			}()
-		}()
 	}
 }
 
@@ -396,20 +413,19 @@ func unguardedCall(h *Handle) {
 
 //line real.go:80
 func unguardedDefer(h *Handle) {
-	defer func() {
-		func() {
-			_cgo0 := h.ptr
-			_cgoCheckPointer(_cgo0, nil)
+	defer func() func() {
+		_cgo0 := h.ptr
+		_cgoCheckPointer(_cgo0, nil)
+		return func() {
 			_Cfunc_free(_cgo0)
-		}()
-	}()
+		}
+	}()()
 }
 
 //line real.go:95
-func userClosureStillFlagged(h *Handle) {
+func singleCallUserClosureStillFlagged(h *Handle) {
 	if h != nil {
 		go func() {
-			_ = h.ptr
 			func() {
 				_cgo0 := h.ptr
 				_cgoCheckPointer(_cgo0, nil)
@@ -417,6 +433,18 @@ func userClosureStillFlagged(h *Handle) {
 			}()
 		}()
 	}
+}
+
+//line real.go:110
+func singleCallUserClosureNoLint(h *Handle) {
+	//nolint:nilguard // caller contract
+	go func() {
+		func() {
+			_cgo0 := h.ptr
+			_cgoCheckPointer(_cgo0, nil)
+			_Cfunc_free(_cgo0)
+		}()
+	}()
 }
 `, parser.ParseComments)
 		if err != nil {
@@ -460,7 +488,7 @@ func userClosureStillFlagged(h *Handle) {
 			if len(got) != 3 {
 				t.Fatalf("strict=%v: got %d diagnostics, want 3: %+v", strict, len(got), got)
 			}
-			wantLines := []int{72, 83, 98}
+			wantLines := []int{72, 82, 99}
 			for i, wantLine := range wantLines {
 				posn := fset.Position(got[i].Pos)
 				if posn.Filename != "real.go" || posn.Line != wantLine {
@@ -471,6 +499,33 @@ func userClosureStillFlagged(h *Handle) {
 					t.Errorf("strict=%v diag[%d] category = %q, want %q", strict, i, got[i].Category, CategoryUnguardedPointer)
 				}
 			}
+		}
+
+		// With DisableNoLint: true, the header //nolint:nilguard on the
+		// single-C-call closure is ignored and that 4th diagnostic is emitted.
+		aNoLintOff := NewAnalyzer(Config{DisableNoLint: true})
+		var gotNoLintOff []analysis.Diagnostic
+		passNoLintOff := &analysis.Pass{
+			Analyzer:  aNoLintOff,
+			Fset:      fset,
+			Files:     files,
+			Pkg:       pkg,
+			TypesInfo: info,
+			ResultOf: map[*analysis.Analyzer]any{
+				inspect.Analyzer: inspector.New(files),
+			},
+			Report: func(d analysis.Diagnostic) {
+				gotNoLintOff = append(gotNoLintOff, d)
+			},
+		}
+		if _, err := aNoLintOff.Run(passNoLintOff); err != nil {
+			t.Fatalf("Analyzer.Run(DisableNoLint=true): %v", err)
+		}
+		if len(gotNoLintOff) != 4 {
+			t.Fatalf("DisableNoLint=true: got %d diagnostics, want 4: %+v", len(gotNoLintOff), gotNoLintOff)
+		}
+		if posn := fset.Position(gotNoLintOff[3].Pos); posn.Filename != "real.go" || posn.Line != 114 {
+			t.Errorf("DisableNoLint=true diag[3] pos = %s:%d, want real.go:114", posn.Filename, posn.Line)
 		}
 	})
 }
