@@ -79,3 +79,12 @@ type fileNoLint struct {
 type noLintIndex struct {
 	files map[*token.File]*fileNoLint
 }
+
+// generatedFileKind distinguishes fully generated files from cmd/cgo rewritten
+// files that may contain //line-mapped handwritten Go code.
+type generatedFileKind uint8
+
+const (
+	generatedSkipAll generatedFileKind = iota + 1
+	generatedCgo
+)

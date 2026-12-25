@@ -9,6 +9,7 @@ import (
 	"go/types"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -79,9 +80,40 @@ func normalizeTrustedTypes(in []string) []string {
 func bindFlags(fs *flag.FlagSet, cfg *Config) {
 	fs.BoolVar(&cfg.ExcludeTests, "exclude-tests", cfg.ExcludeTests, "exclude _test.go files from analysis")
 	fs.BoolVar(&cfg.IncludeGenerated, "include-generated", cfg.IncludeGenerated, "analyze generated files")
-	fs.BoolVar(&cfg.Strict, "strict", cfg.Strict, "enable strict nil-check policy")
+	fs.BoolVar(&cfg.Strict, "strict", cfg.Strict, "reserved for upcoming v0.2.0 flow/policy passes (parsed only; currently no effect)")
 	fs.BoolVar(&cfg.DisableNoLint, "disable-nolint", cfg.DisableNoLint, "disable built-in //nolint:nilguard suppression")
-	fs.Var(&trustedTypesFlag{target: &cfg.TrustedTypes}, "trusted-types", "comma-separated list of trusted pointer types")
+	fs.Var(&trustedTypesFlag{target: &cfg.TrustedTypes}, "trusted-types", "reserved for upcoming v0.2.0 flow/policy passes: comma-separated *pkg/path.Type entries (parsed and validated only; currently no effect)")
+}
+
+// ValidateTrustedType reports an error if entry is not a valid *pkg/path.Type
+// pointer type specification (after trimming outer whitespace).
+func ValidateTrustedType(entry string) error {
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return fmt.Errorf("must not be empty or whitespace")
+	}
+	if strings.Contains(trimmed, ",") || strings.ContainsFunc(trimmed, unicode.IsSpace) {
+		return fmt.Errorf("%q must be a single *pkg/path.Type entry without commas or whitespace", entry)
+	}
+	if !strings.HasPrefix(trimmed, "*") {
+		return fmt.Errorf("%q must use *pkg/path.Type pointer notation", entry)
+	}
+	rest := trimmed[1:]
+	dot := strings.LastIndexByte(rest, '.')
+	if dot <= 0 || dot == len(rest)-1 {
+		return fmt.Errorf("%q must match *pkg/path.Type", entry)
+	}
+	pkgPath := rest[:dot]
+	typeName := rest[dot+1:]
+	if strings.HasPrefix(pkgPath, ".") || strings.HasSuffix(pkgPath, ".") ||
+		strings.HasPrefix(pkgPath, "/") || strings.HasSuffix(pkgPath, "/") ||
+		strings.Contains(pkgPath, "//") || strings.Contains(pkgPath, "*") {
+		return fmt.Errorf("%q has invalid package path %q", entry, pkgPath)
+	}
+	if !token.IsIdentifier(typeName) || typeName == "_" {
+		return fmt.Errorf("%q has invalid type name %q", entry, typeName)
+	}
+	return nil
 }
 
 func parseTrustedTypes(s string) ([]string, error) {
@@ -92,8 +124,8 @@ func parseTrustedTypes(s string) ([]string, error) {
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
 		trimmed := strings.TrimSpace(part)
-		if trimmed == "" {
-			return nil, fmt.Errorf("trusted-types: empty entry in %q", s)
+		if err := ValidateTrustedType(trimmed); err != nil {
+			return nil, fmt.Errorf("trusted-types: invalid entry in %q: %w", s, err)
 		}
 		out = append(out, trimmed)
 	}
@@ -109,7 +141,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	if !cfg.DisableNoLint {
 		noLint = buildNoLintIndex(pass)
 	}
-	var generatedFiles map[*token.File]bool
+	var generatedFiles map[*token.File]generatedFileKind
 	if !cfg.IncludeGenerated {
 		generatedFiles = buildGeneratedFileIndex(pass)
 	}
@@ -188,12 +220,17 @@ func sortDiagnostics(diags []pendingDiagnostic) {
 }
 
 type funcTracker struct {
-	info *types.Info
-	ptrs map[types.Object]*pointerUseInfo
+	fset   *token.FileSet
+	info   *types.Info
+	noLint *noLintIndex
+	ptrs   map[types.Object]*pointerUseInfo
 }
 
 func (t *funcTracker) recordUse(id *ast.Ident, pos token.Pos) {
 	if !isPointerIdent(t.info, id) {
+		return
+	}
+	if t.noLint.hasLine(t.fset, pos) {
 		return
 	}
 	obj := t.info.ObjectOf(id)
@@ -308,8 +345,10 @@ func (t *funcTracker) handleTypeSwitch(x *ast.TypeSwitchStmt) {
 // returns unsuppressed pending diagnostics.
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fileIndex map[string]bool) []pendingDiagnostic {
 	tracker := &funcTracker{
-		info: pass.TypesInfo,
-		ptrs: make(map[types.Object]*pointerUseInfo),
+		fset:   pass.Fset,
+		info:   pass.TypesInfo,
+		noLint: noLint,
+		ptrs:   make(map[types.Object]*pointerUseInfo),
 	}
 
 	ast.Inspect(body, tracker.inspectNode)
@@ -320,9 +359,6 @@ func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fi
 			continue
 		}
 		if !isFileInPackage(pass.Fset, fileIndex, info.firstPos) {
-			continue
-		}
-		if noLint.hasLine(pass.Fset, info.firstPos) {
 			continue
 		}
 		posn := pass.Fset.Position(info.firstPos)
