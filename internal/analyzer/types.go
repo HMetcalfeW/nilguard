@@ -77,6 +77,13 @@ type lineKey struct {
 	line int
 }
 
+// lineRange is an inclusive line range [start, end] within a single logical
+// source file.
+type lineRange struct {
+	start int
+	end   int
+}
+
 // fileNoLint records nolint directive line positions for a single file.
 type fileNoLint struct {
 	// inlineLines holds lines with any strict //nolint:nilguard directive.
@@ -89,11 +96,20 @@ type fileNoLint struct {
 	// containing a strict //nolint:nilguard directive, used for FuncLit headers.
 	standaloneGroupEnds map[lineKey]bool
 	// pluginInlineLines holds lines with any directive recognized by
-	// golangci-lint for nilguard (//nolint, //nolint:all, or //nolint:nilguard).
+	// golangci-lint for nilguard.
 	pluginInlineLines map[lineKey]bool
-	// pluginStandaloneLines holds standalone lines with a plugin-mode nolint
-	// directive, allowing them to annotate line+1 in the same logical file.
-	pluginStandaloneLines map[lineKey]bool
+	// pluginRanges maps logical filenames to inclusive AST node line ranges
+	// covered by standalone plugin-mode nolint directives.
+	pluginRanges map[string][]lineRange
+}
+
+func (f *fileNoLint) hasPluginRange(key lineKey) bool {
+	for _, r := range f.pluginRanges[key.file] {
+		if key.line >= r.start && key.line <= r.end {
+			return true
+		}
+	}
+	return false
 }
 
 // noLintIndex indexes valid //nolint:nilguard directives across a pass.
