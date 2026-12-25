@@ -75,8 +75,9 @@ var (
 	}
 )
 
-// ptrFacts records dominating safety facts (must-facts) and local nil-evidence
-// (may-fact) tracked for a pointer or map path within a function body.
+// ptrFacts records dominating safety facts (must-facts), local nil-evidence
+// (may-fact), and accumulated dereference depth tracked for a pointer or map
+// path within a function body.
 type ptrFacts struct {
 	nonNilOrigin     string
 	fromErrVar       *types.Var
@@ -88,6 +89,7 @@ type ptrFacts struct {
 	inheritedNonNil  bool
 	dereferenced     bool
 	localNilEvidence bool
+	accumulatedDepth int
 }
 
 func isProvenNonNil(pf ptrFacts) bool {
@@ -118,11 +120,14 @@ func joinFacts(a, b map[pathID]ptrFacts) map[pathID]ptrFacts {
 }
 
 func joinPtrFacts(a, b ptrFacts) ptrFacts {
+	minDepth := min(a.accumulatedDepth, b.accumulatedDepth)
 	aNonNil := isProvenNonNil(a)
 	bNonNil := isProvenNonNil(b)
 	if aNonNil && bNonNil {
-		var out ptrFacts
-		out.dereferenced = a.dereferenced && b.dereferenced
+		out := ptrFacts{
+			dereferenced:     a.dereferenced && b.dereferenced,
+			accumulatedDepth: minDepth,
+		}
 		switch {
 		case a.nonNilOrigin != "" && b.nonNilOrigin != "":
 			if a.nonNilOrigin == b.nonNilOrigin {
@@ -144,7 +149,7 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 		return out
 	}
 
-	var out ptrFacts
+	out := ptrFacts{accumulatedDepth: minDepth}
 	if a.fromErrVar != nil && (b.fromErrVar == a.fromErrVar || bNonNil) {
 		out.fromErrVar = a.fromErrVar
 	} else if b.fromErrVar != nil && aNonNil {
@@ -167,6 +172,27 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 
 	out.localNilEvidence = (!aNonNil && a.localNilEvidence) || (!bNonNil && b.localNilEvidence)
 	return out
+}
+
+// effectivePathDepth computes the accumulated pointer/map hop depth of gp,
+// incorporating accumulatedDepth stored on gp's root or any tracked prefix.
+func effectivePathDepth(ctx *fileGuardCtx, gp guardPath, facts map[pathID]ptrFacts) int {
+	if gp.root == nil {
+		return gp.depth
+	}
+	best := gp.depth
+	for _, pref := range gp.prefixPaths() {
+		if pref.depth > maxTrackedPathDepth {
+			break
+		}
+		if d := facts[ctx.paths.intern(pref)].accumulatedDepth; d > 0 {
+			eff := d + (gp.depth - pref.depth)
+			if eff > best {
+				best = eff
+			}
+		}
+	}
+	return best
 }
 
 func buildTrustedTypeSet(extra []string) map[string]bool {
@@ -384,15 +410,63 @@ func classifyGuardIneligibility(
 	if pf.dereferenced {
 		return "already dereferenced before guard"
 	}
-	for _, pref := range target.strictPointerPrefixes() {
-		if !isPathGuaranteedSafe(ctx, pref, facts) {
-			return "outer pointer prefix " + pref.display + " is unguarded"
-		}
+	if masked := firstMaskingOuterPrefix(ctx, target, facts, postUses); masked != "" {
+		return "outer pointer prefix " + masked + " is unguarded"
 	}
 	if !ctx.disableNoLint && isGuardSuppressedByNoLint(ctx, postUses) {
 		return "suppressed by nolint"
 	}
 	return postGuardIneligibleReason(info, trailing, target, postUses)
+}
+
+// firstMaskingOuterPrefix simulates left-to-right chain-dedup masking across
+// postUses: on each unconditional, non-nolint-suppressed use where an outer
+// pointer prefix is unguarded, that prefix panics/reports and becomes proven
+// non-nil for subsequent uses. Returns a masking prefix name only if ZERO
+// unmasked post-guard uses remain.
+func firstMaskingOuterPrefix(
+	ctx *fileGuardCtx,
+	target guardPath,
+	facts map[pathID]ptrFacts,
+	postUses []guardUseLoc,
+) string {
+	prefixes := target.strictPointerPrefixes()
+	if len(prefixes) == 0 {
+		return ""
+	}
+	safe := make([]bool, len(prefixes))
+	firstUnsafe := ""
+	for i, pref := range prefixes {
+		safe[i] = isPathGuaranteedSafe(ctx, pref, facts)
+		if !safe[i] && firstUnsafe == "" {
+			firstUnsafe = pref.display
+		}
+	}
+	if firstUnsafe == "" {
+		return ""
+	}
+	if len(postUses) == 0 {
+		return firstUnsafe
+	}
+	for _, u := range postUses {
+		unsafeIdx := -1
+		for i, ok := range safe {
+			if !ok {
+				unsafeIdx = i
+				break
+			}
+		}
+		if unsafeIdx < 0 {
+			if !ctx.disableNoLint && ctx.noLint != nil && ctx.noLint.hasLine(u.pos) {
+				continue
+			}
+			return ""
+		}
+		if u.unconditional && !ctx.isPosNoLintSuppressed(u.pos) {
+			safe[unsafeIdx] = true
+		}
+	}
+	return firstUnsafe
 }
 
 func isGuardSuppressedByNoLint(ctx *fileGuardCtx, postUses []guardUseLoc) bool {
@@ -449,7 +523,7 @@ func stmtReassignsPath(info *types.Info, stmt ast.Stmt, target guardPath) (origi
 		return "", false
 	}
 	assign, ok := stmt.(*ast.AssignStmt)
-	if !ok || (assign.Tok != token.ASSIGN && assign.Tok != token.DEFINE) {
+	if !ok {
 		return "", false
 	}
 	for _, rhs := range assign.Rhs {
@@ -469,9 +543,10 @@ func stmtReassignsPath(info *types.Info, stmt ast.Stmt, target guardPath) (origi
 			}
 		}
 	}
+	isDirectAssign := assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE
 	for i, lhs := range assign.Lhs {
 		if lhsInvalidatesPath(info, lhs, target) {
-			if exprMatchesPath(info, lhs, target) && len(assign.Lhs) == len(assign.Rhs) {
+			if isDirectAssign && exprMatchesPath(info, lhs, target) && len(assign.Lhs) == len(assign.Rhs) {
 				return guaranteedNonNilOrigin(info, assign.Rhs[i]), true
 			}
 			return "", true
@@ -510,11 +585,11 @@ func lhsInvalidatesPath(info *types.Info, lhs ast.Expr, target guardPath) bool {
 // nil-map writes of target across trailing statements.
 func collectPostGuardUses(ctx *fileGuardCtx, trailing []ast.Stmt, target guardPath) []guardUseLoc {
 	var out []guardUseLoc
-	collectStmtListUses(ctx, trailing, target, &out)
+	collectStmtListUses(ctx, trailing, target, true, &out)
 	return out
 }
 
-func collectStmtListUses(ctx *fileGuardCtx, stmts []ast.Stmt, target guardPath, out *[]guardUseLoc) bool {
+func collectStmtListUses(ctx *fileGuardCtx, stmts []ast.Stmt, target guardPath, dominates bool, out *[]guardUseLoc) bool {
 	info := ctx.pkg.TypesInfo
 	for _, stmt := range stmts {
 		if isDominatingEarlyNilGuard(info, stmt, target) {
@@ -523,111 +598,111 @@ func collectStmtListUses(ctx *fileGuardCtx, stmts []ast.Stmt, target guardPath, 
 		if _, reassigned := stmtReassignsPath(info, stmt, target); reassigned {
 			return true
 		}
-		if collectStmtUses(ctx, stmt, target, out) {
+		if collectStmtUses(ctx, stmt, target, dominates, out) {
 			return true
 		}
 	}
 	return false
 }
 
-func collectStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, out *[]guardUseLoc) bool {
+func collectStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, dominates bool, out *[]guardUseLoc) bool {
 	if stmt == nil {
 		return false
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return collectStmtListUses(ctx, s.List, target, out)
+		return collectStmtListUses(ctx, s.List, target, dominates, out)
 	case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.LabeledStmt:
-		return collectControlFlowStmtUses(ctx, s, target, out)
+		return collectControlFlowStmtUses(ctx, s, target, dominates, out)
 	default:
-		return collectSimpleStmtUses(ctx, s, target, out)
+		return collectSimpleStmtUses(ctx, s, target, dominates, out)
 	}
 }
 
-func collectControlFlowStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, out *[]guardUseLoc) bool {
+func collectControlFlowStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, dominates bool, out *[]guardUseLoc) bool {
 	info := ctx.pkg.TypesInfo
 	switch s := stmt.(type) {
 	case *ast.IfStmt:
-		if s.Init != nil && collectStmtUses(ctx, s.Init, target, out) {
+		if s.Init != nil && collectStmtUses(ctx, s.Init, target, dominates, out) {
 			return true
 		}
-		if collectExprUses(ctx, s.Cond, target, true, out) {
+		if collectExprUses(ctx, s.Cond, target, true, dominates, out) {
 			return true
 		}
 		thenStopped := false
 		if !condImpliesPathNilState(info, s.Cond, target, true, true) && s.Body != nil {
-			thenStopped = collectStmtListUses(ctx, s.Body.List, target, out)
+			thenStopped = collectStmtListUses(ctx, s.Body.List, target, false, out)
 		}
 		elseStopped := false
 		if !condImpliesPathNilState(info, s.Cond, target, false, true) && s.Else != nil {
-			elseStopped = collectStmtUses(ctx, s.Else, target, out)
+			elseStopped = collectStmtUses(ctx, s.Else, target, false, out)
 		}
 		return s.Else != nil && thenStopped && elseStopped
 
 	case *ast.ForStmt:
-		if s.Init != nil && collectStmtUses(ctx, s.Init, target, out) {
+		if s.Init != nil && collectStmtUses(ctx, s.Init, target, dominates, out) {
 			return true
 		}
-		if collectExprUses(ctx, s.Cond, target, true, out) {
+		if collectExprUses(ctx, s.Cond, target, true, dominates, out) {
 			return true
 		}
 		if s.Body != nil {
-			collectStmtListUses(ctx, s.Body.List, target, out)
+			collectStmtListUses(ctx, s.Body.List, target, false, out)
 		}
 		if s.Post != nil {
-			collectStmtUses(ctx, s.Post, target, out)
+			collectStmtUses(ctx, s.Post, target, false, out)
 		}
 		return false
 
 	case *ast.RangeStmt:
 		if !isUnevaluatedRangeExpr(info, s) {
-			if collectExprUses(ctx, s.X, target, true, out) {
+			if collectExprUses(ctx, s.X, target, true, dominates, out) {
 				return true
 			}
 			if !target.isMap && isPanickingArrayRange(info, s, target) {
-				if appendUseLoc(ctx, s.Pos(), s.X.Pos(), true, true, out) {
+				if appendUseLoc(ctx, s.Pos(), s.X.Pos(), true, true, dominates, out) {
 					return true
 				}
 			}
 		}
-		if collectExprUses(ctx, s.Key, target, true, out) {
+		if collectExprUses(ctx, s.Key, target, true, false, out) {
 			return true
 		}
 		if s.Body != nil {
-			collectStmtListUses(ctx, s.Body.List, target, out)
+			collectStmtListUses(ctx, s.Body.List, target, false, out)
 		}
 		return false
 
 	case *ast.SwitchStmt:
-		if s.Init != nil && collectStmtUses(ctx, s.Init, target, out) {
+		if s.Init != nil && collectStmtUses(ctx, s.Init, target, dominates, out) {
 			return true
 		}
-		if collectExprUses(ctx, s.Tag, target, true, out) {
+		if collectExprUses(ctx, s.Tag, target, true, dominates, out) {
 			return true
 		}
 		if s.Body != nil {
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CaseClause); ok {
 					for _, expr := range cc.List {
-						collectExprUses(ctx, expr, target, false, out)
+						collectExprUses(ctx, expr, target, false, false, out)
 					}
-					collectStmtListUses(ctx, cc.Body, target, out)
+					collectStmtListUses(ctx, cc.Body, target, false, out)
 				}
 			}
 		}
 		return false
 
 	case *ast.TypeSwitchStmt:
-		if s.Init != nil && collectStmtUses(ctx, s.Init, target, out) {
+		if s.Init != nil && collectStmtUses(ctx, s.Init, target, dominates, out) {
 			return true
 		}
-		if s.Assign != nil && collectStmtUses(ctx, s.Assign, target, out) {
+		if s.Assign != nil && collectStmtUses(ctx, s.Assign, target, dominates, out) {
 			return true
 		}
 		if s.Body != nil {
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CaseClause); ok {
-					collectStmtListUses(ctx, cc.Body, target, out)
+					collectStmtListUses(ctx, cc.Body, target, false, out)
 				}
 			}
 		}
@@ -638,43 +713,44 @@ func collectControlFlowStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPa
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CommClause); ok {
 					if cc.Comm != nil {
-						collectStmtUses(ctx, cc.Comm, target, out)
+						collectStmtUses(ctx, cc.Comm, target, false, out)
 					}
-					collectStmtListUses(ctx, cc.Body, target, out)
+					collectStmtListUses(ctx, cc.Body, target, false, out)
 				}
 			}
 		}
 		return false
 
 	case *ast.LabeledStmt:
-		return collectStmtUses(ctx, s.Stmt, target, out)
+		labelDominates := dominates && ctx.funcScope != nil && !ctx.funcScope.hasGoto
+		return collectStmtUses(ctx, s.Stmt, target, labelDominates, out)
 	}
 	return false
 }
 
-func collectSimpleStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, out *[]guardUseLoc) bool {
+func collectSimpleStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, dominates bool, out *[]guardUseLoc) bool {
 	info := ctx.pkg.TypesInfo
 	switch s := stmt.(type) {
 	case *ast.AssignStmt:
 		stopped := false
 		for _, rhs := range s.Rhs {
-			if collectExprUses(ctx, rhs, target, true, out) {
+			if collectExprUses(ctx, rhs, target, true, dominates, out) {
 				stopped = true
 			}
 		}
 		for _, lhs := range s.Lhs {
 			if target.isMap {
 				if idx, ok := unwrapParens(lhs).(*ast.IndexExpr); ok && exprMatchesPath(info, idx.X, target) {
-					if appendUseLoc(ctx, idx.Pos(), token.NoPos, true, true, out) {
+					if appendUseLoc(ctx, idx.Pos(), token.NoPos, true, true, dominates, out) {
 						stopped = true
 					}
-					if collectExprUses(ctx, idx.Index, target, true, out) {
+					if collectExprUses(ctx, idx.Index, target, true, dominates, out) {
 						stopped = true
 					}
 					continue
 				}
 			}
-			if collectExprUses(ctx, lhs, target, true, out) {
+			if collectExprUses(ctx, lhs, target, true, dominates, out) {
 				stopped = true
 			}
 			if lhsInvalidatesPath(info, lhs, target) {
@@ -686,14 +762,14 @@ func collectSimpleStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, o
 	case *ast.IncDecStmt:
 		if target.isMap {
 			if idx, ok := unwrapParens(s.X).(*ast.IndexExpr); ok && exprMatchesPath(info, idx.X, target) {
-				stopped := appendUseLoc(ctx, idx.Pos(), token.NoPos, true, true, out)
-				if collectExprUses(ctx, idx.Index, target, true, out) {
+				stopped := appendUseLoc(ctx, idx.Pos(), token.NoPos, true, true, dominates, out)
+				if collectExprUses(ctx, idx.Index, target, true, dominates, out) {
 					stopped = true
 				}
 				return stopped
 			}
 		}
-		return collectExprUses(ctx, s.X, target, true, out)
+		return collectExprUses(ctx, s.X, target, true, dominates, out)
 
 	case *ast.DeclStmt:
 		gd, ok := s.Decl.(*ast.GenDecl)
@@ -707,7 +783,7 @@ func collectSimpleStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, o
 				continue
 			}
 			for _, val := range vs.Values {
-				if collectExprUses(ctx, val, target, true, out) {
+				if collectExprUses(ctx, val, target, true, dominates, out) {
 					stopped = true
 				}
 			}
@@ -715,34 +791,34 @@ func collectSimpleStmtUses(ctx *fileGuardCtx, stmt ast.Stmt, target guardPath, o
 		return stopped
 
 	case *ast.ExprStmt:
-		return collectExprUses(ctx, s.X, target, true, out)
+		return collectExprUses(ctx, s.X, target, true, dominates, out)
 
 	case *ast.ReturnStmt:
 		stopped := false
 		for _, r := range s.Results {
-			if collectExprUses(ctx, r, target, true, out) {
+			if collectExprUses(ctx, r, target, true, dominates, out) {
 				stopped = true
 			}
 		}
 		return stopped
 
 	case *ast.SendStmt:
-		s1 := collectExprUses(ctx, s.Chan, target, true, out)
-		s2 := collectExprUses(ctx, s.Value, target, true, out)
+		s1 := collectExprUses(ctx, s.Chan, target, true, dominates, out)
+		s2 := collectExprUses(ctx, s.Value, target, true, dominates, out)
 		return s1 || s2
 
 	case *ast.DeferStmt:
-		return collectExprUses(ctx, s.Call, target, true, out)
+		return collectExprUses(ctx, s.Call, target, true, dominates, out)
 
 	case *ast.GoStmt:
-		return collectExprUses(ctx, s.Call, target, true, out)
+		return collectExprUses(ctx, s.Call, target, true, dominates, out)
 
 	default:
 		return false
 	}
 }
 
-func collectExprUses(ctx *fileGuardCtx, expr ast.Expr, target guardPath, unconditional bool, out *[]guardUseLoc) bool {
+func collectExprUses(ctx *fileGuardCtx, expr ast.Expr, target guardPath, localUncond, dominates bool, out *[]guardUseLoc) bool {
 	if expr == nil || target.isMap {
 		return false
 	}
@@ -766,38 +842,38 @@ func collectExprUses(ctx *fileGuardCtx, expr ast.Expr, target guardPath, uncondi
 			}
 		case *ast.BinaryExpr:
 			if x.Op == token.LAND || x.Op == token.LOR {
-				if collectExprUses(ctx, x.X, target, unconditional, out) {
+				if collectExprUses(ctx, x.X, target, localUncond, dominates, out) {
 					stopped = true
 					return false
 				}
 				if !condImpliesPathNilState(info, x.X, target, x.Op == token.LAND, true) {
-					collectExprUses(ctx, x.Y, target, false, out)
+					collectExprUses(ctx, x.Y, target, false, false, out)
 				}
 				return false
 			}
 		case *ast.SelectorExpr:
 			for _, ev := range selectorDerefs(info, x, calledSels[x]) {
 				if ev.path.equal(target) {
-					if appendUseLoc(ctx, x.Pos(), token.NoPos, ev.panicking, unconditional, out) {
+					if appendUseLoc(ctx, x.Pos(), token.NoPos, ev.panicking, localUncond, dominates, out) {
 						stopped = true
 					}
 				}
 			}
 		case *ast.StarExpr:
 			if exprMatchesPath(info, x.X, target) {
-				if appendUseLoc(ctx, x.Pos(), token.NoPos, true, unconditional, out) {
+				if appendUseLoc(ctx, x.Pos(), token.NoPos, true, localUncond, dominates, out) {
 					stopped = true
 				}
 			}
 		case *ast.IndexExpr:
 			if isArrayPointer(target.typ) && exprMatchesPath(info, x.X, target) {
-				if appendUseLoc(ctx, x.Pos(), token.NoPos, true, unconditional, out) {
+				if appendUseLoc(ctx, x.Pos(), token.NoPos, true, localUncond, dominates, out) {
 					stopped = true
 				}
 			}
 		case *ast.SliceExpr:
 			if isArrayPointer(target.typ) && exprMatchesPath(info, x.X, target) {
-				if appendUseLoc(ctx, x.Pos(), token.NoPos, true, unconditional, out) {
+				if appendUseLoc(ctx, x.Pos(), token.NoPos, true, localUncond, dominates, out) {
 					stopped = true
 				}
 			}
@@ -813,7 +889,8 @@ func appendUseLoc(
 	pos token.Pos,
 	altPos token.Pos,
 	panicking bool,
-	unconditional bool,
+	localUncond bool,
+	dominates bool,
 	out *[]guardUseLoc,
 ) bool {
 	posn := ctx.tf.Position(pos)
@@ -825,13 +902,14 @@ func appendUseLoc(
 		}
 	}
 	*out = append(*out, guardUseLoc{
-		pos:       pos,
-		line:      posn.Line,
-		col:       posn.Column,
-		altCol:    altCol,
-		panicking: panicking,
+		pos:           pos,
+		line:          posn.Line,
+		col:           posn.Column,
+		altCol:        altCol,
+		panicking:     panicking,
+		unconditional: dominates && localUncond,
 	})
-	if !unconditional || !panicking {
+	if !localUncond || !panicking {
 		return false
 	}
 	// Suppressed panicking derefs do not propagate non-nil in either mode.
@@ -1105,9 +1183,9 @@ func recordScopeWrite(scope *funcScopeInfo, v *types.Var, pos token.Pos, inClosu
 }
 
 // seedClosureFacts computes the initial fact map for a nested FuncLit from its
-// enclosing facts, inheriting non-nil only for bare local variables satisfying
-// all three closure-inheritance invariants and carrying local nil-evidence into
-// child closures.
+// enclosing facts, inheriting non-nil and active companion links for bare local
+// variables satisfying all three closure-inheritance invariants, and carrying
+// local nil-evidence into child closures.
 func seedClosureFacts(
 	ctx *fileGuardCtx,
 	lit *ast.FuncLit,
@@ -1119,14 +1197,37 @@ func seedClosureFacts(
 		if gp.root == nil || isPackageScopeVar(gp.root) {
 			continue
 		}
+		canInheritTarget := gp.depth == 0 && canInheritVarInClosure(gp.root, lit, ctx.activeLoops, ctx.funcScope)
 		if isProvenNonNil(pf) {
-			if gp.depth == 0 && canInheritVarInClosure(gp.root, lit, ctx.activeLoops, ctx.funcScope) {
-				child[id] = ptrFacts{inheritedNonNil: true}
+			if canInheritTarget {
+				child[id] = ptrFacts{
+					inheritedNonNil:  true,
+					accumulatedDepth: pf.accumulatedDepth,
+				}
 			}
 			continue
 		}
+		var childPF ptrFacts
 		if pf.localNilEvidence {
-			child[id] = ptrFacts{localNilEvidence: true}
+			childPF.localNilEvidence = true
+		}
+		if canInheritTarget {
+			childPF.accumulatedDepth = pf.accumulatedDepth
+			if pf.fromErrVar != nil && !isPackageScopeVar(pf.fromErrVar) &&
+				canInheritVarInClosure(pf.fromErrVar, lit, ctx.activeLoops, ctx.funcScope) {
+				childPF.fromErrVar = pf.fromErrVar
+			}
+			if pf.fromAsTypeOk != nil && !isPackageScopeVar(pf.fromAsTypeOk) &&
+				canInheritVarInClosure(pf.fromAsTypeOk, lit, ctx.activeLoops, ctx.funcScope) {
+				childPF.fromAsTypeOk = pf.fromAsTypeOk
+			}
+			if pf.fromCommaOk != nil && !isPackageScopeVar(pf.fromCommaOk) &&
+				canInheritVarInClosure(pf.fromCommaOk, lit, ctx.activeLoops, ctx.funcScope) {
+				childPF.fromCommaOk = pf.fromCommaOk
+			}
+		}
+		if childPF != (ptrFacts{}) {
+			child[id] = childPF
 		}
 	}
 	seedNamedResultNilEvidence(ctx, lit.Type, child)
@@ -1191,9 +1292,11 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 		for _, lhs := range s.Lhs {
 			if idx, ok := unwrapParens(lhs).(*ast.IndexExpr); ok {
 				if mapPath, st := resolveGuardPath(info, idx.X); st == pathOK && mapPath.isMap {
-					markPathDereferenced(ctx, facts, mapPath, idx.Pos())
+					recordUnconditionalDerefs(ctx, facts, idx.X)
+					invalidateAddrTakenVars(ctx, facts, idx.X, false)
 					recordUnconditionalDerefs(ctx, facts, idx.Index)
 					invalidateAddrTakenVars(ctx, facts, idx.Index, false)
+					markPathDereferenced(ctx, facts, mapPath, idx.Pos())
 					continue
 				}
 			}
@@ -1261,8 +1364,11 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 	case *ast.IncDecStmt:
 		if idx, ok := unwrapParens(s.X).(*ast.IndexExpr); ok {
 			if mapPath, st := resolveGuardPath(info, idx.X); st == pathOK && mapPath.isMap {
-				markPathDereferenced(ctx, facts, mapPath, idx.Pos())
+				recordUnconditionalDerefs(ctx, facts, idx.X)
+				invalidateAddrTakenVars(ctx, facts, idx.X, false)
 				recordUnconditionalDerefs(ctx, facts, idx.Index)
+				invalidateAddrTakenVars(ctx, facts, idx.Index, false)
+				markPathDereferenced(ctx, facts, mapPath, idx.Pos())
 				return
 			}
 		}
@@ -1338,17 +1444,27 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 
 	// Snapshot RHS facts before invalidating LHS so copies and parallel swaps
 	// (e.g., `v := u`, `u = u`, `a, b = b, a`) observe pre-assignment facts.
+	isDirectAssign := tok == token.ASSIGN || tok == token.DEFINE
 	rhsSnapshots := make([]ptrFacts, len(rhs))
 	var preAssignFacts map[pathID]ptrFacts
-	for i, r := range rhs {
-		rhsSnapshots[i] = evalAssignRHSFact(ctx, facts, r)
-		if preAssignFacts == nil && extractStructCompositeLit(info, r) != nil {
-			preAssignFacts = maps.Clone(facts)
+	if isDirectAssign {
+		for i, r := range rhs {
+			rhsSnapshots[i] = evalAssignRHSFact(ctx, facts, r)
+			if preAssignFacts == nil {
+				if extractStructCompositeLit(info, r) != nil {
+					preAssignFacts = maps.Clone(facts)
+				} else if _, hasCopySrc := copySourceBasePath(info, r); hasCopySrc {
+					preAssignFacts = maps.Clone(facts)
+				}
+			}
 		}
 	}
 
 	for i, l := range lhs {
-		if tok != token.ASSIGN && tok != token.DEFINE {
+		if !isDirectAssign {
+			// Compound assignments (+=, -=, etc.) mutate index variables or
+			// selector-chain key fields and invalidate paths that depend on them.
+			invalidateAssignLHS(ctx, facts, l, false, false)
 			continue
 		}
 		rhsNonNil := isProvenNonNil(rhsSnapshots[i])
@@ -1371,6 +1487,15 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			if basePath, ok := structAssignTargetPath(info, l); ok {
 				markZeroStructFieldsNilEvidence(ctx, facts, basePath, st)
 			}
+		} else if srcBase, hasSrc := copySourceBasePath(info, rhs[i]); hasSrc {
+			if dstBase, hasDst := structAssignTargetPath(info, l); hasDst {
+				if !isPtrOrMapType(dstBase.typ) {
+					if srcDepth := min(effectivePathDepth(ctx, srcBase, preAssignFacts), maxTrackedPathDepth+1); srcDepth > 0 {
+						facts[ctx.paths.intern(dstBase)] = ptrFacts{accumulatedDepth: srcDepth}
+					}
+				}
+				rebaseSubPathFacts(ctx, facts, preAssignFacts, dstBase, srcBase)
+			}
 		}
 	}
 }
@@ -1383,22 +1508,33 @@ func evalAssignRHSFact(ctx *fileGuardCtx, facts map[pathID]ptrFacts, rhs ast.Exp
 	if isExplicitNilExpr(info, rhs) {
 		return ptrFacts{localNilEvidence: true}
 	}
-	if isTypeAssertExpr(rhs) {
-		return ptrFacts{localNilEvidence: true}
-	}
 	srcPath, st := resolveGuardPath(info, rhs)
 	if st != pathOK {
-		if isMapLookupExpr(info, rhs) {
-			return ptrFacts{localNilEvidence: true}
+		var dst ptrFacts
+		if st == pathTooDeep {
+			dst.accumulatedDepth = maxTrackedPathDepth + 1
 		}
-		return ptrFacts{}
+		if isMapLookupExpr(info, rhs) {
+			dst.localNilEvidence = true
+		}
+		return dst
 	}
+	effDepth := min(effectivePathDepth(ctx, srcPath, facts), maxTrackedPathDepth+1)
 	if srcPath.depth == 0 {
 		if origin, ok := ctx.pkgNonNilVars[srcPath.root]; ok {
-			return ptrFacts{nonNilOrigin: origin}
+			return ptrFacts{nonNilOrigin: origin, accumulatedDepth: effDepth}
 		}
 	}
 	srcPF := facts[ctx.paths.intern(srcPath)]
+	dst := copyDirectPtrFact(srcPF)
+	dst.accumulatedDepth = effDepth
+	if srcPath.isMapLookup() && !isProvenNonNil(dst) {
+		dst.localNilEvidence = true
+	}
+	return dst
+}
+
+func copyDirectPtrFact(srcPF ptrFacts) ptrFacts {
 	var dst ptrFacts
 	switch {
 	case srcPF.nonNilOrigin != "":
@@ -1415,10 +1551,49 @@ func evalAssignRHSFact(ctx *fileGuardCtx, facts map[pathID]ptrFacts, rhs ast.Exp
 		dst.dereferenced = true
 	}
 	dst.localNilEvidence = srcPF.localNilEvidence
-	if srcPath.isMapLookup() && !isProvenNonNil(dst) {
-		dst.localNilEvidence = true
-	}
 	return dst
+}
+
+func copySourceBasePath(info *types.Info, rhs ast.Expr) (guardPath, bool) {
+	rhs = unwrapParens(rhs)
+	switch e := rhs.(type) {
+	case *ast.StarExpr:
+		bp, st := decomposePath(info, e.X)
+		return bp, st == pathOK && isPointerType(bp.typ)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			bp, st := decomposePath(info, e.X)
+			return bp, st == pathOK
+		}
+		return guardPath{}, false
+	default:
+		bp, st := decomposePath(info, rhs)
+		return bp, st == pathOK
+	}
+}
+
+func rebaseSubPathFacts(
+	ctx *fileGuardCtx,
+	facts map[pathID]ptrFacts,
+	preAssignFacts map[pathID]ptrFacts,
+	dstBase guardPath,
+	srcBase guardPath,
+) {
+	for id, srcPF := range preAssignFacts {
+		gp := ctx.paths.get(id)
+		if !gp.hasStrictPrefix(srcBase) {
+			continue
+		}
+		rebased, ok := dstBase.appendSuffix(gp, len(srcBase.segs))
+		if !ok {
+			continue
+		}
+		copied := copyDirectPtrFact(srcPF)
+		copied.accumulatedDepth = srcPF.accumulatedDepth
+		if copied != (ptrFacts{}) {
+			facts[ctx.paths.intern(rebased)] = copied
+		}
+	}
 }
 
 func isMapLookupExpr(info *types.Info, expr ast.Expr) bool {
@@ -1600,7 +1775,8 @@ func invalidateAssignLHS(
 
 	case *ast.IndexExpr:
 		if base, st := decomposePath(info, l.X); st == pathOK {
-			invalidateIndexedSiblings(ctx, facts, base, rhsNonNil, rhsExplicitNil)
+			writtenKey, hasConstKey := constantIndexKey(info, l.Index)
+			invalidateIndexedSiblings(ctx, facts, base, writtenKey, hasConstKey, rhsNonNil, rhsExplicitNil)
 		}
 		if lp, st := decomposePath(info, l); st == pathOK {
 			invalidateSubPaths(ctx, facts, lp, false)
@@ -1664,10 +1840,20 @@ func invalidateFieldAliases(
 	}
 }
 
+func constantIndexKey(info *types.Info, idxExpr ast.Expr) (string, bool) {
+	idxExpr = unwrapParens(idxExpr)
+	if tv, ok := info.Types[idxExpr]; ok && tv.Value != nil {
+		return formatConstantKey(tv.Value), true
+	}
+	return "", false
+}
+
 func invalidateIndexedSiblings(
 	ctx *fileGuardCtx,
 	facts map[pathID]ptrFacts,
 	container guardPath,
+	writtenConstKey string,
+	hasConstKey bool,
 	rhsNonNil bool,
 	rhsExplicitNil bool,
 ) {
@@ -1678,6 +1864,9 @@ func invalidateIndexedSiblings(
 		}
 		nextSeg := gp.segs[len(container.segs)]
 		if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
+			continue
+		}
+		if hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenConstKey {
 			continue
 		}
 		isElementLevel := len(gp.segs) == len(container.segs)+1
@@ -1728,7 +1917,12 @@ func invalidateMapMutationCall(ctx *fileGuardCtx, facts map[pathID]ptrFacts, exp
 		return
 	}
 	if mapPath, st := resolveGuardPath(ctx.pkg.TypesInfo, call.Args[0]); st == pathOK && mapPath.isMap {
-		invalidateIndexedSiblings(ctx, facts, mapPath, false, true)
+		var writtenKey string
+		var hasConstKey bool
+		if id.Name == "delete" && len(call.Args) >= 2 {
+			writtenKey, hasConstKey = constantIndexKey(ctx.pkg.TypesInfo, call.Args[1])
+		}
+		invalidateIndexedSiblings(ctx, facts, mapPath, writtenKey, hasConstKey, false, true)
 	}
 }
 
@@ -1855,7 +2049,8 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 					}
 				case *ast.IndexExpr:
 					if base, st := decomposePath(info, ul.X); st == pathOK {
-						invalidateIndexedSiblings(ctx, facts, base, rhsNonNil, rhsNil)
+						writtenKey, hasConstKey := constantIndexKey(info, ul.Index)
+						invalidateIndexedSiblings(ctx, facts, base, writtenKey, hasConstKey, rhsNonNil, rhsNil)
 					}
 				case *ast.StarExpr:
 					invalidateAllDerivedPaths(ctx, facts)
@@ -1921,7 +2116,7 @@ func recordBranchNilEvidence(ctx *fileGuardCtx, facts map[pathID]ptrFacts, assig
 		for i, l := range assign.Lhs {
 			r := assign.Rhs[i]
 			if gp, st := resolveGuardPath(info, l); st == pathOK {
-				if isExplicitNilExpr(info, r) || isMapLookupExpr(info, r) || isTypeAssertExpr(r) {
+				if isExplicitNilExpr(info, r) || isMapLookupExpr(info, r) {
 					id := ctx.paths.intern(gp)
 					pf := facts[id]
 					pf.localNilEvidence = true
@@ -2150,7 +2345,10 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 	}
 	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, false) {
 		id := ctx.paths.intern(gp)
-		facts[id] = ptrFacts{localNilEvidence: true}
+		facts[id] = ptrFacts{
+			localNilEvidence: true,
+			accumulatedDepth: facts[id].accumulatedDepth,
+		}
 	}
 	for _, ptrVar := range collectCondImpliedErrorsAsTargets(info, cond, condTrue) {
 		id := ctx.paths.bareVar(ptrVar)
@@ -2771,9 +2969,139 @@ func hasClosureOnlyUse(info *types.Info, trailing []ast.Stmt, target guardPath) 
 	return false
 }
 
+// hasPostGuardInvalidation reports whether trailing contains a write,
+// address-taking, map mutation, or package-var call before the last post-guard
+// use that can invalidate target's guard (explaining an expected baseline NG004).
+func hasPostGuardInvalidation(
+	info *types.Info,
+	trailing []ast.Stmt,
+	target guardPath,
+	postUses []guardUseLoc,
+) bool {
+	if len(postUses) == 0 {
+		return false
+	}
+	var maxUsePos token.Pos
+	for _, u := range postUses {
+		if u.pos > maxUsePos {
+			maxUsePos = u.pos
+		}
+	}
+	found := false
+	for _, stmt := range trailing {
+		if stmt == nil || (maxUsePos.IsValid() && stmt.Pos() >= maxUsePos) {
+			break
+		}
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			if n == nil || found {
+				return false
+			}
+			if maxUsePos.IsValid() && n.Pos().IsValid() && n.Pos() >= maxUsePos {
+				return false
+			}
+			if nodeMayInvalidateTarget(info, n, target) {
+				found = true
+				return false
+			}
+			return true
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeMayInvalidateTarget(info *types.Info, n ast.Node, target guardPath) bool {
+	switch x := n.(type) {
+	case *ast.AssignStmt:
+		for _, l := range x.Lhs {
+			if assignLHSMayInvalidateTarget(info, l, target) {
+				return true
+			}
+		}
+	case *ast.IncDecStmt:
+		return assignLHSMayInvalidateTarget(info, x.X, target)
+	case *ast.RangeStmt:
+		for _, l := range []ast.Expr{x.Key, x.Value} {
+			if l != nil && assignLHSMayInvalidateTarget(info, l, target) {
+				return true
+			}
+		}
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			if gp, st := decomposePath(info, x.X); st == pathOK {
+				return target.hasPrefix(gp) || target.usesIndexKeyPrefix(gp)
+			}
+		}
+	case *ast.CallExpr:
+		if isPackageScopeVar(target.root) {
+			return true
+		}
+		return mapMutationCallMayInvalidateTarget(info, x, target)
+	}
+	return false
+}
+
+func assignLHSMayInvalidateTarget(info *types.Info, lhs ast.Expr, target guardPath) bool {
+	if lhsInvalidatesPath(info, lhs, target) {
+		return true
+	}
+	switch ul := unwrapParens(lhs).(type) {
+	case *ast.SelectorExpr:
+		if sel, ok := info.Selections[ul]; ok && sel.Kind() == types.FieldVal {
+			if fld, ok := sel.Obj().(*types.Var); ok {
+				for _, seg := range target.segs {
+					if seg.kind == segField && seg.field == fld {
+						return true
+					}
+				}
+			}
+		}
+	case *ast.IndexExpr:
+		if base, st := decomposePath(info, ul.X); st == pathOK && target.hasStrictPrefix(base) {
+			nextSeg := target.segs[len(base.segs)]
+			if nextSeg.kind == segIndexConst || nextSeg.kind == segIndexVar || nextSeg.kind == segIndexPath {
+				writtenKey, hasConstKey := constantIndexKey(info, ul.Index)
+				if !hasConstKey || nextSeg.kind != segIndexConst || nextSeg.indexKey == writtenKey {
+					return true
+				}
+			}
+		}
+	case *ast.StarExpr:
+		return target.depth > 0
+	}
+	return false
+}
+
+func mapMutationCallMayInvalidateTarget(info *types.Info, call *ast.CallExpr, target guardPath) bool {
+	if len(call.Args) == 0 {
+		return false
+	}
+	id, ok := unwrapParens(call.Fun).(*ast.Ident)
+	if !ok || (id.Name != "delete" && id.Name != "clear") {
+		return false
+	}
+	if _, isBuiltin := info.ObjectOf(id).(*types.Builtin); !isBuiltin {
+		return false
+	}
+	mapPath, st := resolveGuardPath(info, call.Args[0])
+	if st != pathOK || !mapPath.isMap || !target.hasStrictPrefix(mapPath) {
+		return false
+	}
+	nextSeg := target.segs[len(mapPath.segs)]
+	if id.Name == "delete" && len(call.Args) >= 2 && nextSeg.kind == segIndexConst {
+		if writtenKey, hasConstKey := constantIndexKey(info, call.Args[1]); hasConstKey && nextSeg.indexKey != writtenKey {
+			return false
+		}
+	}
+	return true
+}
+
 // classifyUnsupportedGuard categorizes out-of-scope nil-equality guards so
 // RecallReport transparently reports skipped guards alongside recall metrics.
-func classifyUnsupportedGuard(info *types.Info, stmt *ast.IfStmt) string {
+func classifyUnsupportedGuard(ctx *fileGuardCtx, stmt *ast.IfStmt, facts map[pathID]ptrFacts) string {
+	info := ctx.pkg.TypesInfo
 	if stmt == nil || !condHasNilEql(info, stmt.Cond) {
 		return ""
 	}
@@ -2800,9 +3128,12 @@ func classifyUnsupportedGuard(info *types.Info, stmt *ast.IfStmt) string {
 	if lhs == nil {
 		return ""
 	}
-	_, status := resolveGuardPath(info, lhs)
+	gp, status := resolveGuardPath(info, lhs)
 	switch status {
 	case pathOK:
+		if effectivePathDepth(ctx, gp, facts) > maxTrackedPathDepth {
+			return "path-too-deep"
+		}
 		if guardExitKind(info, stmt.Body) == "" {
 			return "non-return-exit"
 		}

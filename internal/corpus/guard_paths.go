@@ -174,6 +174,73 @@ func (p guardPath) parentPath() (guardPath, bool) {
 	}, true
 }
 
+// appendSuffix rebases src's trailing segments starting at startSeg onto p,
+// returning the new path and whether its depth stays within maxTrackedPathDepth.
+func (p guardPath) appendSuffix(src guardPath, startSeg int) (guardPath, bool) {
+	if p.root == nil || startSeg < 0 || startSeg >= len(src.segs) {
+		return guardPath{}, false
+	}
+	tailSegs := src.segs[startSeg:]
+	tailNames := src.segNames[startSeg:]
+	tailTypes := src.segTypes[startSeg:]
+
+	depth := p.depth
+	disp := p.display
+	canon := p.canonDisplay
+	for i := range tailSegs {
+		if isPtrOrMapType(tailTypes[i]) {
+			depth++
+		}
+		disp += tailNames[i]
+		canon += tailNames[i]
+	}
+	if depth > maxTrackedPathDepth {
+		return guardPath{}, false
+	}
+	return guardPath{
+		root:         p.root,
+		segs:         append(slices.Clone(p.segs), tailSegs...),
+		segNames:     append(slices.Clone(p.segNames), tailNames...),
+		segTypes:     append(slices.Clone(p.segTypes), tailTypes...),
+		typ:          src.typ,
+		isMap:        src.isMap,
+		depth:        depth,
+		display:      disp,
+		canonDisplay: canon,
+	}, true
+}
+
+// prefixPaths returns all prefixes of p from depth 0 (bare root) up to p itself,
+// ordered shortest to longest.
+func (p guardPath) prefixPaths() []guardPath {
+	if p.root == nil {
+		return nil
+	}
+	out := make([]guardPath, 0, len(p.segs)+1)
+	out = append(out, bareVarPath(p.root))
+	curDisp := p.root.Name()
+	depth := 0
+	for i := range p.segs {
+		segType := p.segTypes[i]
+		curDisp += p.segNames[i]
+		if isPtrOrMapType(segType) {
+			depth++
+		}
+		out = append(out, guardPath{
+			root:         p.root,
+			segs:         slices.Clone(p.segs[:i+1]),
+			segNames:     slices.Clone(p.segNames[:i+1]),
+			segTypes:     slices.Clone(p.segTypes[:i+1]),
+			typ:          segType,
+			isMap:        isMapType(segType),
+			depth:        depth,
+			display:      curDisp,
+			canonDisplay: curDisp,
+		})
+	}
+	return out
+}
+
 func (p guardPath) matchTargets() []string {
 	if p.canonDisplay == "" || p.canonDisplay == p.display {
 		return []string{p.display}
@@ -626,11 +693,12 @@ func isPackageScopeVar(v *types.Var) bool {
 // guardUseLoc records the source location of an unprotected post-guard
 // dereference or nil-map write for baseline-diagnostic and nolint filtering.
 type guardUseLoc struct {
-	pos       token.Pos
-	line      int
-	col       int
-	altCol    int // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
-	panicking bool
+	pos           token.Pos
+	line          int
+	col           int
+	altCol        int // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
+	panicking     bool
+	unconditional bool
 }
 
 type noLintLineKey struct {

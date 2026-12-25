@@ -2,8 +2,10 @@ package corpus
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"maps"
@@ -30,23 +32,29 @@ type GuardSite struct {
 // DeletionResult records the outcome of deleting one GuardSite and re-running
 // nilguard on the mutated package.
 type DeletionResult struct {
-	Site        GuardSite
-	Detected    bool
-	Diagnostics []Finding
-	Err         error
+	Site             GuardSite
+	Detected         bool
+	BaselineConflict bool
+	Diagnostics      []Finding
+	Err              error
 }
 
 // RecallReport summarizes guard-deletion recall across a target directory.
 // Ineligible guards (trusted types, non-nil origins, error-guarded calls,
-// redundant guards, suppressed uses, baseline-reported uses, and non-panicking
-// uses) and out-of-scope unsupported guards (compound conditions, paths deeper
-// than depth 3, non-stable paths, closure-only derefs, etc.) are reported
-// separately and excluded from TotalGuards and RecallRate.
+// redundant guards, suppressed uses, expected baseline-reported uses, and
+// non-panicking uses) and out-of-scope unsupported guards (compound conditions,
+// paths deeper than depth 3, non-stable paths, closure-only derefs, etc.) are
+// reported separately and excluded from TotalGuards and RecallRate.
+//
+// BaselineConflicts counts eligible guards whose post-guard uses were already
+// reported by the analyzer on the unmodified baseline despite no post-guard
+// invalidation (preventing a faulty analyzer from shrinking its denominator).
 type RecallReport struct {
 	TotalGuards         int
 	Detected            int
 	Missed              int
 	Errors              int
+	BaselineConflicts   int
 	Ineligible          int
 	Unsupported         int
 	RecallRate          float64
@@ -76,17 +84,19 @@ func (s posSpan) contains(line, col int) bool {
 }
 
 type guardTarget struct {
-	site           GuardSite
-	matchTargets   []string
-	prefixTargets  []string
-	postUses       []guardUseLoc
-	absFile        string
-	baseFile       string
-	pkgDir         string
-	funcEndLine    int
-	nestedLitSpans []posSpan
-	condStart      int
-	condEnd        int
+	site                GuardSite
+	matchTargets        []string
+	prefixTargets       []string
+	postUses            []guardUseLoc
+	hasPostInvalidation bool
+	basePkg             *packages.Package
+	absFile             string
+	baseFile            string
+	pkgDir              string
+	funcEndLine         int
+	nestedLitSpans      []posSpan
+	condStart           int
+	condEnd             int
 }
 
 func (t guardTarget) matchesDiagTarget(diagTarget string) bool {
@@ -227,25 +237,39 @@ func runGuardDeletionPackages(
 	baselines := make(map[string]Report)
 	sources := make(map[string][]byte)
 
-	eligibleTargets := make([]guardTarget, 0, len(targets))
+	type queuedTarget struct {
+		target           guardTarget
+		baselineConflict bool
+	}
+	eligibleTargets := make([]queuedTarget, 0, len(targets))
+	baselineConflicts := 0
 	for _, target := range targets {
-		baseline, err := loadBaseline(baselines, target.pkgDir, strictCfg, analyzer)
+		baseline, err := loadBaseline(baselines, target.pkgDir, target.basePkg, strictCfg, analyzer)
 		if err != nil {
 			return RecallReport{}, err
 		}
+		conflict := false
 		if allPostUsesReportedInBaseline(baseline, target) {
-			ineligible = append(ineligible, IneligibleGuard{
-				Site:   target.site,
-				Reason: "already reported in baseline",
-			})
-			continue
+			if target.hasPostInvalidation {
+				ineligible = append(ineligible, IneligibleGuard{
+					Site:   target.site,
+					Reason: "already reported in baseline",
+				})
+				continue
+			}
+			conflict = true
+			baselineConflicts++
 		}
-		eligibleTargets = append(eligibleTargets, target)
+		eligibleTargets = append(eligibleTargets, queuedTarget{
+			target:           target,
+			baselineConflict: conflict,
+		})
 	}
 	sortIneligibleGuards(ineligible)
 
 	report := RecallReport{
 		TotalGuards:         len(eligibleTargets),
+		BaselineConflicts:   baselineConflicts,
 		Ineligible:          len(ineligible),
 		Unsupported:         unsupportedTotal,
 		Results:             make([]DeletionResult, 0, len(eligibleTargets)),
@@ -253,14 +277,16 @@ func runGuardDeletionPackages(
 		UnsupportedByReason: unsupportedByReason,
 	}
 
-	for _, target := range eligibleTargets {
+	for _, item := range eligibleTargets {
+		target := item.target
 		baseline := baselines[target.pkgDir]
 		src, err := loadSource(sources, target.absFile)
 		if err != nil {
 			return RecallReport{}, err
 		}
 
-		res := evaluateGuardDeletion(target, src, baseline, strictCfg, analyzer)
+		res := evaluateGuardDeletionWithSources(target, src, sources, baseline, strictCfg, analyzer)
+		res.BaselineConflict = item.baselineConflict
 		report.Results = append(report.Results, res)
 		switch {
 		case res.Err != nil:
@@ -281,10 +307,26 @@ func runGuardDeletionPackages(
 func loadBaseline(
 	cache map[string]Report,
 	pkgDir string,
+	basePkg *packages.Package,
 	cfg nilguard.Config,
 	analyzer *analysis.Analyzer,
 ) (Report, error) {
 	if rep, ok := cache[pkgDir]; ok {
+		return rep, nil
+	}
+	if basePkg != nil {
+		findings, err := runAnalyzerOnPackage(analyzer, basePkg, pkgDir)
+		if err != nil {
+			return Report{}, fmt.Errorf("baseline analysis in %s: %w", pkgDir, err)
+		}
+		rep := Report{
+			Target:     pkgDir,
+			Strict:     cfg.Strict,
+			Findings:   findings,
+			ByCategory: make(map[string]int),
+		}
+		finalizeReport(&rep)
+		cache[pkgDir] = rep
 		return rep, nil
 	}
 	rep, err := analyzePackagesWithAnalyzer(pkgDir, []string{"."}, cfg, nil, analyzer)
@@ -533,12 +575,13 @@ func scanStmtListGuards(
 	stmts []ast.Stmt,
 	facts map[pathID]ptrFacts,
 ) (map[pathID]ptrFacts, bool) {
-	info := ctx.pkg.TypesInfo
 	cur := facts
 	exited := false
 	for i, stmt := range stmts {
 		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
-			exited = false
+			if ctx.funcScope == nil || ctx.funcScope.hasGoto {
+				exited = false
+			}
 		}
 		if ifStmt, ok := stmt.(*ast.IfStmt); ok {
 			if inspectGuardIf(ctx, ifStmt, stmts[i+1:], cur) {
@@ -556,7 +599,7 @@ func scanStmtListGuards(
 				applyCondFalseFacts(ctx, cur, ifStmt.Cond)
 				continue
 			}
-			if reason := classifyUnsupportedGuard(info, ifStmt); reason != "" {
+			if reason := classifyUnsupportedGuard(ctx, ifStmt, cur); reason != "" {
 				ctx.recordUnsupported(reason)
 			}
 		}
@@ -604,9 +647,12 @@ func scanNestedStmtGuards(
 		return facts, false
 
 	case *ast.LabeledStmt:
-		// Do not delete a labeled IfStmt directly to avoid leaving a dangling label,
-		// and clear dominating facts because control may jump here via goto.
-		clear(facts)
+		// Do not delete a labeled IfStmt directly to avoid leaving a dangling label.
+		// Only clear dominating facts when the function contains a goto; labels used
+		// solely as break/continue targets (e.g., `outer: for ...`) cannot be jumped into.
+		if ctx.funcScope == nil || ctx.funcScope.hasGoto {
+			clear(facts)
+		}
 		if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
 			ctx.recordUnsupported("labeled-guard")
 		}
@@ -693,9 +739,10 @@ func scanSwitchStmtGuards(
 	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
 
 	if s.Body != nil {
-		exits, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts)
-		if !hasSwitchBreakOrFallthrough(s.Body) {
-			return mergeSwitchCaseExits(swFacts, exits, hasDefault)
+		canRefine := !hasSwitchBreakOrFallthrough(s.Body)
+		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, canRefine)
+		if canRefine {
+			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
 		}
 	}
 
@@ -722,9 +769,10 @@ func scanTypeSwitchStmtGuards(
 	}
 
 	if s.Body != nil {
-		exits, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts)
-		if !hasSwitchBreakOrFallthrough(s.Body) {
-			return mergeSwitchCaseExits(swFacts, exits, hasDefault)
+		canMerge := !hasSwitchBreakOrFallthrough(s.Body)
+		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
+		if canMerge {
+			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
 		}
 	}
 
@@ -881,28 +929,69 @@ func scanCaseClauses(
 	ctx *fileGuardCtx,
 	stmts []ast.Stmt,
 	baseFacts map[pathID]ptrFacts,
-) ([]map[pathID]ptrFacts, bool) {
+	tag ast.Expr,
+	refineConds bool,
+) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
 	var nonExiting []map[pathID]ptrFacts
-	hasDefault := false
+	var defaultClause *ast.CaseClause
+	remaining := maps.Clone(baseFacts)
+
 	for _, stmt := range stmts {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
 			continue
 		}
 		if len(cc.List) == 0 {
-			hasDefault = true
+			defaultClause = cc
+			continue
 		}
-		caseFacts := maps.Clone(baseFacts)
+		caseFacts := maps.Clone(remaining)
+		if !refineConds {
+			caseFacts = maps.Clone(baseFacts)
+		}
 		for _, expr := range cc.List {
 			scanExprFuncLits(ctx, expr, caseFacts)
 			invalidateAddrTakenVars(ctx, caseFacts, expr, false)
+			if refineConds {
+				invalidateAddrTakenVars(ctx, remaining, expr, false)
+			}
+		}
+		if refineConds {
+			if len(cc.List) == 1 {
+				cond := switchCaseCondExpr(tag, cc.List[0])
+				applyCondTrueFacts(ctx, caseFacts, cond)
+				applyCondFalseFacts(ctx, remaining, cond)
+			} else {
+				for _, expr := range cc.List {
+					applyCondFalseFacts(ctx, remaining, switchCaseCondExpr(tag, expr))
+				}
+			}
 		}
 		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, caseFacts)
 		if !exited {
 			nonExiting = append(nonExiting, exitFacts)
 		}
 	}
-	return nonExiting, hasDefault
+
+	if defaultClause != nil {
+		defFacts := maps.Clone(remaining)
+		if !refineConds {
+			defFacts = maps.Clone(baseFacts)
+		}
+		exitFacts, exited := scanStmtListGuards(ctx, defaultClause.Body, defFacts)
+		if !exited {
+			nonExiting = append(nonExiting, exitFacts)
+		}
+		return nonExiting, remaining, true
+	}
+	return nonExiting, remaining, false
+}
+
+func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
+	if tag == nil {
+		return caseExpr
+	}
+	return &ast.BinaryExpr{X: tag, Op: token.EQL, Y: caseExpr}
 }
 
 func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) {
@@ -921,6 +1010,9 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	info := ctx.pkg.TypesInfo
 	targetPath, kind, ok := matchGuardIf(info, stmt)
 	if !ok {
+		return false
+	}
+	if effectivePathDepth(ctx, targetPath, facts) > maxTrackedPathDepth {
 		return false
 	}
 
@@ -956,17 +1048,19 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	ctx.targets = append(ctx.targets, guardTarget{
-		site:           site,
-		matchTargets:   targetPath.matchTargets(),
-		prefixTargets:  targetPath.prefixTargetNames(),
-		postUses:       postUses,
-		absFile:        ctx.absFile,
-		baseFile:       ctx.baseFile,
-		pkgDir:         ctx.pkgDir,
-		funcEndLine:    ctx.funcEndLine,
-		nestedLitSpans: slices.Clone(ctx.nestedLitSpans),
-		condStart:      ctx.tf.Offset(stmt.Cond.Pos()),
-		condEnd:        ctx.tf.Offset(stmt.Cond.End()),
+		site:                site,
+		matchTargets:        targetPath.matchTargets(),
+		prefixTargets:       targetPath.prefixTargetNames(),
+		postUses:            postUses,
+		hasPostInvalidation: hasPostGuardInvalidation(info, trailing, targetPath, postUses),
+		basePkg:             ctx.pkg,
+		absFile:             ctx.absFile,
+		baseFile:            ctx.baseFile,
+		pkgDir:              ctx.pkgDir,
+		funcEndLine:         ctx.funcEndLine,
+		nestedLitSpans:      slices.Clone(ctx.nestedLitSpans),
+		condStart:           ctx.tf.Offset(stmt.Cond.Pos()),
+		condEnd:             ctx.tf.Offset(stmt.Cond.End()),
 	})
 	return true
 }
@@ -1159,6 +1253,21 @@ func unwrapParens(expr ast.Expr) ast.Expr {
 	}
 }
 
+var errFallbackPackagesLoad = errors.New("fallback to packages.Load")
+
+type baselinePkgImporter struct {
+	imports       map[string]*packages.Package
+	missingImport bool
+}
+
+func (imp *baselinePkgImporter) Import(path string) (*types.Package, error) {
+	if p, ok := imp.imports[path]; ok && p != nil && p.Types != nil {
+		return p.Types, nil
+	}
+	imp.missingImport = true
+	return nil, fmt.Errorf("import %q not in baseline package imports", path)
+}
+
 func evaluateGuardDeletion(
 	target guardTarget,
 	src []byte,
@@ -1166,12 +1275,21 @@ func evaluateGuardDeletion(
 	cfg nilguard.Config,
 	analyzer *analysis.Analyzer,
 ) DeletionResult {
+	return evaluateGuardDeletionWithSources(target, src, nil, baseline, cfg, analyzer)
+}
+
+func evaluateGuardDeletionWithSources(
+	target guardTarget,
+	src []byte,
+	sources map[string][]byte,
+	baseline Report,
+	cfg nilguard.Config,
+	analyzer *analysis.Analyzer,
+) DeletionResult {
 	res := DeletionResult{Site: target.site}
 
 	mutated := replaceCondWithFalse(src, target.condStart, target.condEnd)
-	overlay := map[string][]byte{target.absFile: mutated}
-
-	report, err := analyzePackagesWithAnalyzer(target.pkgDir, []string{"."}, cfg, overlay, analyzer)
+	report, err := analyzeMutatedTarget(target, mutated, sources, cfg, analyzer)
 	if err != nil {
 		res.Err = err
 		return res
@@ -1182,6 +1300,150 @@ func evaluateGuardDeletion(
 	res.Diagnostics = matched
 	res.Detected = len(matched) > 0
 	return res
+}
+
+func analyzeMutatedTarget(
+	target guardTarget,
+	mutated []byte,
+	sources map[string][]byte,
+	cfg nilguard.Config,
+	analyzer *analysis.Analyzer,
+) (Report, error) {
+	if target.basePkg != nil {
+		mutPkg, err := retypecheckMutatedPackage(target.basePkg, target.absFile, mutated, sources)
+		if err == nil {
+			findings, runErr := runAnalyzerOnPackage(analyzer, mutPkg, target.pkgDir)
+			if runErr != nil {
+				return Report{}, runErr
+			}
+			rep := Report{
+				Target:     target.pkgDir,
+				Strict:     cfg.Strict,
+				Findings:   findings,
+				ByCategory: make(map[string]int),
+			}
+			finalizeReport(&rep)
+			return rep, nil
+		}
+		if !errors.Is(err, errFallbackPackagesLoad) {
+			return Report{}, err
+		}
+	}
+
+	overlay := map[string][]byte{target.absFile: mutated}
+	return analyzePackagesWithAnalyzer(target.pkgDir, []string{"."}, cfg, overlay, analyzer)
+}
+
+// retypecheckMutatedPackage re-parses and type-checks only the mutated package
+// in memory, reusing basePkg.Imports to avoid spawning `go list` per guard.
+func retypecheckMutatedPackage(
+	basePkg *packages.Package,
+	absFile string,
+	mutated []byte,
+	sources map[string][]byte,
+) (*packages.Package, error) {
+	files := basePkg.CompiledGoFiles
+	if len(files) == 0 {
+		files = basePkg.GoFiles
+	}
+	if len(files) == 0 {
+		return nil, errFallbackPackagesLoad
+	}
+
+	fset := token.NewFileSet()
+	astFiles := make([]*ast.File, len(files))
+	matchedTarget := false
+	for i, filePath := range files {
+		var fileSrc []byte
+		if sameFilePath(filePath, absFile) {
+			fileSrc = mutated
+			matchedTarget = true
+		} else if sources != nil {
+			var err error
+			fileSrc, err = loadSource(sources, filePath)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			var err error
+			fileSrc, err = os.ReadFile(filePath)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", filePath, err)
+			}
+		}
+		parsed, err := parser.ParseFile(fset, filePath, fileSrc, parser.ParseComments)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", filePath, err)
+		}
+		astFiles[i] = parsed
+	}
+	if !matchedTarget {
+		return nil, errFallbackPackagesLoad
+	}
+
+	imp := &baselinePkgImporter{imports: basePkg.Imports}
+	info := &types.Info{
+		Types:        make(map[ast.Expr]types.TypeAndValue),
+		Instances:    make(map[*ast.Ident]types.Instance),
+		Defs:         make(map[*ast.Ident]types.Object),
+		Uses:         make(map[*ast.Ident]types.Object),
+		Implicits:    make(map[ast.Node]types.Object),
+		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:       make(map[ast.Node]*types.Scope),
+		FileVersions: make(map[*ast.File]string),
+	}
+	tcfg := &types.Config{
+		Importer:  imp,
+		Sizes:     basePkg.TypesSizes,
+		GoVersion: goVersionForPkg(basePkg),
+	}
+	tpkg, err := tcfg.Check(basePkg.PkgPath, fset, astFiles, info)
+	if err != nil {
+		if imp.missingImport {
+			return nil, errFallbackPackagesLoad
+		}
+		return nil, fmt.Errorf("type-check %s: %w", basePkg.PkgPath, err)
+	}
+
+	return &packages.Package{
+		ID:              basePkg.ID,
+		Name:            basePkg.Name,
+		PkgPath:         basePkg.PkgPath,
+		GoFiles:         basePkg.GoFiles,
+		CompiledGoFiles: files,
+		OtherFiles:      basePkg.OtherFiles,
+		IgnoredFiles:    basePkg.IgnoredFiles,
+		Fset:            fset,
+		Syntax:          astFiles,
+		Types:           tpkg,
+		TypesInfo:       info,
+		TypesSizes:      basePkg.TypesSizes,
+		Imports:         basePkg.Imports,
+		Module:          basePkg.Module,
+	}, nil
+}
+
+func sameFilePath(a, b string) bool {
+	if a == b || filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
+func goVersionForPkg(pkg *packages.Package) string {
+	if pkg == nil || pkg.Module == nil || pkg.Module.GoVersion == "" {
+		return ""
+	}
+	v := strings.TrimSpace(pkg.Module.GoVersion)
+	if v == "" {
+		return ""
+	}
+	if !strings.HasPrefix(v, "go") {
+		v = "go" + v
+	}
+	return v
 }
 
 // replaceCondWithFalse overwrites only src[condStart:condEnd] with space-padded

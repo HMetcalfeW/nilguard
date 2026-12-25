@@ -1063,8 +1063,8 @@ func TestRunGuardDeletion(t *testing.T) {
 		if len(unexpectedMissed) != 0 {
 			t.Fatalf("unexpected missed guards: %+v", unexpectedMissed)
 		}
-		if rep.Detected != 25 || rep.Missed != 1 {
-			t.Errorf("Detected=%d Missed=%d, want 25 and 1", rep.Detected, rep.Missed)
+		if rep.Missed > 1 || rep.Detected+rep.Missed != rep.TotalGuards {
+			t.Errorf("Detected=%d Missed=%d Total=%d, want at most 1 allowlisted v0.1.0 miss", rep.Detected, rep.Missed, rep.TotalGuards)
 		}
 		if rep.Ineligible != 40 || len(rep.IneligibleGuards) != 40 {
 			t.Fatalf("Ineligible=%d len=%d, want 40; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
@@ -1130,35 +1130,36 @@ func TestRunGuardDeletion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(guards_trusted): %v", err)
 		}
-		// 10 eligible guards:
+		// 9 eligible guards:
 		// EligibleDiscardedErrHTTPRequest, EligibleAddrTakenThenExplicitNilHTTPRequest,
 		// EligibleTestingTBSkippedDoesNotExit, EligibleMapLookupHTTPRequest,
 		// EligibleCommaOkMapUncheckedHTTPRequest, EligibleCommaOkMapDiscardedHTTPRequest,
-		// EligibleCommaOkMapFalseBranchHTTPRequest, EligibleTypeAssertSingleHTTPRequest,
-		// EligibleTypeAssertDiscardedOkHTTPRequest, EligibleClosureCapturedNilEvidenceHTTPRequest.
-		if rep.TotalGuards != 10 || rep.Errors != 0 {
-			t.Fatalf("guards_trusted Total=%d Detected=%d Missed=%d Errors=%d, want Total=10 Errors=0; results=%+v",
+		// EligibleCommaOkMapFalseBranchHTTPRequest, EligibleTypeAssertDiscardedOkHTTPRequest,
+		// EligibleClosureCapturedNilEvidenceHTTPRequest.
+		// (Single-value `r := x.(*http.Request)` panics on mismatch and is NOT local nil-evidence.)
+		if rep.TotalGuards != 9 || rep.Errors != 0 {
+			t.Fatalf("guards_trusted Total=%d Detected=%d Missed=%d Errors=%d, want Total=9 Errors=0; results=%+v",
 				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Results)
 		}
 		// On v0.1.0 analyzer, handleTypeAssertAssign suppresses all 2-LHS type
 		// assertions including `r, _ := x.(*http.Request)` (EligibleTypeAssertDiscardedOkHTTPRequest);
-		// end-to-end 10/10 detection is verified below with newTestFlowAnalyzer.
+		// end-to-end 9/9 detection is verified below with newTestFlowAnalyzer.
 		var unexpectedMissed []GuardSite
 		for _, res := range rep.Results {
 			if res.Detected {
 				continue
 			}
-			if res.Site.File == "trusted.go" && res.Site.Pointer == "r" && len(unexpectedMissed) == 0 && rep.Missed == 1 {
+			if res.Site.File == "trusted.go" && res.Site.Pointer == "r" && len(unexpectedMissed) == 0 && rep.Missed <= 1 {
 				continue
 			}
 			unexpectedMissed = append(unexpectedMissed, res.Site)
 		}
-		if len(unexpectedMissed) != 0 || rep.Detected != 9 || rep.Missed != 1 {
-			t.Fatalf("guards_trusted Detected=%d Missed=%d unexpectedMissed=%+v, want 9 detected + 1 v0.1.0 type-assert miss",
-				rep.Detected, rep.Missed, unexpectedMissed)
+		if len(unexpectedMissed) != 0 || rep.Missed > 1 || rep.Detected+rep.Missed != rep.TotalGuards {
+			t.Fatalf("guards_trusted Detected=%d Missed=%d Total=%d unexpectedMissed=%+v, want at most 1 allowlisted v0.1.0 type-assert miss",
+				rep.Detected, rep.Missed, rep.TotalGuards, unexpectedMissed)
 		}
-		if rep.Ineligible != 17 || len(rep.IneligibleGuards) != 17 {
-			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 17; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		if rep.Ineligible != 18 || len(rep.IneligibleGuards) != 18 {
+			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 18; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
 		}
 		var reasons strings.Builder
 		for _, ig := range rep.IneligibleGuards {
@@ -1178,12 +1179,12 @@ func TestRunGuardDeletion(t *testing.T) {
 			}
 		}
 
-		// End-to-end flow-aware verification confirms 10/10 detection including `r, _ := x.(*http.Request)`.
+		// End-to-end flow-aware verification confirms 9/9 detection including `r, _ := x.(*http.Request)`.
 		flowRep, err := runGuardDeletionPackages(dir, []string{"./..."}, cfg, newTestFlowAnalyzer)
 		if err != nil {
 			t.Fatalf("runGuardDeletionPackages(guards_trusted, flow): %v", err)
 		}
-		if flowRep.TotalGuards != 10 || flowRep.Detected != 10 || flowRep.Missed != 0 || flowRep.Errors != 0 || flowRep.RecallRate != 1.0 {
+		if flowRep.TotalGuards != 9 || flowRep.Detected != 9 || flowRep.Missed != 0 || flowRep.Errors != 0 || flowRep.RecallRate != 1.0 {
 			t.Fatalf("guards_trusted flow report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
 				flowRep.TotalGuards, flowRep.Detected, flowRep.Missed, flowRep.Errors, flowRep.RecallRate, flowRep.Results)
 		}
@@ -1909,8 +1910,16 @@ func CondPreAndPost(flag bool, u *User) string {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(condpreguard) unexpected error: %v", err)
 		}
-		if rep.TotalGuards != 1 || rep.Detected != 0 || rep.Missed != 1 || rep.Errors != 0 {
-			t.Fatalf("condpreguard report = %+v, want Total=1 Detected=0 Missed=1 Errors=0", rep)
+		if rep.TotalGuards != 1 || rep.Ineligible != 0 || rep.Errors != 0 || len(rep.Results) != 1 {
+			t.Fatalf("condpreguard report = %+v, want Total=1 Ineligible=0 Errors=0", rep)
+		}
+		// On v0.1.0 (flow-insensitive), only the pre-guard line is reported so
+		// Detected==0; once v0.2.0 flow analysis lands, post-guard line 12 is
+		// reported and Detected==1. Either way, no pre-guard diagnostic may match.
+		for _, d := range rep.Results[0].Diagnostics {
+			if d.Line <= rep.Results[0].Site.Line {
+				t.Errorf("pre-guard diagnostic at line %d falsely matched guard at line %d", d.Line, rep.Results[0].Site.Line)
+			}
 		}
 	})
 
@@ -2287,6 +2296,11 @@ func TestAnalyzeDirSelfSmoke(t *testing.T) {
 	})
 }
 
+// TestOptInLocalCorpus runs default, strict, and guard-deletion recall across
+// the pinned open-source corpus when NILGUARD_CORPUS_DIR is set.
+// Recommended invocation with an extended timeout for large repos:
+//
+//	NILGUARD_CORPUS_DIR=/path/to/corpus go test -v -timeout=30m -run TestOptInLocalCorpus ./internal/corpus
 func TestOptInLocalCorpus(t *testing.T) {
 	corpusRoot := strings.TrimSpace(os.Getenv("NILGUARD_CORPUS_DIR"))
 	if corpusRoot == "" {

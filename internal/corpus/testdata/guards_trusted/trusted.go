@@ -244,7 +244,8 @@ func IneligibleCommaOkMapTrueBranchHTTPRequest(m map[string]*http.Request, k str
 	return ""
 }
 
-func EligibleTypeAssertSingleHTTPRequest(x any) string {
+// Single-value type assertion panics on mismatch and does not carry local nil-evidence.
+func IneligibleTypeAssertSingleHTTPRequest(x any) string {
 	r := x.(*http.Request)
 	if r == nil {
 		return ""

@@ -262,11 +262,17 @@ func resolveDir(dir string) (string, error) {
 }
 
 var overriddenGoEnvVars = map[string]bool{
-	"GOPROXY":     true,
-	"GOSUMDB":     true,
-	"GOFLAGS":     true,
-	"GOWORK":      true,
-	"GO111MODULE": true,
+	"GOPROXY":          true,
+	"GOSUMDB":          true,
+	"GOFLAGS":          true,
+	"GOWORK":           true,
+	"GO111MODULE":      true,
+	"GOPACKAGESDRIVER": true,
+	"GOENV":            true,
+	"GOTOOLCHAIN":      true,
+	"GOPRIVATE":        true,
+	"GONOPROXY":        true,
+	"GONOSUMDB":        true,
 }
 
 func packagesEnv(hasMod bool) []string {
@@ -274,7 +280,7 @@ func packagesEnv(hasMod bool) []string {
 }
 
 func buildPackagesEnv(base []string, hasMod bool) []string {
-	out := make([]string, 0, len(base)+5)
+	out := make([]string, 0, len(base)+11)
 	for _, kv := range base {
 		key, _, found := strings.Cut(kv, "=")
 		if found && overriddenGoEnvVars[key] {
@@ -287,6 +293,12 @@ func buildPackagesEnv(base []string, hasMod bool) []string {
 		"GOSUMDB=off",
 		"GOFLAGS=-mod=readonly",
 		"GOWORK=off",
+		"GOPACKAGESDRIVER=off",
+		"GOENV=off",
+		"GOTOOLCHAIN=local",
+		"GOPRIVATE=",
+		"GONOPROXY=",
+		"GONOSUMDB=",
 	)
 	if !hasMod {
 		out = append(out, "GO111MODULE=off")
@@ -312,7 +324,8 @@ func loadPackages(
 			packages.NeedTypesSizes |
 			packages.NeedSyntax |
 			packages.NeedTypesInfo |
-			packages.NeedForTest,
+			packages.NeedForTest |
+			packages.NeedModule,
 		Dir:     rootDir,
 		Env:     env,
 		Tests:   includeTests,
