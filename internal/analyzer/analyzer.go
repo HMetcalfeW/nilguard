@@ -1,279 +1,339 @@
 package analyzer
 
 import (
+	"cmp"
+	"flag"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
 )
 
-// Analyzer is the nilguard analysis pass entrypoint.
-//
-// It enforces the v1 policy described in doc.go:
-//
-//	For each function (FuncDecl or FuncLit), if a pointer-typed identifier is
-//	used via dereference, selector, or method call anywhere in the function
-//	body, that same identifier must have at least one qualifying nil-check
-//	somewhere in that body. Nested function literals are treated as separate
-//	functions and do not share state with their enclosing functions.
-//
-// The Analyzer does not perform any I/O beyond reporting diagnostics through
-// the provided analysis.Pass.
-var Analyzer = &analysis.Analyzer{
-	Name: "nilguard",
-	Doc:  "flags pointers used in a function without any nil check in that function (v1 policy)",
-	Requires: []*analysis.Analyzer{
-		inspect.Analyzer,
-	},
-	Run: run,
+// Analyzer is the default nilguard analysis pass entrypoint.
+var Analyzer = NewAnalyzer(DefaultConfig())
+
+// NewAnalyzer returns a fresh *analysis.Analyzer initialized from cfg with its
+// own isolated CLI flag bindings.
+func NewAnalyzer(cfg Config) *analysis.Analyzer {
+	runCfg := Config{
+		ExcludeTests:     cfg.ExcludeTests,
+		IncludeGenerated: cfg.IncludeGenerated,
+		Strict:           cfg.Strict,
+		DisableNoLint:    cfg.DisableNoLint,
+		TrustedTypes:     normalizeTrustedTypes(cfg.TrustedTypes),
+	}
+
+	a := &analysis.Analyzer{
+		Name: "nilguard",
+		Doc:  "flags pointers used in a function without any nil check in that function",
+		URL:  DocURL,
+		Requires: []*analysis.Analyzer{
+			inspect.Analyzer,
+		},
+		Run: func(pass *analysis.Pass) (any, error) {
+			return run(pass, runCfg)
+		},
+	}
+
+	bindFlags(&a.Flags, &runCfg)
+	return a
 }
 
-var excludeTests bool
-
-func init() {
-	Analyzer.Flags.BoolVar(&excludeTests, "exclude-tests", false, "exclude _test.go files from analysis")
+type trustedTypesFlag struct {
+	target *[]string
 }
 
-// run is the main entrypoint invoked by the analysis framework. It retrieves
-// the precomputed inspector and applies our per-function analysis to each
-// function declaration and function literal in the package.
-func run(pass *analysis.Pass) (interface{}, error) {
+func (f *trustedTypesFlag) String() string {
+	if f == nil || f.target == nil {
+		return ""
+	}
+	return strings.Join(*f.target, ",")
+}
+
+func (f *trustedTypesFlag) Set(s string) error {
+	parsed, err := parseTrustedTypes(s)
+	if err != nil {
+		return err
+	}
+	*f.target = parsed
+	return nil
+}
+
+func normalizeTrustedTypes(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, t := range in {
+		out[i] = strings.TrimSpace(t)
+	}
+	return out
+}
+
+func bindFlags(fs *flag.FlagSet, cfg *Config) {
+	fs.BoolVar(&cfg.ExcludeTests, "exclude-tests", cfg.ExcludeTests, "exclude _test.go files from analysis")
+	fs.BoolVar(&cfg.IncludeGenerated, "include-generated", cfg.IncludeGenerated, "analyze generated files")
+	fs.BoolVar(&cfg.Strict, "strict", cfg.Strict, "enable strict nil-check policy")
+	fs.BoolVar(&cfg.DisableNoLint, "disable-nolint", cfg.DisableNoLint, "disable built-in //nolint:nilguard suppression")
+	fs.Var(&trustedTypesFlag{target: &cfg.TrustedTypes}, "trusted-types", "comma-separated list of trusted pointer types")
+}
+
+func parseTrustedTypes(s string) ([]string, error) {
+	if s == "" {
+		return nil, nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, fmt.Errorf("trusted-types: empty entry in %q", s)
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+// run retrieves the precomputed inspector, analyzes each function body in the
+// package, and emits all resulting diagnostics in deterministic sorted order.
+func run(pass *analysis.Pass, cfg Config) (any, error) {
 	ins := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	// Precompute an index of lines that have a nolint directive for nilguard.
-	noLintIndex := buildNoLintIndex(pass)
+	var noLint *noLintIndex
+	if !cfg.DisableNoLint {
+		noLint = buildNoLintIndex(pass)
+	}
+	var generatedFiles map[*token.File]bool
+	if !cfg.IncludeGenerated {
+		generatedFiles = buildGeneratedFileIndex(pass)
+	}
 	fileIndex := buildFileIndex(pass)
 
-	// We care about function declarations and function literals. Both are
-	// treated the same from the perspective of our rule: each function body
-	// is analyzed independently.
 	nodeFilter := []ast.Node{
 		(*ast.FuncDecl)(nil),
 		(*ast.FuncLit)(nil),
 	}
 
-	ins.Preorder(nodeFilter, func(n ast.Node) {
-		if excludeTests && isTestFile(pass.Fset, n.Pos()) {
-			return
+	var pending []pendingDiagnostic
+	ins.Nodes(nodeFilter, func(n ast.Node, push bool) bool {
+		if !push {
+			return false
 		}
-		var body *ast.BlockStmt
-
-		switch fn := n.(type) {
-		case *ast.FuncDecl:
-			// Methods and plain functions both appear as FuncDecl. If there is
-			// no body (e.g. an external declaration), there is nothing to do.
-			if fn.Body == nil {
-				return
-			}
-			body = fn.Body
-
-		case *ast.FuncLit:
-			body = fn.Body
+		if cfg.ExcludeTests && isTestFile(pass.Fset, n.Pos()) {
+			return false
+		}
+		if !cfg.IncludeGenerated && isGeneratedFile(pass.Fset, generatedFiles, n.Pos()) {
+			return false
+		}
+		if !cfg.DisableNoLint && noLint.hasFunc(pass.Fset, n) {
+			return false
 		}
 
-		checkFunc(pass, body, noLintIndex, fileIndex)
+		body := funcBody(n)
+		if body == nil {
+			return false
+		}
+		pending = append(pending, checkFunc(pass, body, noLint, fileIndex)...)
+		return true
 	})
+
+	sortDiagnostics(pending)
+	for _, d := range pending {
+		pass.Report(analysis.Diagnostic{
+			Pos:      d.pos,
+			Category: d.category,
+			Message:  d.message,
+		})
+	}
 
 	return nil, nil
 }
 
-// checkFunc performs the per-function analysis for a single function body.
-//
-// It walks the body, recording:
-//   - pointer uses (selectors, method calls, star dereferences), and
-//   - qualifying nil-checks (if p != nil, if p == nil { early-exit }).
-//
-// Nested function literals are skipped entirely: they are treated as separate
-// functions by the outer run() traversal, and their checks/uses do not
-// affect the enclosing function.
-//
-// At the end of the traversal, any pointer that was used at least once but
-// never nil-checked will result in a single diagnostic at its first use.
-func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLintIndex map[*token.File]map[int]bool, fileIndex map[string]bool) {
-	// ptrs maps each pointer-typed identifier (by its *ast.Object) to its
-	// usage information within this function body.
-	ptrs := make(map[types.Object]*pointerUseInfo)
-
-	// recordUse registers a "use" of a pointer at the given position. A use
-	// is any selector, method call, or star dereference whose base expression
-	// is a pointer-typed identifier.
-	recordUse := func(id *ast.Ident, pos token.Pos) {
-		if id == nil {
-			return
-		}
-		if !isPointerIdent(pass.TypesInfo, id) {
-			return
-		}
-
-		// Look up the canonical types.Object behind this identifier.
-		obj := pass.TypesInfo.ObjectOf(id)
-		if obj == nil {
-			// Without a types.Object, we cannot reliably track this identifier.
-			return
-		}
-
-		if _, ok := ptrs[obj]; !ok {
-			ptrs[obj] = &pointerUseInfo{
-				firstPos: pos,
-				hasCheck: false,
-			}
-		}
+func funcBody(n ast.Node) *ast.BlockStmt {
+	switch fn := n.(type) {
+	case *ast.FuncDecl:
+		return fn.Body
+	case *ast.FuncLit:
+		return fn.Body
+	default:
+		return nil
 	}
+}
 
-	// markChecked notes that we have seen at least one qualifying nil-check
-	// for the given pointer within this function body.
-	markChecked := func(id *ast.Ident) {
-		if id == nil {
-			return
+func sortDiagnostics(diags []pendingDiagnostic) {
+	slices.SortFunc(diags, func(a, b pendingDiagnostic) int {
+		if c := cmp.Compare(a.file, b.file); c != 0 {
+			return c
 		}
-		if !isPointerIdent(pass.TypesInfo, id) {
-			return
+		if c := cmp.Compare(a.line, b.line); c != 0 {
+			return c
 		}
-
-		obj := pass.TypesInfo.ObjectOf(id)
-		if obj == nil {
-			return
+		if c := cmp.Compare(a.col, b.col); c != 0 {
+			return c
 		}
-
-		info, ok := ptrs[obj]
-		if !ok {
-			info = &pointerUseInfo{}
-			ptrs[obj] = info
+		if c := cmp.Compare(a.pos, b.pos); c != 0 {
+			return c
 		}
-		info.hasCheck = true
-	}
-
-	// markCheckedByObj marks a pointer as checked using its types.Object directly.
-	// This is used for type assertion bindings where we have the object but not
-	// necessarily a pointer-typed identifier at the check site.
-	markCheckedByObj := func(obj types.Object) {
-		if obj == nil {
-			return
+		if c := cmp.Compare(a.category, b.category); c != 0 {
+			return c
 		}
-		info, ok := ptrs[obj]
-		if !ok {
-			info = &pointerUseInfo{}
-			ptrs[obj] = info
-		}
-		info.hasCheck = true
-	}
-
-	// Walk the function body. We explicitly skip nested function literals,
-	// as those are analyzed separately as their own functions.
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.FuncLit:
-			// Do not descend into nested function literals; they have their own
-			// checkFunc invocation via the outer run() traversal.
-			return false
-
-		case *ast.StarExpr:
-			// *p: record a use if the base is a pointer-typed identifier.
-			if id := baseIdentOf(x.X); id != nil {
-				recordUse(id, x.Pos())
-			}
-
-		case *ast.SelectorExpr:
-			// p.Field or p.Method: record a use if the receiver/base is a
-			// pointer-typed identifier. Parentheses around the base are
-			// handled by baseIdentOf.
-			if id := baseIdentOf(x.X); id != nil {
-				recordUse(id, x.Pos())
-			}
-
-		case *ast.IfStmt:
-			// Use collectNilChecks to handle both simple and compound conditions:
-			//   if p != nil { ... }
-			//   if p != nil && q != nil { ... }
-			//   if p == nil { return }
-			//   if p == nil || q == nil { return }
-			neqIdents, eqlIdents := collectNilChecks(pass.TypesInfo, x.Cond)
-			for _, id := range neqIdents {
-				markChecked(id)
-			}
-			if exitsEarly(x.Body) {
-				for _, id := range eqlIdents {
-					markChecked(id)
-				}
-			}
-
-		case *ast.AssignStmt:
-			// Recognize ok-guarded type assertions:
-			//   v, ok := x.(*T)
-			// When ok is checked (via if ok / if !ok { return }), v is non-nil
-			// in the success path. We mark v as checked here since the ok
-			// variable acts as the nil guard.
-			if len(x.Lhs) == 2 && len(x.Rhs) == 1 {
-				if ta, ok := x.Rhs[0].(*ast.TypeAssertExpr); ok {
-					_ = ta // type assertion detected
-					if resultId, ok := x.Lhs[0].(*ast.Ident); ok {
-						obj := pass.TypesInfo.ObjectOf(resultId)
-						if obj != nil {
-							t := obj.Type()
-							if t != nil {
-								if _, isPtr := t.Underlying().(*types.Pointer); isPtr {
-									markCheckedByObj(obj)
-								}
-							}
-						}
-					}
-				}
-			}
-
-		case *ast.TypeSwitchStmt:
-			// Recognize type switch assertions:
-			//   switch v := x.(type) { case *T: v.Field }
-			// In Go's type system, v inside each case clause is a separate
-			// implicit types.Object (from pass.TypesInfo.Implicits) with the
-			// narrowed type. We mark each implicit object as checked.
-			if assign, ok := x.Assign.(*ast.AssignStmt); ok && len(assign.Lhs) == 1 {
-				if _, ok := assign.Lhs[0].(*ast.Ident); ok {
-					for _, stmt := range x.Body.List {
-						cc, ok := stmt.(*ast.CaseClause)
-						if !ok {
-							continue
-						}
-						implObj := pass.TypesInfo.Implicits[cc]
-						if implObj == nil {
-							continue
-						}
-						markCheckedByObj(implObj)
-					}
-				}
-			}
-		}
-
-		return true
+		return cmp.Compare(a.message, b.message)
 	})
+}
 
-	// Emit diagnostics for any pointer that was used but never nil-checked.
-	for obj, info := range ptrs {
-		if info.firstPos == 0 {
-			// Pointer never used; nothing to report.
+type funcTracker struct {
+	info *types.Info
+	ptrs map[types.Object]*pointerUseInfo
+}
+
+func (t *funcTracker) recordUse(id *ast.Ident, pos token.Pos) {
+	if !isPointerIdent(t.info, id) {
+		return
+	}
+	obj := t.info.ObjectOf(id)
+	if obj == nil {
+		return
+	}
+	if _, ok := t.ptrs[obj]; !ok {
+		t.ptrs[obj] = &pointerUseInfo{firstPos: pos}
+	}
+}
+
+func (t *funcTracker) markChecked(id *ast.Ident) {
+	if !isPointerIdent(t.info, id) {
+		return
+	}
+	t.markCheckedByObj(t.info.ObjectOf(id))
+}
+
+func (t *funcTracker) markCheckedByObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	info, ok := t.ptrs[obj]
+	if !ok {
+		info = &pointerUseInfo{}
+		t.ptrs[obj] = info
+	}
+	info.hasCheck = true
+}
+
+func (t *funcTracker) inspectNode(n ast.Node) bool {
+	switch x := n.(type) {
+	case *ast.FuncLit:
+		// Nested function literals are analyzed independently by run().
+		return false
+
+	case *ast.StarExpr:
+		if id := baseIdentOf(x.X); id != nil {
+			t.recordUse(id, x.Pos())
+		}
+
+	case *ast.SelectorExpr:
+		if id := baseIdentOf(x.X); id != nil {
+			t.recordUse(id, x.Pos())
+		}
+
+	case *ast.IfStmt:
+		t.handleIfStmt(x)
+
+	case *ast.AssignStmt:
+		t.handleTypeAssertAssign(x)
+
+	case *ast.TypeSwitchStmt:
+		t.handleTypeSwitch(x)
+	}
+
+	return true
+}
+
+func (t *funcTracker) handleIfStmt(x *ast.IfStmt) {
+	neqIdents, eqlIdents := collectNilChecks(t.info, x.Cond)
+	for _, id := range neqIdents {
+		t.markChecked(id)
+	}
+	if exitsEarly(x.Body) {
+		for _, id := range eqlIdents {
+			t.markChecked(id)
+		}
+	}
+}
+
+func (t *funcTracker) handleTypeAssertAssign(x *ast.AssignStmt) {
+	if len(x.Lhs) != 2 || len(x.Rhs) != 1 {
+		return
+	}
+	if _, ok := x.Rhs[0].(*ast.TypeAssertExpr); !ok {
+		return
+	}
+	resultID, ok := x.Lhs[0].(*ast.Ident)
+	if !ok {
+		return
+	}
+	obj := t.info.ObjectOf(resultID)
+	if obj == nil || obj.Type() == nil {
+		return
+	}
+	if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
+		t.markCheckedByObj(obj)
+	}
+}
+
+func (t *funcTracker) handleTypeSwitch(x *ast.TypeSwitchStmt) {
+	assign, ok := x.Assign.(*ast.AssignStmt)
+	if !ok || len(assign.Lhs) != 1 {
+		return
+	}
+	if _, ok := assign.Lhs[0].(*ast.Ident); !ok {
+		return
+	}
+	for _, stmt := range x.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
 			continue
 		}
-		if info.hasCheck {
-			// A qualifying nil-check exists; our v1 policy is satisfied.
+		if implObj := t.info.Implicits[cc]; implObj != nil {
+			t.markCheckedByObj(implObj)
+		}
+	}
+}
+
+// checkFunc performs per-function analysis for a single function body and
+// returns unsuppressed pending diagnostics.
+func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fileIndex map[string]bool) []pendingDiagnostic {
+	tracker := &funcTracker{
+		info: pass.TypesInfo,
+		ptrs: make(map[types.Object]*pointerUseInfo),
+	}
+
+	ast.Inspect(body, tracker.inspectNode)
+
+	var diags []pendingDiagnostic
+	for obj, info := range tracker.ptrs {
+		if info.firstPos == 0 || info.hasCheck {
 			continue
 		}
-
-		// Skip diagnostics for files outside the current package's file set.
 		if !isFileInPackage(pass.Fset, fileIndex, info.firstPos) {
 			continue
 		}
-
-		// Respect per-line //nolint:nilguard directives.
-		if hasNoLintNilguard(pass.Fset, noLintIndex, info.firstPos) {
+		if noLint.hasLine(pass.Fset, info.firstPos) {
 			continue
 		}
-
-		// Report a single diagnostic per pointer at its first use position.
-		pass.Reportf(info.firstPos,
-			"pointer %q is used in this function but never nil-checked",
-			obj.Name())
+		posn := pass.Fset.Position(info.firstPos)
+		diags = append(diags, pendingDiagnostic{
+			file:     posn.Filename,
+			line:     posn.Line,
+			col:      posn.Column,
+			pos:      info.firstPos,
+			category: CategoryUnguardedPointer,
+			message:  fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name()),
+		})
 	}
-
+	return diags
 }
