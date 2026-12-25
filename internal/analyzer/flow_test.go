@@ -6,6 +6,8 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"go/version"
+	"runtime"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -96,25 +98,36 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatalf("promoteFalseOkLink failed: %+v", bridged)
 	}
 
-	// Verify closureEscaped and closureHolders union across meet and participate in equal/clone.
+	// Verify holderMutates and priorNilCheck union across meet and participate in equal/clone.
+	var mutA, mutB bitSet
+	mutA.set(0)
+	mutB.set(1)
 	e1 := flowState{reachable: true}
-	e1.addClosureEscaped(map[types.Object]bool{vErr: true})
-	e1.addClosureHolder(vOk)
+	e1.priorNilCheck.set(0)
+	e1.addHolderMutates(vOk, mutA)
 	e2 := flowState{reachable: true}
-	e2.addClosureEscaped(map[types.Object]bool{vOk: true})
-	e2.addClosureHolder(vErr)
+	e2.priorNilCheck.set(1)
+	e2.addHolderMutates(vOk, mutB)
+	e2.setHolderMutates(vErr, mutA)
 	if e1.equal(e2) {
-		t.Fatal("distinct closureEscaped/closureHolders sets should not be equal")
+		t.Fatal("distinct holderMutates/priorNilCheck states should not be equal")
 	}
 	eMerged := meetFlowState(e1, e2)
-	if !eMerged.closureEscaped[vErr] || !eMerged.closureEscaped[vOk] {
-		t.Fatalf("meetFlowState should union closureEscaped, got %+v", eMerged.closureEscaped)
+	if !eMerged.priorNilCheck.has(0) || !eMerged.priorNilCheck.has(1) {
+		t.Fatalf("meetFlowState should union priorNilCheck, got %+v", eMerged.priorNilCheck)
 	}
-	if !eMerged.closureHolders[vErr] || !eMerged.closureHolders[vOk] {
-		t.Fatalf("meetFlowState should union closureHolders, got %+v", eMerged.closureHolders)
+	if !eMerged.holderMutates[vOk].has(0) || !eMerged.holderMutates[vOk].has(1) {
+		t.Fatalf("meetFlowState should union holderMutates[vOk], got %+v", eMerged.holderMutates[vOk])
+	}
+	if !eMerged.holderMutates[vErr].has(0) {
+		t.Fatalf("meetFlowState should preserve holderMutates[vErr], got %+v", eMerged.holderMutates[vErr])
 	}
 	if !eMerged.equal(eMerged.clone()) {
-		t.Fatal("cloned state with closure tracking should equal original")
+		t.Fatal("cloned state with holderMutates/priorNilCheck should equal original")
+	}
+	eMerged.setHolderMutates(vErr, bitSet{})
+	if _, ok := eMerged.holderMutates[vErr]; ok {
+		t.Fatalf("setHolderMutates with empty bitSet should delete entry, got %+v", eMerged.holderMutates)
 	}
 
 	// Verify linkMapsEqual detects different keys and different bitsets.
@@ -1560,7 +1573,7 @@ func ptrNeqKnownSafe(p, q *S) {
 func errorsAsEqFalseTrueBranchUnsafe(err error) {
 	var target *MyErr
 	if errors.As(err, &target) == false {
-		_ = target.Msg // want "pointer \"target\" has a nil check that does not dominate this use"
+		_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
 	}
 }
 
@@ -1570,7 +1583,7 @@ func switchTrueOutsideErrorsAsUnsafe(err error) {
 	case errors.As(err, &target):
 		_ = target.Msg
 	}
-	_ = target.Msg // want "pointer \"target\" has a nil check that does not dominate this use"
+	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
 }
 
 func ptrNeqKnownTrueBranchUnsafe(p *S) {
@@ -1586,8 +1599,8 @@ func ptrNeqKnownTrueBranchUnsafe(p *S) {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
 	wantCats := []string{
-		CategoryIncompleteGuard,
-		CategoryIncompleteGuard,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
 		CategoryUnguardedPointer,
 	}
 	diags := results[0].Diagnostics
@@ -2352,6 +2365,322 @@ func assertFalseEarlyReturnSafe(t *testing.T, p *S) {
 	for i, d := range diags {
 		if d.Category != CategoryIncompleteGuard {
 			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, CategoryIncompleteGuard)
+		}
+	}
+}
+
+func TestGo126NewExpr(t *testing.T) {
+	if version.Compare(runtime.Version(), "go1.26") < 0 {
+		t.Skipf("requires go1.26+, running %s", runtime.Version())
+	}
+	src := `package newexpr
+
+type S struct{ X int }
+
+func newExprNonNil() {
+	p := new(42)
+	_ = *p
+	s := new(S{X: 1})
+	_ = s.X
+}
+
+func newExprArgDerefStillChecked(q *S) {
+	p := new(q.X) // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = *p
+}
+`
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"newexpr/newexpr.go": src})
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "newexpr")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != 1 {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 1", strict, len(diags), diags)
+			}
+			if diags[0].Category != CategoryUnguardedPointer {
+				t.Errorf("strict=%v: category = %q, want %q", strict, diags[0].Category, CategoryUnguardedPointer)
+			}
+		})
+	}
+}
+
+func TestPreciseNG004AndMethodValueEdgeCases(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+type Assertions struct{}
+func New(_ TestingT) *Assertions               { return &Assertions{} }
+func NotNil(_ TestingT, _ any, _ ...any)       {}
+func Nil(_ TestingT, _ any, _ ...any)          {}
+func Nilf(_ TestingT, _ any, _ string, _ ...any) {}
+func True(_ TestingT, _ bool, _ ...any)        {}
+func (*Assertions) Nil(_ any, _ ...any)        {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+type Assertions struct{}
+func New(_ TestingT) *Assertions                    { return &Assertions{} }
+func NotNil(_ TestingT, _ any, _ ...any) bool       { return true }
+func Nil(_ TestingT, _ any, _ ...any) bool          { return true }
+func Nilf(_ TestingT, _ any, _ string, _ ...any) bool { return true }
+func (*Assertions) Nil(_ any, _ ...any) bool        { return true }
+`,
+		"prec/prec.go": `package prec
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct {
+	X    int
+	Next *S
+}
+
+func (s *S) Method()   {}
+func (s S) ValMethod() {}
+
+func getPtr() *S          { return &S{} }
+func useInt(_ int)        {}
+func resetBool(_ **S) bool { return false }
+func resetInt(_ **S) int  { return 0 }
+func resetPtr(_ **S)      {}
+
+func explicitDerefPtrMethodPropagates(p *S) {
+	(*p).Method() // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X
+}
+
+func nestedSelectorPtrMethodValueChecksOuter(p *S) {
+	f := p.Next.Method // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = f
+	_ = p.X
+}
+
+func selfReassignBeforeNilCheckIsNG001(p *S) {
+	p = p.Next // want "pointer \"p\" is used in this function but never nil-checked"
+	if p == nil {
+		return
+	}
+	_ = p.X
+}
+
+func siblingBranchReassignBeforeNilCheckIsNG001(n *S, cond bool) {
+	if cond {
+		useInt(n.X) // want "pointer \"n\" is used in this function but never nil-checked"
+	} else {
+		n = getPtr()
+		if n == nil {
+			return
+		}
+	}
+}
+
+func siblingBranchSameValueNilCheckIsNG004(p *S, cond bool) {
+	if cond {
+		useInt(p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	} else {
+		if p == nil {
+			return
+		}
+	}
+}
+
+func sameNodePostUseCheckVsInterveningWrite(p, q *S) bool {
+	a := p.X > 0 && p != nil // want "pointer \"p\" has a nil check that does not dominate this use"
+	b := q.X > 0 && resetBool(&q) && q != nil // want "pointer \"q\" is used in this function but never nil-checked"
+	return a || b
+}
+
+func requireAndAssertNilChecks(t *testing.T, p, q, r *S) {
+	require.Nil(t, p)
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	if !assert.Nil(t, q) {
+		_ = q.X
+	}
+
+	if assert.Nil(t, r) {
+		_ = r.X // want "pointer \"r\" has a nil check that does not dominate this use"
+	}
+}
+
+func branchBothReassignBeforeNilCheckIsNG001(n *S, cond bool) {
+	useInt(n.X) // want "pointer \"n\" is used in this function but never nil-checked"
+	if cond {
+		n = getPtr()
+	} else {
+		n = getPtr()
+	}
+	if n == nil {
+		return
+	}
+}
+
+func postUseInterveningRangeSelectValueSpecDeferSendGoIncDec(p, q, r, s, u, v, w *S, items []*S, ch chan int, pch <-chan *S) {
+	useInt(p.X) // want "pointer \"p\" is used in this function but never nil-checked"
+	for _, p = range items {
+		if p == nil {
+			return
+		}
+	}
+
+	useInt(q.X) // want "pointer \"q\" is used in this function but never nil-checked"
+	select {
+	case q = <-pch:
+		if q == nil {
+			return
+		}
+	case ch <- resetInt(&r):
+		_ = r
+	}
+
+	useInt(s.X) // want "pointer \"s\" is used in this function but never nil-checked"
+	var _ = resetInt(&s)
+	if s == nil {
+		return
+	}
+
+	useInt(u.X) // want "pointer \"u\" is used in this function but never nil-checked"
+	defer useInt(resetInt(&u))
+	if u == nil {
+		return
+	}
+
+	useInt(v.X) // want "pointer \"v\" is used in this function but never nil-checked"
+	ch <- resetInt(&v)
+	if v == nil {
+		return
+	}
+
+	useInt(w.X) // want "pointer \"w\" is used in this function but never nil-checked"
+	go resetPtr(&w)
+	if w == nil {
+		return
+	}
+}
+
+func postUseInterveningIncDecAndRangeOverFunc(p, q *S) {
+	useInt(p.X) // want "pointer \"p\" is used in this function but never nil-checked"
+	arr := []int{0, 1}
+	arr[resetInt(&p)]++
+	if p == nil {
+		return
+	}
+
+	useInt(q.X) // want "pointer \"q\" is used in this function but never nil-checked"
+	seq := func(yield func() bool) {
+		q = nil
+		yield()
+	}
+	for range seq {
+		if q == nil {
+			return
+		}
+	}
+}
+
+func postUseTestifyAndSwitchChecksAreNG004(t *testing.T, p, q, r, s *S) {
+	useInt(p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	require.NotNil(t, p)
+
+	useInt(q.X) // want "pointer \"q\" has a nil check that does not dominate this use"
+	require.True(t, q != nil)
+
+	useInt(r.X) // want "pointer \"r\" has a nil check that does not dominate this use"
+	if assert.NotNil(t, r) {
+		_ = r.X
+	}
+
+	useInt(s.X) // want "pointer \"s\" has a nil check that does not dominate this use"
+	switch {
+	case s == nil:
+		return
+	}
+}
+
+func wrapperRangingOverClosureSliceKills() {
+	var p *S
+	var cbs []func()
+	cbs = append(cbs, func() { p = nil })
+	runAll := func() {
+		for _, cb := range cbs {
+			cb()
+		}
+	}
+	p = &S{}
+	runAll()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func switchBoolTagClosureMutationAndSafeOrder(p, q *S) {
+	clobber := func() bool {
+		p = nil
+		return false
+	}
+	switch p != nil {
+	case clobber():
+		return
+	case true:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+
+	switch q != nil {
+	case true:
+		_ = q.X
+	case resetBool(&q):
+		return
+	}
+}
+`,
+	}
+	dir := writeTestFiles(t, files)
+	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "prec")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	wantCats := []string{
+		CategoryUnguardedPointer, // explicitDerefPtrMethodPropagates
+		CategoryUnguardedPointer, // nestedSelectorPtrMethodValueChecksOuter
+		CategoryUnguardedPointer, // selfReassignBeforeNilCheckIsNG001
+		CategoryUnguardedPointer, // siblingBranchReassignBeforeNilCheckIsNG001
+		CategoryIncompleteGuard,  // siblingBranchSameValueNilCheckIsNG004
+		CategoryIncompleteGuard,  // sameNodePostUseCheckVsInterveningWrite (p)
+		CategoryUnguardedPointer, // sameNodePostUseCheckVsInterveningWrite (q)
+		CategoryIncompleteGuard,  // requireAndAssertNilChecks (p)
+		CategoryIncompleteGuard,  // requireAndAssertNilChecks (r)
+		CategoryUnguardedPointer, // branchBothReassignBeforeNilCheckIsNG001
+		CategoryUnguardedPointer, // p range
+		CategoryUnguardedPointer, // q select
+		CategoryUnguardedPointer, // s ValueSpec
+		CategoryUnguardedPointer, // u defer
+		CategoryUnguardedPointer, // v send
+		CategoryUnguardedPointer, // w go
+		CategoryUnguardedPointer, // p incdec
+		CategoryUnguardedPointer, // q range-over-func
+		CategoryIncompleteGuard,  // p require.NotNil
+		CategoryIncompleteGuard,  // q require.True
+		CategoryIncompleteGuard,  // r assert.NotNil
+		CategoryIncompleteGuard,  // s switch
+		CategoryUnguardedPointer, // wrapperRangingOverClosureSliceKills
+		CategoryIncompleteGuard,  // switchBoolTagClosureMutationAndSafeOrder
+	}
+	diags := results[0].Diagnostics
+	if len(diags) != len(wantCats) {
+		t.Fatalf("got %d diagnostics (%+v), want %d", len(diags), diags, len(wantCats))
+	}
+	for i, d := range diags {
+		if d.Category != wantCats[i] {
+			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, wantCats[i])
 		}
 	}
 }

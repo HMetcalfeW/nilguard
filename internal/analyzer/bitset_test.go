@@ -26,6 +26,12 @@ func TestPathTable(t *testing.T) {
 		if !ok || gotID != id2 {
 			t.Fatalf("lookupVar(v2) = (%d, %v), want (%d, true)", gotID, ok, id2)
 		}
+		if tbl.objOf(id1) != v1 || tbl.objOf(id2) != v2 {
+			t.Fatalf("objOf mismatch: got (%v, %v)", tbl.objOf(id1), tbl.objOf(id2))
+		}
+		if tbl.objOf(99) != nil {
+			t.Fatalf("objOf(99) = %v, want nil", tbl.objOf(99))
+		}
 	})
 }
 
@@ -54,6 +60,18 @@ func TestBitSetInlineAndOverflow(t *testing.T) {
 			for _, id := range tc.ids {
 				if !bs.has(id) {
 					t.Errorf("expected bitSet to have %d", id)
+				}
+			}
+			var gotIDs []pathID
+			bs.forEach(func(id pathID) {
+				gotIDs = append(gotIDs, id)
+			})
+			if len(gotIDs) != len(tc.ids) {
+				t.Fatalf("forEach yielded %v, want %v", gotIDs, tc.ids)
+			}
+			for i, id := range tc.ids {
+				if gotIDs[i] != id {
+					t.Errorf("forEach[%d] = %d, want %d", i, gotIDs[i], id)
 				}
 			}
 			if bs.has(999) {

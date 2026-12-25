@@ -14,6 +14,27 @@ type S struct {
 	Next *S
 }
 
+func (s *S) Method()   {}
+func (s S) ValMethod() {}
+
+type Embedded struct{}
+
+func (e *Embedded) PromotedMethod() {}
+
+type Outer struct {
+	Embedded
+	X int
+}
+
+type OuterPtr struct {
+	*Embedded
+	X int
+}
+
+type FnHolder struct {
+	Fn func()
+}
+
 type MyErr struct {
 	Msg string
 }
@@ -25,11 +46,13 @@ func (e *MyErr) Error() string {
 	return e.Msg
 }
 
-func open() (*S, error) { return &S{}, nil }
-func otherErr() error   { return nil }
-func getPtr() *S        { return &S{} }
-func reset(_ **S)       {}
-func die()              {}
+func open() (*S, error)    { return &S{}, nil }
+func otherErr() error      { return nil }
+func getPtr() *S           { return &S{} }
+func reset(_ **S)          {}
+func resetBool(_ **S) bool { return false }
+func useInt(_ int)         {}
+func die()                 {}
 
 type ResetServer struct {
 	onReset func()
@@ -334,7 +357,7 @@ func errorsAsOutsideBranch(err error) {
 	if errors.As(err, &target) {
 		_ = target.Msg
 	}
-	_ = target.Msg // want "pointer \"target\" has a nil check that does not dominate this use"
+	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
 }
 
 // --- Testify misuse & reachability after require ---
@@ -475,5 +498,123 @@ func rangeOverFuncMutatesBetweenIterations() {
 	for range seq {
 		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 		p = &S{}
+	}
+}
+
+// --- Pointer-receiver vs value-receiver vs promoted method calls ---
+
+func ptrMethodCallDoesNotPropagateToField(p *S) {
+	p.Method() // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X    // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func ptrMethodCallDoesNotPropagateToAlias(p *S) {
+	p.Method() // want "pointer \"p\" is used in this function but never nil-checked"
+	q := p
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func valMethodCallPropagates(p *S) {
+	p.ValMethod() // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X
+}
+
+func valMethodValuePropagates(p *S) {
+	f := p.ValMethod // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = f
+	_ = p.X
+}
+
+func promotedMethodCallPropagates(o *Outer, op *OuterPtr) {
+	o.PromotedMethod() // want "pointer \"o\" is used in this function but never nil-checked"
+	_ = o.X
+	op.PromotedMethod() // want "pointer \"op\" is used in this function but never nil-checked"
+	_ = op.X
+}
+
+// --- Per-holder closures, range-target propagation, and StarExpr holder roots ---
+
+func distinctPointerClosuresFlagMutatedOnly(a, b *S) {
+	if a == nil || b == nil {
+		return
+	}
+	setA := func() { a = nil }
+	setB := func() { b = nil }
+	_ = setA
+	setB()
+	_ = a.X
+	_ = b.X // want "pointer \"b\" has a nil check that does not dominate this use"
+}
+
+func rangeOverClosureSliceKills() {
+	var p *S
+	var cbs []func()
+	cbs = append(cbs, func() { p = nil })
+	p = &S{}
+	for _, cb := range cbs {
+		cb()
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func derefStructFieldClosureKills() {
+	var p *S
+	h := &FnHolder{}
+	(*h).Fn = func() { p = nil }
+	p = &S{}
+	h.Fn()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func derefFuncPtrClosureKills() {
+	var p *S
+	var fn func()
+	fp := &fn
+	*fp = func() { p = nil }
+	p = &S{}
+	(*fp)()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+// --- Precise NG001 vs NG004 & switch bool-tag mutation ---
+
+func useBeforeReassignAndNilCheckIsNG001(n *S) {
+	useInt(n.X) // want "pointer \"n\" is used in this function but never nil-checked"
+	n = getPtr()
+	if n == nil {
+		return
+	}
+	_ = n.X
+}
+
+func switchBoolTagMutatedByCase(p *S) {
+	switch p != nil {
+	case resetBool(&p):
+		return
+	case true:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+// --- Locked flow-1 error/ok branch misuse fixtures ---
+
+func derefOnErrNotNilBranch() {
+	res, err := open()
+	if err != nil {
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	}
+}
+
+func nonExitingIfErrNotNil() {
+	res, err := open()
+	if err != nil {
+		log.Print(err)
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func derefOnNotOkBranch(m map[string]*S, k string) {
+	if v, ok := m[k]; !ok {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
 	}
 }

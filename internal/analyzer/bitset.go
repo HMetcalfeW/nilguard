@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"go/types"
+	"math/bits"
 	"slices"
 )
 
@@ -9,11 +10,11 @@ import (
 // variable within a single function body.
 type pathID uint32
 
-// pathTable interns tracked pointer variables within a function to dense
-// pathIDs (0..N-1).
+// pathTable interns tracked variables within a function to dense pathIDs
+// (0..N-1) and maps IDs back to their *types.Object.
 type pathTable struct {
 	byObj map[types.Object]pathID
-	next  pathID
+	objs  []types.Object
 }
 
 func newPathTable() *pathTable {
@@ -27,8 +28,8 @@ func (t *pathTable) internVar(obj types.Object) pathID {
 	if id, ok := t.byObj[obj]; ok {
 		return id
 	}
-	id := t.next
-	t.next++
+	id := pathID(len(t.objs))
+	t.objs = append(t.objs, obj)
 	t.byObj[obj] = id
 	return id
 }
@@ -37,6 +38,14 @@ func (t *pathTable) internVar(obj types.Object) pathID {
 func (t *pathTable) lookupVar(obj types.Object) (pathID, bool) {
 	id, ok := t.byObj[obj]
 	return id, ok
+}
+
+// objOf returns the types.Object for an interned pathID, or nil if out of range.
+func (t *pathTable) objOf(id pathID) types.Object {
+	if int(id) >= len(t.objs) {
+		return nil
+	}
+	return t.objs[id]
 }
 
 // bitSet is a compact set of pathIDs using an inline uint64 fast path for
@@ -136,6 +145,22 @@ func (b *bitSet) andNot(other bitSet) {
 
 func (b bitSet) equal(other bitSet) bool {
 	return b.lo == other.lo && slices.Equal(b.hi, other.hi)
+}
+
+func (b bitSet) forEach(fn func(pathID)) {
+	for w := b.lo; w != 0; {
+		tz := bits.TrailingZeros64(w)
+		fn(pathID(tz))
+		w &= w - 1
+	}
+	for i, w := range b.hi {
+		base := pathID((i + 1) * 64)
+		for w != 0 {
+			tz := bits.TrailingZeros64(w)
+			fn(base + pathID(tz))
+			w &= w - 1
+		}
+	}
 }
 
 func (b *bitSet) trim() {

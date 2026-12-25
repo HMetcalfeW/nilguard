@@ -135,6 +135,8 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 	}
 	if isPointerIdent(f.info, id) {
 		if pid, found := f.paths.lookupVar(obj); found {
+			whenTrue.priorNilCheck.set(pid)
+			whenFalse.priorNilCheck.set(pid)
 			if op == token.NEQ {
 				whenTrue.nonNil.set(pid)
 			} else {
@@ -215,7 +217,17 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 	case testifyAssertNotNil:
 		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
 			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
+				whenTrue.priorNilCheck.set(pid)
+				whenFalse.priorNilCheck.set(pid)
 				whenTrue.nonNil.set(pid)
+			}
+		}
+	case testifyAssertNil:
+		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
+			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
+				whenTrue.priorNilCheck.set(pid)
+				whenFalse.priorNilCheck.set(pid)
+				whenFalse.nonNil.set(pid)
 			}
 		}
 	case testifyAssertNoError:
@@ -253,22 +265,40 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 			t, fl := f.cond(e, *state, emit)
 			merged := meetFlowState(t, fl)
 			state.nonNil.union(merged.nonNil)
+			state.priorNilCheck.union(merged.priorNilCheck)
 			return
 		}
 		f.evalExpr(e.X, state, emit)
 		f.evalExpr(e.Y, state, emit)
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			f.recordPriorNilCompare(e.X, e.Y, state)
+		}
 
 	case *ast.StarExpr:
-		f.evalDeref(e.X, e.Pos(), state, emit)
+		f.evalDeref(e.X, e.Pos(), state, emit, true)
 
 	case *ast.SelectorExpr:
-		f.evalDeref(e.X, e.Pos(), state, emit)
+		// Direct pointer-receiver method values (e.g. f := p.Method or
+		// mux.HandleFunc("/", s.Handle)) capture the pointer without
+		// dereferencing it at creation; evaluate e.X only for inner derefs.
+		if isDirectPtrMethodVal(f.info, e) {
+			f.evalExpr(e.X, state, emit)
+			return
+		}
+		f.evalDeref(e.X, e.Pos(), state, emit, true)
 
 	case *ast.CallExpr:
 		if isUnsafeNoEvalCall(f.info, e) {
 			return
 		}
-		f.evalExpr(e.Fun, state, emit)
+		if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
+			// Direct pointer-receiver method calls do not panic at the call
+			// site on a nil receiver, so check the receiver without
+			// propagating post-report nonNil to subsequent dereferences.
+			f.evalDeref(selExpr.X, selExpr.Pos(), state, emit, false)
+		} else {
+			f.evalExpr(e.Fun, state, emit)
+		}
 		for _, arg := range e.Args {
 			f.evalExpr(arg, state, emit)
 		}
@@ -278,12 +308,50 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 	}
 }
 
-func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, emit bool) {
+func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, emit, propagate bool) {
 	if id := unwrapPtrIdent(f.info, base); id != nil {
-		f.checkUse(id, pos, state, emit)
+		f.checkUse(id, pos, state, emit, propagate)
 		return
 	}
 	f.evalExpr(base, state, emit)
+}
+
+// isDirectPtrMethodVal reports whether selExpr selects a direct (non-promoted)
+// pointer-receiver method value on a receiver expression. In Go, creating such
+// a method value does not dereference the receiver, and calling it passes nil
+// without panicking at the call site itself.
+func isDirectPtrMethodVal(info *types.Info, selExpr *ast.SelectorExpr) bool {
+	if info == nil || selExpr == nil {
+		return false
+	}
+	sel := info.Selections[selExpr]
+	if sel == nil || sel.Kind() != types.MethodVal || len(sel.Index()) != 1 {
+		return false
+	}
+	fn, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return false
+	}
+	return isPointerType(sig.Recv().Type())
+}
+
+func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState) {
+	var id *ast.Ident
+	if isNil(f.info, rhs) {
+		id = unwrapPtrIdent(f.info, lhs)
+	} else if isNil(f.info, lhs) {
+		id = unwrapPtrIdent(f.info, rhs)
+	}
+	if id == nil {
+		return
+	}
+	if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
+		state.priorNilCheck.set(pid)
+	}
 }
 
 func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool) {

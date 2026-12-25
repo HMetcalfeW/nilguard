@@ -18,10 +18,12 @@ type testifyGuardKind uint8
 const (
 	testifyGuardNone testifyGuardKind = iota
 	testifyRequireNotNil
+	testifyRequireNil
 	testifyRequireNoError
 	testifyRequireTrue
 	testifyRequireFalse
 	testifyAssertNotNil
+	testifyAssertNil
 	testifyAssertNoError
 	testifyAssertTrue
 	testifyAssertFalse
@@ -187,6 +189,11 @@ func matchTestifyMethodKind(isRequire bool, name string) testifyGuardKind {
 			return testifyRequireNotNil
 		}
 		return testifyAssertNotNil
+	case "Nil", "Nilf":
+		if isRequire {
+			return testifyRequireNil
+		}
+		return testifyAssertNil
 	case "NoError", "NoErrorf":
 		if isRequire {
 			return testifyRequireNoError
@@ -205,6 +212,13 @@ func matchTestifyMethodKind(isRequire bool, name string) testifyGuardKind {
 	default:
 		return testifyGuardNone
 	}
+}
+
+// isTestifyNewCall reports whether call invokes require.New or assert.New,
+// which always allocate and return a non-nil *Assertions pointer.
+func isTestifyNewCall(info *types.Info, call *ast.CallExpr) bool {
+	fn, _ := calleeFunc(info, call)
+	return isPkgFunc(fn, testifyRequirePkg, "New") || isPkgFunc(fn, testifyAssertPkg, "New")
 }
 
 // errorsAsTarget checks whether call is errors.As(err, &target) where target

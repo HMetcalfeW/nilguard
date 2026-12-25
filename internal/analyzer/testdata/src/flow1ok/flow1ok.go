@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -19,6 +20,11 @@ type S struct {
 	X    int
 	Next *S
 }
+
+func (s *S) Method()   {}
+func (s S) ValMethod() {}
+
+func register(_ func()) {}
 
 type NamedSPtr *S
 
@@ -293,7 +299,7 @@ func testifyRequireTrueFalsePkg(t *testing.T, p, q, r, s *S) {
 	require.Falsef(t, s == nil, "expected non-nil")
 	_ = s.X
 
-	req := &require.Assertions{}
+	req := require.New(t)
 	res, err := open()
 	req.True(err == nil)
 	_ = res.X
@@ -312,7 +318,7 @@ func testifyAssertTrueFalseInCond(t *testing.T, p, q, r *S) {
 		_ = q.X
 	}
 
-	a := &assert.Assertions{}
+	a := assert.New(t)
 	if a.Truef(r != nil, "msg") {
 		_ = r.X
 	}
@@ -328,14 +334,24 @@ func testifyRequireNoErrorPkg(t *testing.T) {
 	_ = res2.X
 }
 
-func testifyRequireAssertions(p *S) {
-	req := &require.Assertions{}
-	req.NotNil(p)
+func testifyRequireAssertions(t *testing.T, p *S) {
+	r := require.New(t)
+	r.NotNil(p)
 	_ = p.X
 
 	res, err := open()
-	req.NoError(err)
+	r.NoError(err)
 	_ = res.X
+}
+
+func testifyAssertAssertions(t *testing.T, p, q *S) {
+	a := assert.New(t)
+	if a.NotNil(p) {
+		_ = p.X
+	}
+	if !a.Nil(q) {
+		_ = q.X
+	}
 }
 
 func testifyMethodExpressionsGuarded(p, q *S) {
@@ -366,7 +382,7 @@ func testifyAssertInCond(t *testing.T, p, q *S) {
 	}
 	_ = res.X
 
-	a := &assert.Assertions{}
+	a := assert.New(t)
 	res2, err2 := open()
 	if a.NoErrorf(err2, "msg") {
 		_ = res2.X
@@ -822,4 +838,37 @@ func boolConstComparisons(t *testing.T, p *S, err error) {
 	case p != nil:
 		_ = p.X
 	}
+}
+
+// --- Pointer-receiver method values & per-holder closure precision ---
+
+func ptrMethodValueDoesNotDeref(p *S) {
+	f := p.Method
+	_ = f
+	register(p.Method)
+}
+
+func onceDoAndUnrelatedClosureSafe() {
+	var once sync.Once
+	var cfg *S
+	once.Do(func() { cfg = getPtr() })
+	if cfg == nil {
+		return
+	}
+	total := 0
+	add := func(n int) { total += n }
+	add(1)
+	_ = cfg.X
+}
+
+func distinctPointerClosuresKeepUnrelatedGuard() {
+	var a, b *S
+	setA := func() { a = nil }
+	setB := func() { b = nil }
+	_ = setA
+	a = &S{}
+	b = &S{}
+	setB()
+	_ = a.X
+	_ = b
 }
