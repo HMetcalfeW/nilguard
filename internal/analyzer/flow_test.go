@@ -473,11 +473,18 @@ func preInitErrorsAsOutsideIf(err error) {
 	target := &MyErr{}
 	ok := errors.As(err, &target)
 	_ = ok
-	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
+	_ = target.Msg
+}
+
+func preInitErrorsAsFalseBranch(err error) {
+	target := &MyErr{}
+	if !errors.As(err, &target) {
+		_ = target.Msg
+	}
 }
 `,
-			wantCount: 1,
-			wantCats:  []string{CategoryUnguardedPointer},
+			wantCount: 0,
+			wantCats:  nil,
 		},
 		{
 			name: "parallel and duplicate assignments cannot resurrect killed facts",
@@ -2682,5 +2689,191 @@ func switchBoolTagClosureMutationAndSafeOrder(p, q *S) {
 		if d.Category != wantCats[i] {
 			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, wantCats[i])
 		}
+	}
+}
+
+func TestIndirectAliasDeferredClosuresAndMethodReturnTaint(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func Nil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"taint/taint.go": `package taint
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+type S struct{ X int }
+
+type Builder struct {
+	fn func()
+}
+
+func (b *Builder) OnReset(fn func()) *Builder {
+	if b != nil {
+		b.fn = fn
+	}
+	return b
+}
+
+func (b *Builder) WithTimeout(_ int) *Builder { return b }
+func (b *Builder) Handler() func() {
+	if b == nil {
+		return nil
+	}
+	return b.fn
+}
+func (b *Builder) Reset() {
+	if b != nil && b.fn != nil {
+		b.fn()
+	}
+}
+
+func open() (*S, error) { return &S{}, nil }
+
+func builderChainAndFuncReturnStillKill(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	b := (&Builder{}).OnReset(func() { p = nil }).WithTimeout(5)
+	if b == nil {
+		return
+	}
+	p = &S{}
+	b.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	b2 := (&Builder{}).OnReset(func() { q = nil })
+	if b2 == nil {
+		return
+	}
+	h := b2.Handler()
+	q = &S{}
+	h()
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+}
+
+func multiHopDeferredAndCycleSafe(p *S) {
+	if p == nil {
+		return
+	}
+	var a, b func()
+	run := func() { a() }
+	a = func() { b() }
+	b = func() { p = nil }
+	p = &S{}
+	run()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	// Cyclic closure refs must converge cleanly without infinite recursion.
+	var c1, c2 func()
+	c1 = func() { c2() }
+	c2 = func() { c1() }
+	q := &S{}
+	c1()
+	_ = q.X
+}
+
+func closureWritingClosureVarPropagates(p *S) {
+	if p == nil {
+		return
+	}
+	var reset func()
+	install := func() { reset = func() { p = nil } }
+	install()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func snapshotReturnedClosureSurvivesLaterClear(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	makeGetter := func() func() { return reset }
+	fn := makeGetter()
+	reset = func() {}
+	p = &S{}
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func bareAndNegatedAssertNilErrDoNotGuard(t *testing.T) {
+	res, err := open()
+	assert.Nil(t, err)
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+
+	res2, err2 := open()
+	if !assert.Nil(t, err2) {
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+}
+
+func useBeforeIndirectNilWriteThenCheckIsNG001(p *S) {
+	pp := &p
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	*pp = nil
+	if p == nil {
+		return
+	}
+}
+
+func methodExprBuilderAndRangeIndirectTarget(p, q *S, items []*S) {
+	if p == nil || q == nil {
+		return
+	}
+	b := (*Builder).OnReset(&Builder{}, func() { p = nil })
+	b = (*Builder).WithTimeout(b, 5)
+	if b == nil {
+		return
+	}
+	p = &S{}
+	b.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	qq := &q
+	for _, *qq = range items {
+		_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	}
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "taint")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
 	}
 }

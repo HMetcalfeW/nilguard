@@ -26,8 +26,9 @@
 //   - Nil comparisons with unshadowed nil (`p != nil`, `p == nil` with early
 //     exit or reassignment), including short-circuit &&, ||, !, and switch
 //     statements (both tagged and tagless).
-//   - Local non-nil origins (`&T{}`, `&v`, `&pkg.Var`, `&p.Field`, `new(T)`)
-//     and copy-alias propagation (`q := p`).
+//   - Local non-nil origins (`&T{}`, `&v`, `&pkg.Var`, `&p.Field`, `new(T)`,
+//     Go 1.26 `new(expr)`, `require.New(t)`, `assert.New(t)`) and copy-alias
+//     propagation (`q := p`).
 //   - Branch-edge `err` and `ok` links: `(T, error)` returns on `err == nil`,
 //     `errors.As(err, &target)` and Go 1.26 `errors.AsType[E](err)` on true
 //     branches in all modes, boolean nil-guard aliases (`ok := p != nil`,
@@ -36,8 +37,11 @@
 //   - Terminating calls (`panic`, `os.Exit`, `runtime.Goexit`, `log.Fatal*`,
 //     `log.Panic*`, `(*log.Logger).Fatal*`, `(*log.Logger).Panic*`, and
 //     `testing.TB` Fatal/FailNow/Skip methods).
-//   - Testify `require.NotNil*` / `require.NoError*` post-call refinement and
-//     `assert.NotNil*` / `assert.NoError*` inside boolean conditions.
+//   - Testify `require.NotNil*` / `require.Nil*` / `require.NoError*` /
+//     `require.True*` / `require.False*` post-call refinement and
+//     `assert.NotNil*` / `assert.Nil*` / `assert.NoError*` / `assert.True*` /
+//     `assert.False*` inside boolean conditions (both package functions and
+//     `(*Assertions)` methods from `require.New` / `assert.New`).
 //
 // Statement uses are checked before assignment kills (`p = p.Next`), range loop
 // variables are killed on range-body entry to prevent back-edge leaks, and
@@ -63,8 +67,8 @@
 // Diagnostics are emitted in deterministic sorted order (by position, rule
 // category, then message) and carry rule IDs via analysis.Diagnostic.Category:
 //
-//   - NG001 (CategoryUnguardedPointer): pointer used with no nil check in the
-//     function.
-//   - NG004 (CategoryIncompleteGuard): pointer has a nil check in the function
-//     that does not dominate the dereference.
+//   - NG001 (CategoryUnguardedPointer): pointer used with no qualifying nil
+//     check covering this value.
+//   - NG004 (CategoryIncompleteGuard): pointer has a nil check that does not
+//     dominate the dereference.
 package analyzer

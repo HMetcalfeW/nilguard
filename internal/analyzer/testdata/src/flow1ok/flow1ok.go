@@ -3,6 +3,7 @@ package flow1ok
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -173,6 +174,17 @@ func errorsAsBoolVar(err error) {
 	}
 }
 
+func errorsAsPreservesNonNil(err error) {
+	t := &MyErr{Msg: "fallback"}
+	if !errors.As(err, &t) {
+		_ = t.Msg
+	}
+
+	t2 := &MyErr{Msg: "fallback"}
+	_ = errors.As(err, &t2)
+	_ = t2.Msg
+}
+
 // --- Terminators ---
 
 func terminatorPanic(p *S) {
@@ -332,6 +344,19 @@ func testifyRequireNoErrorPkg(t *testing.T) {
 	res2, err2 := open()
 	require.NoErrorf(t, err2, "unexpected error")
 	_ = res2.X
+
+	res3, err3 := open()
+	require.Nil(t, err3)
+	_ = res3.X
+
+	res4, err4 := open()
+	require.Nilf(t, err4, "unexpected error")
+	_ = res4.X
+
+	r := require.New(t)
+	res5, err5 := open()
+	r.Nil(err5)
+	_ = res5.X
 }
 
 func testifyRequireAssertions(t *testing.T, p *S) {
@@ -387,6 +412,22 @@ func testifyAssertInCond(t *testing.T, p, q *S) {
 	if a.NoErrorf(err2, "msg") {
 		_ = res2.X
 	}
+
+	res3, err3 := open()
+	if assert.Nil(t, err3) {
+		_ = res3.X
+	}
+
+	res4, err4 := open()
+	if assert.Nilf(t, err4, "msg") {
+		_ = res4.X
+	}
+
+	res5, err5 := open()
+	if !a.Nil(err5) {
+		return
+	}
+	_ = res5.X
 }
 
 // --- Local non-nil origins & copy-aliases ---
@@ -871,4 +912,29 @@ func distinctPointerClosuresKeepUnrelatedGuard() {
 	setB()
 	_ = a.X
 	_ = b
+}
+
+func httptestClientGetAndReadAllSafe(t *testing.T) {
+	var got *http.Request
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = r
+	}))
+	require.NotNil(t, srv)
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	_ = got.Method
+}
+
+func indirectPtrAliasWriteNonNilSafe(p *S) {
+	pp := &p
+	if p == nil {
+		return
+	}
+	*pp = &S{}
+	_ = p.X
 }

@@ -618,3 +618,48 @@ func derefOnNotOkBranch(m map[string]*S, k string) {
 		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
 	}
 }
+
+// --- Indirect writes through local aliases & deferred closure bindings ---
+
+func indirectPtrAliasWriteNilKills(p *S) {
+	pp := &p
+	if p == nil {
+		return
+	}
+	*pp = nil
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func indirectErrAliasWriteNilBreaksLink() {
+	res, err := open()
+	errp := &err
+	*errp = nil
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func indirectErrAliasBeforeCallBreaksLink() {
+	var res *S
+	var err error
+	errp := &err
+	res, err = open()
+	*errp = nil
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func deferredClosureBindingKills(p *S) {
+	if p == nil {
+		return
+	}
+	var reset func()
+	run := func() { reset() }
+	reset = func() { p = nil }
+	p = &S{}
+	run()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}

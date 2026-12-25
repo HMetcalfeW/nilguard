@@ -224,22 +224,30 @@ func isTestifyNewCall(info *types.Info, call *ast.CallExpr) bool {
 // errorsAsTarget checks whether call is errors.As(err, &target) where target
 // is a pointer variable identifier, and returns that identifier.
 func errorsAsTarget(info *types.Info, call *ast.CallExpr) *ast.Ident {
+	_, id := errorsAsAddrAndTarget(info, call)
+	return id
+}
+
+// errorsAsAddrAndTarget checks whether call is errors.As(err, &target) where
+// target is a pointer variable identifier, returning both the address-of
+// UnaryExpr and the target identifier.
+func errorsAsAddrAndTarget(info *types.Info, call *ast.CallExpr) (*ast.UnaryExpr, *ast.Ident) {
 	if info == nil || call == nil || len(call.Args) != 2 {
-		return nil
+		return nil, nil
 	}
 	fn, _ := calleeFunc(info, call)
 	if !isPkgFunc(fn, "errors", "As") {
-		return nil
+		return nil, nil
 	}
 	u, ok := unwrapParen(call.Args[1]).(*ast.UnaryExpr)
 	if !ok || u.Op != token.AND {
-		return nil
+		return nil, nil
 	}
 	id := baseIdentOf(u.X)
 	if id == nil || !isPointerIdent(info, id) {
-		return nil
+		return nil, nil
 	}
-	return id
+	return u, id
 }
 
 // isErrorsAsTypeCall reports whether call invokes stdlib errors.AsType[E](err).

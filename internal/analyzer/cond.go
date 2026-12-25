@@ -223,11 +223,16 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 			}
 		}
 	case testifyAssertNil:
-		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
-			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
-				whenTrue.priorNilCheck.set(pid)
-				whenFalse.priorNilCheck.set(pid)
-				whenFalse.nonNil.set(pid)
+		if id := baseIdentOf(targetArg); id != nil {
+			if obj := f.info.ObjectOf(id); obj != nil {
+				if isPointerIdent(f.info, id) {
+					if pid, ok := f.paths.lookupVar(obj); ok {
+						whenTrue.priorNilCheck.set(pid)
+						whenFalse.priorNilCheck.set(pid)
+						whenFalse.nonNil.set(pid)
+					}
+				}
+				whenTrue.promoteErrLink(obj)
 			}
 		}
 	case testifyAssertNoError:
