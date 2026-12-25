@@ -2,6 +2,7 @@ package nilguard_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/HMetcalfeW/nilguard"
@@ -25,7 +26,13 @@ func TestConfigValidate(t *testing.T) {
 				IncludeGenerated: true,
 				Strict:           true,
 				DisableNoLint:    true,
-				TrustedTypes:     []string{"net/http.Request", "testing.T"},
+				TrustedTypes: []string{
+					"*net/http.Request",
+					"*testing.T",
+					"*testing.M",
+					"*my/pkg.Ctx",
+					"*gopkg.in/yaml.v3.Node",
+				},
 			},
 		},
 		{
@@ -38,7 +45,77 @@ func TestConfigValidate(t *testing.T) {
 		{
 			name: "whitespace trusted type rejected",
 			cfg: nilguard.Config{
-				TrustedTypes: []string{"net/http.Request", "   \t "},
+				TrustedTypes: []string{"*net/http.Request", "   \t "},
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing pointer star rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"net/http.Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing dot separator rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "comma inside single entry rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*a.A,*b.B"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "interior whitespace rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*a.A *b.B"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "leading slash in package path rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*/net/http.Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "trailing slash in package path rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*net/http/.Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "trailing dot in package path rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*net/http..Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty package path rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*.Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty type name rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*net/http."},
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid type name rejected",
+			cfg: nilguard.Config{
+				TrustedTypes: []string{"*net/http.123Bad"},
 			},
 			wantErr: true,
 		},
@@ -94,7 +171,7 @@ func TestNewAnalyzerValidationAndMetadata(t *testing.T) {
 
 	t.Run("trims configured TrustedTypes and exposes flag Value", func(t *testing.T) {
 		a, err := nilguard.NewAnalyzer(nilguard.Config{
-			TrustedTypes: []string{" net/http.Request ", "\ttesting.T\t"},
+			TrustedTypes: []string{" *net/http.Request ", "\t*testing.T\t"},
 		})
 		if err != nil {
 			t.Fatalf("NewAnalyzer() unexpected error: %v", err)
@@ -103,12 +180,22 @@ func TestNewAnalyzerValidationAndMetadata(t *testing.T) {
 		if f == nil {
 			t.Fatal("trusted-types flag not registered")
 		}
-		const want = "net/http.Request,testing.T"
+		const want = "*net/http.Request,*testing.T"
 		if f.DefValue != want {
 			t.Errorf("trusted-types DefValue = %q, want %q", f.DefValue, want)
 		}
 		if got := f.Value.String(); got != want {
 			t.Errorf("trusted-types Value.String() = %q, want %q", got, want)
+		}
+		if !strings.Contains(f.Usage, "reserved") || !strings.Contains(f.Usage, "v0.2.0") {
+			t.Errorf("trusted-types Usage = %q, want clear v0.2.0 reservation notice", f.Usage)
+		}
+		strictFlag := a.Flags.Lookup("strict")
+		if strictFlag == nil {
+			t.Fatal("strict flag not registered")
+		}
+		if !strings.Contains(strictFlag.Usage, "reserved") || !strings.Contains(strictFlag.Usage, "v0.2.0") {
+			t.Errorf("strict Usage = %q, want clear v0.2.0 reservation notice", strictFlag.Usage)
 		}
 	})
 }
