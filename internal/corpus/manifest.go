@@ -172,15 +172,32 @@ var repoScopedGitEnvVars = map[string]bool{
 }
 
 func cleanGitEnv() []string {
-	env := os.Environ()
-	out := make([]string, 0, len(env))
+	return buildCleanGitEnv(os.Environ())
+}
+
+func buildCleanGitEnv(env []string) []string {
+	out := make([]string, 0, len(env)+4)
 	for _, kv := range env {
 		key, _, found := strings.Cut(kv, "=")
-		if found && repoScopedGitEnvVars[key] {
+		if !found {
+			out = append(out, kv)
+			continue
+		}
+		if repoScopedGitEnvVars[key] ||
+			key == "GIT_CONFIG" ||
+			strings.HasPrefix(key, "GIT_CONFIG_") ||
+			key == "GIT_OPTIONAL_LOCKS" ||
+			key == "GIT_NO_REPLACE_OBJECTS" {
 			continue
 		}
 		out = append(out, kv)
 	}
+	out = append(out,
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+	)
 	return out
 }
 
@@ -215,7 +232,31 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 	if err != nil {
 		return fmt.Errorf("verify pin for %s in %s: check worktree status: %w", spec.Name, repoDir, err)
 	}
-	return checkCleanGitStatus(resolvedDir, repoDir, spec.Name, statusOut)
+	if err := checkCleanGitStatus(resolvedDir, repoDir, spec.Name, statusOut); err != nil {
+		return err
+	}
+
+	lsOut, err := runGitCommand(resolvedDir, "ls-files", "-v", "-z")
+	if err != nil {
+		return fmt.Errorf("verify pin for %s in %s: check index flags: %w", spec.Name, repoDir, err)
+	}
+	return checkCleanGitIndexFlags(repoDir, spec.Name, lsOut)
+}
+
+func checkCleanGitIndexFlags(repoDir, specName, lsOut string) error {
+	for _, entry := range strings.Split(lsOut, "\x00") {
+		if entry == "" {
+			continue
+		}
+		if !strings.HasPrefix(entry, "H ") {
+			relPath := entry
+			if len(entry) > 2 {
+				relPath = entry[2:]
+			}
+			return fmt.Errorf("verify pin for %s in %s: tracked file %q has non-standard index flag %q", specName, repoDir, relPath, entry[:1])
+		}
+	}
+	return nil
 }
 
 func checkCleanGitStatus(resolvedDir, repoDir, specName, statusOut string) error {
@@ -280,7 +321,7 @@ func gitRevParse(repoDir, rev string) (string, error) {
 }
 
 func runGitCommand(repoDir string, args ...string) (string, error) {
-	fullArgs := append([]string{"-C", repoDir}, args...)
+	fullArgs := append([]string{"-C", repoDir, "-c", "core.fsmonitor=false"}, args...)
 	cmd := exec.Command("git", fullArgs...)
 	cmd.Env = cleanGitEnv()
 	out, err := cmd.CombinedOutput()

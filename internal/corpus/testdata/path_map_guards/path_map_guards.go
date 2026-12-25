@@ -33,6 +33,10 @@ type Server struct {
 	DB *User
 }
 
+type KeyReq struct {
+	ID string
+}
+
 // --- Eligible bare pointer, stable path (depth 1..3), and map guards ---
 
 func BarePointerGuard(u *User) string {
@@ -134,6 +138,31 @@ func MapFieldPathGuard(req *Request) {
 		return
 	}
 	req.Headers["X-Test"] = "ok"
+}
+
+func MapStringLiteralKeyGuard(m map[string]*User) string {
+	if m["k"] == nil {
+		return ""
+	}
+	return m["k"].Name
+}
+
+func MapSelectorKeyGuard(m map[string]*User, req KeyReq) string {
+	if m[req.ID] == nil {
+		return ""
+	}
+	return m[req.ID].Name
+}
+
+func MapSelectorKeyMutationInvalidates(m map[string]*User, req KeyReq) string {
+	if m[req.ID] == nil {
+		return ""
+	}
+	req.ID = "other"
+	if m[req.ID] == nil {
+		return ""
+	}
+	return m[req.ID].Name
 }
 
 // --- Ineligible guards ---

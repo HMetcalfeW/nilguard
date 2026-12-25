@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/HMetcalfeW/nilguard"
@@ -133,6 +134,16 @@ func (c *fileGuardCtx) recordUnsupported(reason string) {
 		return
 	}
 	c.unsupportedByReason[reason]++
+}
+
+func (c *fileGuardCtx) isPosNoLintSuppressed(pos token.Pos) bool {
+	if c.noLint == nil || !pos.IsValid() {
+		return false
+	}
+	if c.disableNoLint {
+		return c.noLint.hasPluginLine(pos)
+	}
+	return c.noLint.hasLine(pos)
 }
 
 type findingLocation struct {
@@ -517,117 +528,80 @@ func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan 
 	return spans
 }
 
-func scanStmtListGuards(ctx *fileGuardCtx, stmts []ast.Stmt, facts map[pathID]ptrFacts) {
+func scanStmtListGuards(
+	ctx *fileGuardCtx,
+	stmts []ast.Stmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
 	info := ctx.pkg.TypesInfo
+	cur := facts
+	exited := false
 	for i, stmt := range stmts {
+		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
+			exited = false
+		}
 		if ifStmt, ok := stmt.(*ast.IfStmt); ok {
-			if inspectGuardIf(ctx, ifStmt, stmts[i+1:], facts) {
-				// Scan any closures inside the guard body with branch-true facts,
-				// then advance facts past the guard (including any outer prefix
-				// dereferenced while evaluating ifStmt.Cond).
-				thenFacts := maps.Clone(facts)
-				applyCondTrueFacts(ctx, thenFacts, ifStmt.Cond)
-				scanExprFuncLits(ctx, ifStmt.Body, thenFacts)
+			if inspectGuardIf(ctx, ifStmt, stmts[i+1:], cur) {
+				// Condition executes unconditionally before entering body or falling through.
+				recordUnconditionalDerefs(ctx, cur, ifStmt.Cond)
+				invalidateAddrTakenVars(ctx, cur, ifStmt.Cond, false)
 
-				recordUnconditionalDerefs(ctx, facts, ifStmt.Cond)
-				applyCondFalseFacts(ctx, facts, ifStmt.Cond)
+				// Scan nested guards and closures inside the guard body with branch-true facts.
+				if ifStmt.Body != nil {
+					thenFacts := maps.Clone(cur)
+					applyCondTrueFacts(ctx, thenFacts, ifStmt.Cond)
+					scanStmtListGuards(ctx, ifStmt.Body.List, thenFacts)
+				}
+
+				applyCondFalseFacts(ctx, cur, ifStmt.Cond)
 				continue
 			}
 			if reason := classifyUnsupportedGuard(info, ifStmt); reason != "" {
 				ctx.recordUnsupported(reason)
 			}
 		}
-		scanNestedStmtGuards(ctx, stmt, facts)
+		nextFacts, stmtExits := scanNestedStmtGuards(ctx, stmt, cur)
+		cur = nextFacts
+		if stmtExits {
+			exited = true
+		}
 	}
+	return cur, exited
 }
 
-func scanNestedStmtGuards(ctx *fileGuardCtx, stmt ast.Stmt, facts map[pathID]ptrFacts) {
+func scanNestedStmtGuards(
+	ctx *fileGuardCtx,
+	stmt ast.Stmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
 	info := ctx.pkg.TypesInfo
 	switch s := stmt.(type) {
 	case *ast.IfStmt:
-		initFacts := maps.Clone(facts)
-		if s.Init != nil {
-			updateFactsForSimpleStmt(ctx, initFacts, s.Init)
-		}
-		scanExprFuncLits(ctx, s.Cond, initFacts)
-		recordUnconditionalDerefs(ctx, initFacts, s.Cond)
-		invalidateAddrTakenVars(ctx, initFacts, s.Cond, false)
-
-		if s.Body != nil {
-			thenFacts := maps.Clone(initFacts)
-			applyCondTrueFacts(ctx, thenFacts, s.Cond)
-			scanStmtListGuards(ctx, s.Body.List, thenFacts)
-		}
-		// Never treat an `else if` as a standalone guard; only scan inside its branches.
-		if s.Else != nil {
-			elseFacts := maps.Clone(initFacts)
-			applyCondFalseFacts(ctx, elseFacts, s.Cond)
-			switch e := s.Else.(type) {
-			case *ast.BlockStmt:
-				scanStmtListGuards(ctx, e.List, elseFacts)
-			case *ast.IfStmt:
-				if condHasNilEql(info, e.Cond) && blockExitsEarly(info, e.Body) {
-					ctx.recordUnsupported("else-if")
-				}
-				scanNestedStmtGuards(ctx, e, elseFacts)
-			}
-		}
-
-		updateFactsAfterIf(ctx, facts, s)
+		return scanIfStmtGuards(ctx, s, facts)
 
 	case *ast.BlockStmt:
-		blockFacts := maps.Clone(facts)
-		scanStmtListGuards(ctx, s.List, blockFacts)
-		invalidateMutatedVars(ctx, facts, s)
+		return scanStmtListGuards(ctx, s.List, facts)
 
 	case *ast.ForStmt:
 		scanForStmtGuards(ctx, s, facts)
+		return facts, false
 
 	case *ast.RangeStmt:
 		scanRangeStmtGuards(ctx, s, facts)
+		return facts, false
 
 	case *ast.SwitchStmt:
-		swFacts := maps.Clone(facts)
-		if s.Init != nil {
-			updateFactsForSimpleStmt(ctx, swFacts, s.Init)
-		}
-		scanExprFuncLits(ctx, s.Tag, swFacts)
-		recordUnconditionalDerefs(ctx, swFacts, s.Tag)
-		invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
-		if s.Body != nil {
-			scanCaseClauses(ctx, s.Body.List, swFacts)
-		}
-		if s.Init != nil {
-			invalidateMutatedVars(ctx, facts, s.Init)
-		}
-		recordUnconditionalDerefs(ctx, facts, s.Tag)
-		invalidateMutatedVars(ctx, facts, s.Body)
+		return scanSwitchStmtGuards(ctx, s, facts)
 
 	case *ast.TypeSwitchStmt:
-		swFacts := maps.Clone(facts)
-		if s.Init != nil {
-			updateFactsForSimpleStmt(ctx, swFacts, s.Init)
-		}
-		if s.Assign != nil {
-			updateFactsForSimpleStmt(ctx, swFacts, s.Assign)
-		}
-		if s.Body != nil {
-			scanCaseClauses(ctx, s.Body.List, swFacts)
-		}
-		if s.Init != nil {
-			invalidateMutatedVars(ctx, facts, s.Init)
-		}
-		if s.Assign != nil {
-			recordTypeSwitchAssignDerefs(ctx, facts, s.Assign)
-			invalidateMutatedVars(ctx, facts, s.Assign)
-		}
-		invalidateMutatedVars(ctx, facts, s.Body)
+		return scanTypeSwitchStmtGuards(ctx, s, facts)
 
 	case *ast.SelectStmt:
 		if s.Body != nil {
 			scanCommClauses(ctx, s.Body.List, facts)
 		}
 		invalidateMutatedVars(ctx, facts, s.Body)
+		return facts, false
 
 	case *ast.LabeledStmt:
 		// Do not delete a labeled IfStmt directly to avoid leaving a dangling label,
@@ -636,11 +610,202 @@ func scanNestedStmtGuards(ctx *fileGuardCtx, stmt ast.Stmt, facts map[pathID]ptr
 		if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
 			ctx.recordUnsupported("labeled-guard")
 		}
-		scanNestedStmtGuards(ctx, s.Stmt, facts)
+		return scanNestedStmtGuards(ctx, s.Stmt, facts)
+
+	case *ast.ReturnStmt:
+		updateFactsForSimpleStmt(ctx, facts, s)
+		return facts, true
+
+	case *ast.BranchStmt:
+		exits := s.Tok == token.BREAK || s.Tok == token.CONTINUE || s.Tok == token.GOTO
+		return facts, exits
+
+	case *ast.ExprStmt:
+		updateFactsForSimpleStmt(ctx, facts, s)
+		return facts, isTerminatingCall(info, s.X)
 
 	default:
 		updateFactsForSimpleStmt(ctx, facts, stmt)
+		return facts, false
 	}
+}
+
+func scanIfStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.IfStmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
+	initFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, initFacts, s.Init)
+	}
+	scanExprFuncLits(ctx, s.Cond, initFacts)
+	recordUnconditionalDerefs(ctx, initFacts, s.Cond)
+	invalidateAddrTakenVars(ctx, initFacts, s.Cond, false)
+
+	thenFacts := maps.Clone(initFacts)
+	applyCondTrueFacts(ctx, thenFacts, s.Cond)
+	thenExit, thenExits := thenFacts, false
+	if s.Body != nil {
+		thenExit, thenExits = scanStmtListGuards(ctx, s.Body.List, thenFacts)
+	}
+
+	// Never treat an `else if` as a standalone guard; only scan inside its branches.
+	elseFacts := maps.Clone(initFacts)
+	applyCondFalseFacts(ctx, elseFacts, s.Cond)
+	elseExit, elseExits := elseFacts, false
+	if s.Else != nil {
+		switch e := s.Else.(type) {
+		case *ast.BlockStmt:
+			elseExit, elseExits = scanStmtListGuards(ctx, e.List, elseFacts)
+		case *ast.IfStmt:
+			if condHasNilEql(info, e.Cond) && blockExitsEarly(info, e.Body) {
+				ctx.recordUnsupported("else-if")
+			}
+			elseExit, elseExits = scanNestedStmtGuards(ctx, e, elseFacts)
+		}
+	}
+
+	switch {
+	case thenExits && elseExits:
+		return initFacts, true
+	case thenExits:
+		return elseExit, false
+	case elseExits:
+		return thenExit, false
+	default:
+		return joinFacts(thenExit, elseExit), false
+	}
+}
+
+func scanSwitchStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.SwitchStmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	swFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, swFacts, s.Init)
+	}
+	scanExprFuncLits(ctx, s.Tag, swFacts)
+	recordUnconditionalDerefs(ctx, swFacts, s.Tag)
+	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
+
+	if s.Body != nil {
+		exits, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts)
+		if !hasSwitchBreakOrFallthrough(s.Body) {
+			return mergeSwitchCaseExits(swFacts, exits, hasDefault)
+		}
+	}
+
+	if s.Init != nil {
+		invalidateMutatedVars(ctx, facts, s.Init)
+	}
+	recordUnconditionalDerefs(ctx, facts, s.Tag)
+	invalidateAddrTakenVars(ctx, facts, s.Tag, false)
+	invalidateMutatedVars(ctx, facts, s.Body)
+	return facts, false
+}
+
+func scanTypeSwitchStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.TypeSwitchStmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	swFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, swFacts, s.Init)
+	}
+	if s.Assign != nil {
+		updateFactsForSimpleStmt(ctx, swFacts, s.Assign)
+	}
+
+	if s.Body != nil {
+		exits, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts)
+		if !hasSwitchBreakOrFallthrough(s.Body) {
+			return mergeSwitchCaseExits(swFacts, exits, hasDefault)
+		}
+	}
+
+	if s.Init != nil {
+		invalidateMutatedVars(ctx, facts, s.Init)
+	}
+	if s.Assign != nil {
+		recordTypeSwitchAssignDerefs(ctx, facts, s.Assign)
+		invalidateMutatedVars(ctx, facts, s.Assign)
+	}
+	invalidateMutatedVars(ctx, facts, s.Body)
+	return facts, false
+}
+
+func mergeSwitchCaseExits(
+	swFacts map[pathID]ptrFacts,
+	nonExiting []map[pathID]ptrFacts,
+	hasDefault bool,
+) (map[pathID]ptrFacts, bool) {
+	if !hasDefault {
+		nonExiting = append(nonExiting, swFacts)
+	}
+	if len(nonExiting) == 0 {
+		return swFacts, true
+	}
+	merged := nonExiting[0]
+	for _, next := range nonExiting[1:] {
+		merged = joinFacts(merged, next)
+	}
+	return merged, false
+}
+
+func hasSwitchBreakOrFallthrough(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	for _, item := range body.List {
+		cc, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		for _, stmt := range cc.Body {
+			ast.Inspect(stmt, func(n ast.Node) bool {
+				if n == nil || found {
+					return false
+				}
+				switch x := n.(type) {
+				case *ast.FuncLit:
+					return false
+				case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+					// Unlabeled break inside nested loop/switch targets the inner construct;
+					// conservatively bail if a labeled break appears anywhere inside.
+					ast.Inspect(x, func(inner ast.Node) bool {
+						if inner == nil || found {
+							return false
+						}
+						if _, isLit := inner.(*ast.FuncLit); isLit {
+							return false
+						}
+						if br, isBr := inner.(*ast.BranchStmt); isBr && br.Tok == token.BREAK && br.Label != nil {
+							found = true
+							return false
+						}
+						return true
+					})
+					return false
+				case *ast.BranchStmt:
+					if x.Tok == token.BREAK || x.Tok == token.FALLTHROUGH {
+						found = true
+						return false
+					}
+				}
+				return true
+			})
+			if found {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func scanForStmtGuards(ctx *fileGuardCtx, s *ast.ForStmt, facts map[pathID]ptrFacts) {
@@ -683,7 +848,9 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 		recordUnconditionalDerefs(ctx, facts, s.X)
 		invalidateAddrTakenVars(ctx, facts, s.X, false)
 		if gp, st := resolveGuardPath(info, s.X); st == pathOK && !gp.isMap && isPanickingArrayRange(info, s, gp) {
-			markPathDereferenced(ctx, facts, gp)
+			if !ctx.isPosNoLintSuppressed(s.Pos()) && !ctx.isPosNoLintSuppressed(s.X.Pos()) {
+				markPathDereferenced(ctx, facts, gp, s.Pos())
+			}
 		}
 	}
 
@@ -710,44 +877,32 @@ func recordTypeSwitchAssignDerefs(ctx *fileGuardCtx, facts map[pathID]ptrFacts, 
 	}
 }
 
-func updateFactsAfterIf(ctx *fileGuardCtx, facts map[pathID]ptrFacts, s *ast.IfStmt) {
-	info := ctx.pkg.TypesInfo
-	if s.Init != nil {
-		updateFactsForSimpleStmt(ctx, facts, s.Init)
-	}
-	recordUnconditionalDerefs(ctx, facts, s.Cond)
-	invalidateAddrTakenVars(ctx, facts, s.Cond, false)
-
-	bodyExits := blockExitsEarly(info, s.Body)
-	elseBlock, elseIsBlock := s.Else.(*ast.BlockStmt)
-	elseExits := elseIsBlock && blockExitsEarly(info, elseBlock)
-
-	switch {
-	case s.Else == nil && bodyExits:
-		applyCondFalseFacts(ctx, facts, s.Cond)
-	case s.Else == nil:
-		invalidateMutatedVars(ctx, facts, s.Body)
-	case bodyExits && !elseExits:
-		applyCondFalseFacts(ctx, facts, s.Cond)
-		invalidateMutatedVars(ctx, facts, s.Else)
-	case !bodyExits && elseExits:
-		applyCondTrueFacts(ctx, facts, s.Cond)
-		invalidateMutatedVars(ctx, facts, s.Body)
-	default:
-		invalidateMutatedVars(ctx, facts, s.Body)
-		invalidateMutatedVars(ctx, facts, s.Else)
-	}
-}
-
-func scanCaseClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) {
+func scanCaseClauses(
+	ctx *fileGuardCtx,
+	stmts []ast.Stmt,
+	baseFacts map[pathID]ptrFacts,
+) ([]map[pathID]ptrFacts, bool) {
+	var nonExiting []map[pathID]ptrFacts
+	hasDefault := false
 	for _, stmt := range stmts {
-		if cc, ok := stmt.(*ast.CaseClause); ok {
-			for _, expr := range cc.List {
-				scanExprFuncLits(ctx, expr, baseFacts)
-			}
-			scanStmtListGuards(ctx, cc.Body, maps.Clone(baseFacts))
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if len(cc.List) == 0 {
+			hasDefault = true
+		}
+		caseFacts := maps.Clone(baseFacts)
+		for _, expr := range cc.List {
+			scanExprFuncLits(ctx, expr, caseFacts)
+			invalidateAddrTakenVars(ctx, caseFacts, expr, false)
+		}
+		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, caseFacts)
+		if !exited {
+			nonExiting = append(nonExiting, exitFacts)
 		}
 	}
+	return nonExiting, hasDefault
 }
 
 func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) {
@@ -1142,22 +1297,116 @@ func matchesGuardTarget(msg, diagTarget string, target guardTarget) bool {
 	if diagTarget != "" {
 		return target.matchesDiagTarget(diagTarget)
 	}
+	for _, cand := range target.matchTargets {
+		if strings.Contains(msg, fmt.Sprintf("%q", cand)) || strings.Contains(msg, `"`+cand+`"`) {
+			return true
+		}
+	}
 	return strings.Contains(msg, fmt.Sprintf("%q", target.site.Pointer))
 }
 
 // extractDiagnosticTarget extracts the first double-quoted identifier or path
-// (for example, "req" or "req.User") from a nilguard diagnostic message.
+// (for example, "req", "req.User", or map-indexed "m[\"k\"]" / "m["k"]") from
+// a nilguard diagnostic message.
 func extractDiagnosticTarget(msg string) string {
 	start := strings.IndexByte(msg, '"')
 	if start < 0 {
 		return ""
 	}
-	rest := msg[start+1:]
-	end := strings.IndexByte(rest, '"')
-	if end <= 0 {
-		return ""
+	s := msg[start:]
+
+	var fallback string
+	if quoted, err := strconv.QuotedPrefix(s); err == nil {
+		if unquoted, uerr := strconv.Unquote(quoted); uerr == nil {
+			if hasBalancedBrackets(unquoted) {
+				return unquoted
+			}
+			fallback = unquoted
+		}
 	}
-	return rest[:end]
+	if balanced, ok := scanPlainQuotedTarget(s); ok {
+		return balanced
+	}
+	return fallback
+}
+
+func hasBalancedBrackets(s string) bool {
+	depth := 0
+	inString := false
+	inRaw := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inRaw:
+			if ch == '`' {
+				inRaw = false
+			}
+		case inString:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '"' {
+				inString = false
+			}
+		default:
+			switch ch {
+			case '"':
+				inString = true
+			case '`':
+				inRaw = true
+			case '[':
+				depth++
+			case ']':
+				if depth == 0 {
+					return false
+				}
+				depth--
+			}
+		}
+	}
+	return depth == 0 && !inString && !inRaw
+}
+
+func scanPlainQuotedTarget(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", false
+	}
+	depth := 0
+	inInnerString := false
+	inRaw := false
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inRaw:
+			if ch == '`' {
+				inRaw = false
+			}
+		case inInnerString:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '"' {
+				inInnerString = false
+			}
+		default:
+			switch ch {
+			case '"':
+				if depth == 0 {
+					return s[1:i], i > 1
+				}
+				inInnerString = true
+			case '`':
+				if depth > 0 {
+					inRaw = true
+				}
+			case '[':
+				depth++
+			case ']':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func normalizeTargetFile(file string, target guardTarget) (string, bool) {

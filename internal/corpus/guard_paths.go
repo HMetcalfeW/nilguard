@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 )
 
 const maxTrackedPathDepth = 3
@@ -16,13 +17,24 @@ const (
 	segField pathSegKind = iota + 1
 	segIndexConst
 	segIndexVar
+	segIndexPath
 )
 
 type pathSeg struct {
-	kind     pathSegKind
-	field    *types.Var
-	indexVar *types.Var
-	indexKey string
+	kind        pathSegKind
+	field       *types.Var
+	indexVar    *types.Var
+	indexFields []*types.Var
+	indexKey    string
+	isMapIndex  bool
+}
+
+func (s pathSeg) equal(other pathSeg) bool {
+	return s.kind == other.kind &&
+		s.field == other.field &&
+		s.indexVar == other.indexVar &&
+		s.indexKey == other.indexKey &&
+		slices.Equal(s.indexFields, other.indexFields)
 }
 
 type pathStatus uint8
@@ -71,14 +83,14 @@ func (p guardPath) appendField(fld *types.Var) guardPath {
 }
 
 func (p guardPath) equal(other guardPath) bool {
-	return p.root == other.root && slices.Equal(p.segs, other.segs)
+	return p.root == other.root && slices.EqualFunc(p.segs, other.segs, pathSeg.equal)
 }
 
 func (p guardPath) hasPrefix(prefix guardPath) bool {
 	if p.root != prefix.root || len(p.segs) < len(prefix.segs) {
 		return false
 	}
-	return slices.Equal(p.segs[:len(prefix.segs)], prefix.segs)
+	return slices.EqualFunc(p.segs[:len(prefix.segs)], prefix.segs, pathSeg.equal)
 }
 
 func (p guardPath) hasStrictPrefix(prefix guardPath) bool {
@@ -87,11 +99,79 @@ func (p guardPath) hasStrictPrefix(prefix guardPath) bool {
 
 func (p guardPath) usesIndexVar(v *types.Var) bool {
 	for _, seg := range p.segs {
-		if seg.kind == segIndexVar && seg.indexVar == v {
+		if (seg.kind == segIndexVar || seg.kind == segIndexPath) && seg.indexVar == v {
 			return true
 		}
 	}
 	return false
+}
+
+func (p guardPath) usesIndexField(fld *types.Var) bool {
+	for _, seg := range p.segs {
+		if seg.kind == segIndexPath && slices.Contains(seg.indexFields, fld) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p guardPath) usesIndexKeyPrefix(target guardPath) bool {
+	if target.root == nil {
+		return false
+	}
+	if len(target.segs) == 0 {
+		return p.usesIndexVar(target.root)
+	}
+	for _, seg := range p.segs {
+		if seg.kind != segIndexPath || seg.indexVar != target.root || len(target.segs) > len(seg.indexFields) {
+			continue
+		}
+		match := true
+		for i, tseg := range target.segs {
+			if tseg.kind != segField || tseg.field != seg.indexFields[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func (p guardPath) isMapLookup() bool {
+	return len(p.segs) > 0 && p.segs[len(p.segs)-1].isMapIndex
+}
+
+func (p guardPath) parentPath() (guardPath, bool) {
+	if p.root == nil || len(p.segs) == 0 {
+		return guardPath{}, false
+	}
+	if len(p.segs) == 1 {
+		return bareVarPath(p.root), true
+	}
+	n := len(p.segs) - 1
+	parentType := p.segTypes[n-1]
+	depth := 0
+	disp := p.root.Name()
+	for i := range n {
+		if isPtrOrMapType(p.segTypes[i]) {
+			depth++
+		}
+		disp += p.segNames[i]
+	}
+	return guardPath{
+		root:         p.root,
+		segs:         slices.Clone(p.segs[:n]),
+		segNames:     slices.Clone(p.segNames[:n]),
+		segTypes:     slices.Clone(p.segTypes[:n]),
+		typ:          parentType,
+		isMap:        isMapType(parentType),
+		depth:        depth,
+		display:      disp,
+		canonDisplay: disp,
+	}, true
 }
 
 func (p guardPath) matchTargets() []string {
@@ -294,6 +374,7 @@ func decomposePath(info *types.Info, expr ast.Expr) (guardPath, pathStatus) {
 		if !ok {
 			return guardPath{}, pathNonStable
 		}
+		seg.isMapIndex = isMapType(base.typ)
 		depth := base.depth
 		if isPtrOrMapType(elemType) {
 			depth++
@@ -330,7 +411,61 @@ func resolveStableIndex(info *types.Info, idxExpr ast.Expr) (seg pathSeg, srcIdx
 			return pathSeg{kind: segIndexVar, indexVar: v}, id.Name, id.Name, true
 		}
 	}
+	if sel, isSel := idxExpr.(*ast.SelectorExpr); isSel {
+		if root, fields, src, canon, chainOK := resolveSelectorKeyChain(info, sel); chainOK {
+			return pathSeg{
+				kind:        segIndexPath,
+				indexVar:    root,
+				indexFields: fields,
+			}, src, canon, true
+		}
+	}
 	return pathSeg{}, "", "", false
+}
+
+func resolveSelectorKeyChain(
+	info *types.Info,
+	expr ast.Expr,
+) (root *types.Var, fields []*types.Var, srcDisp, canonDisp string, ok bool) {
+	expr = unwrapParens(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		v, isVar := info.ObjectOf(e).(*types.Var)
+		if !isVar || v.Type() == nil || isPackageScopeVar(v) {
+			return nil, nil, "", "", false
+		}
+		return v, nil, e.Name, e.Name, true
+
+	case *ast.SelectorExpr:
+		sel, hasSel := info.Selections[e]
+		if !hasSel || sel.Kind() != types.FieldVal {
+			return nil, nil, "", "", false
+		}
+		baseRoot, baseFields, baseSrc, baseCanon, baseOK := resolveSelectorKeyChain(info, e.X)
+		if !baseOK {
+			return nil, nil, "", "", false
+		}
+		curFields := baseFields
+		curCanon := baseCanon
+		curType := sel.Recv()
+		for _, idx := range sel.Index() {
+			if ptr, isPtr := curType.Underlying().(*types.Pointer); isPtr {
+				curType = ptr.Elem()
+			}
+			st, isStruct := curType.Underlying().(*types.Struct)
+			if !isStruct || idx < 0 || idx >= st.NumFields() {
+				return nil, nil, "", "", false
+			}
+			fld := st.Field(idx)
+			curFields = append(curFields, fld)
+			curCanon += "." + fld.Name()
+			curType = fld.Type()
+		}
+		return baseRoot, curFields, baseSrc + "." + e.Sel.Name, curCanon, true
+
+	default:
+		return nil, nil, "", "", false
+	}
 }
 
 func formatConstantKey(v constant.Value) string {
@@ -503,14 +638,27 @@ type noLintLineKey struct {
 	line int
 }
 
+type noLintLineRange struct {
+	start int
+	end   int
+}
+
+type noLintLineStart struct {
+	minPos token.Pos
+	maxEnd int
+}
+
 // fileNoLintTracker mirrors internal/analyzer's strict standalone
-// //nolint:nilguard rules (inline, standalone line-1, FuncDecl doc/header, and
-// FuncLit header) for a single AST file.
+// //nolint:nilguard rules and golangci-lint plugin-mode nolint rules (inline,
+// bare //nolint, //nolint:all, permissive comma lists, and standalone AST node
+// ranges) for a single AST file.
 type fileNoLintTracker struct {
 	tf                  *token.File
 	inlineLines         map[noLintLineKey]bool
 	standaloneLines     map[noLintLineKey]bool
 	standaloneGroupEnds map[noLintLineKey]bool
+	pluginInlineLines   map[noLintLineKey]bool
+	pluginRanges        map[string][]noLintLineRange
 }
 
 func buildFileNoLintTracker(tf *token.File, f *ast.File) *fileNoLintTracker {
@@ -519,7 +667,7 @@ func buildFileNoLintTracker(tf *token.File, f *ast.File) *fileNoLintTracker {
 	}
 	hasDirective := false
 	for _, cg := range f.Comments {
-		if commentGroupHasStrictNoLint(cg) {
+		if commentGroupHasAnyNoLint(cg) {
 			hasDirective = true
 			break
 		}
@@ -528,34 +676,48 @@ func buildFileNoLintTracker(tf *token.File, f *ast.File) *fileNoLintTracker {
 		return nil
 	}
 
-	codeLines := collectFileCodeLines(tf, f)
+	codeLines, nodeEnds := collectNoLintFileLineInfo(tf, f)
 	tracker := &fileNoLintTracker{
 		tf:                  tf,
 		inlineLines:         make(map[noLintLineKey]bool),
 		standaloneLines:     make(map[noLintLineKey]bool),
 		standaloneGroupEnds: make(map[noLintLineKey]bool),
+		pluginInlineLines:   make(map[noLintLineKey]bool),
+		pluginRanges:        make(map[string][]noLintLineRange),
 	}
 
 	for _, cg := range f.Comments {
 		if cg == nil || len(cg.List) == 0 {
 			continue
 		}
-		recordNoLintCommentGroup(tf, cg, codeLines, tracker)
+		recordNoLintCommentGroup(tf, cg, codeLines, nodeEnds, tracker)
 	}
 	return tracker
 }
 
-func collectFileCodeLines(tf *token.File, f *ast.File) map[noLintLineKey]bool {
-	codeLines := make(map[noLintLineKey]bool)
-	record := func(p token.Pos) {
+func collectNoLintFileLineInfo(tf *token.File, f *ast.File) (codeLines map[noLintLineKey]bool, nodeEnds map[noLintLineKey]int) {
+	codeLines = make(map[noLintLineKey]bool)
+	starts := make(map[noLintLineKey]noLintLineStart)
+
+	recordToken := func(p token.Pos) noLintLineKey {
 		if !p.IsValid() {
-			return
+			return noLintLineKey{}
 		}
 		posn := tf.Position(p)
-		if posn.Line > 0 {
-			codeLines[noLintLineKey{file: posn.Filename, line: posn.Line}] = true
+		if posn.Line <= 0 {
+			return noLintLineKey{}
 		}
+		key := noLintLineKey{file: posn.Filename, line: posn.Line}
+		codeLines[key] = true
+		info := starts[key]
+		if info.minPos == 0 || p < info.minPos {
+			info.minPos = p
+			info.maxEnd = 0
+			starts[key] = info
+		}
+		return key
 	}
+
 	ast.Inspect(f, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -564,22 +726,43 @@ func collectFileCodeLines(tf *token.File, f *ast.File) map[noLintLineKey]bool {
 		case *ast.Comment, *ast.CommentGroup:
 			return false
 		}
-		record(n.Pos())
-		if end := n.End(); end.IsValid() && end > n.Pos() {
-			record(end - 1)
+		pos := n.Pos()
+		startKey := recordToken(pos)
+		var endKey noLintLineKey
+		if end := n.End(); end.IsValid() && end > pos {
+			endKey = recordToken(end - 1)
+		}
+		if _, isLabeled := n.(*ast.LabeledStmt); isLabeled {
+			return true
+		}
+		if startKey.line > 0 && endKey.file == startKey.file && endKey.line >= startKey.line {
+			info := starts[startKey]
+			if pos == info.minPos && endKey.line > info.maxEnd {
+				info.maxEnd = endKey.line
+				starts[startKey] = info
+			}
 		}
 		return true
 	})
-	return codeLines
+
+	nodeEnds = make(map[noLintLineKey]int, len(starts))
+	for k, info := range starts {
+		if info.maxEnd > 0 {
+			nodeEnds[k] = info.maxEnd
+		}
+	}
+	return codeLines, nodeEnds
 }
 
 func recordNoLintCommentGroup(
 	tf *token.File,
 	cg *ast.CommentGroup,
 	codeLines map[noLintLineKey]bool,
+	nodeEnds map[noLintLineKey]int,
 	tracker *fileNoLintTracker,
 ) {
-	trailingStandalone := false
+	trailingStrictStandalone := false
+	trailingPluginStandalone := false
 	var lastKey noLintLineKey
 
 	for _, c := range cg.List {
@@ -598,25 +781,85 @@ func recordNoLintCommentGroup(
 			}
 		}
 		if lastKey.line > 0 && (lastKey.file != startKey.file || startKey.line < lastKey.line || startKey.line > lastKey.line+1) {
-			trailingStandalone = false
+			trailingStrictStandalone = false
+			trailingPluginStandalone = false
 		}
 		lastKey = endKey
 		standalone := !codeLines[startKey] && !codeLines[endKey]
 		if !standalone {
-			trailingStandalone = false
+			trailingStrictStandalone = false
+			trailingPluginStandalone = false
+		}
+		if isPluginNoLintNilguardComment(c.Text) {
+			tracker.pluginInlineLines[startKey] = true
+			if standalone {
+				trailingPluginStandalone = true
+			}
 		}
 		if isNoLintNilguardComment(c.Text) {
 			tracker.inlineLines[startKey] = true
 			if standalone {
 				tracker.standaloneLines[startKey] = true
-				trailingStandalone = true
+				trailingStrictStandalone = true
 			}
 		}
 	}
 
-	if lastKey.line > 0 && trailingStandalone {
+	if lastKey.line <= 0 {
+		return
+	}
+	if trailingStrictStandalone {
 		tracker.standaloneGroupEnds[lastKey] = true
 	}
+	if trailingPluginStandalone {
+		targetKey := noLintLineKey{file: lastKey.file, line: lastKey.line + 1}
+		if endLine, ok := nodeEnds[targetKey]; ok {
+			tracker.pluginRanges[targetKey.file] = append(tracker.pluginRanges[targetKey.file], noLintLineRange{
+				start: targetKey.line,
+				end:   endLine,
+			})
+		}
+	}
+}
+
+func isPluginNoLintNilguardComment(text string) bool {
+	s := strings.TrimRight(text, "\r\n")
+	if !strings.HasPrefix(s, "//") {
+		return false
+	}
+	s = strings.TrimLeft(s, "/ ")
+	if !strings.HasPrefix(s, "nolint") {
+		return false
+	}
+	if s == "nolint" || strings.HasPrefix(s, "nolint ") || strings.HasPrefix(s, "nolint:all") {
+		return true
+	}
+	rest, ok := strings.CutPrefix(s, "nolint:")
+	if !ok {
+		return false
+	}
+	if idx := strings.Index(rest, "//"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	for item := range strings.SplitSeq(rest, ",") {
+		name := strings.TrimSpace(item)
+		if strings.EqualFold(name, "nilguard") || strings.EqualFold(name, "all") {
+			return true
+		}
+	}
+	return false
+}
+
+func commentGroupHasAnyNoLint(cg *ast.CommentGroup) bool {
+	if cg == nil {
+		return false
+	}
+	for _, c := range cg.List {
+		if c != nil && (isNoLintNilguardComment(c.Text) || isPluginNoLintNilguardComment(c.Text)) {
+			return true
+		}
+	}
+	return false
 }
 
 func commentGroupHasStrictNoLint(cg *ast.CommentGroup) bool {
@@ -642,6 +885,26 @@ func (t *fileNoLintTracker) hasLine(pos token.Pos) bool {
 	key := noLintLineKey{file: posn.Filename, line: posn.Line}
 	prevKey := noLintLineKey{file: posn.Filename, line: posn.Line - 1}
 	return t.inlineLines[key] || t.standaloneLines[prevKey]
+}
+
+func (t *fileNoLintTracker) hasPluginLine(pos token.Pos) bool {
+	if t == nil || !pos.IsValid() {
+		return false
+	}
+	posn := t.tf.Position(pos)
+	if posn.Line <= 0 {
+		return false
+	}
+	key := noLintLineKey{file: posn.Filename, line: posn.Line}
+	if t.pluginInlineLines[key] {
+		return true
+	}
+	for _, r := range t.pluginRanges[key.file] {
+		if key.line >= r.start && key.line <= r.end {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *fileNoLintTracker) hasFunc(n ast.Node) bool {

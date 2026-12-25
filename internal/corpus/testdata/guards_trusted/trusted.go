@@ -100,6 +100,15 @@ func IneligibleCompositeLitDowngradeHTTPRequest() string {
 	return req.URL.Path
 }
 
+func IneligibleAddrOfCompositeLitDowngradeHTTPRequest() string {
+	var req *http.Request
+	_ = &reqHolder{ptr: &req}
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
 func IneligibleChannelDowngradeHTTPRequest(ch chan<- **http.Request) string {
 	var req *http.Request
 	ch <- &req
@@ -175,4 +184,100 @@ func EligibleTestingTBSkippedDoesNotExit(tb testing.TB, ok bool) string {
 		return ""
 	}
 	return it.Name
+}
+
+// --- Map lookups, type assertions, and closure captures (local nil-evidence) ---
+
+func EligibleMapLookupHTTPRequest(m map[string]*http.Request, k string) string {
+	r := m[k]
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func EligibleCommaOkMapUncheckedHTTPRequest(m map[string]*http.Request, k string) string {
+	r, ok := m[k]
+	_ = ok
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func EligibleCommaOkMapDiscardedHTTPRequest(m map[string]*http.Request, k string) string {
+	r, _ := m[k]
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func EligibleCommaOkMapFalseBranchHTTPRequest(m map[string]*http.Request, k string) string {
+	if r, ok := m[k]; !ok {
+		if r == nil {
+			return ""
+		}
+		return r.Method
+	}
+	return ""
+}
+
+func IneligibleCommaOkMapEarlyExitHTTPRequest(m map[string]*http.Request, k string) string {
+	r, ok := m[k]
+	if !ok {
+		return ""
+	}
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func IneligibleCommaOkMapTrueBranchHTTPRequest(m map[string]*http.Request, k string) string {
+	if r, ok := m[k]; ok {
+		if r == nil {
+			return ""
+		}
+		return r.Method
+	}
+	return ""
+}
+
+func EligibleTypeAssertSingleHTTPRequest(x any) string {
+	r := x.(*http.Request)
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func EligibleTypeAssertDiscardedOkHTTPRequest(x any) string {
+	r, _ := x.(*http.Request)
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func IneligibleTypeAssertCheckedOkHTTPRequest(x any) string {
+	r, ok := x.(*http.Request)
+	if !ok {
+		return ""
+	}
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func EligibleClosureCapturedNilEvidenceHTTPRequest() string {
+	var req *http.Request
+	fn := func() string {
+		if req == nil {
+			return ""
+		}
+		return req.Method
+	}
+	return fn()
 }

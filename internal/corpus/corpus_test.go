@@ -290,10 +290,46 @@ func TestVerifyRepoPin(t *testing.T) {
 	runGit("tag", "v1.0.0")
 	runGit("tag", "-a", "v1.0.1", "-m", "annotated release")
 
-	t.Run("matches exact SHA with lightweight/annotated tags even with polluted GIT_* env vars", func(t *testing.T) {
+	t.Run("matches exact SHA with lightweight/annotated tags even with polluted GIT_* and GIT_CONFIG_* env vars", func(t *testing.T) {
 		t.Setenv("GIT_DIR", "/nonexistent/gitdir")
 		t.Setenv("GIT_WORK_TREE", "/nonexistent/worktree")
 		t.Setenv("GIT_INDEX_FILE", "/nonexistent/index")
+		t.Setenv("GIT_CONFIG", "/nonexistent/gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", "/nonexistent/global")
+		t.Setenv("GIT_CONFIG_SYSTEM", "/nonexistent/system")
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "0")
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "status.showUntrackedFiles")
+		t.Setenv("GIT_CONFIG_VALUE_0", "no")
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=false'")
+		t.Setenv("GIT_OPTIONAL_LOCKS", "1")
+		t.Setenv("GIT_NO_REPLACE_OBJECTS", "0")
+
+		cleaned := cleanGitEnv()
+		wantEnv := map[string]string{
+			"GIT_OPTIONAL_LOCKS":     "0",
+			"GIT_NO_REPLACE_OBJECTS": "1",
+			"GIT_CONFIG_NOSYSTEM":    "1",
+			"GIT_CONFIG_GLOBAL":      os.DevNull,
+		}
+		seen := make(map[string]string)
+		for _, kv := range cleaned {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			if k == "GIT_CONFIG" || k == "GIT_CONFIG_COUNT" || k == "GIT_CONFIG_KEY_0" || k == "GIT_CONFIG_VALUE_0" || k == "GIT_CONFIG_PARAMETERS" || k == "GIT_CONFIG_SYSTEM" {
+				t.Errorf("cleanGitEnv() leaked %q", kv)
+			}
+			if _, tracked := wantEnv[k]; tracked {
+				seen[k] = v
+			}
+		}
+		for k, want := range wantEnv {
+			if seen[k] != want {
+				t.Errorf("cleanGitEnv() %s = %q, want %q", k, seen[k], want)
+			}
+		}
 
 		for _, spec := range []RepoSpec{
 			{Name: "sha-only", Commit: sha1},
@@ -305,6 +341,35 @@ func TestVerifyRepoPin(t *testing.T) {
 				t.Errorf("VerifyRepoPin(%s) unexpected error: %v", spec.Name, err)
 			}
 		}
+	})
+
+	t.Run("rejects assume-unchanged, skip-worktree, and disables core.fsmonitor", func(t *testing.T) {
+		spec := RepoSpec{Name: "index-flag-check", Tag: "v1.0.0", Commit: sha1}
+
+		// assume-unchanged hides modifications from git status; ls-files -v must reject it.
+		runGit("update-index", "--assume-unchanged", "a.go")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `non-standard index flag "h"`) {
+			t.Errorf("VerifyRepoPin(assume-unchanged) = %v, want non-standard index flag h error", err)
+		}
+		runGit("update-index", "--no-assume-unchanged", "a.go")
+
+		// skip-worktree hides modifications from git status; ls-files -v must reject it.
+		runGit("update-index", "--skip-worktree", "a.go")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `non-standard index flag "S"`) {
+			t.Errorf("VerifyRepoPin(skip-worktree) = %v, want non-standard index flag S error", err)
+		}
+		runGit("update-index", "--no-skip-worktree", "a.go")
+
+		// Repo-local core.fsmonitor must never execute during verification.
+		marker := filepath.Join(t.TempDir(), "fsmonitor-ran")
+		runGit("config", "core.fsmonitor", "sh -c 'touch "+marker+" && exit 1'")
+		if err := VerifyRepoPin(repoDir, spec); err != nil {
+			t.Errorf("VerifyRepoPin(core.fsmonitor configured) unexpected error: %v", err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("core.fsmonitor hook executed (marker stat err = %v)", err)
+		}
+		runGit("config", "--unset", "core.fsmonitor")
 	})
 
 	t.Run("rejects dirty worktree, overrides showUntrackedFiles=no, and checks ignored Go files", func(t *testing.T) {
@@ -1056,21 +1121,44 @@ func TestRunGuardDeletion(t *testing.T) {
 	})
 
 	t.Run("classifies built-in trusted-types, indirect-write downgrades, testing.TB exits, and local nil-evidence overrides", func(t *testing.T) {
-		rep, err := RunGuardDeletion(filepath.Join("testdata", "guards_trusted"), nilguard.Config{
+		dir := filepath.Join("testdata", "guards_trusted")
+		cfg := nilguard.Config{
 			Strict:        true,
 			DisableNoLint: true,
-		})
+		}
+		rep, err := RunGuardDeletion(dir, cfg)
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(guards_trusted): %v", err)
 		}
-		// EligibleDiscardedErrHTTPRequest + EligibleAddrTakenThenExplicitNilHTTPRequest
-		// + EligibleTestingTBSkippedDoesNotExit.
-		if rep.TotalGuards != 3 || rep.Detected != 3 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-			t.Fatalf("guards_trusted Total=%d Detected=%d Missed=%d Errors=%d Recall=%.2f, want 3/3/0/0/1.00; results=%+v",
-				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
+		// 10 eligible guards:
+		// EligibleDiscardedErrHTTPRequest, EligibleAddrTakenThenExplicitNilHTTPRequest,
+		// EligibleTestingTBSkippedDoesNotExit, EligibleMapLookupHTTPRequest,
+		// EligibleCommaOkMapUncheckedHTTPRequest, EligibleCommaOkMapDiscardedHTTPRequest,
+		// EligibleCommaOkMapFalseBranchHTTPRequest, EligibleTypeAssertSingleHTTPRequest,
+		// EligibleTypeAssertDiscardedOkHTTPRequest, EligibleClosureCapturedNilEvidenceHTTPRequest.
+		if rep.TotalGuards != 10 || rep.Errors != 0 {
+			t.Fatalf("guards_trusted Total=%d Detected=%d Missed=%d Errors=%d, want Total=10 Errors=0; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Results)
 		}
-		if rep.Ineligible != 13 || len(rep.IneligibleGuards) != 13 {
-			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 13; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		// On v0.1.0 analyzer, handleTypeAssertAssign suppresses all 2-LHS type
+		// assertions including `r, _ := x.(*http.Request)` (EligibleTypeAssertDiscardedOkHTTPRequest);
+		// end-to-end 10/10 detection is verified below with newTestFlowAnalyzer.
+		var unexpectedMissed []GuardSite
+		for _, res := range rep.Results {
+			if res.Detected {
+				continue
+			}
+			if res.Site.File == "trusted.go" && res.Site.Pointer == "r" && len(unexpectedMissed) == 0 && rep.Missed == 1 {
+				continue
+			}
+			unexpectedMissed = append(unexpectedMissed, res.Site)
+		}
+		if len(unexpectedMissed) != 0 || rep.Detected != 9 || rep.Missed != 1 {
+			t.Fatalf("guards_trusted Detected=%d Missed=%d unexpectedMissed=%+v, want 9 detected + 1 v0.1.0 type-assert miss",
+				rep.Detected, rep.Missed, unexpectedMissed)
+		}
+		if rep.Ineligible != 17 || len(rep.IneligibleGuards) != 17 {
+			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 17; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
 		}
 		var reasons strings.Builder
 		for _, ig := range rep.IneligibleGuards {
@@ -1088,6 +1176,16 @@ func TestRunGuardDeletion(t *testing.T) {
 			if !strings.Contains(reasons.String(), wantSub) {
 				t.Errorf("guards_trusted reasons missing %q:\n%s", wantSub, reasons.String())
 			}
+		}
+
+		// End-to-end flow-aware verification confirms 10/10 detection including `r, _ := x.(*http.Request)`.
+		flowRep, err := runGuardDeletionPackages(dir, []string{"./..."}, cfg, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(guards_trusted, flow): %v", err)
+		}
+		if flowRep.TotalGuards != 10 || flowRep.Detected != 10 || flowRep.Missed != 0 || flowRep.Errors != 0 || flowRep.RecallRate != 1.0 {
+			t.Fatalf("guards_trusted flow report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
+				flowRep.TotalGuards, flowRep.Detected, flowRep.Missed, flowRep.Errors, flowRep.RecallRate, flowRep.Results)
 		}
 	})
 
