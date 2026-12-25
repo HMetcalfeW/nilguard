@@ -2,8 +2,41 @@ package guards
 
 import (
 	"errors"
+	"log"
+	"os"
+	"runtime"
 	"unsafe"
 )
+
+type customErr struct {
+	Msg string
+}
+
+func (e *customErr) Error() string {
+	return e.Msg
+}
+
+type Server struct {
+	Name string
+}
+
+func (s *Server) Handle() {}
+
+func (s Server) ValueHandle() {}
+
+func registerHandler(fn func()) {
+	_ = fn
+}
+
+var (
+	defaultPkgUser = &User{Name: "default-pkg"}
+	mutablePkgUser = &User{Name: "mutable-pkg"}
+	uninitPkgUser  *User
+)
+
+func mutatePkgUser() {
+	mutablePkgUser = nil
+}
 
 func fetchUser(ok bool) (*User, error) {
 	if !ok {
@@ -17,6 +50,10 @@ func maybeUser(ok bool) *User {
 		return nil
 	}
 	return &User{Name: "bob"}
+}
+
+func normalizeUser(u *User) (*User, error) {
+	return u, nil
 }
 
 // --- Ineligible guards (excluded from recall denominator) ---
@@ -41,6 +78,101 @@ func IneligibleErrCheckedPanic(ok bool) string {
 		return ""
 	}
 	return u.Name
+}
+
+func IneligibleErrReusedAfterCheck(ok bool) (string, error) {
+	u, err := fetchUser(ok)
+	if err != nil {
+		return "", err
+	}
+	v, err := fetchUser(ok)
+	if err != nil {
+		return "", err
+	}
+	if u == nil {
+		return "", errors.New("nil user")
+	}
+	return u.Name + v.Name, nil
+}
+
+func IneligibleErrCheckedOSExit(ok bool) string {
+	u, err := fetchUser(ok)
+	if err != nil {
+		os.Exit(1)
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleErrCheckedGoexit(ok bool) string {
+	u, err := fetchUser(ok)
+	if err != nil {
+		runtime.Goexit()
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleErrCheckedLogFatal(ok bool) string {
+	u, err := fetchUser(ok)
+	if err != nil {
+		log.Fatalf("fetch failed: %v", err)
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleErrCheckedLogPanic(ok bool) string {
+	u, err := fetchUser(ok)
+	if err != nil {
+		log.Panicln(err)
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligiblePkgNonNilVar() string {
+	if defaultPkgUser == nil {
+		return ""
+	}
+	return defaultPkgUser.Name
+}
+
+func IneligibleErrorsAsTrueBranch(err error) string {
+	var target *customErr
+	if errors.As(err, &target) {
+		if target == nil {
+			return ""
+		}
+		return target.Msg
+	}
+	return ""
+}
+
+func IneligibleErrorsAsNegatedExit(err error) string {
+	var target *customErr
+	if !errors.As(err, &target) {
+		return ""
+	}
+	if target == nil {
+		return ""
+	}
+	return target.Msg
+}
+
+func IneligiblePtrMethodValueOnly(s *Server) {
+	if s == nil {
+		return
+	}
+	registerHandler(s.Handle)
 }
 
 func IneligibleAddrOfLiteral() string {
@@ -111,6 +243,26 @@ func IneligibleReassignedNew(u *User) string {
 	return u.Name
 }
 
+func IneligibleReassignedMultiReturn(c *User) (string, error) {
+	var err error
+	if c == nil {
+		return "", errors.New("nil user")
+	}
+	c, err = normalizeUser(c)
+	if err != nil {
+		return "", err
+	}
+	return c.Name, nil
+}
+
+func IneligibleReassignedArbitrary(c *User) string {
+	if c == nil {
+		return ""
+	}
+	c = maybeUser(true)
+	return c.Name
+}
+
 func IneligibleIndependentlyGuarded(u *User) string {
 	if u == nil {
 		return ""
@@ -167,4 +319,44 @@ func EligibleDerefInReassignRHS(u *User) string {
 	}
 	u = &User{Name: u.Name}
 	return u.Name
+}
+
+func EligibleMutablePkgVar() string {
+	mutatePkgUser()
+	if mutablePkgUser == nil {
+		return ""
+	}
+	return mutablePkgUser.Name
+}
+
+func EligibleUninitPkgVar() string {
+	if uninitPkgUser == nil {
+		return ""
+	}
+	return uninitPkgUser.Name
+}
+
+func EligibleErrorsAsFalseBranch(err error) string {
+	var target *customErr
+	if !errors.As(err, &target) {
+		if target == nil {
+			return ""
+		}
+		return target.Msg
+	}
+	return ""
+}
+
+func EligibleValMethodValue(s *Server) {
+	if s == nil {
+		return
+	}
+	registerHandler(s.ValueHandle)
+}
+
+func EligibleDirectPtrMethodCall(s *Server) {
+	if s == nil {
+		return
+	}
+	s.Handle()
 }

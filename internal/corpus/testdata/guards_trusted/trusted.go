@@ -1,9 +1,23 @@
 package guardstrusted
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 )
+
+type Item struct {
+	Name string
+}
+
+func fetchItem(ok bool) (*Item, error) {
+	if !ok {
+		return nil, errors.New("missing")
+	}
+	return &Item{Name: "item"}, nil
+}
+
+// --- Built-in trusted types (ineligible when no local nil-evidence) ---
 
 func IneligibleTrustedHTTPRequest(r *http.Request) string {
 	if r == nil {
@@ -45,4 +59,73 @@ func IneligibleTrustedTestingPB(pb *testing.PB) bool {
 		return false
 	}
 	return pb.Next()
+}
+
+func IneligibleErrCheckedHTTPRequest() string {
+	req, err := http.NewRequest("GET", "/", nil)
+	if err != nil {
+		return ""
+	}
+	if req == nil {
+		return ""
+	}
+	return req.Header.Get("X-Test")
+}
+
+// --- testing.TB terminating calls recognized by blockExitsEarly ---
+
+func IneligibleTestingTBFatalf(tb testing.TB, ok bool) string {
+	it, err := fetchItem(ok)
+	if err != nil {
+		tb.Fatalf("fetch failed: %v", err)
+	}
+	if it == nil {
+		return ""
+	}
+	return it.Name
+}
+
+func IneligibleTestingTBFailNow(tb testing.TB, ok bool) string {
+	it, err := fetchItem(ok)
+	if err != nil {
+		tb.FailNow()
+	}
+	if it == nil {
+		return ""
+	}
+	return it.Name
+}
+
+func IneligibleTestingTBSkipf(tb testing.TB, ok bool) string {
+	it, err := fetchItem(ok)
+	if err != nil {
+		tb.Skipf("skip: %v", err)
+	}
+	if it == nil {
+		return ""
+	}
+	return it.Name
+}
+
+// --- Local nil-evidence overrides trusted-types (must remain eligible) ---
+
+func EligibleDiscardedErrHTTPRequest() string {
+	req, _ := http.NewRequest("GET", "/", nil)
+	if req == nil {
+		return ""
+	}
+	return req.Header.Get("X-Test")
+}
+
+// --- Non-exiting testing.TB.Skipped() does not guard err (must remain eligible) ---
+
+func EligibleTestingTBSkippedDoesNotExit(tb testing.TB, ok bool) string {
+	it, err := fetchItem(ok)
+	if err != nil {
+		_ = tb.Skipped()
+	}
+	if it == nil {
+		return ""
+	}
+	return it.Name
 }

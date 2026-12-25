@@ -36,17 +36,20 @@ type DeletionResult struct {
 
 // RecallReport summarizes guard-deletion recall across a target directory.
 // Ineligible guards (trusted types, non-nil origins, error-guarded calls,
-// redundant guards, and non-panicking uses) are reported separately and
-// excluded from TotalGuards and RecallRate.
+// redundant guards, and non-panicking uses) and out-of-scope unsupported guards
+// (compound conditions, path/map guards, closure-only derefs, etc.) are
+// reported separately and excluded from TotalGuards and RecallRate.
 type RecallReport struct {
-	TotalGuards      int
-	Detected         int
-	Missed           int
-	Errors           int
-	Ineligible       int
-	RecallRate       float64
-	Results          []DeletionResult
-	IneligibleGuards []IneligibleGuard
+	TotalGuards         int
+	Detected            int
+	Missed              int
+	Errors              int
+	Ineligible          int
+	Unsupported         int
+	RecallRate          float64
+	Results             []DeletionResult
+	IneligibleGuards    []IneligibleGuard
+	UnsupportedByReason map[string]int
 }
 
 type byteRange struct {
@@ -86,18 +89,27 @@ type guardTarget struct {
 }
 
 type fileGuardCtx struct {
-	pkg            *packages.Package
-	file           *ast.File
-	tf             *token.File
-	relFile        string
-	absFile        string
-	baseFile       string
-	pkgDir         string
-	trustedTypes   map[string]bool
-	funcEndLine    int
-	nestedLitSpans []posSpan
-	targets        []guardTarget
-	ineligible     []IneligibleGuard
+	pkg                 *packages.Package
+	file                *ast.File
+	tf                  *token.File
+	relFile             string
+	absFile             string
+	baseFile            string
+	pkgDir              string
+	trustedTypes        map[string]bool
+	pkgNonNilVars       map[*types.Var]string
+	funcEndLine         int
+	nestedLitSpans      []posSpan
+	targets             []guardTarget
+	ineligible          []IneligibleGuard
+	unsupportedByReason map[string]int
+}
+
+func (c *fileGuardCtx) recordUnsupported(reason string) {
+	if reason == "" {
+		return
+	}
+	c.unsupportedByReason[reason]++
 }
 
 type importUses struct {
@@ -108,9 +120,10 @@ type importUses struct {
 }
 
 type findingLocation struct {
-	file string
-	line int
-	col  int
+	file   string
+	line   int
+	col    int
+	target string
 }
 
 // FindGuards locates standalone single-pointer guard IfStmts of the form
@@ -119,7 +132,7 @@ type findingLocation struct {
 // evaluation (subsequently dereferenced and not on a trusted, non-nil, or
 // redundant origin).
 func FindGuards(dir string) ([]GuardSite, error) {
-	targets, _, err := findGuardTargets(dir, []string{"./..."}, nil)
+	targets, _, _, err := findGuardTargets(dir, []string{"./..."}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +154,8 @@ func RunGuardDeletion(dir string, cfg nilguard.Config) (RecallReport, error) {
 // RunGuardDeletionPackages locates every eligible GuardSite in packages
 // matching patterns under dir, runs an unmodified baseline analysis per
 // package, mutates each guard in memory via packages.Config.Overlay, and
-// reports recall over eligible guards alongside excluded ineligible guards.
+// reports recall over eligible guards alongside excluded ineligible and
+// unsupported guards.
 func RunGuardDeletionPackages(dir string, patterns []string, cfg nilguard.Config) (RecallReport, error) {
 	cleanPatterns, err := validatePatterns(patterns)
 	if err != nil {
@@ -151,16 +165,23 @@ func RunGuardDeletionPackages(dir string, patterns []string, cfg nilguard.Config
 		return RecallReport{}, fmt.Errorf("invalid config: %w", err)
 	}
 
-	targets, ineligible, err := findGuardTargets(dir, cleanPatterns, cfg.TrustedTypes)
+	targets, ineligible, unsupportedByReason, err := findGuardTargets(dir, cleanPatterns, cfg.TrustedTypes)
 	if err != nil {
 		return RecallReport{}, err
 	}
 
+	unsupportedTotal := 0
+	for _, n := range unsupportedByReason {
+		unsupportedTotal += n
+	}
+
 	report := RecallReport{
-		TotalGuards:      len(targets),
-		Ineligible:       len(ineligible),
-		Results:          make([]DeletionResult, 0, len(targets)),
-		IneligibleGuards: ineligible,
+		TotalGuards:         len(targets),
+		Ineligible:          len(ineligible),
+		Unsupported:         unsupportedTotal,
+		Results:             make([]DeletionResult, 0, len(targets)),
+		IneligibleGuards:    ineligible,
+		UnsupportedByReason: unsupportedByReason,
 	}
 	baselines := make(map[string]Report)
 	sources := make(map[string][]byte)
@@ -217,30 +238,36 @@ func loadSource(cache map[string][]byte, path string) ([]byte, error) {
 	return data, nil
 }
 
-func findGuardTargets(dir string, patterns []string, trustedTypes []string) ([]guardTarget, []IneligibleGuard, error) {
+func findGuardTargets(
+	dir string,
+	patterns []string,
+	trustedTypes []string,
+) ([]guardTarget, []IneligibleGuard, map[string]int, error) {
 	rootDir, err := resolveDir(dir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	pkgs, err := loadPackages(rootDir, patterns, false, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	selected := selectPackages(pkgs)
 	if len(selected) == 0 {
-		return nil, nil, fmt.Errorf("no Go packages found in %s", dir)
+		return nil, nil, nil, fmt.Errorf("no Go packages found in %s", dir)
 	}
 
 	trusted := buildTrustedTypeSet(trustedTypes)
 
 	var targets []guardTarget
 	var ineligible []IneligibleGuard
+	unsupportedByReason := make(map[string]int)
 	seenFiles := make(map[string]bool)
 	for _, pkg := range selected {
 		if pkg.Fset == nil || pkg.TypesInfo == nil {
 			continue
 		}
+		pkgNonNilVars := collectPkgNonNilVars(pkg)
 		for _, f := range pkg.Syntax {
 			if f == nil || ast.IsGenerated(f) {
 				continue
@@ -254,15 +281,18 @@ func findGuardTargets(dir string, patterns []string, trustedTypes []string) ([]g
 				continue
 			}
 			seenFiles[path] = true
-			fileTargets, fileIneligible := scanFileGuards(pkg, f, tf, rootDir, trusted)
+			fileTargets, fileIneligible, fileUnsupported := scanFileGuards(pkg, f, tf, rootDir, trusted, pkgNonNilVars)
 			targets = append(targets, fileTargets...)
 			ineligible = append(ineligible, fileIneligible...)
+			for reason, count := range fileUnsupported {
+				unsupportedByReason[reason] += count
+			}
 		}
 	}
 
 	sortGuardTargets(targets)
 	sortIneligibleGuards(ineligible)
-	return targets, ineligible, nil
+	return targets, ineligible, unsupportedByReason, nil
 }
 
 func scanFileGuards(
@@ -271,17 +301,20 @@ func scanFileGuards(
 	tf *token.File,
 	rootDir string,
 	trusted map[string]bool,
-) ([]guardTarget, []IneligibleGuard) {
+	pkgNonNilVars map[*types.Var]string,
+) ([]guardTarget, []IneligibleGuard, map[string]int) {
 	absFile := tf.Name()
 	ctx := &fileGuardCtx{
-		pkg:          pkg,
-		file:         f,
-		tf:           tf,
-		relFile:      relSlashPath(rootDir, absFile),
-		absFile:      absFile,
-		baseFile:     filepath.Base(absFile),
-		pkgDir:       filepath.Dir(absFile),
-		trustedTypes: trusted,
+		pkg:                 pkg,
+		file:                f,
+		tf:                  tf,
+		relFile:             relSlashPath(rootDir, absFile),
+		absFile:             absFile,
+		baseFile:            filepath.Base(absFile),
+		pkgDir:              filepath.Dir(absFile),
+		trustedTypes:        trusted,
+		pkgNonNilVars:       pkgNonNilVars,
+		unsupportedByReason: make(map[string]int),
 	}
 
 	ast.Inspect(f, func(n ast.Node) bool {
@@ -303,7 +336,7 @@ func scanFileGuards(
 		return true
 	})
 
-	return ctx.targets, ctx.ineligible
+	return ctx.targets, ctx.ineligible, ctx.unsupportedByReason
 }
 
 func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan {
@@ -334,6 +367,9 @@ func scanStmtListGuards(ctx *fileGuardCtx, stmts []ast.Stmt, facts map[*types.Va
 				applyCondFalseFacts(info, facts, ifStmt.Cond)
 				continue
 			}
+			if reason := classifyUnsupportedGuard(info, ifStmt); reason != "" {
+				ctx.recordUnsupported(reason)
+			}
 		}
 		scanNestedStmtGuards(ctx, stmt, facts)
 	}
@@ -363,6 +399,9 @@ func scanNestedStmtGuards(ctx *fileGuardCtx, stmt ast.Stmt, facts map[*types.Var
 			case *ast.BlockStmt:
 				scanStmtListGuards(ctx, e.List, elseFacts)
 			case *ast.IfStmt:
+				if condHasNilEql(info, e.Cond) && blockExitsEarly(info, e.Body) {
+					ctx.recordUnsupported("else-if")
+				}
 				scanNestedStmtGuards(ctx, e, elseFacts)
 			}
 		}
@@ -394,7 +433,9 @@ func scanNestedStmtGuards(ctx *fileGuardCtx, stmt ast.Stmt, facts map[*types.Var
 
 	case *ast.RangeStmt:
 		loopFacts := maps.Clone(facts)
-		recordUnconditionalDerefs(info, facts, s.X)
+		if !isUnevaluatedRangeExpr(info, s) {
+			recordUnconditionalDerefs(info, facts, s.X)
+		}
 		invalidateMutatedVars(info, loopFacts, s)
 		if s.Body != nil {
 			scanStmtListGuards(ctx, s.Body.List, loopFacts)
@@ -440,6 +481,9 @@ func scanNestedStmtGuards(ctx *fileGuardCtx, stmt ast.Stmt, facts map[*types.Var
 		// Do not delete a labeled IfStmt directly to avoid leaving a dangling label,
 		// and clear dominating facts because control may jump here via goto.
 		clear(facts)
+		if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
+			ctx.recordUnsupported("labeled-guard")
+		}
 		scanNestedStmtGuards(ctx, s.Stmt, facts)
 
 	default:
@@ -513,10 +557,14 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 			})
 			return true
 		}
+		if hasClosureOnlyDeref(info, trailing, ptrObj) {
+			ctx.recordUnsupported("closure-only-deref")
+			return true
+		}
 		return false
 	}
 
-	if reason := classifyGuardIneligibility(info, ptrObj, facts, trailing, ctx.trustedTypes); reason != "" {
+	if reason := classifyGuardIneligibility(info, ptrObj, facts, trailing, ctx.trustedTypes, ctx.pkgNonNilVars); reason != "" {
 		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 			Site:   site,
 			Reason: reason,
@@ -610,8 +658,16 @@ func hasSubsequentDeref(info *types.Info, trailing []ast.Stmt, target *types.Var
 }
 
 func stmtHasDeref(info *types.Info, stmt ast.Stmt, target *types.Var) bool {
+	return nodeHasDeref(info, stmt, target)
+}
+
+func nodeHasDeref(info *types.Info, node ast.Node, target *types.Var) bool {
+	if node == nil {
+		return false
+	}
 	found := false
-	ast.Inspect(stmt, func(n ast.Node) bool {
+	calledSels := make(map[*ast.SelectorExpr]bool)
+	ast.Inspect(node, func(n ast.Node) bool {
 		if n == nil || found {
 			return false
 		}
@@ -620,6 +676,20 @@ func stmtHasDeref(info *types.Info, stmt ast.Stmt, target *types.Var) bool {
 			return false
 		case *ast.CallExpr:
 			if isUnsafeCompileTimeCall(info, x) || isNonPanickingLenCapCall(info, x) {
+				return false
+			}
+			if sel, ok := unwrapParens(x.Fun).(*ast.SelectorExpr); ok {
+				calledSels[sel] = true
+			}
+		case *ast.SelectorExpr:
+			if !calledSels[x] && isPointerReceiverMethodValue(info, x) {
+				return false
+			}
+		case *ast.RangeStmt:
+			if isUnevaluatedRangeExpr(info, x) {
+				if nodeHasDeref(info, x.Key, target) || nodeHasDeref(info, x.Body, target) {
+					found = true
+				}
 				return false
 			}
 		}
@@ -872,7 +942,12 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		if !ok {
 			continue
 		}
-		baselineLocs[findingLocation{file: normFile, line: bf.Line, col: bf.Col}] = struct{}{}
+		baselineLocs[findingLocation{
+			file:   normFile,
+			line:   bf.Line,
+			col:    bf.Col,
+			target: extractDiagnosticTarget(bf.Message),
+		}] = struct{}{}
 	}
 
 	var matched []Finding
@@ -881,7 +956,13 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		if !ok {
 			continue
 		}
-		if _, existed := baselineLocs[findingLocation{file: normFile, line: f.Line, col: f.Col}]; existed {
+		loc := findingLocation{
+			file:   normFile,
+			line:   f.Line,
+			col:    f.Col,
+			target: extractDiagnosticTarget(f.Message),
+		}
+		if _, existed := baselineLocs[loc]; existed {
 			continue
 		}
 		if f.Line <= target.site.Line || f.Line > target.funcEndLine {
@@ -897,6 +978,21 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		matched = append(matched, f)
 	}
 	return matched
+}
+
+// extractDiagnosticTarget extracts the first double-quoted identifier or path
+// (for example, "req" or "req.User") from a nilguard diagnostic message.
+func extractDiagnosticTarget(msg string) string {
+	start := strings.IndexByte(msg, '"')
+	if start < 0 {
+		return ""
+	}
+	rest := msg[start+1:]
+	end := strings.IndexByte(rest, '"')
+	if end <= 0 {
+		return ""
+	}
+	return rest[:end]
 }
 
 func normalizeTargetFile(file string, target guardTarget) (string, bool) {

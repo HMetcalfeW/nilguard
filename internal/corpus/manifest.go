@@ -2,6 +2,7 @@ package corpus
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -168,9 +169,31 @@ func isPinnedCommit(ref string) bool {
 	return commitSHAPattern.MatchString(ref) || semverTagPattern.MatchString(ref)
 }
 
-// VerifyRepoPin checks that repoDir is a local git repository whose HEAD commit
-// matches spec.Commit (either an exact 40-char hex SHA or the commit referenced
-// by the pinned semver tag).
+var repoScopedGitEnvVars = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+}
+
+func cleanGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, found := strings.Cut(kv, "=")
+		if found && repoScopedGitEnvVars[key] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// VerifyRepoPin checks that repoDir is a clean local git repository whose HEAD
+// commit matches spec.Commit (either an exact 40-char hex SHA or the commit
+// referenced by the pinned semver tag).
 func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 	resolvedDir, err := resolveDir(repoDir)
 	if err != nil {
@@ -197,32 +220,49 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 				return fmt.Errorf("verify pin for %s: tag %s resolves to %s, want %s", spec.Name, tag, tagSHA, headSHA)
 			}
 		}
-		return nil
+	} else {
+		tagSHA, err := gitRevParse(resolvedDir, "refs/tags/"+commit+"^{commit}")
+		if err != nil {
+			return fmt.Errorf("verify pin for %s: resolve tag %q: %w", spec.Name, commit, err)
+		}
+		if headSHA != tagSHA {
+			return fmt.Errorf("verify pin for %s: HEAD is %s, want tag %s (%s)", spec.Name, headSHA, commit, tagSHA)
+		}
 	}
 
-	tagSHA, err := gitRevParse(resolvedDir, "refs/tags/"+commit+"^{commit}")
+	statusOut, err := runGitCommand(resolvedDir, "status", "--porcelain")
 	if err != nil {
-		return fmt.Errorf("verify pin for %s: resolve tag %q: %w", spec.Name, commit, err)
+		return fmt.Errorf("verify pin for %s in %s: check worktree status: %w", spec.Name, repoDir, err)
 	}
-	if headSHA != tagSHA {
-		return fmt.Errorf("verify pin for %s: HEAD is %s, want tag %s (%s)", spec.Name, headSHA, commit, tagSHA)
+	if strings.TrimSpace(statusOut) != "" {
+		return fmt.Errorf("verify pin for %s in %s: working tree is dirty", spec.Name, repoDir)
 	}
 	return nil
 }
 
 func gitRevParse(repoDir, rev string) (string, error) {
-	cmd := exec.Command("git", "-C", repoDir, "rev-parse", "--verify", "--quiet", rev)
-	out, err := cmd.CombinedOutput()
+	out, err := runGitCommand(repoDir, "rev-parse", "--verify", "--quiet", rev)
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return "", fmt.Errorf("git rev-parse %s: %w (%s)", rev, err, msg)
-		}
-		return "", fmt.Errorf("git rev-parse %s: %w", rev, err)
+		return "", err
 	}
-	sha := strings.TrimSpace(string(out))
+	sha := strings.TrimSpace(out)
 	if !commitSHAPattern.MatchString(sha) {
 		return "", fmt.Errorf("git rev-parse %s returned invalid commit SHA %q", rev, sha)
 	}
 	return sha, nil
+}
+
+func runGitCommand(repoDir string, args ...string) (string, error) {
+	fullArgs := append([]string{"-C", repoDir}, args...)
+	cmd := exec.Command("git", fullArgs...)
+	cmd.Env = cleanGitEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, msg)
+		}
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return string(out), nil
 }

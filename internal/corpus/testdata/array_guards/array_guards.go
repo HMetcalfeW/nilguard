@@ -6,6 +6,11 @@ type Item struct {
 	V int
 }
 
+type Holder struct {
+	Arr   [4]int
+	Slice []int
+}
+
 // --- Panicking dereferences (must be returned by FindGuards) ---
 
 func ArrayIndex(p *[4]int) int {
@@ -41,6 +46,39 @@ func UnsafeSizeofPlusRealDeref(it *Item) (uintptr, int) {
 	return sz, it.V
 }
 
+func RangeDerefWithBodyDeref(p *[4]int) int {
+	if p == nil {
+		return 0
+	}
+	sum := 0
+	for i := range *p {
+		sum += p[i]
+	}
+	return sum
+}
+
+func RangeDerefTwoVars(p *[4]int) int {
+	if p == nil {
+		return 0
+	}
+	sum := 0
+	for _, v := range *p {
+		sum += v
+	}
+	return sum
+}
+
+func RangeFieldSliceIndexOnly(h *Holder) int {
+	if h == nil {
+		return 0
+	}
+	sum := 0
+	for i := range h.Slice {
+		sum += i
+	}
+	return sum
+}
+
 // --- Non-panicking operations (must NOT be returned by FindGuards; classified Ineligible) ---
 
 func ArrayRangeIndexOnly(p *[4]int) int {
@@ -72,6 +110,28 @@ func ArrayRangeZeroLen(p *[0]int) int {
 	sum := 0
 	for _, v := range p {
 		sum += v
+	}
+	return sum
+}
+
+func RangeDerefIndexOnly(p *[4]int) int {
+	if p == nil {
+		return 0
+	}
+	sum := 0
+	for i := range *p {
+		sum += i
+	}
+	return sum
+}
+
+func RangeFieldArrIndexOnly(h *Holder) int {
+	if h == nil {
+		return 0
+	}
+	sum := 0
+	for i := range h.Arr {
+		sum += i
 	}
 	return sum
 }

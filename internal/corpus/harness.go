@@ -516,20 +516,40 @@ func isNoLintNilguardComment(text string) bool {
 	}
 
 	rest := s[len(prefix):]
-	end := len(rest)
-	if idx := strings.Index(rest, "//"); idx >= 0 && idx < end {
-		end = idx
-	}
-	if idx := strings.IndexAny(rest, " \t\r\n"); idx >= 0 && idx < end {
-		end = idx
+	if idx := strings.Index(rest, "//"); idx >= 0 {
+		rest = rest[:idx]
 	}
 
-	for _, name := range strings.Split(rest[:end], ",") {
+	matched := false
+	for rest != "" {
+		end := strings.IndexAny(rest, ", \t\r\n")
+		var name string
+		if end < 0 {
+			name = rest
+			rest = ""
+		} else {
+			name = rest[:end]
+			rest = rest[end:]
+		}
+		if name == "" {
+			return false
+		}
 		if strings.EqualFold(name, "nilguard") {
-			return true
+			matched = true
+		}
+		rest = strings.TrimLeft(rest, " \t\r\n")
+		if rest == "" {
+			break
+		}
+		if !strings.HasPrefix(rest, ",") {
+			return false
+		}
+		rest = strings.TrimLeft(rest[1:], " \t")
+		if rest == "" {
+			return false
 		}
 	}
-	return false
+	return matched
 }
 
 func relSlashPath(rootDir, filename string) string {
