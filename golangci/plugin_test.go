@@ -42,7 +42,17 @@ func TestPluginRegistration(t *testing.T) {
 	}
 }
 
+func defaultPluginConfig() nilguard.Config {
+	cfg := nilguard.DefaultConfig()
+	cfg.DisableNoLint = true
+	return cfg
+}
+
 func TestNew(t *testing.T) {
+	partialCfg := defaultPluginConfig()
+	partialCfg.ExcludeTests = true
+	partialCfg.TrustedTypes = []string{"*my/pkg.Ctx"}
+
 	tests := []struct {
 		name     string
 		settings any
@@ -52,16 +62,31 @@ func TestNew(t *testing.T) {
 		{
 			name:     "nil settings uses defaults and forces disable-nolint",
 			settings: nil,
-			wantCfg: nilguard.Config{
-				DisableNoLint: true,
-			},
+			wantCfg:  defaultPluginConfig(),
 		},
 		{
 			name:     "empty map uses defaults and forces disable-nolint",
 			settings: map[string]any{},
-			wantCfg: nilguard.Config{
-				DisableNoLint: true,
+			wantCfg:  defaultPluginConfig(),
+		},
+		{
+			name: "partial settings merge over defaults",
+			settings: map[string]any{
+				"exclude-tests": true,
+				"trusted-types": []string{"*my/pkg.Ctx"},
 			},
+			wantCfg: partialCfg,
+		},
+		{
+			name: "explicit null settings preserve defaults",
+			settings: map[string]any{
+				"exclude-tests":     nil,
+				"include-generated": nil,
+				"strict":            nil,
+				"disable-nolint":    nil,
+				"trusted-types":     nil,
+			},
+			wantCfg: defaultPluginConfig(),
 		},
 		{
 			name: "decodes all fields and forces disable-nolint over false",
@@ -70,14 +95,14 @@ func TestNew(t *testing.T) {
 				"include-generated": true,
 				"strict":            true,
 				"disable-nolint":    false,
-				"trusted-types":     []string{"*net/http.Request", "*testing.T"},
+				"trusted-types":     []string{"*net/http.Request", "*testing.T", "*my/pkg.Ctx"},
 			},
 			wantCfg: nilguard.Config{
 				ExcludeTests:     true,
 				IncludeGenerated: true,
 				Strict:           true,
 				DisableNoLint:    true,
-				TrustedTypes:     []string{"*net/http.Request", "*testing.T"},
+				TrustedTypes:     []string{"*net/http.Request", "*testing.T", "*my/pkg.Ctx"},
 			},
 		},
 		{
@@ -91,6 +116,20 @@ func TestNew(t *testing.T) {
 			name: "rejects whitespace trusted-types entry",
 			settings: map[string]any{
 				"trusted-types": []string{"*net/http.Request", " \t "},
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects trusted-types entry missing pointer prefix",
+			settings: map[string]any{
+				"trusted-types": []string{"net/http.Request"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects trusted-types entry missing package path",
+			settings: map[string]any{
+				"trusted-types": []string{"*Request"},
 			},
 			wantErr: true,
 		},
@@ -168,7 +207,29 @@ func TestBuildAnalyzersInvalidConfig(t *testing.T) {
 	}
 }
 
-func TestPluginBehaviorEndToEnd(t *testing.T) {
+func TestApplySettingsPreservesNonZeroBase(t *testing.T) {
+	base := nilguard.Config{
+		ExcludeTests:     true,
+		IncludeGenerated: true,
+		Strict:           true,
+		TrustedTypes:     []string{"*net/http.Request"},
+	}
+
+	falseVal := false
+	got := applySettings(base, rawSettings{
+		Strict: &falseVal,
+	})
+
+	want := nilguard.Config{
+		ExcludeTests:     true,
+		IncludeGenerated: true,
+		Strict:           false,
+		TrustedTypes:     []string{"*net/http.Request"},
+	}
+	assertConfigEqual(t, got, want)
+}
+
+func TestPluginAnalyzerBehavior(t *testing.T) {
 	tests := []struct {
 		name      string
 		settings  any

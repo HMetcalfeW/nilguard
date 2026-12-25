@@ -19,6 +19,7 @@ vettool:
 test:
 	go test -race ./... -v
 
+# golangci-lint v2 runs staticcheck natively via .golangci.yml.
 lint:
 	golangci-lint run
 

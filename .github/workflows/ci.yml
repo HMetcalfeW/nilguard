@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOLANGCI_LINT_VERSION: v2.8.0
+
 jobs:
   test-build:
     strategy:
@@ -47,8 +50,115 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.8.0
+        run: go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
       - name: golangci-lint
         run: |
           golangci-lint config verify
           golangci-lint run --timeout=5m
+
+  plugin-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install golangci-lint
+        run: go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
+      - name: Smoke test golangci-lint custom plugin with nolintlint
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          SMOKE_DIR="$RUNNER_TEMP/nilguard-plugin-smoke"
+          OUT_JSON="$SMOKE_DIR/out.json"
+          trap 'rm -rf "$REPO_ROOT/.custom-gcl.yml" "$REPO_ROOT/custom-gcl" "$SMOKE_DIR"' EXIT
+
+          cat <<EOF > .custom-gcl.yml
+          version: ${GOLANGCI_LINT_VERSION}
+          plugins:
+            - module: github.com/HMetcalfeW/nilguard
+              import: github.com/HMetcalfeW/nilguard/golangci
+              path: .
+          EOF
+
+          golangci-lint custom
+          CUSTOM_GCL="$REPO_ROOT/custom-gcl"
+
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+
+          cat <<'EOF' > "$SMOKE_DIR/go.mod"
+          module example.com/smoke
+
+          go 1.25
+          EOF
+
+          cat <<'EOF' > "$SMOKE_DIR/smoke.go"
+          package smoke
+
+          type S struct{ X int }
+
+          func Unguarded(p *S) {
+            _ = p.X
+          }
+
+          func Suppressed(p *S) {
+            _ = p.X //nolint:nilguard // justified
+          }
+          EOF
+
+          cat <<'EOF' > "$SMOKE_DIR/.golangci.yml"
+          version: "2"
+
+          linters:
+            default: none
+            enable:
+              - nilguard
+              - nolintlint
+            settings:
+              custom:
+                nilguard:
+                  type: module
+                  description: "Enforces defensive nil-check policy before pointer dereferences"
+                  original-url: "https://github.com/HMetcalfeW/nilguard"
+              nolintlint:
+                allow-unused: false
+                require-explanation: true
+                require-specific: true
+
+          output:
+            formats:
+              json:
+                path: stdout
+            show-stats: false
+          EOF
+
+          cd "$SMOKE_DIR"
+          "$CUSTOM_GCL" config verify -c "$SMOKE_DIR/.golangci.yml"
+
+          set +e
+          "$CUSTOM_GCL" run --timeout=5m -c "$SMOKE_DIR/.golangci.yml" ./... >"$OUT_JSON"
+          status=$?
+          set -e
+
+          if [ "$status" -ne 1 ]; then
+            echo "expected custom-gcl exit code 1, got $status"
+            cat "$OUT_JSON"
+            exit 1
+          fi
+
+          if ! jq -e '
+            (.Issues | length) == 1 and
+            .Issues[0].FromLinter == "nilguard" and
+            .Issues[0].Pos.Filename == "smoke.go" and
+            .Issues[0].Pos.Line == 6 and
+            (.Issues[0].Text | contains("pointer \"p\" is used in this function but never nil-checked")) and
+            ([.Issues[] | select(.FromLinter == "nolintlint")] | length) == 0 and
+            ([.Issues[] | select(.Pos.Line == 10)] | length) == 0 and
+            (.Report.Linters // [] | any(.Name == "nolintlint" and .Enabled == true))
+          ' "$OUT_JSON" >/dev/null; then
+            echo "unexpected custom-gcl output:"
+            cat "$OUT_JSON"
+            exit 1
+          fi

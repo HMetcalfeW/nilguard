@@ -92,8 +92,9 @@ linters:
 ```
 
 In module plugin mode, `nilguard` disables its internal `//nolint:nilguard` filter so
-`golangci-lint` handles suppression directives natively and `nolintlint` never reports them as
-unused.
+`golangci-lint` handles suppression directives natively using `golangci-lint`'s own `//nolint`
+rules (including bare `//nolint` and file-level directives if enabled in `.golangci.yml`), and
+`nolintlint` does not falsely report valid `nilguard` directives as unused.
 
 ### From Source
 
@@ -146,15 +147,24 @@ CLI flags (and equivalent `.golangci.yml` plugin `settings` keys):
 | `-include-generated` / `include-generated` | `false` | Analyze generated files (`// Code generated ... DO NOT EDIT.`) |
 | `-disable-nolint` | `false` | Disable built-in `//nolint:nilguard` filtering (forced `true` in `golangci-lint` plugin) |
 | `-strict` / `strict` | `false` | Reserved for upcoming `v0.2.0` flow-sensitive and strict policy rules |
-| `-trusted-types` / `trusted-types` | `""` / `[]` | Accepted and validated; reserved for upcoming `v0.2.0` policy rules |
+| `-trusted-types` / `trusted-types` | `""` / `[]` | Accepted and validated (`*pkg/path.Type` entries); reserved for upcoming `v0.2.0` policy rules |
 
-Suppress an intentional non-nil caller contract with an exact `//nolint:nilguard` directive
-(inline end-of-line, standalone immediately preceding line, or enclosing function header; bare
-`//nolint`, prose comments, and file-level directives do not suppress):
+Suppress an intentional non-nil caller contract with a `//nolint:nilguard` directive:
 
 ```go
 _ = p.X //nolint:nilguard // caller guarantees non-nil pointer
 ```
+
+Suppression rules depend on how `nilguard` is run:
+
+- **Standalone CLI / `go vet` mode:** `nilguard` applies its built-in strict filter and requires an
+  exact `//nolint:nilguard` directive on the dereference line (inline end-of-line), the standalone
+  immediately preceding line (`line - 1`), or the enclosing function (`FuncDecl` / `FuncLit`)
+  header. Bare `//nolint`, prose comments, and file-level directives do not suppress.
+- **`golangci-lint` plugin mode:** `nilguard`'s internal filter is disabled (`disable-nolint` is
+  forced `true`), so `golangci-lint`'s own `//nolint` rules apply (including bare `//nolint` and
+  file-level directives if enabled in `.golangci.yml`), and `nolintlint` does not falsely report
+  valid `nilguard` directives as unused.
 
 ## Known Limitations
 
@@ -170,7 +180,7 @@ Requires Go 1.25+.
 
 ```bash
 make test       # run tests with -race
-make lint       # run golangci-lint v2
+make lint       # run golangci-lint v2 (includes staticcheck)
 make build      # build CLI + vettool
 make clean      # remove bin/
 ```
