@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/HMetcalfeW/nilguard"
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/packages"
 )
 
 func TestDefaultManifestAndValidateManifest(t *testing.T) {
@@ -23,6 +25,9 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 		domains := make(map[string]bool)
 		for _, spec := range specs {
 			domains[spec.Domain] = true
+			if spec.Tag == "" {
+				t.Errorf("DefaultManifest() repo %q missing Tag", spec.Name)
+			}
 		}
 		for _, want := range []string{
 			DomainHTTPSQL,
@@ -48,10 +53,34 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 		Name:     "example",
 		Module:   "example.com/repo",
 		URL:      "https://example.com/repo.git",
+		Tag:      "v1.2.3",
 		Commit:   "v1.2.3",
 		Domain:   DomainCLI,
 		Packages: []string{"./..."},
 	}
+
+	t.Run("accepts 40-char hex SHA and prerelease/build semver tags", func(t *testing.T) {
+		shaSpec := validSpec
+		shaSpec.Commit = "0123456789abcdef0123456789abcdef01234567"
+		if err := ValidateManifest([]RepoSpec{shaSpec}); err != nil {
+			t.Fatalf("ValidateManifest(SHA+Tag) unexpected error: %v", err)
+		}
+
+		shaNoTag := shaSpec
+		shaNoTag.Tag = ""
+		if err := ValidateManifest([]RepoSpec{shaNoTag}); err != nil {
+			t.Fatalf("ValidateManifest(SHA without Tag) unexpected error: %v", err)
+		}
+
+		for _, tag := range []string{"v1.2.3-rc.1", "v2.0.0+incompatible", "v0.1.0-alpha.1+build.42"} {
+			s := validSpec
+			s.Tag = tag
+			s.Commit = tag
+			if err := ValidateManifest([]RepoSpec{s}); err != nil {
+				t.Errorf("ValidateManifest(%q) unexpected error: %v", tag, err)
+			}
+		}
+	})
 
 	tests := []struct {
 		name    string
@@ -106,7 +135,7 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "main"
 				return s
 			}()},
-			wantErr: "pinned tag or revision",
+			wantErr: "40-char hex SHA or pinned semver tag",
 		},
 		{
 			name: "floating HEAD ref rejected",
@@ -115,7 +144,72 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "HEAD"
 				return s
 			}()},
-			wantErr: "pinned tag or revision",
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name: "floating develop branch rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "develop"
+				return s
+			}()},
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name: "remote tracking origin/main rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "origin/main"
+				return s
+			}()},
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name: "branch ref refs/heads/main rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "refs/heads/main"
+				return s
+			}()},
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name: "short commit SHA rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "deadbeef"
+				return s
+			}()},
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name: "incomplete semver tag rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "v1.2"
+				return s
+			}()},
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name: "invalid Tag field rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "0123456789abcdef0123456789abcdef01234567"
+				s.Tag = "latest"
+				return s
+			}()},
+			wantErr: "must be a pinned semver tag",
+		},
+		{
+			name: "mismatched Tag and Commit tags rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Tag = "v2.0.0"
+				s.Commit = "v1.2.3"
+				return s
+			}()},
+			wantErr: "does not match commit tag",
 		},
 		{
 			name: "missing domain rejected",
@@ -159,6 +253,117 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("ValidateManifest() error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestVerifyRepoPin(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		fullArgs := append([]string{"-C", repoDir, "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
+		cmd := exec.Command("git", fullArgs...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=nilguard-test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=nilguard-test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init")
+	writeTestFile(t, filepath.Join(repoDir, "a.go"), "package sample\n")
+	runGit("add", "a.go")
+	runGit("commit", "-m", "initial")
+	sha1 := runGit("rev-parse", "HEAD")
+	runGit("tag", "v1.0.0")
+	runGit("tag", "-a", "v1.0.1", "-m", "annotated release")
+
+	t.Run("matches lightweight tag, annotated tag, and exact SHA", func(t *testing.T) {
+		for _, spec := range []RepoSpec{
+			{Name: "lightweight", Tag: "v1.0.0", Commit: "v1.0.0"},
+			{Name: "annotated", Tag: "v1.0.1", Commit: "v1.0.1"},
+			{Name: "sha-only", Commit: sha1},
+			{Name: "sha-with-tag", Tag: "v1.0.0", Commit: sha1},
+		} {
+			if err := VerifyRepoPin(repoDir, spec); err != nil {
+				t.Errorf("VerifyRepoPin(%s) unexpected error: %v", spec.Name, err)
+			}
+		}
+	})
+
+	// Advance HEAD to a second commit so v1.0.0 and sha1 no longer match HEAD.
+	writeTestFile(t, filepath.Join(repoDir, "b.go"), "package sample\n")
+	runGit("add", "b.go")
+	runGit("commit", "-m", "second")
+	sha2 := runGit("rev-parse", "HEAD")
+
+	errCases := []struct {
+		name    string
+		dir     string
+		spec    RepoSpec
+		wantErr string
+	}{
+		{
+			name:    "tag mismatch after HEAD advances",
+			dir:     repoDir,
+			spec:    RepoSpec{Name: "stale-tag", Tag: "v1.0.0", Commit: "v1.0.0"},
+			wantErr: "want tag v1.0.0",
+		},
+		{
+			name:    "SHA mismatch after HEAD advances",
+			dir:     repoDir,
+			spec:    RepoSpec{Name: "stale-sha", Commit: sha1},
+			wantErr: "want commit " + sha1,
+		},
+		{
+			name:    "SHA matches HEAD but Tag points elsewhere",
+			dir:     repoDir,
+			spec:    RepoSpec{Name: "tag-drift", Tag: "v1.0.0", Commit: sha2},
+			wantErr: "tag v1.0.0 resolves to",
+		},
+		{
+			name:    "missing tag rejected",
+			dir:     repoDir,
+			spec:    RepoSpec{Name: "missing-tag", Tag: "v9.9.9", Commit: "v9.9.9"},
+			wantErr: "resolve tag",
+		},
+		{
+			name:    "invalid floating commit rejected",
+			dir:     repoDir,
+			spec:    RepoSpec{Name: "floating", Commit: "develop"},
+			wantErr: "40-char hex SHA or pinned semver tag",
+		},
+		{
+			name:    "non-git directory rejected",
+			dir:     t.TempDir(),
+			spec:    RepoSpec{Name: "nongit", Tag: "v1.0.0", Commit: "v1.0.0"},
+			wantErr: "resolve HEAD",
+		},
+		{
+			name:    "missing directory rejected",
+			dir:     filepath.Join(t.TempDir(), "does-not-exist"),
+			spec:    RepoSpec{Name: "missing-dir", Tag: "v1.0.0", Commit: "v1.0.0"},
+			wantErr: "stat",
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := VerifyRepoPin(tc.dir, tc.spec)
+			if err == nil {
+				t.Fatalf("VerifyRepoPin() = nil, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("VerifyRepoPin() error = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 		})
 	}
@@ -320,6 +525,36 @@ func Print(b *Box) {
 			cfg:     nilguard.DefaultConfig(),
 			wantErr: "load errors",
 		},
+		{
+			name: "broken transitive local dependency rejected",
+			setup: func(t *testing.T) string {
+				modRoot := t.TempDir()
+				writeTestFile(t, filepath.Join(modRoot, "go.mod"), "module example.com/brokendep\n\ngo 1.25\n")
+				if err := os.MkdirAll(filepath.Join(modRoot, "dep"), 0o755); err != nil {
+					t.Fatalf("mkdir dep: %v", err)
+				}
+				if err := os.MkdirAll(filepath.Join(modRoot, "root"), 0o755); err != nil {
+					t.Fatalf("mkdir root: %v", err)
+				}
+				writeTestFile(t, filepath.Join(modRoot, "dep", "dep.go"), `package dep
+
+func Value() int {
+	return undefinedSymbol
+}
+`)
+				writeTestFile(t, filepath.Join(modRoot, "root", "root.go"), `package root
+
+import "example.com/brokendep/dep"
+
+func Use() int {
+	return dep.Value()
+}
+`)
+				return filepath.Join(modRoot, "root")
+			},
+			cfg:     nilguard.DefaultConfig(),
+			wantErr: "package load errors",
+		},
 	}
 
 	for _, tc := range errCases {
@@ -333,6 +568,15 @@ func Print(b *Box) {
 			}
 		})
 	}
+
+	t.Run("checkPackageErrors rejects ill-typed root package without explicit Errors", func(t *testing.T) {
+		err := checkPackageErrors([]*packages.Package{
+			{ID: "example.com/ill", IllTyped: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "ill-typed") {
+			t.Fatalf("checkPackageErrors(IllTyped) = %v, want ill-typed error", err)
+		}
+	})
 }
 
 func TestRunPassSafeRecoversPanicAndErrors(t *testing.T) {
@@ -506,7 +750,7 @@ func TestDiffReportsAndFormatters(t *testing.T) {
 }
 
 func TestFindGuards(t *testing.T) {
-	t.Run("finds positive guards and ignores non-guards, generated, and test files", func(t *testing.T) {
+	t.Run("finds eligible positive guards and excludes non-guards, ineligible guards, generated, and test files", func(t *testing.T) {
 		sites, err := FindGuards(filepath.Join("testdata", "guards"))
 		if err != nil {
 			t.Fatalf("FindGuards(guards) unexpected error: %v", err)
@@ -525,10 +769,30 @@ func TestFindGuards(t *testing.T) {
 			{File: "guards.go", Line: 68, Pointer: "u", Kind: "return"},
 			{File: "guards.go", Line: 82, Pointer: "u", Kind: "return"},
 			{File: "guards.go", Line: 94, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 149, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 158, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 165, Pointer: "u", Kind: "return"},
 			{File: "only_err.go", Line: 6, Pointer: "u", Kind: "return"},
 		}
 		if !slices.Equal(sites, want) {
 			t.Fatalf("FindGuards(guards) mismatch:\ngot:  %+v\nwant: %+v", sites, want)
+		}
+	})
+
+	t.Run("recognizes array-pointer derefs and excludes unsafe compile-time operands", func(t *testing.T) {
+		sites, err := FindGuards(filepath.Join("testdata", "array_guards"))
+		if err != nil {
+			t.Fatalf("FindGuards(array_guards) unexpected error: %v", err)
+		}
+
+		want := []GuardSite{
+			{File: "array_guards.go", Line: 12, Pointer: "p", Kind: "return"},
+			{File: "array_guards.go", Line: 19, Pointer: "p", Kind: "return"},
+			{File: "array_guards.go", Line: 26, Pointer: "p", Kind: "return"},
+			{File: "array_guards.go", Line: 37, Pointer: "it", Kind: "return"},
+		}
+		if !slices.Equal(sites, want) {
+			t.Fatalf("FindGuards(array_guards) mismatch:\ngot:  %+v\nwant: %+v", sites, want)
 		}
 	})
 
@@ -551,7 +815,7 @@ func TestFindGuards(t *testing.T) {
 }
 
 func TestRunGuardDeletion(t *testing.T) {
-	t.Run("detects every deleted guard in guards fixture with unused import pruning", func(t *testing.T) {
+	t.Run("detects every eligible guard and classifies ineligible guards with reasons", func(t *testing.T) {
 		cfg := nilguard.Config{
 			Strict:        true,
 			DisableNoLint: true,
@@ -560,8 +824,8 @@ func TestRunGuardDeletion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(guards) unexpected error: %v", err)
 		}
-		if rep.TotalGuards != 13 {
-			t.Fatalf("TotalGuards = %d, want 13", rep.TotalGuards)
+		if rep.TotalGuards != 16 {
+			t.Fatalf("TotalGuards = %d, want 16; results=%+v", rep.TotalGuards, rep.Results)
 		}
 		if rep.Errors != 0 {
 			t.Fatalf("Errors = %d, want 0; results=%+v", rep.Errors, rep.Results)
@@ -569,13 +833,102 @@ func TestRunGuardDeletion(t *testing.T) {
 		if rep.Missed != 0 {
 			t.Fatalf("Missed = %d, want 0; results=%+v", rep.Missed, rep.Results)
 		}
-		if rep.Detected != 13 || rep.RecallRate != 1.0 {
-			t.Errorf("Detected=%d RecallRate=%.2f, want 13 and 1.00", rep.Detected, rep.RecallRate)
+		if rep.Detected != 16 || rep.RecallRate != 1.0 {
+			t.Errorf("Detected=%d RecallRate=%.2f, want 16 and 1.00", rep.Detected, rep.RecallRate)
 		}
+		if rep.Ineligible != 15 || len(rep.IneligibleGuards) != 15 {
+			t.Fatalf("Ineligible=%d len=%d, want 15; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		}
+
+		reasons := make([]string, 0, len(rep.IneligibleGuards))
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason == "" {
+				t.Errorf("IneligibleGuard %+v has empty Reason", ig)
+			}
+			reasons = append(reasons, ig.Reason)
+		}
+		joined := strings.Join(reasons, "\n")
+		for _, wantSub := range []string{
+			"error-checked (T, error) call",
+			"address-of expression",
+			"new(...) allocation",
+			"already guarded by dominating nil check",
+			"redundant before subsequent nil check",
+			"already dereferenced before guard",
+			"reassigned to address-of expression",
+			"reassigned to new(...) allocation",
+			"subsequent dereference independently nil-guarded",
+			"only used in non-panicking operation",
+		} {
+			if !strings.Contains(joined, wantSub) {
+				t.Errorf("IneligibleGuards reasons missing %q:\n%s", wantSub, joined)
+			}
+		}
+
 		for _, res := range rep.Results {
 			if !res.Detected || len(res.Diagnostics) == 0 {
 				t.Errorf("guard %+v not detected with diagnostics: %+v", res.Site, res)
 			}
+		}
+	})
+
+	t.Run("classifies built-in trusted-types guards as ineligible without counting as missed", func(t *testing.T) {
+		rep, err := RunGuardDeletion(filepath.Join("testdata", "guards_trusted"), nilguard.Config{
+			Strict:        true,
+			DisableNoLint: true,
+		})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(guards_trusted): %v", err)
+		}
+		if rep.TotalGuards != 0 || rep.Missed != 0 || rep.Errors != 0 {
+			t.Fatalf("guards_trusted Total=%d Missed=%d Errors=%d, want all 0", rep.TotalGuards, rep.Missed, rep.Errors)
+		}
+		if rep.Ineligible != 6 || len(rep.IneligibleGuards) != 6 {
+			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 6; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		}
+		var reasons strings.Builder
+		for _, ig := range rep.IneligibleGuards {
+			reasons.WriteString(ig.Reason + "\n")
+		}
+		for _, wantSub := range []string{
+			"trusted type *net/http.Request",
+			"trusted type *testing.T",
+			"trusted type *testing.B",
+			"trusted type *testing.F",
+			"trusted type *testing.M",
+			"trusted type *testing.PB",
+		} {
+			if !strings.Contains(reasons.String(), wantSub) {
+				t.Errorf("guards_trusted reasons missing %q:\n%s", wantSub, reasons.String())
+			}
+		}
+	})
+
+	t.Run("classifies non-panicking array-pointer and unsafe guards as ineligible", func(t *testing.T) {
+		rep, err := RunGuardDeletion(filepath.Join("testdata", "array_guards"), nilguard.Config{
+			Strict:        true,
+			DisableNoLint: true,
+		})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(array_guards): %v", err)
+		}
+		if rep.Ineligible != 10 || len(rep.IneligibleGuards) != 10 {
+			t.Fatalf("Ineligible = %d (len %d), want 10; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if !strings.Contains(ig.Reason, "non-panicking") {
+				t.Errorf("unexpected reason for %+v: %q", ig.Site, ig.Reason)
+			}
+		}
+		// UnsafeSizeofPlusRealDeref has a real field deref (it.V) and must be detected.
+		detectedIt := false
+		for _, r := range rep.Results {
+			if r.Site.Pointer == "it" && r.Detected {
+				detectedIt = true
+			}
+		}
+		if !detectedIt {
+			t.Errorf("expected UnsafeSizeofPlusRealDeref guard on 'it' to be detected; results=%+v", rep.Results)
 		}
 	})
 
@@ -604,7 +957,7 @@ func TestRunGuardDeletion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(clean): %v", err)
 		}
-		if rep.TotalGuards != 0 || rep.RecallRate != 0 || len(rep.Results) != 0 {
+		if rep.TotalGuards != 0 || rep.Ineligible != 0 || rep.RecallRate != 0 || len(rep.Results) != 0 {
 			t.Errorf("clean recall report = %+v, want all zero", rep)
 		}
 	})
@@ -643,6 +996,310 @@ func WithLocalOnlyInGuard(it *Item) int {
 			t.Errorf("RunGuardDeletion(missing dir) = nil error, want error")
 		}
 	})
+}
+
+func TestRunGuardDeletionPackages(t *testing.T) {
+	cfg := nilguard.Config{Strict: true, DisableNoLint: true}
+
+	t.Run("honors package patterns instead of scanning entire directory tree", func(t *testing.T) {
+		cleanRep, err := RunGuardDeletionPackages("testdata", []string{"./clean"}, cfg)
+		if err != nil {
+			t.Fatalf("RunGuardDeletionPackages(./clean) unexpected error: %v", err)
+		}
+		if cleanRep.TotalGuards != 0 || cleanRep.Ineligible != 0 {
+			t.Fatalf("./clean report = %+v, want 0 guards and 0 ineligible", cleanRep)
+		}
+
+		subRep, err := RunGuardDeletionPackages("testdata", []string{"./nolint_guard"}, cfg)
+		if err != nil {
+			t.Fatalf("RunGuardDeletionPackages(./nolint_guard) unexpected error: %v", err)
+		}
+		if subRep.TotalGuards != 1 || subRep.Detected != 1 || subRep.Missed != 0 || subRep.RecallRate != 1.0 {
+			t.Fatalf("./nolint_guard report = %+v, want Total=1 Detected=1 Missed=0 Recall=1.0", subRep)
+		}
+		if got, want := subRep.Results[0].Site.File, "nolint_guard/nolint_guard.go"; got != want {
+			t.Errorf("Site.File = %q, want %q", got, want)
+		}
+		if got, want := subRep.Results[0].Diagnostics[0].File, "nolint_guard/nolint_guard.go"; got != want {
+			t.Errorf("Diagnostics[0].File = %q, want %q", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		patterns []string
+		wantErr  string
+	}{
+		{name: "empty patterns rejected", patterns: nil, wantErr: "package patterns must not be empty"},
+		{name: "blank pattern rejected", patterns: []string{"./clean", " "}, wantErr: "package patterns[1] must not be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RunGuardDeletionPackages("testdata", tc.patterns, cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("RunGuardDeletionPackages() err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunGuardDeletionIneligibleConstructorsAndFlow(t *testing.T) {
+	modRoot := t.TempDir()
+	for _, sub := range []string{"awsmod/aws", "k8smod/ptr", "app"} {
+		if err := os.MkdirAll(filepath.Join(modRoot, sub), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+	}
+	writeTestFile(t, filepath.Join(modRoot, "awsmod", "go.mod"), "module github.com/aws/aws-sdk-go-v2\n\ngo 1.25\n")
+	writeTestFile(t, filepath.Join(modRoot, "awsmod", "aws", "aws.go"), `package aws
+
+import "time"
+
+func String(v string) *string       { return &v }
+func Int32(v int32) *int32          { return &v }
+func Int64(v int64) *int64          { return &v }
+func Bool(v bool) *bool             { return &v }
+func Float32(v float32) *float32    { return &v }
+func Float64(v float64) *float64    { return &v }
+func Time(v time.Time) *time.Time   { return &v }
+`)
+	writeTestFile(t, filepath.Join(modRoot, "k8smod", "go.mod"), "module k8s.io/utils\n\ngo 1.25\n")
+	writeTestFile(t, filepath.Join(modRoot, "k8smod", "ptr", "ptr.go"), `package ptr
+
+func To[T any](v T) *T { return &v }
+`)
+	writeTestFile(t, filepath.Join(modRoot, "go.mod"), `module example.com/ctortest
+
+go 1.25
+
+require (
+	github.com/aws/aws-sdk-go-v2 v0.0.0
+	k8s.io/utils v0.0.0
+)
+
+replace (
+	github.com/aws/aws-sdk-go-v2 => ./awsmod
+	k8s.io/utils => ./k8smod
+)
+`)
+	writeTestFile(t, filepath.Join(modRoot, "app", "app.go"), `package app
+
+import (
+	"errors"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"k8s.io/utils/ptr"
+)
+
+type User struct{ Name string }
+type CustomTrusted struct{ ID string }
+
+func fetch() (*User, error) { return &User{Name: "a"}, nil }
+func reset(u **User)        { *u = nil }
+
+// --- Ineligible constructors & trusted types ---
+
+func AWSString() string {
+	s := aws.String("hi")
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func AWSInt64() int64 {
+	n := aws.Int64(42)
+	if n == nil {
+		return 0
+	}
+	return *n
+}
+
+func AWSTime() int64 {
+	tm := aws.Time(time.Time{})
+	if tm == nil {
+		return 0
+	}
+	return tm.Unix()
+}
+
+func K8sPtrToInferred() int {
+	n := ptr.To(7)
+	if n == nil {
+		return 0
+	}
+	return *n
+}
+
+func K8sPtrToExplicit() string {
+	s := ptr.To[string]("ok")
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func CustomTrustedType(c *CustomTrusted) string {
+	if c == nil {
+		return ""
+	}
+	return c.ID
+}
+
+// --- Ineligible error/nil control-flow branches ---
+
+func ErrCheckedInThen() string {
+	if u, err := fetch(); err == nil {
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+	return ""
+}
+
+func ErrCheckedInElse() string {
+	if u, err := fetch(); err != nil {
+		return ""
+	} else {
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+}
+
+func ErrCheckedOrExit(flag bool) (string, error) {
+	u, err := fetch()
+	if err != nil || flag {
+		return "", errors.New("abort")
+	}
+	if u == nil {
+		return "", nil
+	}
+	return u.Name, nil
+}
+
+func ShortCircuitProtected(u *User) bool {
+	if u == nil {
+		return false
+	}
+	return u != nil && u.Name != ""
+}
+
+func ShortCircuitOrProtected(u *User) bool {
+	if u == nil {
+		return true
+	}
+	return u == nil || u.Name == ""
+}
+
+func NegatedErrGuard() string {
+	u, err := fetch()
+	if !(err == nil) {
+		return ""
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+// --- Eligible controls (must stay in recall denominator and be detected) ---
+
+func EligibleErrAndDoesNotGuarantee(flag bool) string {
+	u, err := fetch()
+	if err != nil && flag {
+		return ""
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleErrOverwrittenBeforeCheck() string {
+	u, err := fetch()
+	err = errors.New("different")
+	if err != nil {
+		return ""
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleErrNoEarlyExit() string {
+	u, err := fetch()
+	if err != nil {
+		_ = err.Error()
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleLoopMutated(users []*User) string {
+	u := &User{Name: "init"}
+	for _, next := range users {
+		if u == nil {
+			return ""
+		}
+		_ = u.Name
+		u = next
+	}
+	return ""
+}
+
+func EligibleAddrTakenInvalidates() string {
+	u := &User{Name: "init"}
+	reset(&u)
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+`)
+
+	cfg := nilguard.Config{
+		Strict:        true,
+		DisableNoLint: true,
+		TrustedTypes:  []string{"*example.com/ctortest/app.CustomTrusted"},
+	}
+	rep, err := RunGuardDeletionPackages(modRoot, []string{"./app"}, cfg)
+	if err != nil {
+		t.Fatalf("RunGuardDeletionPackages(ctortest) unexpected error: %v", err)
+	}
+	if rep.Errors != 0 || rep.Missed != 0 {
+		t.Fatalf("ctortest Errors=%d Missed=%d, want 0; results=%+v", rep.Errors, rep.Missed, rep.Results)
+	}
+	if rep.TotalGuards != 5 || rep.Detected != 5 || rep.RecallRate != 1.0 {
+		t.Fatalf("ctortest Total=%d Detected=%d Recall=%.2f, want 5, 5, 1.00; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.RecallRate, rep.Results)
+	}
+	if rep.Ineligible != 12 {
+		t.Fatalf("ctortest Ineligible=%d, want 12; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+	}
+
+	var reasonText strings.Builder
+	for _, ig := range rep.IneligibleGuards {
+		reasonText.WriteString(ig.Reason + "\n")
+	}
+	for _, want := range []string{
+		"github.com/aws/aws-sdk-go-v2/aws.String",
+		"github.com/aws/aws-sdk-go-v2/aws.Int64",
+		"github.com/aws/aws-sdk-go-v2/aws.Time",
+		"k8s.io/utils/ptr.To",
+		"trusted type *example.com/ctortest/app.CustomTrusted",
+		"error-checked (T, error) call",
+		"subsequent dereference independently nil-guarded",
+	} {
+		if !strings.Contains(reasonText.String(), want) {
+			t.Errorf("ctortest IneligibleGuards missing %q:\n%s", want, reasonText.String())
+		}
+	}
 }
 
 func TestAnalyzePackages(t *testing.T) {
@@ -701,17 +1358,37 @@ func TestRunGuardDeletionOverlayAndMultiPackage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(../analyzer) unexpected error: %v", err)
 		}
+		t.Logf("internal/analyzer guard-deletion recall: total=%d detected=%d missed=%d errors=%d ineligible=%d rate=%.2f",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Ineligible, rep.RecallRate)
 		if rep.Errors != 0 {
 			t.Fatalf("RunGuardDeletion(../analyzer) Errors = %d, want 0; results=%+v", rep.Errors, rep.Results)
 		}
-		if rep.TotalGuards == 0 {
-			t.Fatalf("RunGuardDeletion(../analyzer) TotalGuards = 0, want > 0")
+		if rep.TotalGuards == 0 || rep.Detected == 0 {
+			t.Fatalf("RunGuardDeletion(../analyzer) TotalGuards=%d Detected=%d, want both > 0", rep.TotalGuards, rep.Detected)
 		}
-		if rep.Detected == 0 {
-			t.Fatalf("RunGuardDeletion(../analyzer) Detected = 0, want > 0")
+
+		// On feat/public-api (v0.1.0 flow-insensitive analyzer), hasFunc in
+		// internal/analyzer/checks.go guards the same local variable `entry` in
+		// two sibling type-switch cases (FuncDecl and FuncLit). Deleting one
+		// leaves the other in the sibling case, which v0.1.0's function-wide
+		// hasCheck still treats as checked. Any other missed guard is a failure;
+		// once v0.2.0 flow-sensitive dominance lands, Missed drops to 0.
+		var unexpectedMissed []GuardSite
+		allowedFlowInsensitiveMisses := 0
+		for _, res := range rep.Results {
+			if res.Err != nil || res.Detected {
+				continue
+			}
+			if res.Site.File == "checks.go" && res.Site.Pointer == "entry" && allowedFlowInsensitiveMisses < 2 {
+				allowedFlowInsensitiveMisses++
+				t.Logf("allowlisted v0.1.0 flow-insensitive sibling-case miss: %+v", res.Site)
+				continue
+			}
+			unexpectedMissed = append(unexpectedMissed, res.Site)
 		}
-		if rep.Detected+rep.Missed+rep.Errors != rep.TotalGuards {
-			t.Errorf("counts do not sum to TotalGuards: %+v", rep)
+		if len(unexpectedMissed) > 0 {
+			t.Fatalf("RunGuardDeletion(../analyzer) had %d unexpected missed guard(s): %+v",
+				len(unexpectedMissed), unexpectedMissed)
 		}
 	})
 
@@ -758,7 +1435,7 @@ func Greet(u *model.User) string {
 }
 
 func TestRunGuardDeletionExcludesPreGuardAndNestedFuncLit(t *testing.T) {
-	t.Run("pre-guard deref diagnostic does not falsely mark guard detected", func(t *testing.T) {
+	t.Run("unconditional pre-guard deref is classified ineligible rather than missed", func(t *testing.T) {
 		tmp := t.TempDir()
 		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/preguard\n\ngo 1.25\n")
 		writeTestFile(t, filepath.Join(tmp, "preguard.go"), `package preguard
@@ -777,8 +1454,37 @@ func PreAndPost(u *User) string {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(preguard) unexpected error: %v", err)
 		}
+		if rep.TotalGuards != 0 || rep.Missed != 0 || rep.Ineligible != 1 || rep.Errors != 0 {
+			t.Fatalf("preguard report = %+v, want Total=0 Missed=0 Ineligible=1 Errors=0", rep)
+		}
+		if !strings.Contains(rep.IneligibleGuards[0].Reason, "already dereferenced before guard") {
+			t.Errorf("IneligibleGuards[0].Reason = %q, want substring %q", rep.IneligibleGuards[0].Reason, "already dereferenced before guard")
+		}
+	})
+
+	t.Run("conditional pre-guard deref stays eligible and pre-guard diagnostic does not falsely mark detected", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/condpreguard\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "condpreguard.go"), `package condpreguard
+
+type User struct{ Name string }
+
+func CondPreAndPost(flag bool, u *User) string {
+	if flag {
+		_ = u.Name
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+`)
+		rep, err := RunGuardDeletion(tmp, nilguard.Config{Strict: true, DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(condpreguard) unexpected error: %v", err)
+		}
 		if rep.TotalGuards != 1 || rep.Detected != 0 || rep.Missed != 1 || rep.Errors != 0 {
-			t.Fatalf("preguard report = %+v, want Total=1 Detected=0 Missed=1 Errors=0", rep)
+			t.Fatalf("condpreguard report = %+v, want Total=1 Detected=0 Missed=1 Errors=0", rep)
 		}
 	})
 
@@ -886,11 +1592,89 @@ func OuterWithNestedLit(u *User) string {
 
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				got := len(matchDeletionFindings([]Finding{tc.finding}, target)) > 0
+				diff := DiffReport{Added: []Finding{tc.finding}}
+				got := len(matchDeletionFindings(Report{}, diff, target)) > 0
 				if got != tc.want {
 					t.Errorf("matchDeletionFindings(%+v) = %v, want %v", tc.finding, got, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("reclassifying baseline NG004 into NG001 at same location is rejected", func(t *testing.T) {
+		target := guardTarget{
+			site:        GuardSite{File: "sub/a.go", Line: 10, Pointer: "u", Kind: "return"},
+			baseFile:    "a.go",
+			funcEndLine: 30,
+		}
+
+		baseline := Report{
+			Findings: []Finding{
+				{
+					File:     "a.go",
+					Line:     20,
+					Col:      9,
+					Category: nilguard.CategoryIncompleteGuard,
+					Message:  `pointer "u" has an incomplete nil guard`,
+				},
+				{
+					File:     "other.go",
+					Line:     20,
+					Col:      9,
+					Category: nilguard.CategoryIncompleteGuard,
+					Message:  `pointer "u" in another file`,
+				},
+			},
+		}
+		afterReclassifiedOnly := Report{
+			Findings: []Finding{
+				{
+					File:     "a.go",
+					Line:     20,
+					Col:      9,
+					Category: nilguard.CategoryUnguardedPointer,
+					Message:  `pointer "u" is used in this function but never nil-checked`,
+				},
+			},
+		}
+		diff := DiffReports(baseline, afterReclassifiedOnly)
+		if len(diff.Added) != 1 {
+			t.Fatalf("DiffReports() len(Added) = %d, want 1", len(diff.Added))
+		}
+		if matched := matchDeletionFindings(baseline, diff, target); len(matched) != 0 {
+			t.Fatalf("matchDeletionFindings() falsely matched NG004->NG001 reclassification: %+v", matched)
+		}
+
+		// Also verify normalization when baseline uses root-relative path and diff uses pkg-relative path.
+		baselineRootRel := Report{
+			Findings: []Finding{
+				{
+					File:     "sub/a.go",
+					Line:     20,
+					Col:      9,
+					Category: nilguard.CategoryIncompleteGuard,
+					Message:  `pointer "u" has an incomplete nil guard`,
+				},
+			},
+		}
+		if matched := matchDeletionFindings(baselineRootRel, diff, target); len(matched) != 0 {
+			t.Fatalf("matchDeletionFindings() failed root-relative normalization: %+v", matched)
+		}
+
+		// A genuinely new finding at a different line must still be matched.
+		afterWithNewSite := Report{
+			Findings: append(slices.Clone(afterReclassifiedOnly.Findings), Finding{
+				File:     "a.go",
+				Line:     22,
+				Col:      9,
+				Category: nilguard.CategoryUnguardedPointer,
+				Message:  `pointer "u" is used in this function but never nil-checked`,
+			}),
+		}
+		diffWithNew := DiffReports(baseline, afterWithNewSite)
+		matched := matchDeletionFindings(baseline, diffWithNew, target)
+		if len(matched) != 1 || matched[0].Line != 22 || matched[0].File != "sub/a.go" {
+			t.Fatalf("matchDeletionFindings() = %+v, want single finding at sub/a.go:22", matched)
 		}
 	})
 }
@@ -989,25 +1773,44 @@ func DotUsedOutside(u *User) (string, error) {
 	}
 }
 
-func TestSelfAnalysisAnalyzer(t *testing.T) {
-	rep, err := AnalyzeDir(filepath.Join("..", "analyzer"), nilguard.Config{ExcludeTests: true})
-	if err != nil {
-		t.Fatalf("AnalyzeDir(../analyzer) failed (expected 0 panics/errors): %v", err)
-	}
-	if rep.Files == 0 {
-		t.Errorf("self-analysis Files = 0, want > 0")
-	}
-	if rep.NonEmptyLOC == 0 {
-		t.Errorf("self-analysis NonEmptyLOC = 0, want > 0")
-	}
-	if rep.SuppressionsPerKLOC < 0 {
-		t.Errorf("self-analysis SuppressionsPerKLOC = %f, want >= 0", rep.SuppressionsPerKLOC)
-	}
+func TestAnalyzeDirSelfSmoke(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
 
-	formatted := FormatReport(rep)
-	if !strings.Contains(formatted, "Non-empty LOC:") {
-		t.Errorf("FormatReport(self) missing metrics:\n%s", formatted)
-	}
+	t.Run("analyzes repository packages cleanly without panics or errors", func(t *testing.T) {
+		// Go's ./... pattern automatically excludes testdata directories.
+		// Note: on feat/public-api, v0.1.0 analyzer still reports findings inside
+		// internal/analyzer and internal/corpus until v0.2.0 policy passes land;
+		// the full-repo len(rep.Findings) == 0 gate is enforced in release-v0-2-0.
+		rep, err := AnalyzeDir(repoRoot, nilguard.Config{ExcludeTests: true})
+		if err != nil {
+			t.Fatalf("AnalyzeDir(repoRoot) failed (expected 0 panics/errors): %v", err)
+		}
+		if rep.Files == 0 {
+			t.Errorf("self-analysis Files = 0, want > 0")
+		}
+		if rep.NonEmptyLOC == 0 {
+			t.Errorf("self-analysis NonEmptyLOC = 0, want > 0")
+		}
+
+		formatted := FormatReport(rep)
+		if !strings.Contains(formatted, "Non-empty LOC:") {
+			t.Errorf("FormatReport(self) missing metrics:\n%s", formatted)
+		}
+		t.Log("\n" + formatted)
+	})
+
+	t.Run("public API and CLI entrypoint packages report zero findings", func(t *testing.T) {
+		rep, err := AnalyzePackages(repoRoot, []string{".", "./cmd/...", "./plugin"}, nilguard.Config{ExcludeTests: true})
+		if err != nil {
+			t.Fatalf("AnalyzePackages(root/cmd/plugin) unexpected error: %v", err)
+		}
+		if rep.Files == 0 {
+			t.Fatalf("Files = 0, want > 0")
+		}
+		if len(rep.Findings) != 0 {
+			t.Errorf("expected 0 findings on root/cmd/plugin packages, got:\n%s", FormatReport(rep))
+		}
+	})
 }
 
 func TestOptInLocalCorpus(t *testing.T) {
@@ -1016,19 +1819,60 @@ func TestOptInLocalCorpus(t *testing.T) {
 		t.Skip("set NILGUARD_CORPUS_DIR to a directory of pre-checked-out manifest repos to run corpus dogfooding")
 	}
 
-	for _, spec := range DefaultManifest() {
+	specs := DefaultManifest()
+	if err := ValidateManifest(specs); err != nil {
+		t.Fatalf("ValidateManifest(DefaultManifest()) failed: %v", err)
+	}
+
+	analyzed := 0
+	for _, spec := range specs {
 		repoDir := filepath.Join(corpusRoot, spec.Name)
-		if _, err := os.Stat(repoDir); err != nil {
-			t.Logf("skipping %s (%s not present)", spec.Name, repoDir)
-			continue
+		info, err := os.Stat(repoDir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("manifest repo %s missing at %s: %v", spec.Name, repoDir, err)
 		}
+		if err := VerifyRepoPin(repoDir, spec); err != nil {
+			t.Fatalf("manifest repo %s pin verification failed: %v", spec.Name, err)
+		}
+		analyzed++
+
 		t.Run(spec.Name, func(t *testing.T) {
-			rep, err := AnalyzePackages(repoDir, spec.Packages, nilguard.Config{ExcludeTests: true})
+			defaultRep, err := AnalyzePackages(repoDir, spec.Packages, nilguard.Config{ExcludeTests: true})
 			if err != nil {
-				t.Fatalf("AnalyzePackages(%s, %v) failed: %v", spec.Name, spec.Packages, err)
+				t.Fatalf("AnalyzePackages(%s, default, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
-			t.Log("\n" + FormatReport(rep))
+			t.Log("default:\n" + FormatReport(defaultRep))
+
+			strictCfg := nilguard.Config{ExcludeTests: true, Strict: true}
+			strictRep, err := AnalyzePackages(repoDir, spec.Packages, strictCfg)
+			if err != nil {
+				t.Fatalf("AnalyzePackages(%s, strict, %v) failed: %v", spec.Name, spec.Packages, err)
+			}
+			t.Log("strict:\n" + FormatReport(strictRep))
+
+			recallCfg := nilguard.Config{ExcludeTests: true, Strict: true, DisableNoLint: true}
+			recallRep, err := RunGuardDeletionPackages(repoDir, spec.Packages, recallCfg)
+			if err != nil {
+				t.Fatalf("RunGuardDeletionPackages(%s, %v) failed: %v", spec.Name, spec.Packages, err)
+			}
+			t.Logf("guard-deletion recall (%s): total=%d detected=%d missed=%d errors=%d ineligible=%d rate=%.2f",
+				spec.Name, recallRep.TotalGuards, recallRep.Detected, recallRep.Missed, recallRep.Errors, recallRep.Ineligible, recallRep.RecallRate)
+			if recallRep.Errors > 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d error(s)", spec.Name, recallRep.Errors)
+			}
+			if recallRep.Missed > 0 {
+				var missed []GuardSite
+				for _, r := range recallRep.Results {
+					if r.Err == nil && !r.Detected {
+						missed = append(missed, r.Site)
+					}
+				}
+				t.Errorf("RunGuardDeletionPackages(%s) missed %d guard(s): %+v", spec.Name, recallRep.Missed, missed)
+			}
 		})
+	}
+	if analyzed == 0 {
+		t.Fatalf("NILGUARD_CORPUS_DIR=%q analyzed 0 repos", corpusRoot)
 	}
 }
 

@@ -284,17 +284,41 @@ func loadPackages(
 	if err != nil {
 		return nil, fmt.Errorf("load packages in %s: %w", rootDir, err)
 	}
+	if err := checkPackageErrors(pkgs); err != nil {
+		return nil, err
+	}
+	return pkgs, nil
+}
 
+func checkPackageErrors(pkgs []*packages.Package) error {
 	var errs []string
-	for _, pkg := range pkgs {
+	packages.Visit(pkgs, func(pkg *packages.Package) bool {
+		pkgID := pkg.PkgPath
+		if pkgID == "" {
+			pkgID = pkg.ID
+		}
 		for _, perr := range pkg.Errors {
-			errs = append(errs, fmt.Sprintf("%s: %v", pkg.PkgPath, perr))
+			errs = append(errs, fmt.Sprintf("%s: %v", pkgID, perr))
+		}
+		return true
+	}, nil)
+	if len(errs) > 0 {
+		return fmt.Errorf("package load errors:\n%s", strings.Join(errs, "\n"))
+	}
+
+	for _, pkg := range pkgs {
+		if pkg.IllTyped {
+			pkgID := pkg.PkgPath
+			if pkgID == "" {
+				pkgID = pkg.ID
+			}
+			errs = append(errs, fmt.Sprintf("%s: package is ill-typed", pkgID))
 		}
 	}
 	if len(errs) > 0 {
-		return nil, fmt.Errorf("package load errors:\n%s", strings.Join(errs, "\n"))
+		return fmt.Errorf("package load errors:\n%s", strings.Join(errs, "\n"))
 	}
-	return pkgs, nil
+	return nil
 }
 
 // selectPackages drops synthetic test-main packages and base packages
