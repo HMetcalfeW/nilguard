@@ -479,6 +479,106 @@ func isGeneratedFile(fset *token.FileSet, index map[*token.File]generatedFileKin
 	return true
 }
 
+// isCgoFile reports whether pos belongs to a cmd/cgo-rewritten file recorded
+// as generatedCgo in index.
+func isCgoFile(fset *token.FileSet, index map[*token.File]generatedFileKind, pos token.Pos) bool {
+	if fset == nil || len(index) == 0 {
+		return false
+	}
+	tf := fset.File(pos)
+	if tf == nil {
+		return false
+	}
+	return index[tf] == generatedCgo
+}
+
+// isCgoSyntheticIdent reports whether name is a synthetic identifier generated
+// by cmd/cgo (such as C global variables _Cvar_* or temporary _cgo* variables).
+func isCgoSyntheticIdent(name string) bool {
+	return strings.HasPrefix(name, "_Cvar_") || strings.HasPrefix(name, "_cgo")
+}
+
+// isCgoSynthesizedFuncLit reports whether fl matches a function literal
+// synthesized by cmd/cgo for pointer-checked or deferred C calls.
+func isCgoSynthesizedFuncLit(fl *ast.FuncLit) bool {
+	if fl == nil || fl.Body == nil {
+		return false
+	}
+	if hasCgoParam(fl.Type) {
+		return true
+	}
+	for _, stmt := range fl.Body.List {
+		if stmtDefinesCgoIdent(stmt) {
+			return true
+		}
+	}
+	if len(fl.Body.List) == 1 {
+		if inner := wrappedIIFE(fl.Body.List[0]); inner != nil {
+			return isCgoSynthesizedFuncLit(inner)
+		}
+	}
+	return false
+}
+
+func hasCgoParam(ft *ast.FuncType) bool {
+	if ft == nil || ft.Params == nil {
+		return false
+	}
+	for _, field := range ft.Params.List {
+		for _, name := range field.Names {
+			if strings.HasPrefix(name.Name, "_cgo") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stmtDefinesCgoIdent(stmt ast.Stmt) bool {
+	switch s := stmt.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range s.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok && strings.HasPrefix(id.Name, "_cgo") {
+				return true
+			}
+		}
+	case *ast.DeclStmt:
+		gd, ok := s.Decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			return false
+		}
+		for _, spec := range gd.Specs {
+			if vs, ok := spec.(*ast.ValueSpec); ok {
+				for _, name := range vs.Names {
+					if strings.HasPrefix(name.Name, "_cgo") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func wrappedIIFE(stmt ast.Stmt) *ast.FuncLit {
+	var call *ast.CallExpr
+	switch s := stmt.(type) {
+	case *ast.ExprStmt:
+		call, _ = s.X.(*ast.CallExpr)
+	case *ast.DeferStmt:
+		call = s.Call
+	case *ast.ReturnStmt:
+		if len(s.Results) == 1 {
+			call, _ = s.Results[0].(*ast.CallExpr)
+		}
+	}
+	if call == nil {
+		return nil
+	}
+	fl, _ := call.Fun.(*ast.FuncLit)
+	return fl
+}
+
 // isTestFile reports whether the file containing pos ends with _test.go.
 func isTestFile(fset *token.FileSet, pos token.Pos) bool {
 	if fset == nil {
