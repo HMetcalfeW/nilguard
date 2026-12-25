@@ -12,11 +12,22 @@ func fileLevelNotHonored(p *S) {
 }
 
 // inlineVariants exercises accepted inline //nolint:nilguard forms.
-func inlineVariants(a, b, c, d *S) {
+func inlineVariants(a, b, c, d, e *S) {
 	_ = a.X //nolint:nilguard // caller guarantees non-nil
 	_ = b.X //NOLINT:NILGUARD
 	_ = c.X //nolint:nilguard//no space before reason
 	_ = d.X // nolint:foo,nilguard,bar // reason
+	_ = e.X //nolint:errcheck, nilguard // spaces after comma
+}
+
+// inlineSamePointerDoesNotHideLaterUse verifies that suppressing the first use
+// of a pointer does not hide subsequent unannotated uses of the same pointer.
+func inlineSamePointerDoesNotHideLaterUse(p, q *S) {
+	_ = p.X //nolint:nilguard
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	//nolint:nilguard
+	_ = q.X
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
 }
 
 // lineAboveStandalone verifies that a standalone //nolint:nilguard on line-1
@@ -114,11 +125,12 @@ func funcLitInlineDoesNotBleed(p *S) {
 }
 
 // rejectedDirectives verifies that non-matching comments do not suppress diagnostics.
-func rejectedDirectives(a, b, c, d, e, f *S) {
+func rejectedDirectives(a, b, c, d, e, f, g *S) {
 	_ = a.X //nolint // want "pointer \"a\" is used in this function but never nil-checked"
 	_ = b.X //nolint // nilguard // want "pointer \"b\" is used in this function but never nil-checked"
 	_ = c.X //nolint:nilguardx // want "pointer \"c\" is used in this function but never nil-checked"
 	_ = d.X // see nolint:nilguard // want "pointer \"d\" is used in this function but never nil-checked"
 	_ = e.X //nolint:foo // nilguard in reason // want "pointer \"e\" is used in this function but never nil-checked"
 	_ = f.X /* nolint:nilguard */ // want "pointer \"f\" is used in this function but never nil-checked"
+	_ = g.X //nolint:errcheck nilguard // want "pointer \"g\" is used in this function but never nil-checked"
 }

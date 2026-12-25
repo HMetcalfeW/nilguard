@@ -48,8 +48,9 @@
 // Use NewAnalyzer(cfg) to create an *analysis.Analyzer with its own isolated
 // Config and CLI flag set. Analyzer is a convenience default instance.
 //
-//   - Generated files (detected via ast.IsGenerated) are skipped by default
-//     unless Config.IncludeGenerated is true.
+//   - Generated files (detected via ast.IsGenerated, excluding handwritten Go
+//     code mapped via //line directives in cmd/cgo *.cgo1.go files) are skipped
+//     by default unless Config.IncludeGenerated is true.
 //   - Test files (*_test.go) are excluded when Config.ExcludeTests is true.
 //   - Strict //nolint:nilguard directives are recognized inline, on the
 //     standalone line immediately above a use, or on a function declaration /
