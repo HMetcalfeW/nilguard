@@ -141,10 +141,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	if !cfg.DisableNoLint {
 		noLint = buildNoLintIndex(pass)
 	}
-	var generatedFiles map[*token.File]generatedFileKind
-	if !cfg.IncludeGenerated {
-		generatedFiles = buildGeneratedFileIndex(pass)
-	}
+	generatedFiles := buildGeneratedFileIndex(pass)
 	fileIndex := buildFileIndex(pass)
 
 	nodeFilter := []ast.Node{
@@ -163,6 +160,13 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if !cfg.IncludeGenerated && isGeneratedFile(pass.Fset, generatedFiles, n.Pos()) {
 			return false
 		}
+		inCgoFile := isCgoFile(pass.Fset, generatedFiles, n.Pos())
+		if fl, ok := n.(*ast.FuncLit); ok && inCgoFile && isCgoSynthesizedFuncLit(fl) {
+			// Synthesized cmd/cgo IIFEs are walked as part of their enclosing
+			// function; keep descending so user-written closures in call args
+			// are still visited independently.
+			return true
+		}
 		if !cfg.DisableNoLint && noLint.hasFunc(pass.Fset, n) {
 			return false
 		}
@@ -171,7 +175,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if body == nil {
 			return false
 		}
-		pending = append(pending, checkFunc(pass, body, noLint, fileIndex)...)
+		pending = append(pending, checkFunc(pass, body, noLint, fileIndex, inCgoFile)...)
 		return true
 	})
 
@@ -209,25 +213,29 @@ func sortDiagnostics(diags []pendingDiagnostic) {
 		if c := cmp.Compare(a.col, b.col); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.pos, b.pos); c != 0 {
-			return c
-		}
 		if c := cmp.Compare(a.category, b.category); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.message, b.message)
+		if c := cmp.Compare(a.message, b.message); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pos, b.pos)
 	})
 }
 
 type funcTracker struct {
-	fset   *token.FileSet
-	info   *types.Info
-	noLint *noLintIndex
-	ptrs   map[types.Object]*pointerUseInfo
+	fset      *token.FileSet
+	info      *types.Info
+	noLint    *noLintIndex
+	inCgoFile bool
+	ptrs      map[types.Object]*pointerUseInfo
 }
 
 func (t *funcTracker) recordUse(id *ast.Ident, pos token.Pos) {
 	if !isPointerIdent(t.info, id) {
+		return
+	}
+	if t.inCgoFile && isCgoSyntheticIdent(id.Name) {
 		return
 	}
 	if t.noLint.hasLine(t.fset, pos) {
@@ -264,6 +272,9 @@ func (t *funcTracker) markCheckedByObj(obj types.Object) {
 func (t *funcTracker) inspectNode(n ast.Node) bool {
 	switch x := n.(type) {
 	case *ast.FuncLit:
+		if t.inCgoFile && isCgoSynthesizedFuncLit(x) {
+			return true
+		}
 		// Nested function literals are analyzed independently by run().
 		return false
 
@@ -343,12 +354,13 @@ func (t *funcTracker) handleTypeSwitch(x *ast.TypeSwitchStmt) {
 
 // checkFunc performs per-function analysis for a single function body and
 // returns unsuppressed pending diagnostics.
-func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fileIndex map[string]bool) []pendingDiagnostic {
+func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
 	tracker := &funcTracker{
-		fset:   pass.Fset,
-		info:   pass.TypesInfo,
-		noLint: noLint,
-		ptrs:   make(map[types.Object]*pointerUseInfo),
+		fset:      pass.Fset,
+		info:      pass.TypesInfo,
+		noLint:    noLint,
+		inCgoFile: inCgoFile,
+		ptrs:      make(map[types.Object]*pointerUseInfo),
 	}
 
 	ast.Inspect(body, tracker.inspectNode)
