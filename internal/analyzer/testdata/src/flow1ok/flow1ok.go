@@ -41,8 +41,10 @@ func (e *MyErr) Error() string {
 }
 
 func open() (*S, error)        { return &S{}, nil }
+func open2() (*S, error)       { return &S{}, nil }
 func openTwo() (*S, *S, error) { return &S{}, &S{}, nil }
 func getPtr() *S               { return &S{} }
+func newClient() *http.Client  { return &http.Client{} }
 
 // --- Dominating guards & boolean algebra ---
 
@@ -937,4 +939,101 @@ func indirectPtrAliasWriteNonNilSafe(p *S) {
 	}
 	*pp = &S{}
 	_ = p.X
+}
+
+// --- Per-write RHS closure precision, non-mutating &p, proven non-nil, and err-link merges ---
+
+func onceDoHttpClientMultipleCallsSafe() {
+	var once sync.Once
+	var client *http.Client
+	once.Do(func() {
+		client = newClient()
+	})
+	if client == nil {
+		return
+	}
+	_, _ = client.Get("a")
+	_, _ = client.Get("b")
+}
+
+func httptestRequestMethodsSafe(t *testing.T) {
+	var got *http.Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		w.WriteHeader(http.StatusOK)
+	}))
+	require.NotNil(t, srv)
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.NotNil(t, got)
+	_, _, _ = got.BasicAuth()
+	_ = got.Header.Get("X-Test")
+	_ = got.URL.Path
+}
+
+func takeAddrWithoutCallKeepsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	_ = pp
+	_ = p.X
+}
+
+func provenNonNilSurvivesRedundantNilCheck() {
+	p := &S{}
+	if p == nil {
+		return
+	}
+	_ = p.X
+
+	q := &S{}
+	if q == nil {
+		log.Print("unreachable")
+	}
+	_ = q.X
+}
+
+func errLinkBothBranchesOpenSafe(cond bool) {
+	var res *S
+	var err error
+	if cond {
+		res, err = open()
+	} else {
+		res, err = open2()
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func errLinkOneBranchAllocMergeSafe(cond bool) {
+	var res *S
+	var err error
+	if cond {
+		res = &S{}
+	} else {
+		res, err = open()
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func errLinkShortCircuitSafe() int {
+	res, err := open()
+	if err == nil && res.X > 0 {
+		return res.X
+	}
+	res2, err2 := open()
+	if err2 != nil || res2.X > 0 {
+		return 1
+	}
+	return 0
 }

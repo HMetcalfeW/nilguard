@@ -50,6 +50,7 @@ func open() (*S, error)    { return &S{}, nil }
 func otherErr() error      { return nil }
 func getPtr() *S           { return &S{} }
 func reset(_ **S)          {}
+func mutatePP(_ **S)       {}
 func resetBool(_ **S) bool { return false }
 func useInt(_ int)         {}
 func die()                 {}
@@ -662,4 +663,103 @@ func deferredClosureBindingKills(p *S) {
 	p = &S{}
 	run()
 	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+// --- Alias call kills, policy-trusted nil revocation, closure alias/receiver writes, err-link merges ---
+
+func aliasCallMutatePPKillsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	mutatePP(pp)
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func directAddrMutatePPKillsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	mutatePP(&p)
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func policyTrustedErrRevokedOnNilBranch() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	if res == nil {
+		_ = res.X // want "pointer \"res\" has a nil check that does not dominate this use"
+	}
+}
+
+func policyTrustedErrRevokedAfterNonExitingNilCheck() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	if res == nil {
+		log.Print("nil")
+	}
+	_ = res.X // want "pointer \"res\" has a nil check that does not dominate this use"
+}
+
+func indirectStarWriteInsideClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	p = &S{}
+	clear := func() {
+		if pp != nil {
+			*pp = nil
+		}
+	}
+	clear()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func capturedReceiverRegistrationInClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &ResetServer{}
+	install := func() {
+		if srv != nil {
+			srv.OnReset(func() { p = nil })
+		}
+	}
+	install()
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func errLinkOneBranchNilNilMergeUnsafe(cond bool) {
+	var res *S
+	var err error
+	if cond {
+		res, err = open()
+	} else {
+		res, err = nil, nil
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func errLinkShortCircuitAndOnErrNotNilUnsafe() {
+	res, err := open()
+	if err != nil && res.X > 0 { // want "pointer \"res\" is used in this function but never nil-checked"
+		return
+	}
+}
+
+func errLinkShortCircuitOrOnErrNotNilUnsafe() {
+	res, err := open()
+	if err == nil || res.X > 0 { // want "pointer \"res\" is used in this function but never nil-checked"
+		return
+	}
 }

@@ -138,9 +138,11 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 			whenTrue.priorNilCheck.set(pid)
 			whenFalse.priorNilCheck.set(pid)
 			if op == token.NEQ {
-				whenTrue.nonNil.set(pid)
+				whenTrue.setProvenNonNil(pid)
+				whenFalse.revokePolicyTrusted(pid)
 			} else {
-				whenFalse.nonNil.set(pid)
+				whenFalse.setProvenNonNil(pid)
+				whenTrue.revokePolicyTrusted(pid)
 			}
 		}
 	}
@@ -163,10 +165,18 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowSta
 		return
 	}
 	if in.nonNil.has(rhsPID) {
-		whenTrue.nonNil.set(lhsPID)
+		if in.policyTrusted.has(rhsPID) {
+			whenTrue.setPolicyTrustedNonNil(lhsPID)
+		} else {
+			whenTrue.setProvenNonNil(lhsPID)
+		}
 	}
 	if in.nonNil.has(lhsPID) {
-		whenTrue.nonNil.set(rhsPID)
+		if in.policyTrusted.has(lhsPID) {
+			whenTrue.setPolicyTrustedNonNil(rhsPID)
+		} else {
+			whenTrue.setProvenNonNil(rhsPID)
+		}
 	}
 }
 
@@ -208,7 +218,7 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 
 	if targetID := errorsAsTarget(f.info, call); targetID != nil {
 		if pid, ok := f.paths.lookupVar(f.info.ObjectOf(targetID)); ok {
-			whenTrue.nonNil.set(pid)
+			whenTrue.setPolicyTrustedNonNil(pid)
 		}
 		return whenTrue, whenFalse
 	}
@@ -219,7 +229,8 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
 				whenTrue.priorNilCheck.set(pid)
 				whenFalse.priorNilCheck.set(pid)
-				whenTrue.nonNil.set(pid)
+				whenTrue.setProvenNonNil(pid)
+				whenFalse.revokePolicyTrusted(pid)
 			}
 		}
 	case testifyAssertNil:
@@ -229,7 +240,8 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 					if pid, ok := f.paths.lookupVar(obj); ok {
 						whenTrue.priorNilCheck.set(pid)
 						whenFalse.priorNilCheck.set(pid)
-						whenFalse.nonNil.set(pid)
+						whenFalse.setProvenNonNil(pid)
+						whenTrue.revokePolicyTrusted(pid)
 					}
 				}
 				whenTrue.promoteErrLink(obj)
@@ -269,8 +281,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 		if e.Op == token.LAND || e.Op == token.LOR {
 			t, fl := f.cond(e, *state, emit)
 			merged := meetFlowState(t, fl)
-			state.nonNil.union(merged.nonNil)
-			state.priorNilCheck.union(merged.priorNilCheck)
+			state.mergeEvaluatedNonNil(merged)
 			return
 		}
 		f.evalExpr(e.X, state, emit)

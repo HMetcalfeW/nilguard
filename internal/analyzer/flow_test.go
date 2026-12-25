@@ -151,6 +151,64 @@ func TestFlowStateLattice(t *testing.T) {
 	if len(lm) != 0 {
 		t.Fatalf("clearBitInLinkMap should delete empty entry, got %+v", lm)
 	}
+
+	// Verify policyTrusted lattice behavior (Proven <= PolicyTrusted <= Unknown).
+	ptProven := flowState{reachable: true}
+	ptProven.setProvenNonNil(0)
+	ptProven.setPolicyTrustedNonNil(0) // must not downgrade already-proven bit
+	if ptProven.policyTrusted.has(0) || !ptProven.nonNil.has(0) {
+		t.Fatalf("setPolicyTrustedNonNil downgraded proven bit: %+v", ptProven)
+	}
+	ptTrusted := flowState{reachable: true}
+	ptTrusted.setPolicyTrustedNonNil(0)
+	ptTrusted.setPolicyTrustedNonNil(1)
+	if ptProven.equal(ptTrusted) {
+		t.Fatal("proven and policyTrusted states must not be equal")
+	}
+	ptMeet := meetFlowState(ptProven, ptTrusted)
+	if !ptMeet.nonNil.has(0) || !ptMeet.policyTrusted.has(0) || ptMeet.nonNil.has(1) || ptMeet.policyTrusted.has(1) {
+		t.Fatalf("unexpected meet of proven and policyTrusted: %+v", ptMeet)
+	}
+	ptMeet.revokePolicyTrusted(0)
+	if ptMeet.nonNil.has(0) || ptMeet.policyTrusted.has(0) {
+		t.Fatalf("revokePolicyTrusted failed to clear policy-trusted bit: %+v", ptMeet)
+	}
+	ptProven.revokePolicyTrusted(0)
+	if !ptProven.nonNil.has(0) {
+		t.Fatalf("revokePolicyTrusted cleared proven bit: %+v", ptProven)
+	}
+	ptMerge := ptTrusted.clone()
+	ptMerge.mergeEvaluatedNonNil(ptProven)
+	if !ptMerge.nonNil.has(0) || ptMerge.policyTrusted.has(0) || !ptMerge.policyTrusted.has(1) {
+		t.Fatalf("mergeEvaluatedNonNil failed to upgrade proven bit: %+v", ptMerge)
+	}
+
+	// Verify holderWrites map operations in clone/equal/meet/set/delete.
+	var wtA, wtB writeTaint
+	wtA.mut.set(0)
+	wtB.refs.set(1)
+	hw1 := flowState{reachable: true}
+	hw1.addHolderTaint(vOk, holderTaint{writes: closureWriteMap{vErr: wtA}})
+	hw2 := flowState{reachable: true}
+	hw2.addHolderTaint(vOk, holderTaint{writes: closureWriteMap{vErr: wtB}})
+	if hw1.equal(hw2) {
+		t.Fatal("distinct holderWrites states should not be equal")
+	}
+	hwMerged := meetFlowState(hw1, hw2)
+	if !hwMerged.holderWrites[vOk][vErr].mut.has(0) || !hwMerged.holderWrites[vOk][vErr].refs.has(1) {
+		t.Fatalf("meetFlowState failed to union holderWrites: %+v", hwMerged.holderWrites)
+	}
+	if !hwMerged.equal(hwMerged.clone()) {
+		t.Fatal("cloned state with holderWrites should equal original")
+	}
+	hwMerged.setHolderTaint(vOk, holderTaint{})
+	if len(hwMerged.holderWrites) != 0 {
+		t.Fatalf("setHolderTaint with empty writes should delete entry: %+v", hwMerged.holderWrites)
+	}
+	hw1.deleteHolderTaint(vOk)
+	if len(hw1.holderWrites) != 0 {
+		t.Fatalf("deleteHolderTaint should clear holderWrites: %+v", hw1.holderWrites)
+	}
 }
 
 func TestErrorsAsTypeSimulated(t *testing.T) {
@@ -2875,5 +2933,567 @@ func methodExprBuilderAndRangeIndirectTarget(p, q *S, items []*S) {
 				}
 			}
 		})
+	}
+}
+
+func TestTypeMayContainPtrTo(t *testing.T) {
+	src := `package ptrcontain
+
+import (
+	"testing"
+	"unsafe"
+)
+
+type S struct {
+	X    int
+	Next *S
+}
+
+type NamedPP **S
+
+type HolderPP struct {
+	PP **S
+}
+
+type RecNoPP struct {
+	Next *RecNoPP
+	P    *S
+}
+
+type RecWithPP struct {
+	Next *RecWithPP
+	PP   **S
+}
+
+var (
+	vTarget     *S
+	vInt        int
+	vPtrS       *S
+	vPP         **S
+	vNamedPP    NamedPP
+	vUnsafe     unsafe.Pointer
+	vSlicePP    []**S
+	vSlicePtr   []*S
+	vArrPP      [2]**S
+	vChanPP     chan **S
+	vMapValPP   map[string]**S
+	vMapKeyPP   map[**S]int
+	vHolder     HolderPP
+	vPtrHolder  *HolderPP
+	vRecNoPP    *RecNoPP
+	vRecWithPP  *RecWithPP
+	vTestingT   *testing.T
+	vAny        any
+)
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "ptrcontain.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("ptrcontain", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+	varType := func(name string) types.Type {
+		t.Helper()
+		obj := pkg.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("missing symbol %q", name)
+		}
+		return obj.Type()
+	}
+	target := varType("vTarget")
+	tupleNoPP := types.NewTuple(types.NewVar(token.NoPos, pkg, "a", varType("vPtrS")))
+	tupleWithPP := types.NewTuple(types.NewVar(token.NoPos, pkg, "a", varType("vPP")))
+
+	tests := []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{name: "nil", typ: nil, want: false},
+		{name: "int", typ: varType("vInt"), want: false},
+		{name: "*S", typ: varType("vPtrS"), want: false},
+		{name: "**S", typ: varType("vPP"), want: true},
+		{name: "named **S", typ: varType("vNamedPP"), want: true},
+		{name: "unsafe.Pointer", typ: varType("vUnsafe"), want: true},
+		{name: "[]**S", typ: varType("vSlicePP"), want: true},
+		{name: "[]*S", typ: varType("vSlicePtr"), want: false},
+		{name: "[2]**S", typ: varType("vArrPP"), want: true},
+		{name: "chan **S", typ: varType("vChanPP"), want: true},
+		{name: "map[string]**S", typ: varType("vMapValPP"), want: true},
+		{name: "map[**S]int", typ: varType("vMapKeyPP"), want: true},
+		{name: "struct with **S", typ: varType("vHolder"), want: true},
+		{name: "*struct with **S", typ: varType("vPtrHolder"), want: true},
+		{name: "recursive struct without **S", typ: varType("vRecNoPP"), want: false},
+		{name: "recursive struct with **S", typ: varType("vRecWithPP"), want: true},
+		{name: "*testing.T", typ: varType("vTestingT"), want: false},
+		{name: "any", typ: varType("vAny"), want: false},
+		{name: "tuple without **S", typ: tupleNoPP, want: false},
+		{name: "tuple with **S", typ: tupleWithPP, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeMayContainPtrTo(tc.typ, target); got != tc.want {
+				t.Errorf("typeMayContainPtrTo(%v, %v) = %v, want %v", tc.typ, target, got, tc.want)
+			}
+		})
+	}
+	if typeMayContainPtrTo(varType("vPP"), nil) {
+		t.Error("typeMayContainPtrTo with nil target should be false")
+	}
+}
+
+func TestPerWriteTaintAddrPrecisionAndPolicyRevocation(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func Nil(_ TestingT, _ any, _ ...any)    {}
+func NotNil(_ TestingT, _ any, _ ...any) {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func Nil(_ TestingT, _ any, _ ...any) bool    { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"rev/rev.go": `package rev
+
+import (
+	"errors"
+	"net/http"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+func (s *S) Method() {}
+
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type HolderPP struct{ PP **S }
+func (h *HolderPP) Clear() {}
+
+type Server struct{ fn func() }
+func (s *Server) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+func (s *Server) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+func open() (*S, error)       { return &S{}, nil }
+func newClient() *http.Client { return &http.Client{} }
+func mutatePP(_ **S)          {}
+func resetBoolPP(_ **S) bool  { return false }
+func mutateHolder(_ HolderPP) {}
+func mutateAny(_ any)         {}
+func useInt(_ int)            {}
+func getFnPair(fn func()) (func(), error) {
+	return fn, nil
+}
+
+func perWriteIsolatesClientFromReset(p *S) {
+	if p == nil {
+		return
+	}
+	var once sync.Once
+	var client *http.Client
+	var reset func()
+	once.Do(func() {
+		client = newClient()
+		reset = func() { p = nil }
+	})
+	if client == nil {
+		return
+	}
+	_, _ = client.Get("a")
+	_, _ = client.Get("b")
+
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func perWriteLocalVarAndOuterRefPropagation(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	var reset func()
+	installLocal := func() {
+		fn := func() { p = nil }
+		reset = fn
+	}
+	installLocal()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	var otherFn func()
+	wrapperLocal := func() {
+		fn := otherFn
+		fn()
+	}
+	otherFn = func() { q = nil }
+	q = &S{}
+	wrapperLocal()
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+}
+
+func perWriteNestedFuncLitRefAndMethodExprReceiver(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	var helper, reset func()
+	install := func() {
+		reset = func() { helper() }
+	}
+	install()
+	helper = func() { p = nil }
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	srv := &Server{}
+	installSrv := func() {
+		fn := func() { q = nil }
+		(*Server).OnReset(srv, fn)
+	}
+	installSrv()
+	q = &S{}
+	srv.Reset()
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+}
+
+func addrTakenCompositeAndOrderIndependentClosureKills(p, q, r, s *S) {
+	if p == nil || q == nil || r == nil || s == nil {
+		return
+	}
+	// Taking &p without passing it keeps guard even across p.Method().
+	pp := &p
+	p.Method()
+	_ = p.X
+	// Passing struct holding &p kills p.
+	mutateHolder(HolderPP{PP: pp})
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	// Receiver holding &q kills q.
+	h := &HolderPP{PP: &q}
+	h.Clear()
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+
+	// Direct &r wrapped in any(...) passed to call kills r.
+	mutateAny(any(&r))
+	_ = r.X // want "pointer \"r\" has a nil check that does not dominate this use"
+
+	// Closure *ss = nil declared BEFORE ss = &s still kills s.
+	var ss **S
+	clearLater := func() {
+		if ss != nil {
+			*ss = nil
+		}
+	}
+	ss = &s
+	s = &S{}
+	clearLater()
+	_ = s.X // want "pointer \"s\" has a nil check that does not dominate this use"
+}
+
+func closureSafeNonNilStarWriteAndMutatePPCall(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	pp := &p
+	safeUpdate := func() {
+		if pp != nil {
+			*pp = &S{}
+		}
+	}
+	safeUpdate()
+	_ = p.X
+
+	qq := &q
+	clearCall := func() { mutatePP(qq) }
+	clearCall()
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+}
+
+func addrClassificationTakeOnlyVsAliasCall(p, q *S) {
+	useInt(p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	pp := &p
+	_ = pp
+	if p == nil {
+		return
+	}
+
+	qq := &q
+	useInt(q.X) // want "pointer \"q\" is used in this function but never nil-checked"
+	mutatePP(qq)
+	if q == nil {
+		return
+	}
+}
+
+func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	if res1 != nil {
+		_ = res1.X
+	} else {
+		_ = res1.X // want "pointer \"res1\" has a nil check that does not dominate this use"
+	}
+
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	switch res2 {
+	case nil:
+		_ = res2.X // want "pointer \"res2\" has a nil check that does not dominate this use"
+	}
+
+	res3, err3 := open()
+	if err3 != nil {
+		return
+	}
+	require.Nil(t, res3)
+	_ = res3.X // want "pointer \"res3\" has a nil check that does not dominate this use"
+
+	res4, err4 := open()
+	if err4 != nil {
+		return
+	}
+	if assert.Nil(t, res4) {
+		_ = res4.X // want "pointer \"res4\" has a nil check that does not dominate this use"
+	}
+
+	res5, err5 := open()
+	if err5 != nil {
+		return
+	}
+	if !assert.NotNil(t, res5) {
+		_ = res5.X // want "pointer \"res5\" has a nil check that does not dominate this use"
+	}
+
+	var target *MyErr
+	if errors.As(err, &target) {
+		if target == nil {
+			_ = target.Msg // want "pointer \"target\" has a nil check that does not dominate this use"
+		}
+	}
+
+	res6, err6 := open()
+	if err6 != nil {
+		return
+	}
+	alias := res6
+	if alias == nil {
+		_ = alias.X // want "pointer \"alias\" has a nil check that does not dominate this use"
+	}
+
+	var mixed *S
+	if cond {
+		mixed = &S{}
+	} else {
+		var merr error
+		mixed, merr = open()
+		if merr != nil {
+			return
+		}
+	}
+	if mixed == nil {
+		_ = mixed.X // want "pointer \"mixed\" has a nil check that does not dominate this use"
+	}
+}
+
+func deferAliasPreservesGuard(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	defer mutatePP(pp)
+	_ = p.X
+}
+
+func multiReturnAndNestedRefsInClosure(p, q, r *S, ch chan func()) {
+	if p == nil || q == nil || r == nil {
+		return
+	}
+	var reset, other func()
+	var err error
+	installPair := func() {
+		var unused func()
+		_ = unused
+		reset, err = getFnPair(func() { p = nil })
+		_ = err
+	}
+	installPair()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	var cbs []func()
+	cbs = append(cbs, func() { q = nil })
+	var runner func()
+	installRange := func() {
+		runner = func() {
+			for _, cb := range cbs {
+				cb()
+			}
+		}
+	}
+	installRange()
+	q = &S{}
+	runner()
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+
+	other = func() { r = nil }
+	var sender func() func()
+	installSendRet := func() {
+		sender = func() func() {
+			var local = other
+			ch <- local
+			return local
+		}
+	}
+	installSendRet()
+	r = &S{}
+	fn := sender()
+	fn()
+	_ = r.X // want "pointer \"r\" has a nil check that does not dominate this use"
+}
+
+func sameNodeAliasCallAndPolicyTrustedPtrEq(p, q *S) bool {
+	qq := &q
+	res := q.X > 0 && resetBoolPP(qq) && q != nil // want "pointer \"q\" is used in this function but never nil-checked"
+
+	v, err := open()
+	if err != nil {
+		return res
+	}
+	if p == v {
+		if p == nil {
+			_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		}
+	}
+	if v == p {
+		if p == nil {
+			_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		}
+	}
+	return res
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "rev")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryIncompleteGuard,  // perWriteIsolatesClientFromReset
+				CategoryIncompleteGuard,  // perWriteLocalVarAndOuterRefPropagation p
+				CategoryIncompleteGuard,  // perWriteLocalVarAndOuterRefPropagation q
+				CategoryIncompleteGuard,  // perWriteNestedFuncLitRefAndMethodExprReceiver p
+				CategoryIncompleteGuard,  // perWriteNestedFuncLitRefAndMethodExprReceiver q
+				CategoryIncompleteGuard,  // addrTakenCompositeAndOrderIndependentClosureKills p
+				CategoryIncompleteGuard,  // addrTakenCompositeAndOrderIndependentClosureKills q
+				CategoryIncompleteGuard,  // addrTakenCompositeAndOrderIndependentClosureKills r
+				CategoryIncompleteGuard,  // addrTakenCompositeAndOrderIndependentClosureKills s
+				CategoryIncompleteGuard,  // closureSafeNonNilStarWriteAndMutatePPCall q
+				CategoryIncompleteGuard,  // addrClassificationTakeOnlyVsAliasCall p
+				CategoryUnguardedPointer, // addrClassificationTakeOnlyVsAliasCall q
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants res1
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants res2
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants res3
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants res4
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants res5
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants target
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants alias
+				CategoryIncompleteGuard,  // policyTrustedRevocationVariants mixed
+				CategoryIncompleteGuard,  // multiReturnAndNestedRefsInClosure p
+				CategoryIncompleteGuard,  // multiReturnAndNestedRefsInClosure q
+				CategoryIncompleteGuard,  // multiReturnAndNestedRefsInClosure r
+				CategoryUnguardedPointer, // sameNodeAliasCallAndPolicyTrustedPtrEq q
+				CategoryIncompleteGuard,  // sameNodeAliasCallAndPolicyTrustedPtrEq p == v
+				CategoryIncompleteGuard,  // sameNodeAliasCallAndPolicyTrustedPtrEq v == p
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestDefaultModePolicyTrustedRevocation(t *testing.T) {
+	src := `package defrev
+
+type S struct{ X int }
+
+func mapOkRevokedOnNilBranch(m map[string]*S, k string) {
+	if v, ok := m[k]; ok {
+		if v == nil {
+			_ = v.X // want "pointer \"v\" has a nil check that does not dominate this use"
+		}
+	}
+}
+
+func typeSwitchRevokedOnNilBranch(x any) {
+	switch v := x.(type) {
+	case *S:
+		if v == nil {
+			_ = v.X // want "pointer \"v\" has a nil check that does not dominate this use"
+		}
+	}
+}
+
+func typeAssertOkRevokedOnNilBranch(x any) {
+	if v, ok := x.(*S); ok {
+		if v == nil {
+			_ = v.X // want "pointer \"v\" has a nil check that does not dominate this use"
+		}
+	}
+}
+`
+	dir := writeTestFiles(t, map[string]string{"defrev/defrev.go": src})
+	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "defrev")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	diags := results[0].Diagnostics
+	if len(diags) != 3 {
+		t.Fatalf("got %d diagnostics (%+v), want 3", len(diags), diags)
+	}
+	for i, d := range diags {
+		if d.Category != CategoryIncompleteGuard {
+			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, CategoryIncompleteGuard)
+		}
 	}
 }
