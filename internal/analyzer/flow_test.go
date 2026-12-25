@@ -1,0 +1,838 @@
+package analyzer
+
+import (
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"testing"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/analysistest"
+	"golang.org/x/tools/go/analysis/passes/inspect"
+	"golang.org/x/tools/go/ast/inspector"
+)
+
+func TestFlowStateLattice(t *testing.T) {
+	vErr := types.NewVar(token.NoPos, nil, "err", types.Universe.Lookup("error").Type())
+	vOk := types.NewVar(token.NoPos, nil, "ok", types.Typ[types.Bool])
+
+	var bottom flowState
+	if !bottom.equal(bottom.clone()) {
+		t.Fatal("bottom should equal cloned bottom")
+	}
+
+	s1 := flowState{reachable: true}
+	s1.nonNil.set(0)
+	s1.nonNil.set(1)
+	s1.addErrLink(vErr, 2)
+	s1.addOkLink(vOk, 3)
+
+	s2 := flowState{reachable: true}
+	s2.nonNil.set(1)
+	s2.nonNil.set(4)
+	s2.addErrLink(vErr, 2)
+	s2.addErrLink(vErr, 5)
+	s2.addOkLink(vOk, 6)
+
+	if bottom.equal(s1) || s1.equal(s2) {
+		t.Fatal("distinct states should not be equal")
+	}
+	if !meetFlowState(bottom, s1).equal(s1) {
+		t.Fatal("meet(bottom, s1) should equal s1")
+	}
+	if !meetFlowState(s1, bottom).equal(s1) {
+		t.Fatal("meet(s1, bottom) should equal s1")
+	}
+
+	m := meetFlowState(s1, s2)
+	if !m.reachable || m.nonNil.has(0) || !m.nonNil.has(1) || m.nonNil.has(4) {
+		t.Fatalf("unexpected meet nonNil: %+v", m.nonNil)
+	}
+	if !m.errLinks[vErr].has(2) || m.errLinks[vErr].has(5) {
+		t.Fatalf("unexpected meet errLinks: %+v", m.errLinks)
+	}
+	if len(m.okLinks) != 0 {
+		t.Fatalf("expected disjoint okLinks to drop, got %+v", m.okLinks)
+	}
+
+	m.promoteErrLink(vErr)
+	if !m.nonNil.has(2) || len(m.errLinks) != 0 {
+		t.Fatalf("promoteErrLink failed: %+v", m)
+	}
+
+	// Verify linkMapsEqual detects different keys and different bitsets.
+	aMap := map[types.Object]bitSet{vErr: s1.nonNil.clone()}
+	bMap := map[types.Object]bitSet{vOk: s1.nonNil.clone()}
+	cMap := map[types.Object]bitSet{vErr: s2.nonNil.clone()}
+	if linkMapsEqual(aMap, bMap) || linkMapsEqual(aMap, cMap) {
+		t.Fatal("linkMapsEqual returned true for unequal maps")
+	}
+
+	// Verify clearBitInLinkMap removes empty entries and keeps remaining bits.
+	bs := bitSet{}
+	bs.set(2)
+	bs.set(3)
+	lm := map[types.Object]bitSet{vErr: bs}
+	clearBitInLinkMap(lm, 2)
+	if !lm[vErr].has(3) || lm[vErr].has(2) {
+		t.Fatalf("clearBitInLinkMap partial clear failed: %+v", lm)
+	}
+	clearBitInLinkMap(lm, 3)
+	if len(lm) != 0 {
+		t.Fatalf("clearBitInLinkMap should delete empty entry, got %+v", lm)
+	}
+}
+
+func TestErrorsAsTypeSimulated(t *testing.T) {
+	// Exercise errors.AsType[E](err) in a Go-version-independent way using an
+	// in-memory "errors" package so Go 1.25 CI covers the exact errors.AsType
+	// link resolution code paths in both default and -strict modes.
+	fset := token.NewFileSet()
+	errSrc := `package errors
+func AsType[E error](err error) (E, bool) { var zero E; return zero, false }
+`
+	errFile, err := parser.ParseFile(fset, "errors.go", errSrc, 0)
+	if err != nil {
+		t.Fatalf("parse synthetic errors: %v", err)
+	}
+	errPkg, err := (&types.Config{}).Check("errors", fset, []*ast.File{errFile}, nil)
+	if err != nil {
+		t.Fatalf("typecheck synthetic errors: %v", err)
+	}
+
+	userSrc := `package useastype
+
+import "errors"
+
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func okDirect(err error) {
+	if e, ok := errors.AsType[*MyErr](err); ok {
+		_ = e.Msg
+	}
+}
+
+func okEdgeReassign(err error) {
+	e, ok := errors.AsType[*MyErr](err)
+	if !ok {
+		e = &MyErr{Msg: "fallback"}
+	}
+	_ = e.Msg
+}
+
+func badBlankOk(err error) {
+	e, _ := errors.AsType[*MyErr](err)
+	_ = e.Msg
+}
+
+func badUseBeforeOk(err error) {
+	e, ok := errors.AsType[*MyErr](err)
+	_ = e.Msg
+	if ok {
+		_ = e.Msg
+	}
+}
+`
+	userFile, err := parser.ParseFile(fset, "use.go", userSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse userSrc: %v", err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	imp := mapImporter{pkgs: map[string]*types.Package{"errors": errPkg}, fallback: importer.Default()}
+	pkg, err := (&types.Config{Importer: imp}).Check("useastype", fset, []*ast.File{userFile}, info)
+	if err != nil {
+		t.Fatalf("typecheck userSrc: %v", err)
+	}
+
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := NewAnalyzer(Config{Strict: strict})
+			var diags []analysis.Diagnostic
+			pass := &analysis.Pass{
+				Analyzer:  a,
+				Fset:      fset,
+				Files:     []*ast.File{userFile},
+				Pkg:       pkg,
+				TypesInfo: info,
+				ResultOf: map[*analysis.Analyzer]any{
+					inspect.Analyzer: inspector.New([]*ast.File{userFile}),
+				},
+				Report: func(d analysis.Diagnostic) {
+					diags = append(diags, d)
+				},
+			}
+			if _, err := a.Run(pass); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if len(diags) != 2 {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 2", strict, len(diags), diags)
+			}
+			for _, d := range diags {
+				if d.Category != CategoryUnguardedPointer {
+					t.Errorf("strict=%v: diag %q category = %q, want %q", strict, d.Message, d.Category, CategoryUnguardedPointer)
+				}
+			}
+		})
+	}
+}
+
+type mapImporter struct {
+	pkgs     map[string]*types.Package
+	fallback types.Importer
+}
+
+func (m mapImporter) Import(path string) (*types.Package, error) {
+	if p, ok := m.pkgs[path]; ok {
+		return p, nil
+	}
+	return m.fallback.Import(path)
+}
+
+func TestFlowEdgeCasesAndExpressions(t *testing.T) {
+	// Exercise additional Go constructs (defer, go, inc/dec, send, slice,
+	// index, type-expr conversions, vendor path stripping, nil-safety guards,
+	// method expressions on testify Assertions, deeply nested branches, etc.).
+	src := `package edge
+
+type S struct {
+	X    int
+	Flag bool
+	Next *S
+}
+
+func (s *S) Close() {}
+
+func noTrackedUses(x int) int {
+	return x + 1
+}
+
+func deferAndGoAndIncDec(p, q *S, ch chan int) {
+	defer p.Close() // want "pointer \"p\" has a nil check that does not dominate this use"
+	go q.Close()    // want "pointer \"q\" is used in this function but never nil-checked"
+	if p != nil {
+		p.X++
+		ch <- p.X
+		var m = map[string]*S{"a": p}
+		_ = m
+		var m2 = make(map[string]*S)
+		_ = m2
+		sl := []int{1, 2, 3}
+		_ = sl[p.X:p.X:p.X]
+		_ = (*p).X
+		_ = p.Next
+	}
+}
+
+func parallelSwapErrKill() {
+	p, err := makePair()
+	p, err = p, makeErr()
+	if err != nil {
+		return
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func valueSpecZeroAndMulti() {
+	var p *S
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	var q, err = makePair()
+	if err != nil {
+		return
+	}
+	_ = q.X
+}
+
+func compoundAssignDeref(p *S) {
+	p.X += 1 // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func condExprForms(p *S, x int, flagCh <-chan bool) {
+	if !(x > 0) && (p != nil) {
+		_ = p.X
+	}
+	if true == (p != nil) {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+	if <-flagCh {
+		_ = x
+	}
+	if p != nil {
+		if p.Flag {
+			_ = p.X
+		}
+	}
+	_ = genericTwo[int, *S](0, p)
+}
+
+func genericTwo[A, B any](a A, b B) B { return b }
+
+func makePair() (*S, error) { return &S{}, nil }
+func makeErr() error        { return nil }
+`
+	dir := writeTestFiles(t, map[string]string{"edge/edge.go": src})
+	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "edge")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	if got := len(results[0].Diagnostics); got != 6 {
+		t.Fatalf("got %d diagnostics, want 6", got)
+	}
+}
+
+func TestTerminatorAndHelperNilSafety(t *testing.T) {
+	if !mayReturn(nil, nil) {
+		t.Error("mayReturn(nil, nil) should be true")
+	}
+	if kind, arg := classifyTestifyCall(nil, nil); kind != testifyGuardNone || arg != nil {
+		t.Errorf("classifyTestifyCall(nil, nil) = (%v, %v), want (none, nil)", kind, arg)
+	}
+	if errorsAsTarget(nil, nil) != nil {
+		t.Error("errorsAsTarget(nil, nil) should be nil")
+	}
+	if isErrorsAsTypeCall(nil, nil) {
+		t.Error("isErrorsAsTypeCall(nil, nil) should be false")
+	}
+	if isUnsafeNoEvalCall(nil, nil) {
+		t.Error("isUnsafeNoEvalCall(nil, nil) should be false")
+	}
+	if isBuiltinCall(nil, nil, "panic") {
+		t.Error("isBuiltinCall(nil, nil) should be false")
+	}
+	if fn, sel := calleeFunc(nil, nil); fn != nil || sel != nil {
+		t.Errorf("calleeFunc(nil, nil) = (%v, %v), want (nil, nil)", fn, sel)
+	}
+	if isTestingPointerType(nil) {
+		t.Error("isTestingPointerType(nil) should be false")
+	}
+	if implementsError(nil) || isMapType(nil) || isBoolType(nil) {
+		t.Error("type predicates should return false for nil")
+	}
+	if _, ok := boolConstVal(nil, nil); ok {
+		t.Error("boolConstVal(nil, nil) should be false")
+	}
+	if checkFunc(nil, nil, DefaultConfig(), nil, nil) != nil {
+		t.Error("checkFunc(nil, nil, ...) should be nil")
+	}
+
+	t.Run("stripVendor", func(t *testing.T) {
+		tests := []struct {
+			in, want string
+		}{
+			{in: "os", want: "os"},
+			{in: "vendor/github.com/stretchr/testify/require", want: "github.com/stretchr/testify/require"},
+			{in: "example.com/app/vendor/github.com/stretchr/testify/assert", want: "github.com/stretchr/testify/assert"},
+		}
+		for _, tc := range tests {
+			if got := stripVendor(tc.in); got != tc.want {
+				t.Errorf("stripVendor(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestFlow1ReviewRegressions(t *testing.T) {
+	tests := []struct {
+		name      string
+		src       string
+		wantCats  []string
+		wantCount int
+	}{
+		{
+			name: "F1 monotone ok link in loop and pre-initialized errors.As",
+			src: `package regf1
+
+import "errors"
+
+type S struct{ X int }
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+func getPtr() *S { return nil }
+
+func loopOkMonotone(flag bool) {
+	p := &S{}
+	for i := 0; i < 3; i++ {
+		ok := p != nil
+		if flag {
+		}
+		if ok {
+			_ = p.X
+		}
+		p = getPtr()
+	}
+}
+
+func preInitErrorsAs(err error) {
+	target := &MyErr{}
+	ok := errors.As(err, &target)
+	if ok {
+		_ = target.Msg
+	}
+}
+
+func preInitErrorsAsOutsideIf(err error) {
+	target := &MyErr{}
+	ok := errors.As(err, &target)
+	_ = ok
+	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
+}
+`,
+			wantCount: 1,
+			wantCats:  []string{CategoryUnguardedPointer},
+		},
+		{
+			name: "F2 parallel and duplicate assignments cannot resurrect killed facts",
+			src: `package regf2
+
+type S struct{ X int }
+func getPtr() *S          { return nil }
+func open() (*S, error)   { return &S{}, nil }
+func resetInt(p **S) int {
+	if p != nil {
+		*p = nil
+	}
+	return 0
+}
+func clearErr(e *error) int {
+	if e != nil {
+		*e = nil
+	}
+	return 0
+}
+
+func parallelOverwriteInvalidatesOk(p *S) {
+	p, ok := getPtr(), p != nil
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func parallelOverwriteInvalidatesExistingOk(p *S) {
+	ok := p != nil
+	p, ok = getPtr(), ok
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func parallelAddrTakenInvalidatesCopy() {
+	p := &S{}
+	_, q := resetInt(&p), p
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func parallelAddrTakenInvalidatesErrLink() {
+	res, err := open()
+	_, q := clearErr(&err), res
+	if err != nil {
+		return
+	}
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func duplicateLhsClearsEarlierNonNil() {
+	var p *S
+	p, p = &S{}, nil
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func duplicateLhsLastSlotNonNilIsSafe() {
+	var p *S
+	p, p = nil, &S{}
+	_ = p.X
+}
+
+func parallelAddrTakenOtherSlotInvalidatesOk() {
+	p := &S{}
+	_, ok := resetInt(&p), p != nil
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+`,
+			wantCount: 6,
+			wantCats: []string{
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+			},
+		},
+		{
+			name: "F3 addr-taken kills in cond, switch case, compound assign, incdec, and LHS",
+			src: `package regf3
+
+type S struct{ X int }
+func resetErr(p **S) error {
+	if p != nil {
+		*p = nil
+	}
+	return nil
+}
+func resetInt(p **S) int {
+	if p != nil {
+		*p = nil
+	}
+	return 0
+}
+
+func condEqlErr(p *S) {
+	if p == nil {
+		return
+	}
+	if resetErr(&p) == nil {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func condEqlInt(p *S) {
+	if p == nil {
+		return
+	}
+	if resetInt(&p) == 0 {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func condRelOp(p *S) {
+	if p == nil {
+		return
+	}
+	if resetInt(&p) > 0 {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func switchCaseAddrTaken(p *S, x int) {
+	if p == nil {
+		return
+	}
+	switch x {
+	case resetInt(&p):
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	default:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func compoundAssignAddrTaken(p *S) {
+	if p == nil {
+		return
+	}
+	x := 1
+	x += resetInt(&p)
+	_ = x
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func incDecAndLhsAddrTaken(p *S) {
+	if p == nil {
+		return
+	}
+	arr := []int{0, 1}
+	arr[resetInt(&p)]++
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func rangeAndSelectLhsAddrTaken(p *S, ch <-chan int) {
+	if p == nil {
+		return
+	}
+	arr := []int{0, 1}
+	for arr[resetInt(&p)] = range arr {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+	if p == nil {
+		return
+	}
+	select {
+	case arr[resetInt(&p)] = <-ch:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+`,
+			wantCount: 9,
+			wantCats: []string{
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+			},
+		},
+		{
+			name: "F5 self-linked error pointer is not treated as non-nil when nil",
+			src: `package regf5
+
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+func openErrPtr() (*MyErr, *MyErr) { return nil, nil }
+
+func selfLinkedErrorPtr() {
+	var e *MyErr
+	e, e = openErrPtr()
+	if e == nil {
+		_ = e.Msg // want "pointer \"e\" has a nil check that does not dominate this use"
+	}
+}
+`,
+			wantCount: 1,
+			wantCats:  []string{CategoryIncompleteGuard},
+		},
+		{
+			name: "F6 converted pointer deref and dot-imported unsafe",
+			src: `package regf6
+
+import . "unsafe"
+
+type S struct{ X int }
+type NamedSPtr *S
+type NamedIntPtr *int
+
+func convertedPtrUnguarded(p NamedSPtr, ip NamedIntPtr) {
+	_ = (*S)(p).X   // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = *(*int)(ip) // want "pointer \"ip\" is used in this function but never nil-checked"
+}
+
+func convertedPtrGuarded(p NamedSPtr, ip NamedIntPtr) {
+	if p != nil {
+		_ = (*S)(p).X
+	}
+	if ip != nil {
+		_ = *(*int)(ip)
+	}
+}
+
+func dotImportUnsafeSafe(p *S) {
+	_ = Sizeof(*p)
+	_ = Alignof(*p)
+	_ = Offsetof(p.X)
+}
+`,
+			wantCount: 2,
+			wantCats:  []string{CategoryUnguardedPointer, CategoryUnguardedPointer},
+		},
+		{
+			name: "R1 condIn pre-kill in parallel bool assignment",
+			src: `package regr1
+
+type S struct{ X int }
+func open() (*S, error) { return &S{}, nil }
+func clearErr(e *error) int {
+	if e != nil {
+		*e = nil
+	}
+	return 0
+}
+func resetInt(p **S) int {
+	if p != nil {
+		*p = nil
+	}
+	return 0
+}
+func setTrue(b *bool) int {
+	if b != nil {
+		*b = true
+	}
+	return 0
+}
+
+func parallelClearErrBreaksErrEqNil() {
+	res, err := open()
+	_, ok := clearErr(&err), err == nil
+	if ok {
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	}
+}
+
+func parallelResetQBreaksPtrEq(p *S) {
+	q := &S{}
+	_, ok := resetInt(&q), p == q
+	if ok {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func parallelSetTrueBreaksOkIdent(p *S) {
+	ok := p != nil
+	_, ok2 := setTrue(&ok), ok
+	if ok2 {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+`,
+			wantCount: 3,
+			wantCats: []string{
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+			},
+		},
+		{
+			name: "R2 tagged switch skips tag refinement after case mutates tag",
+			src: `package regr2
+
+type S struct{ X int }
+func resetPtr(p **S) *S {
+	if p != nil {
+		*p = nil
+	}
+	return nil
+}
+
+func switchTagMutatedBeforeNilCase(p *S) {
+	switch p {
+	case resetPtr(&p):
+		return
+	case nil:
+		return
+	default:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func switchTagMutatedAfterNilCase(p *S) {
+	switch p {
+	case nil:
+		return
+	case resetPtr(&p):
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	default:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func switchTagUnmutatedSafe(p *S) {
+	switch p {
+	case nil:
+		return
+	default:
+		_ = p.X
+	}
+}
+`,
+			wantCount: 3,
+			wantCats: []string{
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+			},
+		},
+		{
+			name: "R3 pointer-only conversion unwrapping in nil checks rejects interfaces",
+			src: `package regr3
+
+import "unsafe"
+
+type S struct{ X int }
+type NamedSPtr *S
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func convertedPtrNilCheckGuarded(p NamedSPtr, q *S) {
+	if (*S)(p) != nil {
+		_ = (*S)(p).X
+	}
+	if unsafe.Pointer(q) != nil {
+		_ = q.X
+	}
+	if (*S)(p) == nil {
+		return
+	}
+	_ = (*S)(p).X
+}
+
+func convertedPtrNilCheckNoExit(p NamedSPtr) {
+	if (*S)(p) == nil {
+		_ = "no exit"
+	}
+	_ = (*S)(p).X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func interfaceConversionNotUnwrapped(e *MyErr, p *S) {
+	if error(e) != nil {
+		_ = e.Msg // want "pointer \"e\" is used in this function but never nil-checked"
+	}
+	if any(p) != nil {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func switchInterfaceConversionNotUnwrapped(e *MyErr) {
+	switch error(e) {
+	case nil:
+		return
+	default:
+		_ = e.Msg // want "pointer \"e\" is used in this function but never nil-checked"
+	}
+}
+`,
+			wantCount: 4,
+			wantCats: []string{
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"reg/reg.go": tc.src})
+			a := NewAnalyzer(DefaultConfig())
+			results := analysistest.Run(t, dir, a, "reg")
+			if len(results) != 1 {
+				t.Fatalf("got %d results, want 1", len(results))
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != tc.wantCount {
+				t.Fatalf("got %d diagnostics (%+v), want %d", len(diags), diags, tc.wantCount)
+			}
+			for i, d := range diags {
+				if d.Category != tc.wantCats[i] {
+					t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, tc.wantCats[i])
+				}
+			}
+		})
+	}
+}

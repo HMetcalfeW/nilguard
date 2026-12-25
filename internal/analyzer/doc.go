@@ -1,31 +1,45 @@
 // Package analyzer implements the core nilguard static analysis pass.
 //
-// # Policy Overview
+// # Flow-Sensitive Engine
 //
 // For each function (a top-level function declaration or a function literal),
-// nilguard enforces the following rule:
+// nilguard performs an intraprocedural forward must-non-nil dataflow analysis
+// over a control-flow graph constructed directly via
+// golang.org/x/tools/go/cfg.New (avoiding ctrlflow.Analyzer fact-loading
+// overhead). Functions with zero tracked pointer dereferences skip CFG
+// construction entirely.
 //
-//	If a pointer-typed variable identifier is used anywhere in the function body,
-//	that same identifier must have at least one qualifying nil-check somewhere
-//	in that function body. Nested function literals are treated as separate
-//	functions and do not share checks or uses with their enclosing functions.
-//
-// A "use" is any of the following:
+// A "use" is any dereference of a tracked pointer variable:
 //
 //   - Star dereference: *p
-//   - Selector on a pointer base: p.Field
+//   - Selector on a pointer base: p.Field or &p.Field
 //   - Method call on a pointer base: p.Method()
 //
-// Type expressions such as *SPtr (where SPtr is a pointer type alias) are not
-// treated as pointer value dereferences.
+// Type expressions such as *SPtr (where SPtr is a pointer type alias) and
+// compile-time unsafe.Sizeof/Alignof/Offsetof arguments are not treated as
+// pointer value dereferences. Pointer-constrained type parameters (e.g.
+// [P ~*T]) are skipped safely; explicit *T pointers over type parameters are
+// analyzed normally.
 //
-// A "qualifying nil-check" is any of:
+// Non-nil facts are established along dominating control-flow paths by:
 //
-//   - An if statement whose condition checks `p != nil` (using the predeclared
-//     unshadowed nil), including compound conditions.
-//   - An if statement whose condition checks `p == nil` and whose "then" branch
-//     exits early via return, panic(...), break, continue, or goto.
-//   - Two-value type assertions (`v, ok := x.(*T)`) and type switches.
+//   - Nil comparisons with unshadowed nil (`p != nil`, `p == nil` with early
+//     exit or reassignment), including short-circuit &&, ||, !, and switch
+//     statements (both tagged and tagless).
+//   - Local non-nil origins (`&T{}`, safe `&v`, `new(T)`, map literals,
+//     `make(map...)`) and copy-alias propagation (`q := p`).
+//   - Branch-edge `err` and `ok` links: `(T, error)` returns on `err == nil`,
+//     `errors.As(err, &target)` and Go 1.26 `errors.AsType[E](err)` on true
+//     branches in all modes, and comma-ok map lookups / type assertions /
+//     single-type switches (`case *T:`) in default mode (flagged in -strict).
+//   - Terminating calls (`panic`, `os.Exit`, `runtime.Goexit`, `log.Fatal*`,
+//     `(*log.Logger).Fatal*`, and `testing.TB` Fatal/FailNow/Skip methods).
+//   - Testify `require.NotNil*` / `require.NoError*` post-call refinement and
+//     `assert.NotNil*` / `assert.NoError*` inside boolean conditions.
+//
+// Statement uses are checked before assignment kills (`p = p.Next`), range loop
+// variables are killed on range-body entry to prevent back-edge leaks, and
+// select receive assignments kill their targets only inside the chosen case.
 //
 // # Configuration and Isolation
 //
@@ -44,7 +58,10 @@
 // # Diagnostics
 //
 // Diagnostics are emitted in deterministic sorted order (by position, rule
-// category, then message) and carry rule IDs via analysis.Diagnostic.Category
-// (e.g. NG001). The Analyzer does not perform any I/O beyond reporting
-// diagnostics through analysis.Pass.
+// category, then message) and carry rule IDs via analysis.Diagnostic.Category:
+//
+//   - NG001 (CategoryUnguardedPointer): pointer used with no nil check in the
+//     function.
+//   - NG004 (CategoryIncompleteGuard): pointer has a nil check in the function
+//     that does not dominate the dereference.
 package analyzer

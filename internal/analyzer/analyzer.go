@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"go/types"
 	"slices"
 	"strings"
 
@@ -31,7 +30,7 @@ func NewAnalyzer(cfg Config) *analysis.Analyzer {
 
 	a := &analysis.Analyzer{
 		Name: "nilguard",
-		Doc:  "flags pointers used in a function without any nil check in that function",
+		Doc:  "enforces dominating nil checks before pointer dereferences using flow-sensitive CFG analysis",
 		URL:  DocURL,
 		Requires: []*analysis.Analyzer{
 			inspect.Analyzer,
@@ -139,7 +138,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if body == nil {
 			return false
 		}
-		pending = append(pending, checkFunc(pass, body, noLint, fileIndex)...)
+		pending = append(pending, checkFunc(pass, body, cfg, noLint, fileIndex)...)
 		return true
 	})
 
@@ -185,155 +184,4 @@ func sortDiagnostics(diags []pendingDiagnostic) {
 		}
 		return cmp.Compare(a.message, b.message)
 	})
-}
-
-type funcTracker struct {
-	info *types.Info
-	ptrs map[types.Object]*pointerUseInfo
-}
-
-func (t *funcTracker) recordUse(id *ast.Ident, pos token.Pos) {
-	if !isPointerIdent(t.info, id) {
-		return
-	}
-	obj := t.info.ObjectOf(id)
-	if obj == nil {
-		return
-	}
-	if _, ok := t.ptrs[obj]; !ok {
-		t.ptrs[obj] = &pointerUseInfo{firstPos: pos}
-	}
-}
-
-func (t *funcTracker) markChecked(id *ast.Ident) {
-	if !isPointerIdent(t.info, id) {
-		return
-	}
-	t.markCheckedByObj(t.info.ObjectOf(id))
-}
-
-func (t *funcTracker) markCheckedByObj(obj types.Object) {
-	if obj == nil {
-		return
-	}
-	info, ok := t.ptrs[obj]
-	if !ok {
-		info = &pointerUseInfo{}
-		t.ptrs[obj] = info
-	}
-	info.hasCheck = true
-}
-
-func (t *funcTracker) inspectNode(n ast.Node) bool {
-	switch x := n.(type) {
-	case *ast.FuncLit:
-		// Nested function literals are analyzed independently by run().
-		return false
-
-	case *ast.StarExpr:
-		if id := baseIdentOf(x.X); id != nil {
-			t.recordUse(id, x.Pos())
-		}
-
-	case *ast.SelectorExpr:
-		if id := baseIdentOf(x.X); id != nil {
-			t.recordUse(id, x.Pos())
-		}
-
-	case *ast.IfStmt:
-		t.handleIfStmt(x)
-
-	case *ast.AssignStmt:
-		t.handleTypeAssertAssign(x)
-
-	case *ast.TypeSwitchStmt:
-		t.handleTypeSwitch(x)
-	}
-
-	return true
-}
-
-func (t *funcTracker) handleIfStmt(x *ast.IfStmt) {
-	neqIdents, eqlIdents := collectNilChecks(t.info, x.Cond)
-	for _, id := range neqIdents {
-		t.markChecked(id)
-	}
-	if exitsEarly(x.Body) {
-		for _, id := range eqlIdents {
-			t.markChecked(id)
-		}
-	}
-}
-
-func (t *funcTracker) handleTypeAssertAssign(x *ast.AssignStmt) {
-	if len(x.Lhs) != 2 || len(x.Rhs) != 1 {
-		return
-	}
-	if _, ok := x.Rhs[0].(*ast.TypeAssertExpr); !ok {
-		return
-	}
-	resultID, ok := x.Lhs[0].(*ast.Ident)
-	if !ok {
-		return
-	}
-	obj := t.info.ObjectOf(resultID)
-	if obj == nil || obj.Type() == nil {
-		return
-	}
-	if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
-		t.markCheckedByObj(obj)
-	}
-}
-
-func (t *funcTracker) handleTypeSwitch(x *ast.TypeSwitchStmt) {
-	assign, ok := x.Assign.(*ast.AssignStmt)
-	if !ok || len(assign.Lhs) != 1 {
-		return
-	}
-	if _, ok := assign.Lhs[0].(*ast.Ident); !ok {
-		return
-	}
-	for _, stmt := range x.Body.List {
-		cc, ok := stmt.(*ast.CaseClause)
-		if !ok {
-			continue
-		}
-		if implObj := t.info.Implicits[cc]; implObj != nil {
-			t.markCheckedByObj(implObj)
-		}
-	}
-}
-
-// checkFunc performs per-function analysis for a single function body and
-// returns unsuppressed pending diagnostics.
-func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fileIndex map[string]bool) []pendingDiagnostic {
-	tracker := &funcTracker{
-		info: pass.TypesInfo,
-		ptrs: make(map[types.Object]*pointerUseInfo),
-	}
-
-	ast.Inspect(body, tracker.inspectNode)
-
-	var diags []pendingDiagnostic
-	for obj, info := range tracker.ptrs {
-		if info.firstPos == 0 || info.hasCheck {
-			continue
-		}
-		if !isFileInPackage(pass.Fset, fileIndex, info.firstPos) {
-			continue
-		}
-		if noLint.hasLine(pass.Fset, info.firstPos) {
-			continue
-		}
-		posn := pass.Fset.Position(info.firstPos)
-		diags = append(diags, pendingDiagnostic{
-			file:     posn.Filename,
-			line:     posn.Line,
-			col:      posn.Column,
-			pos:      info.firstPos,
-			category: CategoryUnguardedPointer,
-			message:  fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name()),
-		})
-	}
-	return diags
 }

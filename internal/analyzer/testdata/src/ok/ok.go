@@ -34,17 +34,13 @@ func guardedBlock(p *S) {
 	}
 }
 
-// checkAfterUse demonstrates that, for v1, the location of the check
-// within the function does not matter. As long as there is at least one
-// qualifying check for p somewhere in the function, all uses are satisfied.
-//
-// This function MUST NOT produce a diagnostic, even though the first use
-// of p occurs before the check.
-func checkAfterUse(p *S) {
-	_ = p.X
-	if p != nil {
-		_ = p.X
+// assignOnNilCheck demonstrates that reassigning a non-nil local origin inside
+// `if p == nil` establishes p as non-nil on both paths reaching the merge point.
+func assignOnNilCheck(p *S) {
+	if p == nil {
+		p = &S{}
 	}
+	_ = p.X
 }
 
 // passOnly demonstrates that simply passing a pointer as an argument,

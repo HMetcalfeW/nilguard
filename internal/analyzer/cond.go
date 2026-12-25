@@ -1,0 +1,327 @@
+package analyzer
+
+import (
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+)
+
+// cond evaluates a boolean expression recursively under in and returns the
+// refined abstract states for the true and false outcomes.
+//
+// It handles parentheses, logical negation (!), short-circuit && and ||,
+// nil comparisons, ok-linked boolean identifiers, errors.As(err, &target),
+// and testify assert.NotNil* / assert.NoError* calls.
+func (f *funcFlow) cond(expr ast.Expr, in flowState, emit bool) (flowState, flowState) {
+	if !in.reachable || expr == nil {
+		return in, in
+	}
+
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return f.cond(e.X, in, emit)
+
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			t, fl := f.cond(e.X, in, emit)
+			return fl, t
+		}
+		return f.condFallback(e, in, emit)
+
+	case *ast.BinaryExpr:
+		return f.condBinary(e, in, emit)
+
+	case *ast.Ident:
+		return f.condIdent(e, in)
+
+	case *ast.CallExpr:
+		return f.condCall(e, in, emit)
+
+	default:
+		return f.condFallback(expr, in, emit)
+	}
+}
+
+func (f *funcFlow) condFallback(expr ast.Expr, in flowState, emit bool) (flowState, flowState) {
+	f.evalExpr(expr, in, emit)
+	next := in.clone()
+	f.killAddrTakenInExpr(expr, &next)
+	return next, next.clone()
+}
+
+func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool) (flowState, flowState) {
+	switch e.Op {
+	case token.LAND:
+		tA, fA := f.cond(e.X, in, emit)
+		tB, fB := f.cond(e.Y, tA, emit)
+		return tB, meetFlowState(fA, fB)
+
+	case token.LOR:
+		tA, fA := f.cond(e.X, in, emit)
+		tB, fB := f.cond(e.Y, fA, emit)
+		return meetFlowState(tA, tB), fB
+
+	case token.EQL, token.NEQ:
+		f.evalExpr(e.X, in, emit)
+		f.evalExpr(e.Y, in, emit)
+		base := in.clone()
+		f.killAddrTakenInExpr(e.X, &base)
+		f.killAddrTakenInExpr(e.Y, &base)
+		return f.condEq(e.X, e.Y, e.Op, base)
+
+	default:
+		return f.condFallback(e, in, emit)
+	}
+}
+
+// condEq computes branch refinements for `lhs == rhs` or `lhs != rhs` without
+// re-evaluating dereferences in lhs/rhs (callers evaluate them once).
+func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState) (flowState, flowState) {
+	whenTrue, whenFalse := in.clone(), in.clone()
+
+	if isNil(f.info, rhs) {
+		if id := nilCompareIdent(f.info, lhs); id != nil {
+			f.applyNilCompare(id, op, &whenTrue, &whenFalse)
+		}
+		return whenTrue, whenFalse
+	}
+	if isNil(f.info, lhs) {
+		if id := nilCompareIdent(f.info, rhs); id != nil {
+			f.applyNilCompare(id, op, &whenTrue, &whenFalse)
+		}
+		return whenTrue, whenFalse
+	}
+
+	if okVal, isBool := boolConstVal(f.info, rhs); isBool {
+		if id := baseIdentOf(lhs); id != nil {
+			f.applyBoolCompare(id, op, okVal, &whenTrue, &whenFalse)
+		}
+		return whenTrue, whenFalse
+	}
+	if okVal, isBool := boolConstVal(f.info, lhs); isBool {
+		if id := baseIdentOf(rhs); id != nil {
+			f.applyBoolCompare(id, op, okVal, &whenTrue, &whenFalse)
+		}
+		return whenTrue, whenFalse
+	}
+
+	if op == token.EQL {
+		f.applyPtrEq(lhs, rhs, in, &whenTrue)
+	}
+	return whenTrue, whenFalse
+}
+
+func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, whenFalse *flowState) {
+	obj, ok := f.info.ObjectOf(id).(*types.Var)
+	if !ok {
+		return
+	}
+	if isPointerIdent(f.info, id) {
+		if pid, found := f.paths.lookupVar(obj); found {
+			if op == token.NEQ {
+				whenTrue.nonNil.set(pid)
+			} else {
+				whenFalse.nonNil.set(pid)
+			}
+		}
+	}
+	// Promote linked pointers on the branch where err == nil.
+	if op == token.NEQ {
+		whenFalse.promoteErrLink(obj)
+	} else {
+		whenTrue.promoteErrLink(obj)
+	}
+}
+
+func (f *funcFlow) applyBoolCompare(id *ast.Ident, op token.Token, val bool, whenTrue, whenFalse *flowState) {
+	obj := f.info.ObjectOf(id)
+	if obj == nil {
+		return
+	}
+	trueWhenEq := (op == token.EQL && val) || (op == token.NEQ && !val)
+	if trueWhenEq {
+		whenTrue.promoteOkLink(obj)
+	} else {
+		whenFalse.promoteOkLink(obj)
+	}
+}
+
+func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowState) {
+	lhsID, rhsID := unwrapPtrIdent(f.info, lhs), unwrapPtrIdent(f.info, rhs)
+	if lhsID == nil || rhsID == nil {
+		return
+	}
+	lhsPID, okL := f.paths.lookupVar(f.info.ObjectOf(lhsID))
+	rhsPID, okR := f.paths.lookupVar(f.info.ObjectOf(rhsID))
+	if !okL || !okR {
+		return
+	}
+	if in.nonNil.has(rhsPID) {
+		whenTrue.nonNil.set(lhsPID)
+	}
+	if in.nonNil.has(lhsPID) {
+		whenTrue.nonNil.set(rhsPID)
+	}
+}
+
+// nilCompareIdent extracts the variable identifier compared against nil.
+// It matches direct variable identifiers (including error/ok variables) and
+// pointer-preserving conversions (e.g. (*S)(p), unsafe.Pointer(p)), while
+// rejecting interface conversions such as error(e) or any(p).
+func nilCompareIdent(info *types.Info, expr ast.Expr) *ast.Ident {
+	if id := baseIdentOf(expr); id != nil {
+		return id
+	}
+	return unwrapPtrIdent(info, expr)
+}
+
+func (f *funcFlow) condIdent(id *ast.Ident, in flowState) (flowState, flowState) {
+	whenTrue, whenFalse := in.clone(), in.clone()
+	if obj := f.info.ObjectOf(id); obj != nil {
+		whenTrue.promoteOkLink(obj)
+	}
+	return whenTrue, whenFalse
+}
+
+func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowState, flowState) {
+	f.evalExpr(call, in, emit)
+	whenTrue, whenFalse := in.clone(), in.clone()
+	f.killAddrTakenInExpr(call, &whenTrue)
+	f.killAddrTakenInExpr(call, &whenFalse)
+
+	if targetID := errorsAsTarget(f.info, call); targetID != nil {
+		if pid, ok := f.paths.lookupVar(f.info.ObjectOf(targetID)); ok {
+			whenTrue.nonNil.set(pid)
+		}
+		return whenTrue, whenFalse
+	}
+
+	kind, targetArg := classifyTestifyCall(f.info, call)
+	switch kind {
+	case testifyAssertNotNil:
+		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
+			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
+				whenTrue.nonNil.set(pid)
+			}
+		}
+	case testifyAssertNoError:
+		if id := baseIdentOf(targetArg); id != nil {
+			if obj := f.info.ObjectOf(id); obj != nil {
+				whenTrue.promoteErrLink(obj)
+			}
+		}
+	}
+	return whenTrue, whenFalse
+}
+
+// evalExpr checks pointer dereferences inside expr under state, delegating
+// short-circuit && and || subexpressions to cond so expressions like
+// `return p != nil && p.X > 0` observe the refined state on the RHS.
+func (f *funcFlow) evalExpr(expr ast.Expr, state flowState, emit bool) {
+	if expr == nil || !state.reachable {
+		return
+	}
+	if tv, ok := f.info.Types[expr]; ok && tv.IsType() {
+		return
+	}
+
+	switch e := expr.(type) {
+	case *ast.FuncLit:
+		// Nested function literals are analyzed independently by run().
+		return
+
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND || e.Op == token.LOR {
+			_, _ = f.cond(e, state, emit)
+			return
+		}
+		f.evalExpr(e.X, state, emit)
+		f.evalExpr(e.Y, state, emit)
+
+	case *ast.StarExpr:
+		f.evalDeref(e.X, e.Pos(), state, emit)
+
+	case *ast.SelectorExpr:
+		f.evalDeref(e.X, e.Pos(), state, emit)
+
+	case *ast.CallExpr:
+		if isUnsafeNoEvalCall(f.info, e) {
+			return
+		}
+		f.evalExpr(e.Fun, state, emit)
+		for _, arg := range e.Args {
+			f.evalExpr(arg, state, emit)
+		}
+
+	default:
+		f.evalSubExprs(expr, state, emit)
+	}
+}
+
+func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state flowState, emit bool) {
+	if id := unwrapPtrIdent(f.info, base); id != nil {
+		f.checkUse(id, pos, state, emit)
+		return
+	}
+	f.evalExpr(base, state, emit)
+}
+
+func (f *funcFlow) evalSubExprs(expr ast.Expr, state flowState, emit bool) {
+	switch e := expr.(type) {
+	case *ast.UnaryExpr:
+		f.evalExpr(e.X, state, emit)
+
+	case *ast.ParenExpr:
+		f.evalExpr(e.X, state, emit)
+
+	case *ast.IndexExpr:
+		f.evalExpr(e.X, state, emit)
+		f.evalExpr(e.Index, state, emit)
+
+	case *ast.IndexListExpr:
+		f.evalExpr(e.X, state, emit)
+		for _, idx := range e.Indices {
+			f.evalExpr(idx, state, emit)
+		}
+
+	case *ast.SliceExpr:
+		f.evalExpr(e.X, state, emit)
+		f.evalExpr(e.Low, state, emit)
+		f.evalExpr(e.High, state, emit)
+		f.evalExpr(e.Max, state, emit)
+
+	case *ast.TypeAssertExpr:
+		f.evalExpr(e.X, state, emit)
+
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			f.evalExpr(elt, state, emit)
+		}
+
+	case *ast.KeyValueExpr:
+		f.evalExpr(e.Key, state, emit)
+		f.evalExpr(e.Value, state, emit)
+	}
+}
+
+func boolConstVal(info *types.Info, expr ast.Expr) (bool, bool) {
+	if info == nil || expr == nil {
+		return false, false
+	}
+	tv, ok := info.Types[unwrapParen(expr)]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+		return false, false
+	}
+	return constant.BoolVal(tv.Value), true
+}
+
+func unwrapParen(expr ast.Expr) ast.Expr {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.X
+	}
+}

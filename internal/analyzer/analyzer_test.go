@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -17,12 +18,33 @@ import (
 func TestNilguard(t *testing.T) {
 	testdata := analysistest.TestData()
 
-	results := analysistest.Run(t, testdata, Analyzer, "ok", "bad", "nolint", "bugs", "generated", "nolintstrict")
+	results := analysistest.Run(t, testdata, Analyzer, "ok", "bad", "nolint", "bugs", "generated", "nolintstrict", "flow1ok", "flow1bad")
 	for _, res := range results {
 		for _, d := range res.Diagnostics {
-			if d.Category != CategoryUnguardedPointer {
-				t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, CategoryUnguardedPointer)
+			wantCat := CategoryUnguardedPointer
+			if strings.Contains(d.Message, "does not dominate") {
+				wantCat = CategoryIncompleteGuard
 			}
+			if d.Category != wantCat {
+				t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, wantCat)
+			}
+		}
+	}
+}
+
+func TestFlow1Strict(t *testing.T) {
+	testdata := analysistest.TestData()
+	strictAnalyzer := NewAnalyzer(Config{Strict: true})
+	results := analysistest.Run(t, testdata, strictAnalyzer, "flow1strict")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	if got := len(results[0].Diagnostics); got != 3 {
+		t.Fatalf("got %d diagnostics in flow1strict, want 3", got)
+	}
+	for _, d := range results[0].Diagnostics {
+		if d.Category != CategoryUnguardedPointer {
+			t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, CategoryUnguardedPointer)
 		}
 	}
 }
@@ -457,35 +479,15 @@ func TestHelperEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("isPointerIdent nil safety", func(t *testing.T) {
+	t.Run("isPointerIdent and isPointerType nil safety", func(t *testing.T) {
 		if isPointerIdent(nil, &ast.Ident{Name: "p"}) {
 			t.Error("expected false with nil info")
 		}
 		if isPointerIdent(nil, nil) {
 			t.Error("expected false with nil ident")
 		}
-	})
-
-	t.Run("exitsEarly variants", func(t *testing.T) {
-		if exitsEarly(nil) {
-			t.Error("expected nil block not to exit early")
-		}
-		if exitsEarly(&ast.BlockStmt{}) {
-			t.Error("expected empty block not to exit early")
-		}
-		panicBlock := &ast.BlockStmt{
-			List: []ast.Stmt{
-				&ast.ExprStmt{X: &ast.CallExpr{Fun: &ast.Ident{Name: "panic"}}},
-			},
-		}
-		if !exitsEarly(panicBlock) {
-			t.Error("expected panic block to exit early")
-		}
-		breakBlock := &ast.BlockStmt{
-			List: []ast.Stmt{&ast.BranchStmt{Tok: token.BREAK}},
-		}
-		if !exitsEarly(breakBlock) {
-			t.Error("expected break block to exit early")
+		if isPointerType(nil) {
+			t.Error("expected false with nil type")
 		}
 	})
 
