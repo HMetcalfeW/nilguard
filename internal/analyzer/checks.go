@@ -34,9 +34,6 @@ func isPointerIdent(info *types.Info, id *ast.Ident) bool {
 	if _, ok := info.ObjectOf(id).(*types.Var); !ok {
 		return false
 	}
-	if tv, ok := info.Types[id]; ok && !tv.IsValue() {
-		return false
-	}
 	t := info.TypeOf(id)
 	if t == nil {
 		return false
@@ -432,20 +429,24 @@ func buildGeneratedFileIndex(pass *analysis.Pass) map[*token.File]generatedFileK
 }
 
 func isCgoGeneratedFile(f *ast.File) bool {
+	genHeaders := 0
+	cgoHeaders := 0
 	for _, cg := range f.Comments {
-		if cg == nil {
-			continue
+		if cg.Pos() >= f.Package {
+			break
 		}
 		for _, c := range cg.List {
-			if c != nil &&
-				strings.HasPrefix(c.Text, "// Code generated ") &&
-				strings.HasSuffix(c.Text, " DO NOT EDIT.") &&
-				strings.Contains(c.Text, "cmd/cgo") {
-				return true
+			rest, ok := strings.CutPrefix(c.Text, "// Code generated ")
+			if !ok || !strings.HasSuffix(rest, " DO NOT EDIT.") {
+				continue
+			}
+			genHeaders++
+			if strings.Contains(rest, "cmd/cgo") {
+				cgoHeaders++
 			}
 		}
 	}
-	return false
+	return genHeaders == 1 && cgoHeaders == 1
 }
 
 func isHandwrittenCgoSource(tfName, posFilename string) bool {
