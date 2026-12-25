@@ -238,6 +238,37 @@ func terminatorLoggerFatal(p *S) {
 	_ = p.X
 }
 
+func terminatorLogPanic(p, q, r *S) {
+	if p == nil {
+		log.Panic("nil p")
+	}
+	if q == nil {
+		log.Panicf("nil q: %v", q)
+	}
+	if r == nil {
+		log.Panicln("nil r")
+	}
+	_ = p.X
+	_ = q.X
+	_ = r.X
+}
+
+func terminatorLoggerPanic(p, q, r *S) {
+	logger := &log.Logger{}
+	if p == nil {
+		logger.Panic("nil p")
+	}
+	if q == nil {
+		logger.Panicf("nil q: %v", q)
+	}
+	if r == nil {
+		logger.Panicln("nil r")
+	}
+	_ = p.X
+	_ = q.X
+	_ = r.X
+}
+
 func terminatorTestingT(t *testing.T, p, q, r *S) {
 	if p == nil {
 		t.Fatal("nil p")
@@ -489,4 +520,128 @@ func (b *Box[T]) Get() *T {
 		return nil
 	}
 	return b.V
+}
+
+// --- F1: Double err/ok checks and retry loops ---
+
+func logErr(_ error) {}
+func logNil()        {}
+
+func doubleErrCheck() {
+	res, err := open()
+	if err != nil {
+		logErr(err)
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func doubleErrCheckCompound(verbose bool) {
+	res, err := open()
+	if err != nil && verbose {
+		logErr(err)
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func retryLoopConstBound() {
+	var p *S
+	var err error
+	for i := 0; i < 3; i++ {
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X
+}
+
+func retryLoopWhileErr() {
+	p, err := open()
+	for i := 0; i < 3 && err != nil; i++ {
+		p, err = open()
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X
+}
+
+func doubleOkCheck(x any) {
+	v, ok := x.(*S)
+	if !ok {
+		logNil()
+	}
+	if ok {
+		_ = v.X
+	}
+}
+
+// --- F2: Address-of package var and guarded pointer field ---
+
+type TLSConfig struct {
+	Enabled bool
+}
+
+type ServerConfig struct {
+	TLS TLSConfig
+}
+
+func addrOfPkgVarAndGuardedField(cfg *ServerConfig) {
+	outPtr := &os.Stdout
+	_ = *outPtr
+
+	if cfg == nil {
+		return
+	}
+	t := &cfg.TLS
+	_ = t.Enabled
+}
+
+// --- F3: Read-only and shadowing closures preserve non-nil facts ---
+
+func readOnlyClosureKeepsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	fn := func() { _ = 1 }
+	fn()
+	_ = p.X
+}
+
+func shadowedParamClosureKeepsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	fn := func(p *S) { p = nil }
+	fn(p)
+	_ = p.X
+}
+
+// --- F4: Negative boolean-variable alias ---
+
+func negativeBoolAlias(p *S) {
+	missing := p == nil
+	if missing {
+		return
+	}
+	_ = p.X
+}
+
+func negativeBoolAliasNot(p *S) {
+	missing := p == nil
+	if !missing {
+		_ = p.X
+	}
+	if missing == false {
+		_ = p.X
+	}
 }

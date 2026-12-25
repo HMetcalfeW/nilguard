@@ -26,14 +26,16 @@
 //   - Nil comparisons with unshadowed nil (`p != nil`, `p == nil` with early
 //     exit or reassignment), including short-circuit &&, ||, !, and switch
 //     statements (both tagged and tagless).
-//   - Local non-nil origins (`&T{}`, safe `&v`, `new(T)`, map literals,
-//     `make(map...)`) and copy-alias propagation (`q := p`).
+//   - Local non-nil origins (`&T{}`, `&v`, `&pkg.Var`, `&p.Field`, `new(T)`)
+//     and copy-alias propagation (`q := p`).
 //   - Branch-edge `err` and `ok` links: `(T, error)` returns on `err == nil`,
 //     `errors.As(err, &target)` and Go 1.26 `errors.AsType[E](err)` on true
-//     branches in all modes, and comma-ok map lookups / type assertions /
+//     branches in all modes, boolean nil-guard aliases (`ok := p != nil`,
+//     `missing := p == nil`), and comma-ok map lookups / type assertions /
 //     single-type switches (`case *T:`) in default mode (flagged in -strict).
 //   - Terminating calls (`panic`, `os.Exit`, `runtime.Goexit`, `log.Fatal*`,
-//     `(*log.Logger).Fatal*`, and `testing.TB` Fatal/FailNow/Skip methods).
+//     `log.Panic*`, `(*log.Logger).Fatal*`, `(*log.Logger).Panic*`, and
+//     `testing.TB` Fatal/FailNow/Skip methods).
 //   - Testify `require.NotNil*` / `require.NoError*` post-call refinement and
 //     `assert.NotNil*` / `assert.NoError*` inside boolean conditions.
 //

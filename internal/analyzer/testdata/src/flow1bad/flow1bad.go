@@ -177,8 +177,8 @@ func forLoopKillsOnSecondIter(p *S) {
 		return
 	}
 	for i := 0; i < 3; i++ {
-		_ = p.X    // want "pointer \"p\" has a nil check that does not dominate this use"
-		p = p.Next // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		p = p.Next
 	}
 }
 

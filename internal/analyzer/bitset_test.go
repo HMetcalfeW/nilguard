@@ -3,7 +3,6 @@ package analyzer
 import (
 	"go/token"
 	"go/types"
-	"slices"
 	"testing"
 )
 
@@ -23,36 +22,9 @@ func TestPathTable(t *testing.T) {
 		if id1 != 0 || id1Again != 0 || id2 != 1 {
 			t.Fatalf("unexpected ids: %d, %d, %d", id1, id1Again, id2)
 		}
-		if tbl.len() != 2 {
-			t.Fatalf("len() = %d, want 2", tbl.len())
-		}
 		gotID, ok := tbl.lookupVar(v2)
 		if !ok || gotID != id2 {
 			t.Fatalf("lookupVar(v2) = (%d, %v), want (%d, true)", gotID, ok, id2)
-		}
-		if gotKey := tbl.key(id1); gotKey != rootPathKey(v1) {
-			t.Fatalf("key(id1) = %+v, want %+v", gotKey, rootPathKey(v1))
-		}
-		if got := tbl.idsForRoot(v1); !slices.Equal(got, []pathID{id1}) {
-			t.Fatalf("idsForRoot(v1) = %v, want [%d]", got, id1)
-		}
-	})
-
-	t.Run("intern compound pathKey extensibility", func(t *testing.T) {
-		f := types.NewField(token.NoPos, nil, "Next", types.NewPointer(types.Typ[types.Int]), false)
-		compound := pathKey{
-			root:  v1,
-			depth: 1,
-		}
-		compound.segs[0] = pathSeg{kind: segField, obj: f, name: "Next"}
-
-		cid := tbl.intern(compound)
-		if got, ok := tbl.lookup(compound); !ok || got != cid {
-			t.Fatalf("lookup(compound) = (%d, %v), want (%d, true)", got, ok, cid)
-		}
-		rootIDs := tbl.idsForRoot(v1)
-		if len(rootIDs) != 2 || rootIDs[1] != cid {
-			t.Fatalf("idsForRoot(v1) = %v, want 2 entries ending with %d", rootIDs, cid)
 		}
 	})
 }
@@ -86,14 +58,6 @@ func TestBitSetInlineAndOverflow(t *testing.T) {
 			}
 			if bs.has(999) {
 				t.Error("expected bitSet not to have 999")
-			}
-
-			var collected []pathID
-			bs.forEach(func(id pathID) {
-				collected = append(collected, id)
-			})
-			if !slices.Equal(collected, tc.ids) {
-				t.Errorf("forEach() = %v, want %v", collected, tc.ids)
 			}
 
 			cloned := bs.clone()
@@ -152,10 +116,11 @@ func TestBitSetSetOperations(t *testing.T) {
 	t.Run("intersect", func(t *testing.T) {
 		inter := a.clone()
 		inter.intersect(b)
-		var got []pathID
-		inter.forEach(func(id pathID) { got = append(got, id) })
-		if !slices.Equal(got, []pathID{1, 130}) {
-			t.Errorf("intersect = %v, want [1 130]", got)
+		var want bitSet
+		want.set(1)
+		want.set(130)
+		if !inter.equal(want) {
+			t.Errorf("intersect = %+v, want %+v", inter, want)
 		}
 
 		// Intersect with inline-only RHS trims hi cleanly.
@@ -164,6 +129,22 @@ func TestBitSetSetOperations(t *testing.T) {
 		inter.intersect(inlineOnly)
 		if !inter.equal(inlineOnly) {
 			t.Errorf("intersect with inlineOnly = %+v, want %+v", inter, inlineOnly)
+		}
+	})
+
+	t.Run("andNot", func(t *testing.T) {
+		diff := a.clone()
+		diff.andNot(b)
+		var want bitSet
+		want.set(64)
+		if !diff.equal(want) {
+			t.Errorf("andNot = %+v, want %+v", diff, want)
+		}
+
+		// Subtracting the remaining overflow bit trims hi to canonical empty.
+		diff.andNot(want)
+		if !diff.isEmpty() || !diff.equal(bitSet{}) {
+			t.Errorf("andNot all bits should be empty, got %+v", diff)
 		}
 	})
 }

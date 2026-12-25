@@ -58,8 +58,58 @@ func TestFlowStateLattice(t *testing.T) {
 	}
 
 	m.promoteErrLink(vErr)
-	if !m.nonNil.has(2) || len(m.errLinks) != 0 {
-		t.Fatalf("promoteErrLink failed: %+v", m)
+	if !m.nonNil.has(2) || !m.errLinks[vErr].has(2) {
+		t.Fatalf("promoteErrLink should promote bit and preserve link: %+v", m)
+	}
+
+	// Verify meetFlowState treats nonNil on one branch as satisfying a link on
+	// the other branch, and canonicalizes links against out.nonNil.
+	branchLink := flowState{reachable: true}
+	branchLink.addErrLink(vErr, 2)
+	branchLink.addOkLink(vOk, 3)
+	branchLink.addFalseOkLink(vOk, 4)
+
+	branchNonNil := flowState{reachable: true}
+	branchNonNil.nonNil.set(2)
+	branchNonNil.nonNil.set(3)
+	branchNonNil.nonNil.set(4)
+
+	bridged := meetFlowState(branchLink, branchNonNil)
+	if !bridged.nonNil.isEmpty() {
+		t.Fatalf("bridged nonNil should be empty, got %+v", bridged.nonNil)
+	}
+	if !bridged.errLinks[vErr].has(2) || !bridged.okLinks[vOk].has(3) || !bridged.falseOkLinks[vOk].has(4) {
+		t.Fatalf("bridged meet lost links satisfied by nonNil: %+v", bridged)
+	}
+	bridgedSym := meetFlowState(branchNonNil, branchLink)
+	if !bridged.equal(bridgedSym) {
+		t.Fatalf("meetFlowState not symmetric: %+v vs %+v", bridged, bridgedSym)
+	}
+
+	// Verify promoteOkLink and promoteFalseOkLink keep links intact.
+	bridged.promoteOkLink(vOk)
+	if !bridged.nonNil.has(3) || !bridged.okLinks[vOk].has(3) {
+		t.Fatalf("promoteOkLink failed: %+v", bridged)
+	}
+	bridged.promoteFalseOkLink(vOk)
+	if !bridged.nonNil.has(4) || !bridged.falseOkLinks[vOk].has(4) {
+		t.Fatalf("promoteFalseOkLink failed: %+v", bridged)
+	}
+
+	// Verify closureEscaped unions across meet and participates in equal/clone.
+	e1 := flowState{reachable: true}
+	e1.addClosureEscaped(map[types.Object]bool{vErr: true})
+	e2 := flowState{reachable: true}
+	e2.addClosureEscaped(map[types.Object]bool{vOk: true})
+	if e1.equal(e2) {
+		t.Fatal("distinct closureEscaped sets should not be equal")
+	}
+	eMerged := meetFlowState(e1, e2)
+	if !eMerged.closureEscaped[vErr] || !eMerged.closureEscaped[vOk] {
+		t.Fatalf("meetFlowState should union closureEscaped, got %+v", eMerged.closureEscaped)
+	}
+	if !eMerged.equal(eMerged.clone()) {
+		t.Fatal("cloned state with closureEscaped should equal original")
 	}
 
 	// Verify linkMapsEqual detects different keys and different bitsets.
@@ -330,6 +380,12 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	}
 	if checkFunc(nil, nil, DefaultConfig(), nil, nil) != nil {
 		t.Error("checkFunc(nil, nil, ...) should be nil")
+	}
+	if forLoopEntersFirstIter(nil, nil) {
+		t.Error("forLoopEntersFirstIter(nil, nil) should be false")
+	}
+	if isRealCall(nil, nil) {
+		t.Error("isRealCall(nil, nil) should be false")
 	}
 
 	t.Run("stripVendor", func(t *testing.T) {
@@ -835,4 +891,548 @@ func switchInterfaceConversionNotUnwrapped(e *MyErr) {
 			}
 		})
 	}
+}
+
+func TestOpusReviewFindings(t *testing.T) {
+	t.Run("F1 double err/ok checks and retry loops (positive and negative)", func(t *testing.T) {
+		src := `package opusf1
+
+type S struct{ X int }
+
+func open() (*S, error) { return &S{}, nil }
+func logErr(_ error)    {}
+func logNil()           {}
+
+func doubleErrSafe() {
+	res, err := open()
+	if err != nil {
+		logErr(err)
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func doubleErrCompoundSafe(verbose bool) {
+	res, err := open()
+	if err != nil && verbose {
+		logErr(err)
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func retryConstSafe() {
+	var p *S
+	var err error
+	for i := 0; i < 3; i++ {
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X
+}
+
+func retryConstReversedBoundSafe() {
+	var p *S
+	var err error
+	for i := 0; 3 > i; i++ {
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X
+}
+
+func retryWhileErrSafe() {
+	p, err := open()
+	for i := 0; i < 3 && err != nil; i++ {
+		p, err = open()
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X
+}
+
+func doubleOkSafe(x any) {
+	v, ok := x.(*S)
+	if !ok {
+		logNil()
+	}
+	if ok {
+		_ = v.X
+	}
+}
+
+func retryDynamicBoundUnsafe(n int) {
+	var p *S
+	var err error
+	for i := 0; i < n; i++ {
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func retryZeroBoundUnsafe() {
+	var p *S
+	var err error
+	for i := 0; i < 0; i++ {
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func retrySkipContinueUnsafe(skip bool) {
+	var p *S
+	var err error
+	for i := 0; i < 3; i++ {
+		if skip {
+			continue
+		}
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func doubleErrClearedUnsafe() {
+	res, err := open()
+	if err != nil {
+		err = nil
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func doubleOkMutatedUnsafe(x any) {
+	v, ok := x.(*S)
+	if !ok {
+		ok = true
+	}
+	if ok {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}
+`
+		dir := writeTestFiles(t, map[string]string{"opusf1/f1.go": src})
+		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "opusf1")
+		if len(results) != 1 || len(results[0].Diagnostics) != 5 {
+			t.Fatalf("got diagnostics %+v, want 5", results[0].Diagnostics)
+		}
+		for _, d := range results[0].Diagnostics {
+			if d.Category != CategoryUnguardedPointer {
+				t.Errorf("diag %q category = %q, want %q", d.Message, d.Category, CategoryUnguardedPointer)
+			}
+		}
+	})
+
+	t.Run("F2 addr of pkg var and pointer fields (positive and negative)", func(t *testing.T) {
+		files := map[string]string{
+			"config/config.go": `package config
+
+type TLS struct {
+	Enabled bool
+}
+
+type Server struct {
+	TLS TLS
+}
+
+var Default = Server{TLS: TLS{Enabled: true}}
+`,
+			"usecfg/usecfg.go": `package usecfg
+
+import "config"
+
+func addrPkgVarSafe() {
+	c := &config.Default
+	_ = c.TLS.Enabled
+}
+
+func guardedFieldAddrSafe(cfg *config.Server) {
+	if cfg == nil {
+		return
+	}
+	t := &cfg.TLS
+	_ = t.Enabled
+}
+
+func unguardedFieldAddrFlagsBaseNotResult(cfg *config.Server) {
+	t := &cfg.TLS // want "pointer \"cfg\" is used in this function but never nil-checked"
+	_ = t.Enabled
+}
+`,
+		}
+		dir := writeTestFiles(t, files)
+		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "usecfg")
+		if len(results) != 1 {
+			t.Fatalf("got %d results, want 1", len(results))
+		}
+		diags := results[0].Diagnostics
+		if len(diags) != 1 {
+			t.Fatalf("got %d diagnostics (%+v), want 1", len(diags), diags)
+		}
+		if diags[0].Category != CategoryUnguardedPointer {
+			t.Errorf("category = %q, want %q", diags[0].Category, CategoryUnguardedPointer)
+		}
+	})
+
+	t.Run("F3 closure writes invalidate captured outer vars", func(t *testing.T) {
+		src := `package opusf3
+
+type S struct{ X int }
+
+func open() (*S, error) { return &S{}, nil }
+func otherErr() error   { return nil }
+func run(fn func())     { fn() }
+func resetPtr(_ **S)    {}
+
+func storedClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func immediateClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	func() { p = nil }()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func goroutineClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	go func() { p = nil }()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func callbackClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	run(func() { p = nil })
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func nestedClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	makeReset := func() func() {
+		return func() { p = nil }
+	}
+	fn := makeReset()
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func closureAddrTakenReset(p *S) {
+	if p == nil {
+		return
+	}
+	fn := func() { resetPtr(&p) }
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func closureMutatesErrLink() {
+	res, err := open()
+	clear := func() { err = otherErr() }
+	clear()
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func closureMutatesSwitchTag(p *S) {
+	clobber := func() *S {
+		p = nil
+		return nil
+	}
+	switch p {
+	case clobber():
+		return
+	case nil:
+		return
+	default:
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func readOnlyClosureSafe(p *S) {
+	if p == nil {
+		return
+	}
+	fn := func() { _ = 1 }
+	fn()
+	_ = p.X
+}
+
+func shadowedLocalClosureSafe(p *S, x any) {
+	if p == nil {
+		return
+	}
+	fn := func() {
+		p := &S{}
+		p = nil
+		_ = p
+		switch v := x.(type) {
+		case *S:
+			v = nil
+			_ = v
+		}
+	}
+	fn()
+	_ = p.X
+}
+
+func deferredClosureDoesNotKillBeforeReturn(p *S) {
+	if p == nil {
+		return
+	}
+	defer func() { p = nil }()
+	_ = p.X
+}
+
+func deferEvaluatesArgsAndCalleeNow(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	getFn := func() func() {
+		reset()
+		return func() {}
+	}
+	defer getFn()()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func closureRangeAssignsOuter(p *S, items []*S) {
+	if p == nil {
+		return
+	}
+	clobber := func() {
+		for _, p = range items {
+		}
+	}
+	clobber()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func builtinCallDoesNotInvokeClosure(p *S, items []int) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	_ = len(items)
+	_ = p.X
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+`
+		dir := writeTestFiles(t, map[string]string{"opusf3/f3.go": src})
+		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "opusf3")
+		if len(results) != 1 {
+			t.Fatalf("got %d results, want 1", len(results))
+		}
+		wantCats := []string{
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryUnguardedPointer,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+			CategoryIncompleteGuard,
+		}
+		diags := results[0].Diagnostics
+		if len(diags) != len(wantCats) {
+			t.Fatalf("got %d diagnostics (%+v), want %d", len(diags), diags, len(wantCats))
+		}
+		for i, d := range diags {
+			if d.Category != wantCats[i] {
+				t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, wantCats[i])
+			}
+		}
+	})
+
+	t.Run("F4 negative boolean-variable alias", func(t *testing.T) {
+		src := `package opusf4
+
+type S struct{ X int }
+
+func open() (*S, error) { return &S{}, nil }
+func getPtr() *S        { return nil }
+func logNil()           {}
+
+func missingEarlyReturnSafe(p *S) {
+	missing := p == nil
+	if missing {
+		return
+	}
+	_ = p.X
+}
+
+func missingNegatedSafe(p *S) {
+	missing := p == nil
+	if !missing {
+		_ = p.X
+	}
+}
+
+func missingCopyAliasSafe(p *S) {
+	missing := p == nil
+	q := p
+	if missing {
+		return
+	}
+	_ = q.X
+}
+
+func missingDoubleCheckSafe(p *S) {
+	missing := p == nil
+	if missing {
+		logNil()
+	}
+	if missing {
+		return
+	}
+	_ = p.X
+}
+
+func missingErrAliasSafe() {
+	res, err := open()
+	hasErr := err != nil
+	if hasErr {
+		return
+	}
+	_ = res.X
+}
+
+func missingTrueBranchUnsafe(p *S) {
+	missing := p == nil
+	if missing {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func missingReassignedUnsafe(p *S) {
+	missing := p == nil
+	p = getPtr()
+	if missing {
+		return
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+`
+		dir := writeTestFiles(t, map[string]string{"opusf4/f4.go": src})
+		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "opusf4")
+		if len(results) != 1 {
+			t.Fatalf("got %d results, want 1", len(results))
+		}
+		diags := results[0].Diagnostics
+		if len(diags) != 2 {
+			t.Fatalf("got %d diagnostics (%+v), want 2", len(diags), diags)
+		}
+		for _, d := range diags {
+			if d.Category != CategoryIncompleteGuard {
+				t.Errorf("diag %q category = %q, want %q", d.Message, d.Category, CategoryIncompleteGuard)
+			}
+		}
+	})
+
+	t.Run("F5 suppress duplicate cascading derefs without leaking nolint", func(t *testing.T) {
+		src := `package opusf5
+
+type S struct {
+	X    int
+	Y    int
+	Next *S
+}
+
+func twoUnguardedUsesEmitOnce(p *S) {
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y
+	_ = p.X + p.Y
+}
+
+func nolintInlineDoesNotSuppressNextUse(p *S) {
+	_ = p.X //nolint:nilguard
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func nolintStandaloneDoesNotSuppressLaterUse(p *S) {
+	//nolint:nilguard
+	_ = p.X
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func reassignAfterReportFlagsAgain(p *S) {
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	p = p.Next
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func shortCircuitPropagatesUnconditionalLHSOnly(p, q *S) {
+	_ = p.X > 0 && q.X > 0 // want "pointer \"p\" is used in this function but never nil-checked" "pointer \"q\" is used in this function but never nil-checked"
+	_ = p.Y
+	_ = q.Y // want "pointer \"q\" is used in this function but never nil-checked"
+}
+`
+		dir := writeTestFiles(t, map[string]string{"opusf5/f5.go": src})
+		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "opusf5")
+		if len(results) != 1 {
+			t.Fatalf("got %d results, want 1", len(results))
+		}
+		diags := results[0].Diagnostics
+		if len(diags) != 8 {
+			t.Fatalf("got %d diagnostics (%+v), want 8", len(diags), diags)
+		}
+		for _, d := range diags {
+			if d.Category != CategoryUnguardedPointer {
+				t.Errorf("diag %q category = %q, want %q", d.Message, d.Category, CategoryUnguardedPointer)
+			}
+		}
+	})
 }

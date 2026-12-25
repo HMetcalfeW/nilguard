@@ -44,9 +44,9 @@ func (f *funcFlow) cond(expr ast.Expr, in flowState, emit bool) (flowState, flow
 }
 
 func (f *funcFlow) condFallback(expr ast.Expr, in flowState, emit bool) (flowState, flowState) {
-	f.evalExpr(expr, in, emit)
 	next := in.clone()
-	f.killAddrTakenInExpr(expr, &next)
+	f.evalExpr(expr, &next, emit)
+	f.killExprSideEffects(expr, &next, nil)
 	return next, next.clone()
 }
 
@@ -63,11 +63,11 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool) (flowS
 		return meetFlowState(tA, tB), fB
 
 	case token.EQL, token.NEQ:
-		f.evalExpr(e.X, in, emit)
-		f.evalExpr(e.Y, in, emit)
 		base := in.clone()
-		f.killAddrTakenInExpr(e.X, &base)
-		f.killAddrTakenInExpr(e.Y, &base)
+		f.evalExpr(e.X, &base, emit)
+		f.evalExpr(e.Y, &base, emit)
+		f.killExprSideEffects(e.X, &base, nil)
+		f.killExprSideEffects(e.Y, &base, nil)
 		return f.condEq(e.X, e.Y, e.Op, base)
 
 	default:
@@ -142,8 +142,10 @@ func (f *funcFlow) applyBoolCompare(id *ast.Ident, op token.Token, val bool, whe
 	trueWhenEq := (op == token.EQL && val) || (op == token.NEQ && !val)
 	if trueWhenEq {
 		whenTrue.promoteOkLink(obj)
+		whenFalse.promoteFalseOkLink(obj)
 	} else {
 		whenFalse.promoteOkLink(obj)
+		whenTrue.promoteFalseOkLink(obj)
 	}
 }
 
@@ -180,15 +182,16 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState) (flowState, flowState)
 	whenTrue, whenFalse := in.clone(), in.clone()
 	if obj := f.info.ObjectOf(id); obj != nil {
 		whenTrue.promoteOkLink(obj)
+		whenFalse.promoteFalseOkLink(obj)
 	}
 	return whenTrue, whenFalse
 }
 
 func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowState, flowState) {
-	f.evalExpr(call, in, emit)
-	whenTrue, whenFalse := in.clone(), in.clone()
-	f.killAddrTakenInExpr(call, &whenTrue)
-	f.killAddrTakenInExpr(call, &whenFalse)
+	base := in.clone()
+	f.evalExpr(call, &base, emit)
+	f.killExprSideEffects(call, &base, nil)
+	whenTrue, whenFalse := base, base.clone()
 
 	if targetID := errorsAsTarget(f.info, call); targetID != nil {
 		if pid, ok := f.paths.lookupVar(f.info.ObjectOf(targetID)); ok {
@@ -218,7 +221,7 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 // evalExpr checks pointer dereferences inside expr under state, delegating
 // short-circuit && and || subexpressions to cond so expressions like
 // `return p != nil && p.X > 0` observe the refined state on the RHS.
-func (f *funcFlow) evalExpr(expr ast.Expr, state flowState, emit bool) {
+func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 	if expr == nil || !state.reachable {
 		return
 	}
@@ -233,7 +236,11 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state flowState, emit bool) {
 
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
-			_, _ = f.cond(e, state, emit)
+			t, fl := f.cond(e, *state, emit)
+			if emit {
+				merged := meetFlowState(t, fl)
+				state.nonNil.union(merged.nonNil)
+			}
 			return
 		}
 		f.evalExpr(e.X, state, emit)
@@ -259,7 +266,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state flowState, emit bool) {
 	}
 }
 
-func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state flowState, emit bool) {
+func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, emit bool) {
 	if id := unwrapPtrIdent(f.info, base); id != nil {
 		f.checkUse(id, pos, state, emit)
 		return
@@ -267,7 +274,7 @@ func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state flowState, emit
 	f.evalExpr(base, state, emit)
 }
 
-func (f *funcFlow) evalSubExprs(expr ast.Expr, state flowState, emit bool) {
+func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool) {
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
 		f.evalExpr(e.X, state, emit)

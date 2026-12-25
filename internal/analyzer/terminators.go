@@ -54,7 +54,7 @@ func mayReturn(info *types.Info, call *ast.CallExpr) bool {
 	case "runtime":
 		return hasRecv || name != "Goexit"
 	case "log":
-		if !isLogFatalName(name) {
+		if !isLogTerminatorName(name) {
 			return true
 		}
 		if !hasRecv {
@@ -77,9 +77,9 @@ func mayReturn(info *types.Info, call *ast.CallExpr) bool {
 	}
 }
 
-func isLogFatalName(name string) bool {
+func isLogTerminatorName(name string) bool {
 	switch name {
-	case "Fatal", "Fatalf", "Fatalln":
+	case "Fatal", "Fatalf", "Fatalln", "Panic", "Panicf", "Panicln":
 		return true
 	default:
 		return false
