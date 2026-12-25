@@ -24,18 +24,55 @@ func (s *Server) Handle() {}
 
 func (s Server) ValueHandle() {}
 
+type OuterServer struct {
+	*Server
+	Label string
+}
+
+type BodyCloser struct{}
+
+func (b *BodyCloser) Close() error { return nil }
+
+type Response struct {
+	Status string
+	Body   *BodyCloser
+}
+
+type Iter struct {
+	Current string
+	More    bool
+}
+
+func (it Iter) HasNext() bool { return it.More }
+
+type ItemsHolder struct {
+	Items []int
+}
+
+func useName(name string) { _ = name }
+
 func registerHandler(fn func()) {
 	_ = fn
 }
 
 var (
-	defaultPkgUser = &User{Name: "default-pkg"}
-	mutablePkgUser = &User{Name: "mutable-pkg"}
-	uninitPkgUser  *User
+	defaultPkgUser          = &User{Name: "default-pkg"}
+	reassignedNonNilPkgUser = &User{Name: "init-non-nil-pkg"}
+	addrTakenPkgUser        = &User{Name: "addr-taken-pkg"}
+	mutablePkgUser          = &User{Name: "mutable-pkg"}
+	uninitPkgUser           *User
 )
 
 func mutatePkgUser() {
 	mutablePkgUser = nil
+}
+
+func updateNonNilPkgUser() {
+	reassignedNonNilPkgUser = &User{Name: "updated-non-nil-pkg"}
+}
+
+func takeAddrOfPkgUser() **User {
+	return &addrTakenPkgUser
 }
 
 func fetchUser(ok bool) (*User, error) {
@@ -146,6 +183,14 @@ func IneligiblePkgNonNilVar() string {
 	return defaultPkgUser.Name
 }
 
+func IneligiblePkgNonNilReassignedNonNil() string {
+	updateNonNilPkgUser()
+	if reassignedNonNilPkgUser == nil {
+		return ""
+	}
+	return reassignedNonNilPkgUser.Name
+}
+
 func IneligibleErrorsAsTrueBranch(err error) string {
 	var target *customErr
 	if errors.As(err, &target) {
@@ -175,6 +220,84 @@ func IneligiblePtrMethodValueOnly(s *Server) {
 	registerHandler(s.Handle)
 }
 
+func IneligibleValueMethodBeforeGuard(s *Server) string {
+	s.ValueHandle()
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func IneligiblePromotedMethodBeforeGuard(o *OuterServer) string {
+	o.Handle()
+	if o == nil {
+		return ""
+	}
+	return o.Label
+}
+
+func IneligibleChainedMethodBeforeGuard(o *OuterServer) string {
+	o.Server.Handle()
+	if o == nil {
+		return ""
+	}
+	return o.Label
+}
+
+func IneligibleDeferFieldBeforeGuard(resp *Response) string {
+	defer resp.Body.Close()
+	if resp == nil {
+		return ""
+	}
+	return resp.Status
+}
+
+func IneligibleGoArgDerefBeforeGuard(u *User) string {
+	go useName(u.Name)
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleGoValMethodBeforeGuard(s *Server) string {
+	go s.ValueHandle()
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func IneligibleForCondValMethodBeforeGuard(it *Iter) string {
+	for it.HasNext() {
+		if it == nil {
+			return ""
+		}
+		return it.Current
+	}
+	return ""
+}
+
+func IneligibleRangeDerefXBeforeBodyGuard(p *[4]int) int {
+	for _, x := range *p {
+		if p == nil {
+			return 0
+		}
+		return p[0] + x
+	}
+	return 0
+}
+
+func IneligibleRangeFieldBeforeBodyGuard(h *ItemsHolder) int {
+	for _, x := range h.Items {
+		if h == nil {
+			return 0
+		}
+		return h.Items[0] + x
+	}
+	return 0
+}
+
 func IneligibleAddrOfLiteral() string {
 	u := &User{Name: "literal"}
 	if u == nil {
@@ -197,6 +320,50 @@ func IneligibleVarDeclAddrOf() string {
 		return ""
 	}
 	return u.Name
+}
+
+func IneligibleLocalCopyOfNonNil() string {
+	u := &User{Name: "copy"}
+	v := u
+	if v == nil {
+		return ""
+	}
+	return v.Name
+}
+
+func IneligibleLocalCopyOfGuarded(u *User) string {
+	if u != nil {
+		v := u
+		if v == nil {
+			return ""
+		}
+		return v.Name
+	}
+	return ""
+}
+
+func IneligibleClosureInherited(u *User) string {
+	if u != nil {
+		fn := func() string {
+			if u == nil {
+				return ""
+			}
+			return u.Name
+		}
+		return fn()
+	}
+	return ""
+}
+
+func IneligibleClosureNamedResultNakedReturn() (u *User) {
+	u = &User{Name: "named"}
+	defer func() {
+		if u == nil {
+			return
+		}
+		_ = u.Name
+	}()
+	return
 }
 
 func IneligibleDominatingNilCheck(u *User) string {
@@ -329,6 +496,14 @@ func EligibleMutablePkgVar() string {
 	return mutablePkgUser.Name
 }
 
+func EligibleAddrTakenPkgVar() string {
+	_ = takeAddrOfPkgUser()
+	if addrTakenPkgUser == nil {
+		return ""
+	}
+	return addrTakenPkgUser.Name
+}
+
 func EligibleUninitPkgVar() string {
 	if uninitPkgUser == nil {
 		return ""
@@ -359,4 +534,51 @@ func EligibleDirectPtrMethodCall(s *Server) {
 		return
 	}
 	s.Handle()
+}
+
+func EligiblePtrMethodCallBeforeGuard(s *Server) string {
+	s.Handle()
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func EligibleClosureMutatedCapture(u *User) string {
+	if u != nil {
+		fn := func() string {
+			if u == nil {
+				return ""
+			}
+			return u.Name
+		}
+		u = nil
+		return fn()
+	}
+	return ""
+}
+
+func EligibleClosureAddrTakenCapture(u *User) string {
+	if u != nil {
+		_ = &u
+		fn := func() string {
+			if u == nil {
+				return ""
+			}
+			return u.Name
+		}
+		return fn()
+	}
+	return ""
+}
+
+func EligibleClosureNamedResultReturn() (u *User, err error) {
+	u = &User{Name: "named"}
+	defer func() {
+		if u == nil {
+			return
+		}
+		_ = u.Name
+	}()
+	return nil, nil
 }

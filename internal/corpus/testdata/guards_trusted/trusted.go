@@ -10,6 +10,14 @@ type Item struct {
 	Name string
 }
 
+type reqHolder struct {
+	ptr **http.Request
+}
+
+func decodeRequest(dst **http.Request) {
+	_ = dst
+}
+
 func fetchItem(ok bool) (*Item, error) {
 	if !ok {
 		return nil, errors.New("missing")
@@ -72,6 +80,35 @@ func IneligibleErrCheckedHTTPRequest() string {
 	return req.Header.Get("X-Test")
 }
 
+// --- Indirect-write / address-taken downgrade clears local nil-evidence ---
+
+func IneligibleAddrTakenDowngradeHTTPRequest() string {
+	var req *http.Request
+	decodeRequest(&req)
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
+func IneligibleCompositeLitDowngradeHTTPRequest() string {
+	var req *http.Request
+	_ = reqHolder{ptr: &req}
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
+func IneligibleChannelDowngradeHTTPRequest(ch chan<- **http.Request) string {
+	var req *http.Request
+	ch <- &req
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
 // --- testing.TB terminating calls recognized by blockExitsEarly ---
 
 func IneligibleTestingTBFatalf(tb testing.TB, ok bool) string {
@@ -115,6 +152,16 @@ func EligibleDiscardedErrHTTPRequest() string {
 		return ""
 	}
 	return req.Header.Get("X-Test")
+}
+
+func EligibleAddrTakenThenExplicitNilHTTPRequest() string {
+	var req *http.Request
+	decodeRequest(&req)
+	req = nil
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
 }
 
 // --- Non-exiting testing.TB.Skipped() does not guard err (must remain eligible) ---

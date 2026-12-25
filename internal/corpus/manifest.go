@@ -2,8 +2,10 @@ package corpus
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -25,9 +27,9 @@ var (
 // RepoSpec identifies a pinned open-source Go repository and target package
 // patterns used for corpus evaluation and regression diffing.
 //
-// Commit must be either a 40-character lowercase hex SHA or an immutable semver
-// release tag (vX.Y.Z). Tag optionally records the human-readable semver tag
-// associated with Commit.
+// Commit must be a 40-character lowercase hex SHA so pins cannot drift if a
+// remote tag is moved. Tag optionally records the human-readable semver tag
+// (vX.Y.Z) associated with Commit.
 type RepoSpec struct {
 	Name     string
 	Module   string
@@ -44,7 +46,7 @@ var defaultManifest = []RepoSpec{
 		Module:   "github.com/go-chi/chi/v5",
 		URL:      "https://github.com/go-chi/chi.git",
 		Tag:      "v5.2.1",
-		Commit:   "v5.2.1",
+		Commit:   "71307f9b7e4e9527638bc951c42b782cd1560331",
 		Domain:   DomainHTTPSQL,
 		Packages: []string{"./..."},
 	},
@@ -53,7 +55,7 @@ var defaultManifest = []RepoSpec{
 		Module:   "github.com/jackc/pgx/v5",
 		URL:      "https://github.com/jackc/pgx.git",
 		Tag:      "v5.7.2",
-		Commit:   "v5.7.2",
+		Commit:   "24fbe353ed5c3f53d379b3ae370229a5638a2868",
 		Domain:   DomainHTTPSQL,
 		Packages: []string{"./pgconn", "./pgtype", "./pgxpool"},
 	},
@@ -62,7 +64,7 @@ var defaultManifest = []RepoSpec{
 		Module:   "connectrpc.com/connect",
 		URL:      "https://github.com/connectrpc/connect-go.git",
 		Tag:      "v1.18.1",
-		Commit:   "v1.18.1",
+		Commit:   "46c8b00cab4b55c06a7c8f76fdcd6ca8d20e8629",
 		Domain:   DomainGRPCProtobuf,
 		Packages: []string{"./..."},
 	},
@@ -71,7 +73,7 @@ var defaultManifest = []RepoSpec{
 		Module:   "sigs.k8s.io/controller-runtime",
 		URL:      "https://github.com/kubernetes-sigs/controller-runtime.git",
 		Tag:      "v0.20.4",
-		Commit:   "v0.20.4",
+		Commit:   "0f7927c52ef41f261195054ec7f01902357e2c33",
 		Domain:   DomainK8sController,
 		Packages: []string{"./pkg/..."},
 	},
@@ -80,7 +82,7 @@ var defaultManifest = []RepoSpec{
 		Module:   "github.com/spf13/cobra",
 		URL:      "https://github.com/spf13/cobra.git",
 		Tag:      "v1.9.1",
-		Commit:   "v1.9.1",
+		Commit:   "40b5bc1437a564fc795d388b23835e84f54cd1d1",
 		Domain:   DomainCLI,
 		Packages: []string{"."},
 	},
@@ -150,23 +152,14 @@ func validateRepoPin(spec RepoSpec) error {
 	if commit == "" {
 		return fmt.Errorf("commit must not be empty")
 	}
-	if !isPinnedCommit(commit) {
-		return fmt.Errorf("commit %q must be a 40-char hex SHA or pinned semver tag (vX.Y.Z)", commit)
+	if !commitSHAPattern.MatchString(commit) {
+		return fmt.Errorf("commit %q must be a 40-char lowercase hex SHA", commit)
 	}
 	tag := strings.TrimSpace(spec.Tag)
-	if tag != "" {
-		if !semverTagPattern.MatchString(tag) {
-			return fmt.Errorf("tag %q must be a pinned semver tag (vX.Y.Z)", tag)
-		}
-		if !commitSHAPattern.MatchString(commit) && tag != commit {
-			return fmt.Errorf("tag %q does not match commit tag %q", tag, commit)
-		}
+	if tag != "" && !semverTagPattern.MatchString(tag) {
+		return fmt.Errorf("tag %q must be a pinned semver tag (vX.Y.Z)", tag)
 	}
 	return nil
-}
-
-func isPinnedCommit(ref string) bool {
-	return commitSHAPattern.MatchString(ref) || semverTagPattern.MatchString(ref)
 }
 
 var repoScopedGitEnvVars = map[string]bool{
@@ -192,8 +185,8 @@ func cleanGitEnv() []string {
 }
 
 // VerifyRepoPin checks that repoDir is a clean local git repository whose HEAD
-// commit matches spec.Commit (either an exact 40-char hex SHA or the commit
-// referenced by the pinned semver tag).
+// commit matches spec.Commit (an exact 40-char lowercase hex SHA) and, if
+// spec.Tag exists locally, that the tag resolves to the same commit.
 func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 	resolvedDir, err := resolveDir(repoDir)
 	if err != nil {
@@ -209,35 +202,69 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 	}
 
 	commit := strings.TrimSpace(spec.Commit)
-	tag := strings.TrimSpace(spec.Tag)
-
-	if commitSHAPattern.MatchString(commit) {
-		if headSHA != commit {
-			return fmt.Errorf("verify pin for %s: HEAD is %s, want commit %s", spec.Name, headSHA, commit)
-		}
-		if tag != "" {
-			if tagSHA, tagErr := gitRevParse(resolvedDir, "refs/tags/"+tag+"^{commit}"); tagErr == nil && tagSHA != headSHA {
-				return fmt.Errorf("verify pin for %s: tag %s resolves to %s, want %s", spec.Name, tag, tagSHA, headSHA)
-			}
-		}
-	} else {
-		tagSHA, err := gitRevParse(resolvedDir, "refs/tags/"+commit+"^{commit}")
-		if err != nil {
-			return fmt.Errorf("verify pin for %s: resolve tag %q: %w", spec.Name, commit, err)
-		}
-		if headSHA != tagSHA {
-			return fmt.Errorf("verify pin for %s: HEAD is %s, want tag %s (%s)", spec.Name, headSHA, commit, tagSHA)
+	if headSHA != commit {
+		return fmt.Errorf("verify pin for %s: HEAD is %s, want commit %s", spec.Name, headSHA, commit)
+	}
+	if tag := strings.TrimSpace(spec.Tag); tag != "" {
+		if tagSHA, tagErr := gitRevParse(resolvedDir, "refs/tags/"+tag+"^{commit}"); tagErr == nil && tagSHA != headSHA {
+			return fmt.Errorf("verify pin for %s: tag %s resolves to %s, want %s", spec.Name, tag, tagSHA, headSHA)
 		}
 	}
 
-	statusOut, err := runGitCommand(resolvedDir, "status", "--porcelain")
+	statusOut, err := runGitCommand(resolvedDir, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored")
 	if err != nil {
 		return fmt.Errorf("verify pin for %s in %s: check worktree status: %w", spec.Name, repoDir, err)
 	}
-	if strings.TrimSpace(statusOut) != "" {
-		return fmt.Errorf("verify pin for %s in %s: working tree is dirty", spec.Name, repoDir)
+	return checkCleanGitStatus(resolvedDir, repoDir, spec.Name, statusOut)
+}
+
+func checkCleanGitStatus(resolvedDir, repoDir, specName, statusOut string) error {
+	for _, entry := range strings.Split(statusOut, "\x00") {
+		if entry == "" {
+			continue
+		}
+		if !strings.HasPrefix(entry, "!! ") {
+			return fmt.Errorf("verify pin for %s in %s: working tree is dirty", specName, repoDir)
+		}
+		relPath := entry[3:]
+		if dirty, err := ignoredPathAffectsGoBuild(resolvedDir, relPath); err != nil {
+			return fmt.Errorf("verify pin for %s in %s: inspect ignored path %q: %w", specName, repoDir, relPath, err)
+		} else if dirty {
+			return fmt.Errorf("verify pin for %s in %s: ignored Go build file %q makes working tree dirty", specName, repoDir, relPath)
+		}
 	}
 	return nil
+}
+
+func ignoredPathAffectsGoBuild(rootDir, relPath string) (bool, error) {
+	if isGoBuildAffectingPath(relPath) {
+		return true, nil
+	}
+	if !strings.HasSuffix(relPath, "/") {
+		return false, nil
+	}
+	dirPath := filepath.Join(rootDir, filepath.FromSlash(relPath))
+	found := false
+	err := filepath.WalkDir(dirPath, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && isGoBuildAffectingPath(path) {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found, err
+}
+
+func isGoBuildAffectingPath(path string) bool {
+	base := filepath.Base(strings.TrimSuffix(path, "/"))
+	return strings.HasSuffix(base, ".go") ||
+		base == "go.mod" ||
+		base == "go.sum" ||
+		base == "go.work" ||
+		base == "go.work.sum"
 }
 
 func gitRevParse(repoDir, rev string) (string, error) {

@@ -63,14 +63,23 @@ func analyzePackagesWithOverlay(
 	cfg nilguard.Config,
 	overlay map[string][]byte,
 ) (Report, error) {
-	cleanPatterns, err := validatePatterns(patterns)
-	if err != nil {
-		return Report{}, err
-	}
-
 	analyzer, err := nilguard.NewAnalyzer(cfg)
 	if err != nil {
 		return Report{}, fmt.Errorf("create analyzer: %w", err)
+	}
+	return analyzePackagesWithAnalyzer(dir, patterns, cfg, overlay, analyzer)
+}
+
+func analyzePackagesWithAnalyzer(
+	dir string,
+	patterns []string,
+	cfg nilguard.Config,
+	overlay map[string][]byte,
+	analyzer *analysis.Analyzer,
+) (Report, error) {
+	cleanPatterns, err := validatePatterns(patterns)
+	if err != nil {
+		return Report{}, err
 	}
 
 	rootDir, err := resolveDir(dir)
@@ -252,16 +261,46 @@ func resolveDir(dir string) (string, error) {
 	return abs, nil
 }
 
+var overriddenGoEnvVars = map[string]bool{
+	"GOPROXY":     true,
+	"GOSUMDB":     true,
+	"GOFLAGS":     true,
+	"GOWORK":      true,
+	"GO111MODULE": true,
+}
+
+func packagesEnv(hasMod bool) []string {
+	return buildPackagesEnv(os.Environ(), hasMod)
+}
+
+func buildPackagesEnv(base []string, hasMod bool) []string {
+	out := make([]string, 0, len(base)+5)
+	for _, kv := range base {
+		key, _, found := strings.Cut(kv, "=")
+		if found && overriddenGoEnvVars[key] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"GOPROXY=off",
+		"GOSUMDB=off",
+		"GOFLAGS=-mod=readonly",
+		"GOWORK=off",
+	)
+	if !hasMod {
+		out = append(out, "GO111MODULE=off")
+	}
+	return out
+}
+
 func loadPackages(
 	rootDir string,
 	patterns []string,
 	includeTests bool,
 	overlay map[string][]byte,
 ) ([]*packages.Package, error) {
-	env := append(os.Environ(), "GOPROXY=off", "GOSUMDB=off")
-	if !hasGoMod(rootDir) {
-		env = append(env, "GO111MODULE=off")
-	}
+	env := packagesEnv(hasGoMod(rootDir))
 
 	cfg := &packages.Config{
 		Mode: packages.NeedName |

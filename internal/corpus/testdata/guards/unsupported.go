@@ -1,21 +1,22 @@
 package guards
 
-type Wrapper struct {
-	User *User
-}
+type NodeL1 struct{ Next *NodeL2 }
+type NodeL2 struct{ Next *NodeL3 }
+type NodeL3 struct{ Next *NodeL4 }
+type NodeL4 struct{ User *User }
 
-func UnsupportedPathGuard(w Wrapper) string {
-	if w.User == nil {
+func UnsupportedPathTooDeep(n NodeL1) string {
+	if n.Next.Next.Next.User == nil {
 		return ""
 	}
-	return w.User.Name
+	return n.Next.Next.Next.User.Name
 }
 
-func UnsupportedMapGuard(m map[string]int) {
-	if m == nil {
-		return
+func UnsupportedNonStablePath(users []*User, i int) string {
+	if users[i+1] == nil {
+		return ""
 	}
-	m["k"] = 1
+	return users[i+1].Name
 }
 
 func UnsupportedClosureOnlyDeref(u *User) func() string {

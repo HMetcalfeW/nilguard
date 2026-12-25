@@ -33,6 +33,9 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 			if spec.Tag == "" {
 				t.Errorf("DefaultManifest() repo %q missing Tag", spec.Name)
 			}
+			if !commitSHAPattern.MatchString(spec.Commit) {
+				t.Errorf("DefaultManifest() repo %q Commit = %q, want 40-char lowercase hex SHA", spec.Name, spec.Commit)
+			}
 		}
 		for _, want := range []string{
 			DomainHTTPSQL,
@@ -59,19 +62,17 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 		Module:   "example.com/repo",
 		URL:      "https://example.com/repo.git",
 		Tag:      "v1.2.3",
-		Commit:   "v1.2.3",
+		Commit:   "0123456789abcdef0123456789abcdef01234567",
 		Domain:   DomainCLI,
 		Packages: []string{"./..."},
 	}
 
-	t.Run("accepts 40-char hex SHA and prerelease/build semver tags", func(t *testing.T) {
-		shaSpec := validSpec
-		shaSpec.Commit = "0123456789abcdef0123456789abcdef01234567"
-		if err := ValidateManifest([]RepoSpec{shaSpec}); err != nil {
+	t.Run("accepts 40-char hex SHA with optional prerelease/build semver tags", func(t *testing.T) {
+		if err := ValidateManifest([]RepoSpec{validSpec}); err != nil {
 			t.Fatalf("ValidateManifest(SHA+Tag) unexpected error: %v", err)
 		}
 
-		shaNoTag := shaSpec
+		shaNoTag := validSpec
 		shaNoTag.Tag = ""
 		if err := ValidateManifest([]RepoSpec{shaNoTag}); err != nil {
 			t.Fatalf("ValidateManifest(SHA without Tag) unexpected error: %v", err)
@@ -80,7 +81,6 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 		for _, tag := range []string{"v1.2.3-rc.1", "v2.0.0+incompatible", "v0.1.0-alpha.1+build.42"} {
 			s := validSpec
 			s.Tag = tag
-			s.Commit = tag
 			if err := ValidateManifest([]RepoSpec{s}); err != nil {
 				t.Errorf("ValidateManifest(%q) unexpected error: %v", tag, err)
 			}
@@ -140,7 +140,7 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "main"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name: "floating HEAD ref rejected",
@@ -149,7 +149,7 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "HEAD"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name: "floating develop branch rejected",
@@ -158,7 +158,7 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "develop"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name: "remote tracking origin/main rejected",
@@ -167,7 +167,7 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "origin/main"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name: "branch ref refs/heads/main rejected",
@@ -176,7 +176,7 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "refs/heads/main"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name: "short commit SHA rejected",
@@ -185,36 +185,34 @@ func TestDefaultManifestAndValidateManifest(t *testing.T) {
 				s.Commit = "deadbeef"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
-			name: "incomplete semver tag rejected",
+			name: "movable semver tag in Commit rejected",
 			specs: []RepoSpec{func() RepoSpec {
 				s := validSpec
-				s.Commit = "v1.2"
+				s.Commit = "v1.2.3"
 				return s
 			}()},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
+		},
+		{
+			name: "uppercase commit SHA rejected",
+			specs: []RepoSpec{func() RepoSpec {
+				s := validSpec
+				s.Commit = "0123456789ABCDEF0123456789ABCDEF01234567"
+				return s
+			}()},
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name: "invalid Tag field rejected",
 			specs: []RepoSpec{func() RepoSpec {
 				s := validSpec
-				s.Commit = "0123456789abcdef0123456789abcdef01234567"
 				s.Tag = "latest"
 				return s
 			}()},
 			wantErr: "must be a pinned semver tag",
-		},
-		{
-			name: "mismatched Tag and Commit tags rejected",
-			specs: []RepoSpec{func() RepoSpec {
-				s := validSpec
-				s.Tag = "v2.0.0"
-				s.Commit = "v1.2.3"
-				return s
-			}()},
-			wantErr: "does not match commit tag",
 		},
 		{
 			name: "missing domain rejected",
@@ -292,16 +290,16 @@ func TestVerifyRepoPin(t *testing.T) {
 	runGit("tag", "v1.0.0")
 	runGit("tag", "-a", "v1.0.1", "-m", "annotated release")
 
-	t.Run("matches lightweight tag, annotated tag, and exact SHA even with polluted GIT_* env vars", func(t *testing.T) {
+	t.Run("matches exact SHA with lightweight/annotated tags even with polluted GIT_* env vars", func(t *testing.T) {
 		t.Setenv("GIT_DIR", "/nonexistent/gitdir")
 		t.Setenv("GIT_WORK_TREE", "/nonexistent/worktree")
 		t.Setenv("GIT_INDEX_FILE", "/nonexistent/index")
 
 		for _, spec := range []RepoSpec{
-			{Name: "lightweight", Tag: "v1.0.0", Commit: "v1.0.0"},
-			{Name: "annotated", Tag: "v1.0.1", Commit: "v1.0.1"},
 			{Name: "sha-only", Commit: sha1},
-			{Name: "sha-with-tag", Tag: "v1.0.0", Commit: sha1},
+			{Name: "sha-with-lightweight-tag", Tag: "v1.0.0", Commit: sha1},
+			{Name: "sha-with-annotated-tag", Tag: "v1.0.1", Commit: sha1},
+			{Name: "sha-with-unfetched-tag", Tag: "v9.9.9", Commit: sha1},
 		} {
 			if err := VerifyRepoPin(repoDir, spec); err != nil {
 				t.Errorf("VerifyRepoPin(%s) unexpected error: %v", spec.Name, err)
@@ -309,8 +307,8 @@ func TestVerifyRepoPin(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects dirty worktree with modified tracked file or untracked file", func(t *testing.T) {
-		spec := RepoSpec{Name: "dirty-check", Tag: "v1.0.0", Commit: "v1.0.0"}
+	t.Run("rejects dirty worktree, overrides showUntrackedFiles=no, and checks ignored Go files", func(t *testing.T) {
+		spec := RepoSpec{Name: "dirty-check", Tag: "v1.0.0", Commit: sha1}
 
 		// Modified tracked file.
 		writeTestFile(t, filepath.Join(repoDir, "a.go"), "package sample\n// dirty\n")
@@ -319,22 +317,81 @@ func TestVerifyRepoPin(t *testing.T) {
 		}
 		writeTestFile(t, filepath.Join(repoDir, "a.go"), "package sample\n")
 
-		// Untracked file.
+		// Untracked file must be rejected even when status.showUntrackedFiles=no.
+		runGit("config", "status.showUntrackedFiles", "no")
 		untracked := filepath.Join(repoDir, "untracked.go")
 		writeTestFile(t, untracked, "package sample\n")
 		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), "working tree is dirty") {
-			t.Errorf("VerifyRepoPin(untracked file) = %v, want dirty worktree error", err)
+			t.Errorf("VerifyRepoPin(untracked file with showUntrackedFiles=no) = %v, want dirty worktree error", err)
 		}
 		if err := os.Remove(untracked); err != nil {
 			t.Fatalf("remove untracked: %v", err)
 		}
+		runGit("config", "--unset", "status.showUntrackedFiles")
 	})
 
-	// Advance HEAD to a second commit so v1.0.0 and sha1 no longer match HEAD.
+	// Add a .gitignore in commit 2 to verify ignored Go files vs harmless ignored artifacts.
+	writeTestFile(t, filepath.Join(repoDir, ".gitignore"), ".DS_Store\nbin/\nignored_gen.go\ngo.work\nignored_pkg/\n")
 	writeTestFile(t, filepath.Join(repoDir, "b.go"), "package sample\n")
-	runGit("add", "b.go")
+	runGit("add", ".gitignore", "b.go")
 	runGit("commit", "-m", "second")
 	sha2 := runGit("rev-parse", "HEAD")
+
+	t.Run("allows harmless ignored files and rejects ignored Go build files", func(t *testing.T) {
+		spec := RepoSpec{Name: "ignored-check", Commit: sha2}
+
+		// Harmless ignored files and directories (.DS_Store, bin/app) remain allowed.
+		dsStore := filepath.Join(repoDir, ".DS_Store")
+		binDir := filepath.Join(repoDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("mkdir bin: %v", err)
+		}
+		binApp := filepath.Join(binDir, "app")
+		writeTestFile(t, dsStore, "junk")
+		writeTestFile(t, binApp, "binary")
+		if err := VerifyRepoPin(repoDir, spec); err != nil {
+			t.Errorf("VerifyRepoPin(harmless ignored files) unexpected error: %v", err)
+		}
+
+		// Direct ignored .go file must be rejected.
+		ignoredGo := filepath.Join(repoDir, "ignored_gen.go")
+		writeTestFile(t, ignoredGo, "package sample\n")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), "ignored Go build file") {
+			t.Errorf("VerifyRepoPin(ignored .go) = %v, want ignored Go build file error", err)
+		}
+		if err := os.Remove(ignoredGo); err != nil {
+			t.Fatalf("remove ignored_gen.go: %v", err)
+		}
+
+		// Ignored go.work file must be rejected.
+		ignoredWork := filepath.Join(repoDir, "go.work")
+		writeTestFile(t, ignoredWork, "go 1.25\n")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), "ignored Go build file") {
+			t.Errorf("VerifyRepoPin(ignored go.work) = %v, want ignored Go build file error", err)
+		}
+		if err := os.Remove(ignoredWork); err != nil {
+			t.Fatalf("remove go.work: %v", err)
+		}
+
+		// Ignored directory containing a .go file must be rejected.
+		ignoredPkgDir := filepath.Join(repoDir, "ignored_pkg")
+		if err := os.MkdirAll(ignoredPkgDir, 0o755); err != nil {
+			t.Fatalf("mkdir ignored_pkg: %v", err)
+		}
+		writeTestFile(t, filepath.Join(ignoredPkgDir, "extra.go"), "package extra\n")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), "ignored Go build file") {
+			t.Errorf("VerifyRepoPin(ignored dir with .go) = %v, want ignored Go build file error", err)
+		}
+		if err := os.RemoveAll(ignoredPkgDir); err != nil {
+			t.Fatalf("remove ignored_pkg: %v", err)
+		}
+		if err := os.Remove(dsStore); err != nil {
+			t.Fatalf("remove .DS_Store: %v", err)
+		}
+		if err := os.RemoveAll(binDir); err != nil {
+			t.Fatalf("remove bin: %v", err)
+		}
+	})
 
 	errCases := []struct {
 		name    string
@@ -342,12 +399,6 @@ func TestVerifyRepoPin(t *testing.T) {
 		spec    RepoSpec
 		wantErr string
 	}{
-		{
-			name:    "tag mismatch after HEAD advances",
-			dir:     repoDir,
-			spec:    RepoSpec{Name: "stale-tag", Tag: "v1.0.0", Commit: "v1.0.0"},
-			wantErr: "want tag v1.0.0",
-		},
 		{
 			name:    "SHA mismatch after HEAD advances",
 			dir:     repoDir,
@@ -361,27 +412,27 @@ func TestVerifyRepoPin(t *testing.T) {
 			wantErr: "tag v1.0.0 resolves to",
 		},
 		{
-			name:    "missing tag rejected",
+			name:    "tag-only commit rejected",
 			dir:     repoDir,
-			spec:    RepoSpec{Name: "missing-tag", Tag: "v9.9.9", Commit: "v9.9.9"},
-			wantErr: "resolve tag",
+			spec:    RepoSpec{Name: "tag-only", Tag: "v1.0.0", Commit: "v1.0.0"},
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name:    "invalid floating commit rejected",
 			dir:     repoDir,
 			spec:    RepoSpec{Name: "floating", Commit: "develop"},
-			wantErr: "40-char hex SHA or pinned semver tag",
+			wantErr: "40-char lowercase hex SHA",
 		},
 		{
 			name:    "non-git directory rejected",
 			dir:     t.TempDir(),
-			spec:    RepoSpec{Name: "nongit", Tag: "v1.0.0", Commit: "v1.0.0"},
+			spec:    RepoSpec{Name: "nongit", Commit: sha2},
 			wantErr: "resolve HEAD",
 		},
 		{
 			name:    "missing directory rejected",
 			dir:     filepath.Join(t.TempDir(), "does-not-exist"),
-			spec:    RepoSpec{Name: "missing-dir", Tag: "v1.0.0", Commit: "v1.0.0"},
+			spec:    RepoSpec{Name: "missing-dir", Commit: sha2},
 			wantErr: "stat",
 		},
 	}
@@ -853,14 +904,19 @@ func TestFindGuards(t *testing.T) {
 			{File: "guards.go", Line: 68, Pointer: "u", Kind: "return"},
 			{File: "guards.go", Line: 82, Pointer: "u", Kind: "return"},
 			{File: "guards.go", Line: 94, Pointer: "u", Kind: "return"},
-			{File: "ineligible.go", Line: 301, Pointer: "u", Kind: "return"},
-			{File: "ineligible.go", Line: 310, Pointer: "u", Kind: "return"},
-			{File: "ineligible.go", Line: 317, Pointer: "u", Kind: "return"},
-			{File: "ineligible.go", Line: 326, Pointer: "mutablePkgUser", Kind: "return"},
-			{File: "ineligible.go", Line: 333, Pointer: "uninitPkgUser", Kind: "return"},
-			{File: "ineligible.go", Line: 342, Pointer: "target", Kind: "return"},
-			{File: "ineligible.go", Line: 351, Pointer: "s", Kind: "return"},
-			{File: "ineligible.go", Line: 358, Pointer: "s", Kind: "return"},
+			{File: "ineligible.go", Line: 468, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 477, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 484, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 493, Pointer: "mutablePkgUser", Kind: "return"},
+			{File: "ineligible.go", Line: 501, Pointer: "addrTakenPkgUser", Kind: "return"},
+			{File: "ineligible.go", Line: 508, Pointer: "uninitPkgUser", Kind: "return"},
+			{File: "ineligible.go", Line: 517, Pointer: "target", Kind: "return"},
+			{File: "ineligible.go", Line: 526, Pointer: "s", Kind: "return"},
+			{File: "ineligible.go", Line: 533, Pointer: "s", Kind: "return"},
+			{File: "ineligible.go", Line: 541, Pointer: "s", Kind: "return"},
+			{File: "ineligible.go", Line: 550, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 565, Pointer: "u", Kind: "return"},
+			{File: "ineligible.go", Line: 578, Pointer: "u", Kind: "return"},
 			{File: "only_err.go", Line: 6, Pointer: "u", Kind: "return"},
 		}
 		if !slices.Equal(sites, want) {
@@ -916,20 +972,37 @@ func TestRunGuardDeletion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(guards) unexpected error: %v", err)
 		}
-		if rep.TotalGuards != 21 {
-			t.Fatalf("TotalGuards = %d, want 21; results=%+v", rep.TotalGuards, rep.Results)
+		if rep.TotalGuards != 26 {
+			t.Fatalf("TotalGuards = %d, want 26; results=%+v", rep.TotalGuards, rep.Results)
 		}
 		if rep.Errors != 0 {
 			t.Fatalf("Errors = %d, want 0; results=%+v", rep.Errors, rep.Results)
 		}
-		if rep.Missed != 0 {
-			t.Fatalf("Missed = %d, want 0; results=%+v", rep.Missed, rep.Results)
+		// On v0.1.0 flow-insensitive analyzer (feat/public-api),
+		// EligiblePtrMethodCallBeforeGuard (`s.Handle(); if s == nil; return s.Name`)
+		// reports only firstPos on pre-guard `s.Handle()`; end-to-end flow-aware
+		// detection for that fixture is verified in TestRunGuardDeletionFlowAndGate4.
+		var unexpectedMissed []GuardSite
+		for _, res := range rep.Results {
+			if res.Detected {
+				if len(res.Diagnostics) == 0 {
+					t.Errorf("detected guard %+v missing diagnostics", res.Site)
+				}
+				continue
+			}
+			if res.Site.File == "ineligible.go" && res.Site.Line == 541 && res.Site.Pointer == "s" {
+				continue
+			}
+			unexpectedMissed = append(unexpectedMissed, res.Site)
 		}
-		if rep.Detected != 21 || rep.RecallRate != 1.0 {
-			t.Errorf("Detected=%d RecallRate=%.2f, want 21 and 1.00", rep.Detected, rep.RecallRate)
+		if len(unexpectedMissed) != 0 {
+			t.Fatalf("unexpected missed guards: %+v", unexpectedMissed)
 		}
-		if rep.Ineligible != 26 || len(rep.IneligibleGuards) != 26 {
-			t.Fatalf("Ineligible=%d len=%d, want 26; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		if rep.Detected != 25 || rep.Missed != 1 {
+			t.Errorf("Detected=%d Missed=%d, want 25 and 1", rep.Detected, rep.Missed)
+		}
+		if rep.Ineligible != 40 || len(rep.IneligibleGuards) != 40 {
+			t.Fatalf("Ineligible=%d len=%d, want 40; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
 		}
 
 		reasons := make([]string, 0, len(rep.IneligibleGuards))
@@ -942,8 +1015,9 @@ func TestRunGuardDeletion(t *testing.T) {
 		joined := strings.Join(reasons, "\n")
 		for _, wantSub := range []string{
 			"error-checked (T, error) call",
-			"non-reassigned package var initialized with address-of expression",
+			"non-nil package var initialized with address-of expression",
 			"errors.As/errors.AsType target on true branch",
+			"inherited non-nil from enclosing scope",
 			"address-of expression",
 			"new(...) allocation",
 			"already guarded by dominating nil check",
@@ -962,8 +1036,8 @@ func TestRunGuardDeletion(t *testing.T) {
 
 		wantUnsupported := map[string]int{
 			"compound-condition": 1,
-			"path-guard":         1,
-			"map-guard":          1,
+			"path-too-deep":      1,
+			"non-stable-path":    1,
 			"closure-only-deref": 1,
 			"if-else":            1,
 			"else-if":            1,
@@ -979,15 +1053,9 @@ func TestRunGuardDeletion(t *testing.T) {
 				t.Errorf("UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
 			}
 		}
-
-		for _, res := range rep.Results {
-			if !res.Detected || len(res.Diagnostics) == 0 {
-				t.Errorf("guard %+v not detected with diagnostics: %+v", res.Site, res)
-			}
-		}
 	})
 
-	t.Run("classifies built-in trusted-types, testing.TB exits, and local nil-evidence overrides", func(t *testing.T) {
+	t.Run("classifies built-in trusted-types, indirect-write downgrades, testing.TB exits, and local nil-evidence overrides", func(t *testing.T) {
 		rep, err := RunGuardDeletion(filepath.Join("testdata", "guards_trusted"), nilguard.Config{
 			Strict:        true,
 			DisableNoLint: true,
@@ -995,14 +1063,14 @@ func TestRunGuardDeletion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(guards_trusted): %v", err)
 		}
-		// EligibleDiscardedErrHTTPRequest (local nil-evidence overrides *http.Request)
-		// + EligibleTestingTBSkippedDoesNotExit (tb.Skipped() does not exit early).
-		if rep.TotalGuards != 2 || rep.Detected != 2 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-			t.Fatalf("guards_trusted Total=%d Detected=%d Missed=%d Errors=%d Recall=%.2f, want 2/2/0/0/1.00; results=%+v",
+		// EligibleDiscardedErrHTTPRequest + EligibleAddrTakenThenExplicitNilHTTPRequest
+		// + EligibleTestingTBSkippedDoesNotExit.
+		if rep.TotalGuards != 3 || rep.Detected != 3 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("guards_trusted Total=%d Detected=%d Missed=%d Errors=%d Recall=%.2f, want 3/3/0/0/1.00; results=%+v",
 				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
 		}
-		if rep.Ineligible != 10 || len(rep.IneligibleGuards) != 10 {
-			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 10; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		if rep.Ineligible != 13 || len(rep.IneligibleGuards) != 13 {
+			t.Fatalf("guards_trusted Ineligible=%d len=%d, want 13; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
 		}
 		var reasons strings.Builder
 		for _, ig := range rep.IneligibleGuards {
@@ -1054,23 +1122,26 @@ func TestRunGuardDeletion(t *testing.T) {
 		}
 	})
 
-	t.Run("respects DisableNoLint toggle for missed vs detected recall", func(t *testing.T) {
+	t.Run("respects DisableNoLint toggle for ineligible vs detected recall", func(t *testing.T) {
 		dir := filepath.Join("testdata", "nolint_guard")
 
-		missedRep, err := RunGuardDeletion(dir, nilguard.Config{Strict: true, DisableNoLint: false})
+		ineligibleRep, err := RunGuardDeletion(dir, nilguard.Config{Strict: true, DisableNoLint: false})
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(nolint_guard, DisableNoLint=false): %v", err)
 		}
-		if missedRep.TotalGuards != 1 || missedRep.Missed != 1 || missedRep.Detected != 0 || missedRep.RecallRate != 0 {
-			t.Errorf("DisableNoLint=false report = %+v, want Total=1 Missed=1 Detected=0 Recall=0", missedRep)
+		if ineligibleRep.TotalGuards != 0 || ineligibleRep.Missed != 0 || ineligibleRep.Detected != 0 || ineligibleRep.Ineligible != 1 {
+			t.Errorf("DisableNoLint=false report = %+v, want Total=0 Missed=0 Detected=0 Ineligible=1", ineligibleRep)
+		}
+		if len(ineligibleRep.IneligibleGuards) != 1 || ineligibleRep.IneligibleGuards[0].Reason != "suppressed by nolint" {
+			t.Errorf("DisableNoLint=false IneligibleGuards = %+v, want suppressed by nolint", ineligibleRep.IneligibleGuards)
 		}
 
 		detectedRep, err := RunGuardDeletion(dir, nilguard.Config{Strict: true, DisableNoLint: true})
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(nolint_guard, DisableNoLint=true): %v", err)
 		}
-		if detectedRep.TotalGuards != 1 || detectedRep.Detected != 1 || detectedRep.Missed != 0 || detectedRep.RecallRate != 1.0 {
-			t.Errorf("DisableNoLint=true report = %+v, want Total=1 Detected=1 Missed=0 Recall=1.0", detectedRep)
+		if detectedRep.TotalGuards != 1 || detectedRep.Detected != 1 || detectedRep.Missed != 0 || detectedRep.Ineligible != 0 || detectedRep.RecallRate != 1.0 {
+			t.Errorf("DisableNoLint=true report = %+v, want Total=1 Detected=1 Missed=0 Ineligible=0 Recall=1.0", detectedRep)
 		}
 	})
 
@@ -1084,7 +1155,7 @@ func TestRunGuardDeletion(t *testing.T) {
 		}
 	})
 
-	t.Run("mutation causing compile error is recorded in Errors", func(t *testing.T) {
+	t.Run("local variable used only inside guard body compiles cleanly under condition-only mutation", func(t *testing.T) {
 		tmp := t.TempDir()
 		writeTestFile(t, filepath.Join(tmp, "localvar.go"), `package localvar
 
@@ -1102,11 +1173,8 @@ func WithLocalOnlyInGuard(it *Item) int {
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(localvar): %v", err)
 		}
-		if rep.TotalGuards != 1 || rep.Errors != 1 || rep.Detected != 0 || rep.RecallRate != 0 {
-			t.Errorf("localvar recall report = %+v, want Total=1 Errors=1 Detected=0", rep)
-		}
-		if rep.Results[0].Err == nil {
-			t.Errorf("expected non-nil Err on uncompilable mutation")
+		if rep.TotalGuards != 1 || rep.Errors != 0 || rep.Detected != 1 || rep.RecallRate != 1.0 {
+			t.Errorf("localvar recall report = %+v, want Total=1 Errors=0 Detected=1 Recall=1.0", rep)
 		}
 	})
 
@@ -1748,7 +1816,7 @@ func CondPreAndPost(flag bool, u *User) string {
 		}
 	})
 
-	t.Run("pre-existing finding inside nested FuncLit does not falsely mark outer guard detected", func(t *testing.T) {
+	t.Run("suppressed outer deref is ineligible with DisableNoLint=false and detected when DisableNoLint=true", func(t *testing.T) {
 		tmp := t.TempDir()
 		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/nestedlit\n\ngo 1.25\n")
 		writeTestFile(t, filepath.Join(tmp, "nested.go"), `package nestedlit
@@ -1766,12 +1834,15 @@ func OuterWithNestedLit(u *User) string {
 	return u.Name //nolint:nilguard // keep outer post-guard deref suppressed when DisableNoLint is false
 }
 `)
-		missedRep, err := RunGuardDeletion(tmp, nilguard.Config{Strict: true, DisableNoLint: false})
+		ineligibleRep, err := RunGuardDeletion(tmp, nilguard.Config{Strict: true, DisableNoLint: false})
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(nested, DisableNoLint=false): %v", err)
 		}
-		if missedRep.TotalGuards != 1 || missedRep.Detected != 0 || missedRep.Missed != 1 || missedRep.Errors != 0 {
-			t.Fatalf("nested DisableNoLint=false report = %+v, want Total=1 Detected=0 Missed=1 Errors=0", missedRep)
+		if ineligibleRep.TotalGuards != 0 || ineligibleRep.Ineligible != 1 || ineligibleRep.Missed != 0 || ineligibleRep.Errors != 0 {
+			t.Fatalf("nested DisableNoLint=false report = %+v, want Total=0 Ineligible=1 Missed=0 Errors=0", ineligibleRep)
+		}
+		if ineligibleRep.IneligibleGuards[0].Reason != "suppressed by nolint" {
+			t.Errorf("IneligibleGuards[0].Reason = %q, want suppressed by nolint", ineligibleRep.IneligibleGuards[0].Reason)
 		}
 
 		detectedRep, err := RunGuardDeletion(tmp, nilguard.Config{Strict: true, DisableNoLint: true})
