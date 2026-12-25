@@ -57,7 +57,7 @@ version: v2.8.0 # match your golangci-lint v2 version
 plugins:
   - module: github.com/HMetcalfeW/nilguard
     import: github.com/HMetcalfeW/nilguard/golangci
-    version: v0.2.0 # target release tag (or path: . for local pre-release builds)
+    version: v0.2.0 # target release tag; for local pre-release builds, replace with path: /path/to/nilguard (mutually exclusive with version)
 ```
 
 2. Build the custom binary:
@@ -82,6 +82,8 @@ linters:
         original-url: "https://github.com/HMetcalfeW/nilguard"
         settings:
           exclude-tests: false
+          # golangci-lint v2 defaults linters.exclusions.generated to "strict";
+          # also set linters.exclusions.generated: disable to report on generated files.
           include-generated: false
 ```
 
@@ -92,9 +94,9 @@ linters:
 ```
 
 In module plugin mode, `nilguard` disables its internal `//nolint:nilguard` filter so
-`golangci-lint` handles suppression directives natively using `golangci-lint`'s own `//nolint`
-rules (including bare `//nolint` and file-level directives if enabled in `.golangci.yml`), and
-`nolintlint` does not falsely report valid `nilguard` directives as unused.
+`golangci-lint` handles suppression directives natively. `golangci-lint` honors bare `//nolint`
+and file-level directives by default (enable `nolintlint` with `require-specific: true` to police
+bare directives), and `nolintlint` does not falsely report valid `nilguard` directives as unused.
 
 ### From Source
 
@@ -144,7 +146,7 @@ CLI flags (and equivalent `.golangci.yml` plugin `settings` keys):
 | Flag / Setting | Default | Description |
 |---|---|---|
 | `-exclude-tests` / `exclude-tests` | `false` | Exclude `_test.go` files from analysis |
-| `-include-generated` / `include-generated` | `false` | Analyze generated files (`// Code generated ... DO NOT EDIT.`) |
+| `-include-generated` / `include-generated` | `false` | Analyze generated files (`// Code generated ... DO NOT EDIT.`). In `golangci-lint` v2 plugin mode, also set `linters.exclusions.generated: disable` (defaults to `strict`) so generated-file diagnostics are not filtered out |
 | `-disable-nolint` | `false` | Disable built-in `//nolint:nilguard` filtering (forced `true` in `golangci-lint` plugin) |
 | `-strict` / `strict` | `false` | Reserved for upcoming `v0.2.0` flow-sensitive and strict policy rules |
 | `-trusted-types` / `trusted-types` | `""` / `[]` | Accepted and validated (`*pkg/path.Type` entries); reserved for upcoming `v0.2.0` policy rules |
@@ -162,8 +164,9 @@ Suppression rules depend on how `nilguard` is run:
   immediately preceding line (`line - 1`), or the enclosing function (`FuncDecl` / `FuncLit`)
   header. Bare `//nolint`, prose comments, and file-level directives do not suppress.
 - **`golangci-lint` plugin mode:** `nilguard`'s internal filter is disabled (`disable-nolint` is
-  forced `true`), so `golangci-lint`'s own `//nolint` rules apply (including bare `//nolint` and
-  file-level directives if enabled in `.golangci.yml`), and `nolintlint` does not falsely report
+  forced `true`), so `golangci-lint`'s own `//nolint` rules apply. `golangci-lint` honors bare
+  `//nolint` and file-level directives by default (enable `nolintlint` with
+  `require-specific: true` to police bare directives), and `nolintlint` does not falsely report
   valid `nilguard` directives as unused.
 
 ## Known Limitations
