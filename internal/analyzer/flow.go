@@ -286,6 +286,11 @@ type emittedKey struct {
 	id  pathID
 }
 
+type emittedLineKey struct {
+	line lineKey
+	id   pathID
+}
+
 // funcFlow holds per-function analysis context and pre-indexed AST metadata
 // needed to interpret go/cfg blocks accurately.
 type funcFlow struct {
@@ -309,6 +314,7 @@ type funcFlow struct {
 	closureMutates       map[*ast.FuncLit]map[types.Object]bool
 	anyClosureMutates    map[types.Object]bool
 	emitted              map[emittedKey]bool
+	emittedPluginLine    map[emittedLineKey]bool
 	diags                []pendingDiagnostic
 }
 
@@ -339,6 +345,7 @@ func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint 
 		closureMutates:       make(map[*ast.FuncLit]map[types.Object]bool),
 		anyClosureMutates:    make(map[types.Object]bool),
 		emitted:              make(map[emittedKey]bool),
+		emittedPluginLine:    make(map[emittedLineKey]bool),
 	}
 
 	f.prescan(body)
@@ -1841,22 +1848,35 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) {
 		return
 	}
-	lineNoLint := f.noLint.hasLine(f.pass.Fset, pos)
-	if !f.cfg.DisableNoLint && lineNoLint {
+	var suppressProp bool
+	if f.cfg.DisableNoLint {
+		suppressProp = f.noLint.hasPluginNoLintLine(f.pass.Fset, pos)
+	} else if f.noLint.hasLine(f.pass.Fset, pos) {
 		return
 	}
 
 	// Execution only reaches subsequent statements/blocks if this dereference
 	// did not panic; recording pid in both fixpoint (Phase A) and emit
 	// (Phase B) avoids cascading duplicate reports across dominating blocks.
-	// Never record pid on //nolint:nilguard-annotated lines (even when
-	// DisableNoLint is true in golangci-lint plugin mode) so a suppressed use
-	// cannot silently hide subsequent unannotated uses of the same pointer.
-	if !lineNoLint {
+	// Never record pid on nolint-covered lines (even when DisableNoLint is true
+	// in golangci-lint plugin mode) so a suppressed use cannot silently hide
+	// subsequent unannotated uses of the same pointer.
+	if !suppressProp {
 		state.nonNil.set(pid)
 	}
 	if !emit {
 		return
+	}
+
+	if suppressProp {
+		// In plugin mode (DisableNoLint=true), emit at most one diagnostic per
+		// pointer per nolint-covered logical line so expressions like
+		// `_ = a.X + a.Y //nolint:nilguard` do not emit duplicate reports.
+		lk := emittedLineKey{line: positionKey(f.pass.Fset, pos), id: pid}
+		if f.emittedPluginLine[lk] {
+			return
+		}
+		f.emittedPluginLine[lk] = true
 	}
 
 	key := emittedKey{pos: pos, id: pid}

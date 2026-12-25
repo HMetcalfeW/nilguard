@@ -566,7 +566,7 @@ func singleCallUserClosureNoLint(h *Handle) {
 func TestDisableNoLintConfig(t *testing.T) {
 	srcEnabled := `package nlpkg
 
-type S struct{ X int }
+type S struct{ X, Y int }
 
 //nolint:nilguard // caller contract
 func declSuppressed(p *S) {
@@ -589,12 +589,19 @@ func lineSuppressed(a, b *S) {
 
 func samePointerFirstSuppressed(p *S) {
 	_ = p.X //nolint:nilguard
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func samePointerBroadNoLint(p, q *S) {
+	_ = p.X //nolint // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y
+	_ = q.X //nolint:all // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.Y
 }
 `
 	srcDisabled := `package nlpkg
 
-type S struct{ X int }
+type S struct{ X, Y int }
 
 //nolint:nilguard // caller contract
 func declSuppressed(p *S) {
@@ -605,7 +612,7 @@ func declSuppressed(p *S) {
 }
 
 func lineSuppressed(a, b *S) {
-	_ = a.X //nolint:nilguard // want "pointer \"a\" is used in this function but never nil-checked"
+	_ = a.X + a.Y //nolint:nilguard // want "pointer \"a\" is used in this function but never nil-checked"
 	//nolint:nilguard
 	_ = b.X // want "pointer \"b\" is used in this function but never nil-checked"
 	//nolint:nilguard
@@ -617,7 +624,14 @@ func lineSuppressed(a, b *S) {
 
 func samePointerFirstSuppressed(p *S) {
 	_ = p.X //nolint:nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func samePointerBroadNoLint(p, q *S) {
+	_ = p.X //nolint // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = q.X //nolint:all // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.Y // want "pointer \"q\" is used in this function but never nil-checked"
 }
 `
 
@@ -631,13 +645,13 @@ func samePointerFirstSuppressed(p *S) {
 			name:          "nolint honored by default and later use of same pointer still flagged",
 			disableNoLint: false,
 			src:           srcEnabled,
-			wantCount:     1,
+			wantCount:     3,
 		},
 		{
-			name:          "nolint ignored when DisableNoLint is true without hiding later unannotated use",
+			name:          "plugin mode emits annotated and unannotated uses for same pointer",
 			disableNoLint: true,
 			src:           srcDisabled,
-			wantCount:     7,
+			wantCount:     11,
 		},
 	}
 
@@ -660,6 +674,462 @@ func samePointerFirstSuppressed(p *S) {
 			})
 		}
 	}
+}
+
+func TestDisableNoLintPluginPermissiveSyntax(t *testing.T) {
+	srcPlugin := `package perm
+
+type S struct{ X, Y int }
+
+func spaceAfterColon(p *S) {
+	_ = p.X //nolint: nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func trailingComma(p *S) {
+	_ = p.X //nolint:nilguard, // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func leadingComma(p *S) {
+	_ = p.X //nolint:,nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func emptyMiddleItem(p *S) {
+	_ = p.X //nolint:errcheck, , nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func malformedSiblingItem(p *S) {
+	_ = p.X //nolint:errcheck because foo, nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func nonMatchingDirectivesDoNotDuplicate(p, q, r *S) {
+	_ = p.X //nolint:errcheck // nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y
+	_ = q.X //nolint:nilguard (reason) // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.Y
+	_ = r.X //NOLINT:NILGUARD // want "pointer \"r\" is used in this function but never nil-checked"
+	_ = r.Y
+}
+`
+	srcStandalone := `package perm
+
+type S struct{ X, Y int }
+
+func spaceAfterColonStillRejectedStandalone(p *S) {
+	_ = p.X //nolint: nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y
+}
+
+func uppercaseNoLintStillHonoredStandalone(p *S) {
+	_ = p.X //NOLINT:NILGUARD
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+}
+`
+	// Verify a file containing only uppercase //NOLINT:NILGUARD (strict=true,
+	// plugin=false) is still indexed and honored in standalone mode.
+	srcUppercaseOnly := `package upper
+
+type S struct{ X int }
+
+func uppercaseOnly(p *S) {
+	_ = p.X //NOLINT:NILGUARD
+}
+`
+
+	for _, strict := range []bool{false, true} {
+		suffix := "/strict=false"
+		if strict {
+			suffix = "/strict=true"
+		}
+		t.Run("plugin mode recognizes golangci-lint directive syntax"+suffix, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"perm/perm.go": srcPlugin})
+			a := NewAnalyzer(Config{DisableNoLint: true, Strict: strict})
+			results := analysistest.Run(t, dir, a, "perm")
+			if got := countDiagnostics(results); got != 13 {
+				t.Errorf("got %d diagnostics, want 13", got)
+			}
+		})
+		t.Run("standalone mode keeps strict directive syntax"+suffix, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"perm/perm.go": srcStandalone})
+			a := NewAnalyzer(Config{DisableNoLint: false, Strict: strict})
+			results := analysistest.Run(t, dir, a, "perm")
+			if got := countDiagnostics(results); got != 2 {
+				t.Errorf("got %d diagnostics, want 2", got)
+			}
+		})
+		t.Run("standalone mode indexes file with only uppercase NOLINT"+suffix, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"upper/upper.go": srcUppercaseOnly})
+			a := NewAnalyzer(Config{DisableNoLint: false, Strict: strict})
+			results := analysistest.Run(t, dir, a, "upper")
+			if got := countDiagnostics(results); got != 0 {
+				t.Errorf("got %d diagnostics, want 0", got)
+			}
+		})
+	}
+}
+
+func TestDisableNoLintPluginMultiLineNodes(t *testing.T) {
+	srcPlugin := `package multiline
+
+type User struct {
+	ID    int
+	Email string
+}
+
+type Resp struct {
+	ID int
+}
+
+func consume(int) {}
+
+func compositeLiteral(p *User) {
+	//nolint:nilguard // validated upstream
+	r := &Resp{
+		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = r
+	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func multiLineCall(p *User) {
+	//nolint:nilguard
+	consume(
+		p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+	)
+	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func ifBlock(cond bool, p *User) {
+	//nolint:nilguard
+	if cond {
+		_ = p.ID    // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func forBlock(p *User) {
+	//nolint:nilguard
+	for range 1 {
+		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func switchAndVar(n int, p, q *User) {
+	//nolint:nilguard
+	switch n {
+	case 1:
+		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+
+	//nolint:nilguard
+	var (
+		_ = q.ID // want "pointer \"q\" is used in this function but never nil-checked"
+	)
+	_ = q.Email // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func stackedComments(p, q *User) {
+	//nolint:nilguard
+	// additional note before statement
+	r1 := &Resp{
+		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = r1
+	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// doc note before directive
+	//nolint:nilguard
+	r2 := &Resp{
+		ID: q.ID, // want "pointer \"q\" is used in this function but never nil-checked"
+	}
+	_ = r2
+	_ = q.Email // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func blankLineBreaksRange(p *User) {
+	//nolint:nilguard
+
+	r := &Resp{
+		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = r
+	_ = p.Email
+}
+
+func inlineDoesNotExpandRange(cond bool, p, q, r *User) {
+	if cond { //nolint:nilguard
+		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.Email
+	}
+
+	resp := &Resp{ //nolint:nilguard
+		ID: q.ID, // want "pointer \"q\" is used in this function but never nil-checked"
+	}
+	_ = resp
+	_ = q.Email
+
+	consume( //nolint:nilguard
+		r.ID, // want "pointer \"r\" is used in this function but never nil-checked"
+	)
+	_ = r.Email
+}
+
+func nonExpandingEdgeCases(cond bool, p, q, r *User) {
+	//nolint:nilguard
+loop:
+	for range 1 {
+		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		break loop
+	}
+	_ = p.Email
+
+	//nolint:nilguard
+	_ = 1; if cond {
+		_ = q.ID // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.Email
+	}
+
+	if cond {
+		_ = 1
+		//nolint:nilguard
+	} else {
+		_ = r.ID // want "pointer \"r\" is used in this function but never nil-checked"
+		_ = r.Email
+	}
+}
+`
+	srcStandalone := `package multiline
+
+type User struct {
+	ID    int
+	Email string
+}
+
+type Resp struct {
+	ID int
+}
+
+func consume(int) {}
+
+func compositeLiteral(p *User) {
+	//nolint:nilguard // validated upstream
+	r := &Resp{
+		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = r
+	_ = p.Email
+}
+
+func multiLineCall(p *User) {
+	//nolint:nilguard
+	consume(
+		p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+	)
+	_ = p.Email
+}
+
+func ifBlock(cond bool, p *User) {
+	//nolint:nilguard
+	if cond {
+		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.Email
+	}
+}
+
+func forBlock(p *User) {
+	//nolint:nilguard
+	for range 1 {
+		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = p.Email
+}
+`
+
+	for _, strict := range []bool{false, true} {
+		suffix := "/strict=false"
+		if strict {
+			suffix = "/strict=true"
+		}
+		t.Run("plugin mode expands standalone directives across following AST node"+suffix, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"multiline/multiline.go": srcPlugin})
+			a := NewAnalyzer(Config{DisableNoLint: true, Strict: strict})
+			results := analysistest.Run(t, dir, a, "multiline")
+			if got := countDiagnostics(results); got != 23 {
+				t.Errorf("got %d diagnostics, want 23", got)
+			}
+		})
+		t.Run("standalone mode does not expand multi-line ranges"+suffix, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"multiline/multiline.go": srcStandalone})
+			a := NewAnalyzer(Config{DisableNoLint: false, Strict: strict})
+			results := analysistest.Run(t, dir, a, "multiline")
+			if got := countDiagnostics(results); got != 4 {
+				t.Errorf("got %d diagnostics, want 4", got)
+			}
+		})
+	}
+}
+
+func TestNoLintLineDirectiveIsolation(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "combined.go", `package lineiso
+
+type S struct{ X int }
+
+func twoLineSources(p, q, r *S) {
+//line a.y:10
+	_ = p.X //nolint:nilguard
+//line b.y:10
+	_ = q.X
+//line a.y:19
+	//nolint:nilguard
+//line b.y:20
+	_ = r.X
+}
+`, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse combined.go: %v", err)
+	}
+
+	files := []*ast.File{f}
+	info := &types.Info{
+		Types:     make(map[ast.Expr]types.TypeAndValue),
+		Defs:      make(map[*ast.Ident]types.Object),
+		Uses:      make(map[*ast.Ident]types.Object),
+		Implicits: make(map[ast.Node]types.Object),
+	}
+	pkg, err := (&types.Config{}).Check("lineiso", fset, files, info)
+	if err != nil {
+		t.Fatalf("type-check lineiso: %v", err)
+	}
+
+	a := NewAnalyzer(DefaultConfig())
+	var got []analysis.Diagnostic
+	pass := &analysis.Pass{
+		Analyzer:  a,
+		Fset:      fset,
+		Files:     files,
+		Pkg:       pkg,
+		TypesInfo: info,
+		ResultOf: map[*analysis.Analyzer]any{
+			inspect.Analyzer: inspector.New(files),
+		},
+		Report: func(d analysis.Diagnostic) {
+			got = append(got, d)
+		},
+	}
+
+	if _, err := a.Run(pass); err != nil {
+		t.Fatalf("Analyzer.Run: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d diagnostics, want 2 (b.y:10 and b.y:20): %+v", len(got), got)
+	}
+	wantPos := []struct {
+		file string
+		line int
+	}{
+		{file: "b.y", line: 10},
+		{file: "b.y", line: 20},
+	}
+	for i, want := range wantPos {
+		posn := fset.Position(got[i].Pos)
+		if posn.Filename != want.file || posn.Line != want.line {
+			t.Errorf("diag[%d] pos = %s:%d, want %s:%d (%q)", i, posn.Filename, posn.Line, want.file, want.line, got[i].Message)
+		}
+	}
+
+	t.Run("plugin mode isolates multi-line ranges by //line filename", func(t *testing.T) {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "combined_plugin.go", `package lineiso
+
+type S struct{ X, Y int }
+type R struct{ A int }
+
+func pluginLineSources(p, q, r *S) {
+//line a.y:10
+	//nolint:nilguard
+	v := &R{
+		A: p.X,
+	}
+	_ = v
+	_ = p.Y
+//line b.y:11
+	_ = q.X
+	_ = q.Y
+//line a.y:30
+	//nolint:nilguard
+//line b.y:31
+	v2 := &R{
+		A: r.X,
+	}
+	_ = v2
+	_ = r.Y
+}
+`, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse combined_plugin.go: %v", err)
+		}
+
+		files := []*ast.File{f}
+		info := &types.Info{
+			Types:     make(map[ast.Expr]types.TypeAndValue),
+			Defs:      make(map[*ast.Ident]types.Object),
+			Uses:      make(map[*ast.Ident]types.Object),
+			Implicits: make(map[ast.Node]types.Object),
+		}
+		pkg, err := (&types.Config{}).Check("lineiso", fset, files, info)
+		if err != nil {
+			t.Fatalf("type-check lineiso plugin: %v", err)
+		}
+
+		a := NewAnalyzer(Config{DisableNoLint: true})
+		var got []analysis.Diagnostic
+		pass := &analysis.Pass{
+			Analyzer:  a,
+			Fset:      fset,
+			Files:     files,
+			Pkg:       pkg,
+			TypesInfo: info,
+			ResultOf: map[*analysis.Analyzer]any{
+				inspect.Analyzer: inspector.New(files),
+			},
+			Report: func(d analysis.Diagnostic) {
+				got = append(got, d)
+			},
+		}
+
+		if _, err := a.Run(pass); err != nil {
+			t.Fatalf("Analyzer.Run: %v", err)
+		}
+		// Expect:
+		// - a.y:12 (p.X inside annotated composite literal) and a.y:15 (p.Y unannotated)
+		// - b.y:11 (q.X ONLY; b.y:11 must not collide with a.y:[11..13], so q.Y is not duplicated)
+		// - b.y:32 (r.X ONLY; directive in a.y:30 must not attach to b.y:31, so r.Y is not duplicated)
+		want := []struct {
+			file string
+			line int
+		}{
+			{file: "a.y", line: 12},
+			{file: "a.y", line: 15},
+			{file: "b.y", line: 11},
+			{file: "b.y", line: 32},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %d diagnostics, want %d: %+v", len(got), len(want), got)
+		}
+		for i, w := range want {
+			posn := fset.Position(got[i].Pos)
+			if posn.Filename != w.file || posn.Line != w.line {
+				t.Errorf("diag[%d] pos = %s:%d, want %s:%d (%q)", i, posn.Filename, posn.Line, w.file, w.line, got[i].Message)
+			}
+		}
+	})
 }
 
 func TestIsolatedAnalyzerInstances(t *testing.T) {
@@ -869,41 +1339,61 @@ func TestTrustedTypesFlagValue(t *testing.T) {
 
 func TestIsNoLintNilguardComment(t *testing.T) {
 	tests := []struct {
-		name string
-		text string
-		want bool
+		name       string
+		text       string
+		want       bool
+		wantPlugin bool
 	}{
-		{name: "compact", text: "//nolint:nilguard", want: true},
-		{name: "single space", text: "// nolint:nilguard", want: true},
-		{name: "uppercase", text: "//NOLINT:NILGUARD", want: true},
-		{name: "with reason", text: "//nolint:nilguard // caller guarantees non-nil", want: true},
-		{name: "compact reason", text: "//nolint:nilguard//reason", want: true},
-		{name: "comma list", text: "//nolint:govet,nilguard,errcheck // reason", want: true},
-		{name: "comma space list", text: "//nolint:errcheck, nilguard", want: true},
-		{name: "comma spaces and tabs with reason", text: "//nolint:errcheck , \t nilguard , govet // reason", want: true},
-		{name: "bare nolint", text: "//nolint", want: false},
-		{name: "bare nolint with nilguard in reason", text: "//nolint // nilguard", want: false},
-		{name: "empty list", text: "//nolint:", want: false},
-		{name: "space right after colon", text: "//nolint: nilguard", want: false},
-		{name: "leading comma", text: "//nolint:,nilguard", want: false},
-		{name: "trailing comma", text: "//nolint:nilguard,", want: false},
-		{name: "empty middle token", text: "//nolint:errcheck, , nilguard", want: false},
-		{name: "suffix mismatch", text: "//nolint:nilguard2", want: false},
-		{name: "suffix mismatch x", text: "//nolint:nilguardx", want: false},
-		{name: "prefix mismatch", text: "//nolint:mynilguard", want: false},
-		{name: "prose mention", text: "// see nolint:nilguard", want: false},
-		{name: "other linter with reason mentioning nilguard", text: "//nolint:errcheck // nilguard", want: false},
-		{name: "space separated without comma", text: "//nolint:errcheck nilguard", want: false},
-		{name: "nilguard first space separated without comma", text: "//nolint:nilguard errcheck", want: false},
-		{name: "prose with comma before nilguard", text: "//nolint:errcheck because foo, nilguard", want: false},
-		{name: "block comment", text: "/* nolint:nilguard */", want: false},
-		{name: "regular comment", text: "// nilguard check", want: false},
+		{name: "compact", text: "//nolint:nilguard", want: true, wantPlugin: true},
+		{name: "single space", text: "// nolint:nilguard", want: true, wantPlugin: true},
+		{name: "triple slash", text: "///nolint:nilguard", want: false, wantPlugin: true},
+		{name: "uppercase directive and name", text: "//NOLINT:NILGUARD", want: true, wantPlugin: false},
+		{name: "uppercase linter name only", text: "//nolint:NILGUARD", want: true, wantPlugin: true},
+		{name: "tab after slashes", text: "//\tnolint:nilguard", want: true, wantPlugin: false},
+		{name: "with reason", text: "//nolint:nilguard // caller guarantees non-nil", want: true, wantPlugin: true},
+		{name: "compact reason", text: "//nolint:nilguard//reason", want: true, wantPlugin: true},
+		{name: "comma list", text: "//nolint:govet,nilguard,errcheck // reason", want: true, wantPlugin: true},
+		{name: "comma space list", text: "//nolint:errcheck, nilguard", want: true, wantPlugin: true},
+		{name: "comma spaces and tabs with reason", text: "//nolint:errcheck , \t nilguard , govet // reason", want: true, wantPlugin: true},
+		{name: "bare nolint", text: "//nolint", want: false, wantPlugin: true},
+		{name: "bare nolint with reason", text: "//nolint caller guarantees non-nil", want: false, wantPlugin: true},
+		{name: "bare nolint with nilguard in reason", text: "//nolint // nilguard", want: false, wantPlugin: true},
+		{name: "bare nolint compact slashes", text: "//nolint//reason", want: false, wantPlugin: false},
+		{name: "bare nolint with tab", text: "//nolint\t// reason", want: false, wantPlugin: false},
+		{name: "bare uppercase NOLINT", text: "//NOLINT", want: false, wantPlugin: false},
+		{name: "nolint all", text: "//nolint:all // reason", want: false, wantPlugin: true},
+		{name: "nolint uppercase ALL", text: "//nolint:ALL", want: false, wantPlugin: true},
+		{name: "nolint all with prose", text: "//nolint:all because foo", want: false, wantPlugin: true},
+		{name: "comma list with all", text: "//nolint:errcheck, all", want: false, wantPlugin: true},
+		{name: "empty item before all", text: "//nolint: , all", want: false, wantPlugin: true},
+		{name: "nolint word suffix", text: "//nolintfoo", want: false, wantPlugin: false},
+		{name: "empty list", text: "//nolint:", want: false, wantPlugin: false},
+		{name: "empty list with nilguard in comment", text: "//nolint: // nilguard", want: false, wantPlugin: false},
+		{name: "space right after colon", text: "//nolint: nilguard", want: false, wantPlugin: true},
+		{name: "leading comma", text: "//nolint:,nilguard", want: false, wantPlugin: true},
+		{name: "trailing comma", text: "//nolint:nilguard,", want: false, wantPlugin: true},
+		{name: "empty middle token", text: "//nolint:errcheck, , nilguard", want: false, wantPlugin: true},
+		{name: "prose with comma before nilguard", text: "//nolint:errcheck because foo, nilguard", want: false, wantPlugin: true},
+		{name: "parenthesized reason without slashes", text: "//nolint:nilguard (reason)", want: false, wantPlugin: false},
+		{name: "suffix mismatch", text: "//nolint:nilguard2", want: false, wantPlugin: false},
+		{name: "suffix mismatch x", text: "//nolint:nilguardx", want: false, wantPlugin: false},
+		{name: "prefix mismatch", text: "//nolint:mynilguard", want: false, wantPlugin: false},
+		{name: "prose mention", text: "// see nolint:nilguard", want: false, wantPlugin: false},
+		{name: "other linter with reason mentioning nilguard", text: "//nolint:errcheck // nilguard", want: false, wantPlugin: false},
+		{name: "space separated without comma", text: "//nolint:errcheck nilguard", want: false, wantPlugin: false},
+		{name: "nilguard first space separated without comma", text: "//nolint:nilguard errcheck", want: false, wantPlugin: false},
+		{name: "block comment", text: "/* nolint:nilguard */", want: false, wantPlugin: false},
+		{name: "regular comment", text: "// nilguard check", want: false, wantPlugin: false},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isNoLintNilguardComment(tc.text); got != tc.want {
 				t.Errorf("isNoLintNilguardComment(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+			gotStrict, gotPlugin := classifyNoLintComment(tc.text)
+			if gotStrict != tc.want || gotPlugin != tc.wantPlugin {
+				t.Errorf("classifyNoLintComment(%q) = (%v, %v), want (%v, %v)", tc.text, gotStrict, gotPlugin, tc.want, tc.wantPlugin)
 			}
 		})
 	}
