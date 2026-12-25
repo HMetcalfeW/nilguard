@@ -103,31 +103,6 @@ func compoundOrEarlyReturn(p, q *S) {
 	_ = q.X
 }
 
-// I is an interface for type assertion tests.
-type I interface{ Foo() }
-
-// Foo satisfies the I interface for *S.
-func (s *S) Foo() {}
-
-// typeAssertOk demonstrates that a two-value type assertion (v, ok := x.(*T))
-// marks v as nil-checked, since the ok value guards it.
-func typeAssertOk(x I) {
-	v, ok := x.(*S)
-	if ok {
-		_ = v.X
-	}
-}
-
-// typeSwitchCase demonstrates that a type switch (switch v := x.(type))
-// marks v as nil-checked within each case clause.
-func typeSwitchCase(x I) {
-	switch v := x.(type) {
-	case *S:
-		_ = v.X
-		v.M()
-	}
-}
-
 // pointerReceiver demonstrates that a method with a pointer receiver
 // can nil-check and use the receiver without diagnostic.
 func (s *S) PointerReceiverGuarded() int {

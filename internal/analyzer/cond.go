@@ -17,6 +17,12 @@ func (f *funcFlow) cond(expr ast.Expr, in flowState, emit bool) (flowState, flow
 	if !in.reachable || expr == nil {
 		return in, in
 	}
+	if val, ok := boolConstVal(f.info, expr); ok {
+		if val {
+			return in.clone(), flowState{}
+		}
+		return flowState{}, in.clone()
+	}
 
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
@@ -185,6 +191,16 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState) (flowState, flowState)
 func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowState, flowState) {
 	base := in.clone()
 	f.evalExpr(call, &base, emit)
+
+	kind, targetArg := classifyTestifyCall(f.info, call)
+	switch kind {
+	case testifyAssertTrue:
+		return f.applyTestifyBoolCond(call, targetArg, base)
+	case testifyAssertFalse:
+		whenTrue, whenFalse := f.applyTestifyBoolCond(call, targetArg, base)
+		return whenFalse, whenTrue
+	}
+
 	f.killExprSideEffects(call, &base, nil)
 	whenTrue, whenFalse := base, base.clone()
 
@@ -195,7 +211,6 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 		return whenTrue, whenFalse
 	}
 
-	kind, targetArg := classifyTestifyCall(f.info, call)
 	switch kind {
 	case testifyAssertNotNil:
 		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {

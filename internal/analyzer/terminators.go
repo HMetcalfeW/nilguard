@@ -19,8 +19,12 @@ const (
 	testifyGuardNone testifyGuardKind = iota
 	testifyRequireNotNil
 	testifyRequireNoError
+	testifyRequireTrue
+	testifyRequireFalse
 	testifyAssertNotNil
 	testifyAssertNoError
+	testifyAssertTrue
+	testifyAssertFalse
 )
 
 // mayReturn reports whether call may return normally to the following
@@ -133,9 +137,9 @@ func isTestingPointerType(t types.Type) bool {
 }
 
 // classifyTestifyCall recognizes github.com/stretchr/testify/require and
-// github.com/stretchr/testify/assert NotNil/NotNilf/NoError/NoErrorf calls,
-// both as package functions and as (*Assertions) methods, returning the guard
-// kind and the checked target expression.
+// github.com/stretchr/testify/assert NotNil/NotNilf/NoError/NoErrorf/True/
+// Truef/False/Falsef calls, both as package functions and as (*Assertions)
+// methods, returning the guard kind and the checked target expression.
 func classifyTestifyCall(info *types.Info, call *ast.CallExpr) (testifyGuardKind, ast.Expr) {
 	if info == nil || call == nil {
 		return testifyGuardNone, nil
@@ -188,6 +192,16 @@ func matchTestifyMethodKind(isRequire bool, name string) testifyGuardKind {
 			return testifyRequireNoError
 		}
 		return testifyAssertNoError
+	case "True", "Truef":
+		if isRequire {
+			return testifyRequireTrue
+		}
+		return testifyAssertTrue
+	case "False", "Falsef":
+		if isRequire {
+			return testifyRequireFalse
+		}
+		return testifyAssertFalse
 	default:
 		return testifyGuardNone
 	}

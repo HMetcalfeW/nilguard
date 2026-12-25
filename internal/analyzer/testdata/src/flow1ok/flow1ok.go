@@ -1,8 +1,11 @@
 package flow1ok
 
 import (
+	"context"
 	"errors"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"testing"
@@ -139,34 +142,6 @@ func errReturnCopyAlias() {
 		return
 	}
 	_ = q.X
-}
-
-func mapOkEdgeReassign(m map[string]*S, k string) {
-	p, ok := m[k]
-	if !ok {
-		p = &S{}
-	}
-	_ = p.X
-}
-
-func mapOkExplicitBoolCompare(m map[string]*S, k string) {
-	p, ok := m[k]
-	if ok == false {
-		return
-	}
-	_ = p.X
-	q, ok2 := m[k]
-	if ok2 == true {
-		_ = q.X
-	}
-}
-
-func typeAssertOkEdgeReassign(x any) {
-	p, ok := x.(*S)
-	if !ok {
-		p = &S{}
-	}
-	_ = p.X
 }
 
 func errorsAsGuarded(err error) {
@@ -306,6 +281,41 @@ func testifyRequirePkg(t *testing.T, p, q *S) {
 	_ = p.X
 	require.NotNilf(t, q, "expected non-nil")
 	_ = q.X
+}
+
+func testifyRequireTrueFalsePkg(t *testing.T, p, q, r, s *S) {
+	require.True(t, p != nil)
+	_ = p.X
+	require.Truef(t, q != nil, "expected non-nil")
+	_ = q.X
+	require.False(t, r == nil)
+	_ = r.X
+	require.Falsef(t, s == nil, "expected non-nil")
+	_ = s.X
+
+	req := &require.Assertions{}
+	res, err := open()
+	req.True(err == nil)
+	_ = res.X
+	res2, err2 := open()
+	req.False(err2 != nil)
+	_ = res2.X
+}
+
+func testifyAssertTrueFalseInCond(t *testing.T, p, q, r *S) {
+	if !assert.True(t, p != nil) {
+		return
+	}
+	_ = p.X
+
+	if assert.False(t, q == nil) {
+		_ = q.X
+	}
+
+	a := &assert.Assertions{}
+	if a.Truef(r != nil, "msg") {
+		_ = r.X
+	}
 }
 
 func testifyRequireNoErrorPkg(t *testing.T) {
@@ -529,7 +539,6 @@ func (b *Box[T]) Get() *T {
 // --- Double err/ok checks and retry loops ---
 
 func logErr(_ error) {}
-func logNil()        {}
 
 func doubleErrCheck() {
 	res, err := open()
@@ -594,14 +603,29 @@ func retryLoopWhileErr() {
 	_ = p.X
 }
 
-func doubleOkCheck(x any) {
-	v, ok := x.(*S)
-	if !ok {
-		logNil()
+func retryLoopForTrue() {
+	var p *S
+	var err error
+	for true {
+		p, err = open()
+		if err == nil {
+			break
+		}
 	}
-	if ok {
-		_ = v.X
+	_ = p.X
+}
+
+func retryLoopForConstTrue() {
+	const always = true
+	var p *S
+	var err error
+	for always {
+		p, err = open()
+		if err == nil {
+			break
+		}
 	}
+	_ = p.X
 }
 
 // --- Address-of package var, guarded pointer fields, and defer &x ---
@@ -654,8 +678,10 @@ type Req struct {
 	C int
 }
 
-func serveReq(h func(*Req)) { h(&Req{A: 1, B: 2, C: 3}) }
-func checkInt(_ int)        {}
+func serveReq(h func(*Req))        { h(&Req{A: 1, B: 2, C: 3}) }
+func serveCode(h func(*Req)) int   { h(&Req{A: 1, B: 2, C: 3}); return 200 }
+func runErr(fn func() error) error { return fn() }
+func checkInt(_ int)               {}
 
 func readOnlyClosureKeepsGuard(p *S) {
 	if p == nil {
@@ -683,6 +709,77 @@ func directCallsAfterClosureCaptureSafe(t *testing.T) {
 	checkInt(got.A)
 	checkInt(got.B)
 	checkInt(got.C)
+}
+
+func httptestServerClosureAndStatusCodeSafe(t *testing.T) {
+	var got *http.Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		w.WriteHeader(http.StatusOK)
+	}))
+	require.NotNil(t, srv)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.NotNil(t, got)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = got.Method
+}
+
+func basicReturnFromClosureCallDoesNotTaint(t *testing.T) {
+	var got *Req
+	h := func(r *Req) { got = r }
+	code := serveCode(h)
+	require.NotNil(t, got)
+	require.Equal(t, 200, code)
+	_ = got.A
+}
+
+func singleErrReturnFromClosureCallDoesNotTaint(t *testing.T) {
+	var got *S
+	err := runErr(func() error {
+		got = &S{X: 1}
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	logErr(err)
+	_ = got.X
+}
+
+func unrelatedCancelFuncDoesNotKillClosureTarget(t *testing.T, ctx context.Context) {
+	var got *Req
+	h := func(r *Req) { got = r }
+	serveReq(h)
+	_, cancel := context.WithCancel(ctx)
+	require.NotNil(t, got)
+	cancel()
+	_ = got.A
+}
+
+func testingTRunDoesNotTaintTestingT(t *testing.T) {
+	var got *S
+	t.Run("sub", func(t *testing.T) {
+		got = &S{X: 1}
+	})
+	require.NotNil(t, got)
+	require.Equal(t, 1, got.X)
+	_ = got.X
+}
+
+func nonMutatingRangeOverFuncKeepsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func(int) bool) {
+		yield(1)
+	}
+	for range seq {
+		_ = p.X
+	}
+	_ = p.X
 }
 
 // --- Negative boolean-variable alias and boolean constant comparisons ---

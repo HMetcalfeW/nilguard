@@ -17,18 +17,42 @@ import (
 
 func TestNilguard(t *testing.T) {
 	testdata := analysistest.TestData()
+	pkgs := []string{"ok", "bad", "nolint", "bugs", "generated", "nolintstrict", "flow1ok", "flow1bad"}
 
-	results := analysistest.Run(t, testdata, Analyzer, "ok", "bad", "nolint", "bugs", "generated", "nolintstrict", "flow1ok", "flow1bad")
-	for _, res := range results {
-		for _, d := range res.Diagnostics {
-			wantCat := CategoryUnguardedPointer
-			if strings.Contains(d.Message, "does not dominate") {
-				wantCat = CategoryIncompleteGuard
+	cases := []struct {
+		name string
+		a    *analysis.Analyzer
+	}{
+		{name: "strict=false", a: Analyzer},
+		{name: "strict=true", a: NewAnalyzer(Config{Strict: true})},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			results := analysistest.Run(t, testdata, tc.a, pkgs...)
+			for _, res := range results {
+				for _, d := range res.Diagnostics {
+					wantCat := CategoryUnguardedPointer
+					if strings.Contains(d.Message, "does not dominate") {
+						wantCat = CategoryIncompleteGuard
+					}
+					if d.Category != wantCat {
+						t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, wantCat)
+					}
+				}
 			}
-			if d.Category != wantCat {
-				t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, wantCat)
-			}
-		}
+		})
+	}
+}
+
+func TestFlow1Default(t *testing.T) {
+	testdata := analysistest.TestData()
+	results := analysistest.Run(t, testdata, NewAnalyzer(DefaultConfig()), "flow1default")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	if got := len(results[0].Diagnostics); got != 0 {
+		t.Fatalf("got %d diagnostics in flow1default, want 0: %+v", got, results[0].Diagnostics)
 	}
 }
 

@@ -377,7 +377,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isMapType(nil) || isBoolType(nil) {
+	if implementsError(nil) || isMapType(nil) || isBoolType(nil) || typeCanHoldClosure(nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -1829,4 +1829,529 @@ func standaloneNoLintStillReportsDownstream(p *S, cond bool) {
 			}
 		}
 	})
+}
+
+func TestTypeCanHoldClosure(t *testing.T) {
+	src := `package typecheck
+
+import "testing"
+
+type ErrAlias = error
+type NamedInt int
+type PlainErr struct{ Msg string }
+func (PlainErr) Error() string { return "" }
+
+type RecNoClosure struct {
+	Next *RecNoClosure
+	Val  int
+}
+
+type RecWithClosure struct {
+	Next *RecWithClosure
+	CB   func()
+}
+
+type HasInterface struct {
+	V any
+}
+
+type GenericBox[T any] struct {
+	Item T
+}
+
+var (
+	vInt        int
+	vStr        string
+	vBool       bool
+	vErr        error
+	vErrAlias   ErrAlias
+	vPlainErr   PlainErr
+	vNamedInt   NamedInt
+	vTestingT   *testing.T
+	vTestingTB  testing.TB
+	vFunc       func()
+	vAny        any
+	vPtrInt     *int
+	vPtrFunc    *func()
+	vSliceInt   []int
+	vSliceFunc  []func()
+	vArrInt     [2]int
+	vArrFunc    [2]func()
+	vChanInt    chan int
+	vChanFunc   chan func()
+	vMapPlain   map[string]int
+	vMapValFn   map[string]func()
+	vMapKeyAny  map[any]int
+	vRecPlain   *RecNoClosure
+	vRecFn      *RecWithClosure
+	vHasIface   HasInterface
+)
+
+func genericParam[T any](x T) { _ = x }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "typecheck.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("typecheck", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+
+	varType := func(name string) types.Type {
+		t.Helper()
+		obj := pkg.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("missing symbol %q", name)
+		}
+		return obj.Type()
+	}
+
+	genericFn := pkg.Scope().Lookup("genericParam").(*types.Func)
+	tp := genericFn.Type().(*types.Signature).TypeParams().At(0)
+
+	plainTuple := types.NewTuple(
+		types.NewVar(token.NoPos, pkg, "code", types.Typ[types.Int]),
+		types.NewVar(token.NoPos, pkg, "err", errorType),
+	)
+	closureTuple := types.NewTuple(
+		types.NewVar(token.NoPos, pkg, "fn", varType("vFunc")),
+		types.NewVar(token.NoPos, pkg, "err", errorType),
+	)
+
+	tests := []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{name: "nil", typ: nil, want: false},
+		{name: "int", typ: varType("vInt"), want: false},
+		{name: "string", typ: varType("vStr"), want: false},
+		{name: "bool", typ: varType("vBool"), want: false},
+		{name: "error", typ: varType("vErr"), want: false},
+		{name: "error alias", typ: varType("vErrAlias"), want: false},
+		{name: "plain error struct", typ: varType("vPlainErr"), want: false},
+		{name: "named int", typ: varType("vNamedInt"), want: false},
+		{name: "*testing.T", typ: varType("vTestingT"), want: false},
+		{name: "testing.TB", typ: varType("vTestingTB"), want: false},
+		{name: "func", typ: varType("vFunc"), want: true},
+		{name: "any", typ: varType("vAny"), want: true},
+		{name: "type param", typ: tp, want: true},
+		{name: "*int", typ: varType("vPtrInt"), want: false},
+		{name: "*func()", typ: varType("vPtrFunc"), want: true},
+		{name: "[]int", typ: varType("vSliceInt"), want: false},
+		{name: "[]func()", typ: varType("vSliceFunc"), want: true},
+		{name: "[2]int", typ: varType("vArrInt"), want: false},
+		{name: "[2]func()", typ: varType("vArrFunc"), want: true},
+		{name: "chan int", typ: varType("vChanInt"), want: false},
+		{name: "chan func()", typ: varType("vChanFunc"), want: true},
+		{name: "map[string]int", typ: varType("vMapPlain"), want: false},
+		{name: "map[string]func()", typ: varType("vMapValFn"), want: true},
+		{name: "map[any]int", typ: varType("vMapKeyAny"), want: true},
+		{name: "recursive struct without closure", typ: varType("vRecPlain"), want: false},
+		{name: "recursive struct with closure", typ: varType("vRecFn"), want: true},
+		{name: "struct with interface", typ: varType("vHasIface"), want: true},
+		{name: "tuple (int, error)", typ: plainTuple, want: false},
+		{name: "tuple (func(), error)", typ: closureTuple, want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeCanHoldClosure(tc.typ); got != tc.want {
+				t.Errorf("typeCanHoldClosure(%v) = %v, want %v", tc.typ, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTypeAwareClosureHoldersRangeAndConstConds(t *testing.T) {
+	src := `package flowfixes
+
+import (
+	"context"
+	"net/http"
+	"testing"
+)
+
+type S struct{ X int }
+
+type Holder struct {
+	Code int
+	Fn   func()
+}
+
+type Resetter struct {
+	onReset func()
+}
+
+func (r *Resetter) OnReset(fn func()) {
+	if r != nil {
+		r.onReset = fn
+	}
+}
+
+func (r *Resetter) OnResetChain(fn func()) *Resetter {
+	if r != nil {
+		r.onReset = fn
+	}
+	return r
+}
+
+func (r *Resetter) Reset() {
+	if r != nil && r.onReset != nil {
+		r.onReset()
+	}
+}
+
+func (r *Resetter) Iter(yield func() bool) {
+	if r != nil && r.onReset != nil {
+		r.onReset()
+	}
+	yield()
+}
+
+func doWithServer(_ *Resetter) *http.Response { return &http.Response{StatusCode: 200} }
+func serveCode(fn func()) int                 { fn(); return 200 }
+func checkInt(_ int)                          {}
+func checkErr(_ error)                        {}
+func open() (*S, error)                       { return &S{}, nil }
+func runErr(fn func() error) error            { return fn() }
+
+func respStatusCodeFromTaintedRespSafe() {
+	var got *S
+	srv := &Resetter{}
+	srv.OnReset(func() { got = &S{X: 1} })
+	resp := doWithServer(srv)
+	if got == nil || resp == nil {
+		return
+	}
+	checkInt(resp.StatusCode)
+	reader := func() int {
+		if resp == nil {
+			return 0
+		}
+		return resp.StatusCode
+	}
+	checkInt(reader())
+	_ = got.X
+}
+
+func basicFieldAssignDoesNotTaintHolder() {
+	var got *S
+	var h Holder
+	h.Code = serveCode(func() { got = &S{X: 1} })
+	if got == nil {
+		return
+	}
+	checkInt(h.Code)
+	_ = got.X
+}
+
+func singleErrAssignDoesNotTaintErr() {
+	var got *S
+	err := runErr(func() error {
+		got = &S{X: 1}
+		return nil
+	})
+	if err != nil || got == nil {
+		return
+	}
+	checkErr(err)
+	_ = got.X
+}
+
+func cancelDoesNotKillClosureTarget(ctx context.Context) {
+	var got *S
+	_ = serveCode(func() { got = &S{X: 1} })
+	_, cancel := context.WithCancel(ctx)
+	if got == nil {
+		return
+	}
+	cancel()
+	_ = got.X
+}
+
+func testingCleanupDoesNotTaintT(t *testing.T) {
+	var got *S
+	t.Cleanup(func() { got = nil })
+	got = &S{X: 1}
+	t.Log("checked")
+	_ = got.X
+}
+
+func structFieldClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	var h Holder
+	h.Fn = func() { p = nil }
+	h.Fn()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func mapClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	m := map[string]func(){}
+	m["k"] = func() { p = nil }
+	m["k"]()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func conditionalClosureAssignKills(p *S, cond bool) {
+	if p == nil {
+		return
+	}
+	var fn func()
+	if cond {
+		fn = func() { p = nil }
+	}
+	if fn != nil {
+		fn()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func methodExprReceiverTaintKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &Resetter{}
+	(*Resetter).OnReset(srv, func() { p = nil })
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func chainedMethodReceiverTaintKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &Resetter{}
+	srv.OnResetChain(func() { p = nil }).Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func wrapperCallingIntClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	resetInt := func() int {
+		p = nil
+		return 0
+	}
+	wrapper := func() {
+		checkInt(resetInt())
+	}
+	wrapper()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func wrapperReturningClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	makeGetter := func() func() { return reset }
+	fn := makeGetter()
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func wrapperRangingOverFuncKills(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	ranger := func() {
+		for range seq {
+		}
+	}
+	ranger()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func rangeOverFuncBreakAfterAssignKills() {
+	var p *S
+	seq := func(yield func() bool) {
+		yield()
+		p = nil
+	}
+	for range seq {
+		p = &S{}
+		break
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func rangeOverMethodIterKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &Resetter{}
+	srv.OnReset(func() { p = nil })
+	p = &S{}
+	for range srv.Iter {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func constCondDeadBranchesSafe(p *S) {
+	if false {
+		_ = p.X
+	}
+	for false {
+		_ = p.X
+	}
+	if true {
+		p = &S{}
+	}
+	_ = p.X
+}
+
+func forTrueWithAbortBreakUnsafe(abort bool) {
+	var p *S
+	var err error
+	for true {
+		p, err = open()
+		if err == nil {
+			break
+		}
+		if abort {
+			break
+		}
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+`
+	dir := writeTestFiles(t, map[string]string{"flowfixes/flowfixes.go": src})
+	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "flowfixes")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	wantCats := []string{
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryUnguardedPointer,
+		CategoryIncompleteGuard,
+		CategoryUnguardedPointer,
+	}
+	diags := results[0].Diagnostics
+	if len(diags) != len(wantCats) {
+		t.Fatalf("got %d diagnostics (%+v), want %d", len(diags), diags, len(wantCats))
+	}
+	for i, d := range diags {
+		if d.Category != wantCats[i] {
+			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, wantCats[i])
+		}
+	}
+}
+
+func TestTestifyTrueFalseEdgeCases(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+type Assertions struct{}
+func True(_ TestingT, _ bool, _ ...any)             {}
+func Truef(_ TestingT, _ bool, _ string, _ ...any)  {}
+func False(_ TestingT, _ bool, _ ...any)            {}
+func Falsef(_ TestingT, _ bool, _ string, _ ...any) {}
+func (*Assertions) True(_ bool, _ ...any)           {}
+func (*Assertions) False(_ bool, _ ...any)          {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+type Assertions struct{}
+func True(_ TestingT, _ bool, _ ...any) bool             { return true }
+func False(_ TestingT, _ bool, _ ...any) bool            { return true }
+func (*Assertions) True(_ bool, _ ...any) bool           { return true }
+func (*Assertions) False(_ bool, _ ...any) bool          { return true }
+`,
+		"tfedge/tfedge.go": `package tfedge
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func resetInt(p **S) int {
+	if p != nil {
+		*p = nil
+	}
+	return 0
+}
+
+func requireTrueFormatArgUnguarded(t *testing.T, p *S) {
+	require.True(t, p != nil, p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X
+}
+
+func requireTruePostArgKills(t *testing.T, p *S) {
+	require.True(t, p != nil, resetInt(&p))
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func assertTruePostArgKills(t *testing.T, p *S) {
+	if assert.True(t, p != nil, resetInt(&p)) {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func requireTrueErrorsAsGuarded(t *testing.T, err error) {
+	var target *MyErr
+	require.True(t, errors.As(err, &target))
+	_ = target.Msg
+}
+
+func requireTrueCompoundShortCircuitSafe(t *testing.T, p *S) {
+	require.True(t, p != nil && p.X > 0)
+	_ = p.X
+}
+
+func assertFalseEarlyReturnSafe(t *testing.T, p *S) {
+	if !assert.False(t, p == nil) {
+		return
+	}
+	_ = p.X
+}
+`,
+	}
+	dir := writeTestFiles(t, files)
+	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "tfedge")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	diags := results[0].Diagnostics
+	if len(diags) != 3 {
+		t.Fatalf("got %d diagnostics (%+v), want 3", len(diags), diags)
+	}
+	for i, d := range diags {
+		if d.Category != CategoryIncompleteGuard {
+			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, CategoryIncompleteGuard)
+		}
+	}
 }

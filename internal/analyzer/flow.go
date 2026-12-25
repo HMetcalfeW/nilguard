@@ -589,8 +589,11 @@ func (f *funcFlow) prescanExprStmt(s *ast.ExprStmt) {
 		return
 	}
 	kind, targetArg := classifyTestifyCall(f.info, call)
-	if kind == testifyRequireNotNil {
+	switch kind {
+	case testifyRequireNotNil:
 		f.recordNilCheckIdent(baseIdentOf(targetArg))
+	case testifyRequireTrue, testifyRequireFalse:
+		f.prescanCondChecks(targetArg)
 	}
 }
 
@@ -932,6 +935,12 @@ func (f *funcFlow) classifyBranch(blk *cfg.Block) blockBranchKind {
 // KindSelectCaseBody entry.
 func (f *funcFlow) applyBlockEntry(blk *cfg.Block, state *flowState, emit bool) int {
 	switch blk.Kind {
+	case cfg.KindRangeLoop, cfg.KindRangeDone:
+		if rs, ok := blk.Stmt.(*ast.RangeStmt); ok && f.rangeOverFuncMayInvokeClosure(rs, *state) {
+			f.killClosureEscaped(state, nil)
+		}
+		return 0
+
 	case cfg.KindRangeBody:
 		rs, ok := blk.Stmt.(*ast.RangeStmt)
 		if !ok {
@@ -1108,13 +1117,23 @@ func (f *funcFlow) transferPreSelectComm(stmt ast.Stmt, in flowState, emit bool)
 func (f *funcFlow) transferExprStmt(s *ast.ExprStmt, in flowState, emit bool) flowState {
 	out := in.clone()
 	f.evalExpr(s.X, &out, emit)
-	f.killExprSideEffects(s.X, &out, nil)
 
 	call, ok := unwrapParen(s.X).(*ast.CallExpr)
 	if !ok {
+		f.killExprSideEffects(s.X, &out, nil)
 		return out
 	}
 	kind, targetArg := classifyTestifyCall(f.info, call)
+	switch kind {
+	case testifyRequireTrue:
+		whenTrue, _ := f.applyTestifyBoolCond(call, targetArg, out)
+		return whenTrue
+	case testifyRequireFalse:
+		_, whenFalse := f.applyTestifyBoolCond(call, targetArg, out)
+		return whenFalse
+	}
+
+	f.killExprSideEffects(s.X, &out, nil)
 	switch kind {
 	case testifyRequireNotNil:
 		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
@@ -1130,6 +1149,30 @@ func (f *funcFlow) transferExprStmt(s *ast.ExprStmt, in flowState, emit bool) fl
 		}
 	}
 	return out
+}
+
+func (f *funcFlow) applyTestifyBoolCond(call *ast.CallExpr, targetArg ast.Expr, in flowState) (flowState, flowState) {
+	pre := in.clone()
+	f.killExprSideEffects(call.Fun, &pre, nil)
+	afterTarget := false
+	var postArgs []ast.Expr
+	for _, arg := range call.Args {
+		if arg == targetArg {
+			afterTarget = true
+			continue
+		}
+		if !afterTarget {
+			f.killExprSideEffects(arg, &pre, nil)
+		} else {
+			postArgs = append(postArgs, arg)
+		}
+	}
+	whenTrue, whenFalse := f.cond(targetArg, pre, false)
+	for _, arg := range postArgs {
+		f.killExprSideEffects(arg, &whenTrue, nil)
+		f.killExprSideEffects(arg, &whenFalse, nil)
+	}
+	return whenTrue, whenFalse
 }
 
 func (f *funcFlow) transferAssign(s *ast.AssignStmt, in flowState, emit bool) flowState {
@@ -1232,9 +1275,11 @@ func (f *funcFlow) applySingleAssign(
 ) {
 	id := baseIdentOf(lhs)
 	if id == nil {
-		if carriesClosure {
+		if carriesClosure && typeCanHoldClosure(f.lhsTargetType(lhs)) {
 			if root := rootIdentOf(lhs); root != nil && root.Name != "_" {
-				out.addClosureHolder(f.info.ObjectOf(root))
+				if rootObj := f.info.ObjectOf(root); rootObj != nil && typeCanHoldClosure(rootObj.Type()) {
+					out.addClosureHolder(rootObj)
+				}
 			}
 		}
 		return
@@ -1250,7 +1295,7 @@ func (f *funcFlow) applySingleAssign(
 	// Clear any facts written by an earlier duplicate LHS slot (e.g. p, p = &S{}, nil).
 	f.killVar(out, lhsObj)
 	delete(out.closureHolders, lhsObj)
-	if carriesClosure {
+	if carriesClosure && typeCanHoldClosure(lhsObj.Type()) {
 		out.addClosureHolder(lhsObj)
 	}
 
@@ -1341,16 +1386,17 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 
 func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, carriesClosure bool, out *flowState) {
 	if carriesClosure {
-		for i, l := range lhs {
+		for _, l := range lhs {
+			if !typeCanHoldClosure(f.lhsTargetType(l)) {
+				continue
+			}
 			root := rootIdentOf(l)
 			if root == nil || root.Name == "_" {
 				continue
 			}
-			obj := f.info.ObjectOf(root)
-			if obj == nil || (i == len(lhs)-1 && implementsError(obj.Type())) {
-				continue
+			if obj := f.info.ObjectOf(root); obj != nil && typeCanHoldClosure(obj.Type()) {
+				out.addClosureHolder(obj)
 			}
-			out.addClosureHolder(obj)
 		}
 	}
 
@@ -1480,27 +1526,99 @@ func (f *funcFlow) killExprSideEffects(expr ast.Expr, state *flowState, recorded
 		}
 		return true
 	})
-	if len(realCalls) == 0 || len(state.closureEscaped) == 0 {
+	if len(realCalls) == 0 {
+		return
+	}
+	// Process inner calls before outer calls so chained calls like
+	// srv.OnReset(fn).Start() taint the receiver before evaluating outer calls.
+	for i := len(realCalls) - 1; i >= 0; i-- {
+		f.taintMethodReceiver(realCalls[i], state)
+	}
+	if len(state.closureEscaped) == 0 {
 		return
 	}
 	for _, call := range realCalls {
 		if f.callMayInvokeClosure(call, *state) {
-			for obj := range state.closureEscaped {
-				f.killVar(state, obj)
-				if recorded != nil {
-					recorded[obj] = true
-				}
-			}
+			f.killClosureEscaped(state, recorded)
 			return
 		}
 	}
 }
 
-func (f *funcFlow) callMayInvokeClosure(call *ast.CallExpr, state flowState) bool {
-	if fn, _ := calleeFunc(f.info, call); fn == nil {
-		// Immediate FuncLit or indirect func-value call (e.g. h(), fn(), cb()).
-		return true
+func (f *funcFlow) killClosureEscaped(state *flowState, recorded map[types.Object]bool) {
+	for obj := range state.closureEscaped {
+		f.killVar(state, obj)
+		if recorded != nil {
+			recorded[obj] = true
+		}
 	}
+}
+
+// taintMethodReceiver marks the root variable of a method call's receiver as a
+// closure holder when any argument carries a mutating closure.
+func (f *funcFlow) taintMethodReceiver(call *ast.CallExpr, state *flowState) {
+	selExpr, ok := unwrapCallTarget(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return
+	}
+	sel := f.info.Selections[selExpr]
+	if sel == nil {
+		return
+	}
+
+	var recvExpr ast.Expr
+	var args []ast.Expr
+	if sel.Kind() == types.MethodExpr {
+		if len(call.Args) < 2 {
+			return
+		}
+		recvExpr = call.Args[0]
+		args = call.Args[1:]
+	} else {
+		recvExpr = selExpr.X
+		args = call.Args
+	}
+
+	carries := false
+	for _, arg := range args {
+		if f.exprCarriesClosure(arg, *state) {
+			carries = true
+			break
+		}
+	}
+	if !carries {
+		return
+	}
+
+	root := rootIdentOf(recvExpr)
+	if root == nil || root.Name == "_" {
+		return
+	}
+	if rootVar, ok := f.info.ObjectOf(root).(*types.Var); ok && typeCanHoldClosure(rootVar.Type()) {
+		state.addClosureHolder(rootVar)
+	}
+}
+
+func (f *funcFlow) isRangeOverFunc(rs *ast.RangeStmt) bool {
+	if rs == nil || rs.X == nil {
+		return false
+	}
+	t := f.info.TypeOf(rs.X)
+	if t == nil {
+		return false
+	}
+	if _, isTP := t.(*types.TypeParam); isTP {
+		return false
+	}
+	_, ok := t.Underlying().(*types.Signature)
+	return ok
+}
+
+func (f *funcFlow) rangeOverFuncMayInvokeClosure(rs *ast.RangeStmt, state flowState) bool {
+	return f.isRangeOverFunc(rs) && f.exprCarriesClosure(rs.X, state)
+}
+
+func (f *funcFlow) callMayInvokeClosure(call *ast.CallExpr, state flowState) bool {
 	if f.exprCarriesClosure(call.Fun, state) {
 		return true
 	}
@@ -1521,12 +1639,17 @@ func (f *funcFlow) exprCarriesClosure(expr ast.Expr, state flowState) bool {
 		if n == nil || found {
 			return false
 		}
+		if sub, ok := n.(ast.Expr); ok {
+			if tv, hasType := f.info.Types[sub]; hasType && tv.IsValue() && tv.Type != nil && !typeCanHoldClosure(tv.Type) {
+				return false
+			}
+		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
 			if f.inCgoFile && isCgoSynthesizedFuncLit(x) {
 				return true
 			}
-			if len(f.closureMutates[x]) > 0 {
+			if len(f.closureMutates[x]) > 0 || f.funcLitMayInvokeHolder(x, state) {
 				found = true
 			}
 			return false
@@ -1543,6 +1666,52 @@ func (f *funcFlow) exprCarriesClosure(expr ast.Expr, state flowState) bool {
 		return true
 	})
 	return found
+}
+
+func (f *funcFlow) funcLitMayInvokeHolder(lit *ast.FuncLit, state flowState) bool {
+	if lit == nil || lit.Body == nil || len(state.closureHolders) == 0 {
+		return false
+	}
+	found := false
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) {
+				return false
+			}
+			if isRealCall(f.info, x) && f.callMayInvokeClosure(x, state) {
+				found = true
+				return false
+			}
+		case *ast.RangeStmt:
+			if f.rangeOverFuncMayInvokeClosure(x, state) {
+				found = true
+				return false
+			}
+		case *ast.ReturnStmt:
+			for _, r := range x.Results {
+				if f.exprCarriesClosure(r, state) {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (f *funcFlow) lhsTargetType(l ast.Expr) types.Type {
+	if id := baseIdentOf(l); id != nil {
+		if obj := f.info.ObjectOf(id); obj != nil {
+			return obj.Type()
+		}
+		return nil
+	}
+	return f.info.TypeOf(l)
 }
 
 func rootIdentOf(expr ast.Expr) *ast.Ident {
@@ -1789,7 +1958,70 @@ func canRefineBoolExpr(expr ast.Expr) bool {
 	}
 }
 
-var errorInterface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+var (
+	errorType      = types.Universe.Lookup("error").Type()
+	errorInterface = errorType.Underlying().(*types.Interface)
+)
+
+// typeCanHoldClosure reports whether a value of type t can store or be a
+// function closure (directly, via a non-error interface, a type parameter, or
+// recursively through composite types). Basic types, plain error, and testing
+// harness types return false so non-closure values such as resp.StatusCode,
+// srv.URL, err, or *testing.T are never tainted as closure holders.
+func typeCanHoldClosure(t types.Type) bool {
+	return typeCanHoldClosureVisited(t, nil)
+}
+
+func typeCanHoldClosureVisited(t types.Type, visited map[*types.Named]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if types.Identical(t, errorType) || isTestingReceiverType(t) {
+		return false
+	}
+	switch u := t.(type) {
+	case *types.Basic:
+		return false
+	case *types.Signature, *types.Interface, *types.TypeParam:
+		return true
+	case *types.Pointer:
+		return typeCanHoldClosureVisited(u.Elem(), visited)
+	case *types.Slice:
+		return typeCanHoldClosureVisited(u.Elem(), visited)
+	case *types.Array:
+		return typeCanHoldClosureVisited(u.Elem(), visited)
+	case *types.Chan:
+		return typeCanHoldClosureVisited(u.Elem(), visited)
+	case *types.Map:
+		return typeCanHoldClosureVisited(u.Key(), visited) || typeCanHoldClosureVisited(u.Elem(), visited)
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if typeCanHoldClosureVisited(u.Field(i).Type(), visited) {
+				return true
+			}
+		}
+		return false
+	case *types.Tuple:
+		for i := range u.Len() {
+			if typeCanHoldClosureVisited(u.At(i).Type(), visited) {
+				return true
+			}
+		}
+		return false
+	case *types.Named:
+		if visited[u] {
+			return false
+		}
+		if visited == nil {
+			visited = make(map[*types.Named]bool)
+		}
+		visited[u] = true
+		return typeCanHoldClosureVisited(u.Underlying(), visited)
+	default:
+		return false
+	}
+}
 
 func implementsError(t types.Type) bool {
 	if t == nil {

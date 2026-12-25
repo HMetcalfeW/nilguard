@@ -29,6 +29,30 @@ func open() (*S, error) { return &S{}, nil }
 func otherErr() error   { return nil }
 func getPtr() *S        { return &S{} }
 func reset(_ **S)       {}
+func die()              {}
+
+type ResetServer struct {
+	onReset func()
+}
+
+func (srv *ResetServer) OnReset(fn func()) {
+	if srv != nil {
+		srv.onReset = fn
+	}
+}
+
+func (srv *ResetServer) OnResetErr(fn func()) error {
+	if srv != nil {
+		srv.onReset = fn
+	}
+	return nil
+}
+
+func (srv *ResetServer) Reset() {
+	if srv != nil && srv.onReset != nil {
+		srv.onReset()
+	}
+}
 
 // --- Non-dominating / incomplete guards (NG004) ---
 
@@ -49,6 +73,13 @@ func logPrintNoExit(p *S) {
 func testingErrorNoExit(t *testing.T, p *S) {
 	if p == nil {
 		t.Error("p is nil")
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func customNoReturnHelperNotTrusted(p *S) {
+	if p == nil {
+		die()
 	}
 	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
 }
@@ -319,6 +350,22 @@ func bareAssertNoErrorDoesNotGuard(t *testing.T) {
 	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
 }
 
+func bareAssertTrueFalseDoNotGuard(t *testing.T, p, q *S) {
+	assert.True(t, p != nil)
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	assert.False(t, q == nil)
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+}
+
+func requireTrueFalseWrongPolarity(t *testing.T, p, q *S) {
+	require.True(t, p == nil)
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+
+	require.False(t, q != nil)
+	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+}
+
 func requireKeepsSubsequentCodeReachable(t *testing.T, p, q *S) {
 	require.NotNil(t, p)
 	_ = p.X
@@ -354,5 +401,79 @@ func GenericIncomplete[T any](p *T) {
 	_ = *p // want "pointer \"p\" has a nil check that does not dominate this use"
 	if p != nil {
 		_ = *p
+	}
+}
+
+// --- Method-registered closure holders & range-over-func mutators ---
+
+func methodRegisteredClosureKillsAfterReset() {
+	var p *S
+	srv := &ResetServer{}
+	srv.OnReset(func() { p = nil })
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func methodRegisteredClosureWithErrKillsAfterReset(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &ResetServer{}
+	if err := srv.OnResetErr(func() { p = nil }); err != nil {
+		return
+	}
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func rangeOverFuncMutatingClosureBody(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	for range seq {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func rangeOverFuncMutatingClosureDone(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	for range seq {
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+}
+
+func rangeOverFuncInlineMutatingClosure(p *S) {
+	if p == nil {
+		return
+	}
+	for range func(yield func() bool) {
+		p = nil
+		yield()
+	} {
+		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	}
+}
+
+func rangeOverFuncMutatesBetweenIterations() {
+	p := &S{}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	for range seq {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		p = &S{}
 	}
 }
