@@ -21,6 +21,7 @@ type flowState struct {
 	okLinks        map[types.Object]bitSet
 	falseOkLinks   map[types.Object]bitSet
 	closureEscaped map[types.Object]bool
+	closureHolders map[types.Object]bool
 }
 
 func (s flowState) clone() flowState {
@@ -34,6 +35,7 @@ func (s flowState) clone() flowState {
 		okLinks:        cloneLinkMap(s.okLinks),
 		falseOkLinks:   cloneLinkMap(s.falseOkLinks),
 		closureEscaped: cloneObjectSet(s.closureEscaped),
+		closureHolders: cloneObjectSet(s.closureHolders),
 	}
 }
 
@@ -48,7 +50,8 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.errLinks, other.errLinks) &&
 		linkMapsEqual(s.okLinks, other.okLinks) &&
 		linkMapsEqual(s.falseOkLinks, other.falseOkLinks) &&
-		objectSetsEqual(s.closureEscaped, other.closureEscaped)
+		objectSetsEqual(s.closureEscaped, other.closureEscaped) &&
+		objectSetsEqual(s.closureHolders, other.closureHolders)
 }
 
 func (s *flowState) promoteErrLink(obj types.Object) {
@@ -137,6 +140,16 @@ func (s *flowState) addClosureEscaped(objs map[types.Object]bool) {
 	}
 }
 
+func (s *flowState) addClosureHolder(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if s.closureHolders == nil {
+		s.closureHolders = make(map[types.Object]bool)
+	}
+	s.closureHolders[obj] = true
+}
+
 func meetFlowState(a, b flowState) flowState {
 	if !a.reachable {
 		return b.clone()
@@ -153,6 +166,7 @@ func meetFlowState(a, b flowState) flowState {
 		okLinks:        meetLinkMaps(a.okLinks, b.okLinks, a.nonNil, b.nonNil, nn),
 		falseOkLinks:   meetLinkMaps(a.falseOkLinks, b.falseOkLinks, a.nonNil, b.nonNil, nn),
 		closureEscaped: unionObjectSets(a.closureEscaped, b.closureEscaped),
+		closureHolders: unionObjectSets(a.closureHolders, b.closureHolders),
 	}
 }
 
@@ -290,6 +304,7 @@ type funcFlow struct {
 	selectComms          map[ast.Stmt]bool
 	rangeKeyVal          map[ast.Expr]bool
 	guaranteedForStmts   map[*ast.ForStmt]bool
+	guaranteedRangeStmts map[*ast.RangeStmt]bool
 	closureMutates       map[*ast.FuncLit]map[types.Object]bool
 	anyClosureMutates    map[types.Object]bool
 	emitted              map[emittedKey]bool
@@ -318,6 +333,7 @@ func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint 
 		selectComms:          make(map[ast.Stmt]bool),
 		rangeKeyVal:          make(map[ast.Expr]bool),
 		guaranteedForStmts:   make(map[*ast.ForStmt]bool),
+		guaranteedRangeStmts: make(map[*ast.RangeStmt]bool),
 		closureMutates:       make(map[*ast.FuncLit]map[types.Object]bool),
 		anyClosureMutates:    make(map[types.Object]bool),
 		emitted:              make(map[emittedKey]bool),
@@ -505,6 +521,17 @@ func forLoopEntersFirstIter(info *types.Info, s *ast.ForStmt) bool {
 	return false
 }
 
+// rangeLoopEntersFirstIter reports whether rs is a Go 1.22+ integer range loop
+// over a strictly positive compile-time constant (e.g. `for range 3`), so the
+// 0-iteration exit edge is unreachable.
+func rangeLoopEntersFirstIter(info *types.Info, rs *ast.RangeStmt) bool {
+	if info == nil || rs == nil || rs.X == nil {
+		return false
+	}
+	val, ok := intConstVal(info, rs.X)
+	return ok && constant.Sign(val) > 0
+}
+
 func intConstVal(info *types.Info, expr ast.Expr) (constant.Value, bool) {
 	tv, ok := info.Types[unwrapParen(expr)]
 	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Int {
@@ -597,8 +624,9 @@ func (f *funcFlow) prescanSwitchStmt(s *ast.SwitchStmt) {
 			continue
 		}
 		f.caseToSwitch[cc] = s
+		_, tagIsBoolConst := boolConstVal(f.info, s.Tag)
 		for _, expr := range cc.List {
-			if s.Tag == nil {
+			if s.Tag == nil || tagIsBoolConst {
 				f.prescanCondChecks(expr)
 				continue
 			}
@@ -702,6 +730,9 @@ func (f *funcFlow) prescanRangeStmt(s *ast.RangeStmt) {
 	if s.Value != nil {
 		f.rangeKeyVal[s.Value] = true
 	}
+	if rangeLoopEntersFirstIter(f.info, s) {
+		f.guaranteedRangeStmts[s] = true
+	}
 }
 
 func (f *funcFlow) recordNilCheckIdent(id *ast.Ident) {
@@ -791,20 +822,41 @@ func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block) []flowState {
 }
 
 // resolveEdgeTarget routes the initial entry edge of a guaranteed-first-iter
-// for-loop directly into KindForBody so the impossible 0-iteration edge does
-// not pollute KindForDone; back-edges continue to enter KindForLoop normally.
+// for-loop or positive constant integer range-loop directly into its body so
+// the impossible 0-iteration edge does not pollute the loop-done block;
+// back-edges continue to enter the loop header normally.
 func (f *funcFlow) resolveEdgeTarget(blk, succ *cfg.Block) *cfg.Block {
-	if succ.Kind != cfg.KindForLoop || len(succ.Succs) != 2 || succ.Succs[0].Kind != cfg.KindForBody {
+	if len(succ.Succs) != 2 || len(blk.Nodes) == 0 {
 		return succ
 	}
-	fs, ok := succ.Stmt.(*ast.ForStmt)
-	if !ok || !f.guaranteedForStmts[fs] {
-		return succ
-	}
-	if len(blk.Nodes) > 0 && blk.Nodes[len(blk.Nodes)-1] == fs.Init {
-		return succ.Succs[0]
+	last := blk.Nodes[len(blk.Nodes)-1]
+	switch succ.Kind {
+	case cfg.KindForLoop:
+		if succ.Succs[0].Kind != cfg.KindForBody {
+			return succ
+		}
+		if fs, ok := succ.Stmt.(*ast.ForStmt); ok && f.guaranteedForStmts[fs] && last == fs.Init {
+			return succ.Succs[0]
+		}
+	case cfg.KindRangeLoop:
+		if succ.Succs[0].Kind != cfg.KindRangeBody {
+			return succ
+		}
+		if rs, ok := succ.Stmt.(*ast.RangeStmt); ok && f.guaranteedRangeStmts[rs] && last == rangeInitNode(rs) {
+			return succ.Succs[0]
+		}
 	}
 	return succ
+}
+
+func rangeInitNode(rs *ast.RangeStmt) ast.Node {
+	if rs.Value != nil {
+		return rs.Value
+	}
+	if rs.Key != nil {
+		return rs.Key
+	}
+	return rs.X
 }
 
 // transferBlock executes block-entry kills, sequential statements, and
@@ -926,6 +978,8 @@ func (f *funcFlow) dispatchEdges(blk *cfg.Block, kind blockBranchKind, state flo
 		sw := f.caseToSwitch[cc]
 		if sw.Tag == nil {
 			out[0], out[1] = f.cond(caseExpr, state, emit)
+		} else if tagBool, isBool := boolConstVal(f.info, sw.Tag); isBool {
+			out[0], out[1] = f.condBoolConst(caseExpr, token.EQL, tagBool, state, emit)
 		} else {
 			base := state.clone()
 			f.evalExpr(caseExpr, &base, emit)
@@ -1126,11 +1180,17 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, in flowState, out *
 		}
 	}
 
+	rhsCarries := make([]bool, len(rhs))
+	for i, r := range rhs {
+		rhsCarries[i] = f.exprCarriesClosure(r, *out)
+	}
+
 	lhsKilled := make(map[types.Object]bool, len(lhs))
 	for _, l := range lhs {
 		if id := baseIdentOf(l); id != nil && id.Name != "_" {
 			if obj := f.info.ObjectOf(id); obj != nil {
 				f.killVar(out, obj)
+				delete(out.closureHolders, obj)
 				lhsKilled[obj] = true
 			}
 		}
@@ -1141,12 +1201,12 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, in flowState, out *
 	}
 	if len(lhs) == len(rhs) {
 		for i := range lhs {
-			f.applySingleAssign(lhs[i], rhs[i], in, lhsKilled, lhsEffects, rhsEffects, allEffects, i, out)
+			f.applySingleAssign(lhs[i], rhs[i], in, lhsKilled, lhsEffects, rhsEffects, allEffects, i, rhsCarries[i], out)
 		}
 		return
 	}
 	if len(lhs) >= 2 && len(rhs) == 1 {
-		f.applyMultiAssign(lhs, rhs[0], out)
+		f.applyMultiAssign(lhs, rhs[0], rhsCarries[0], out)
 	}
 }
 
@@ -1157,10 +1217,19 @@ func (f *funcFlow) applySingleAssign(
 	rhsEffects []map[types.Object]bool,
 	allEffects map[types.Object]bool,
 	slot int,
+	carriesClosure bool,
 	out *flowState,
 ) {
 	id := baseIdentOf(lhs)
-	if id == nil || id.Name == "_" {
+	if id == nil {
+		if carriesClosure {
+			if root := rootIdentOf(lhs); root != nil && root.Name != "_" {
+				out.addClosureHolder(f.info.ObjectOf(root))
+			}
+		}
+		return
+	}
+	if id.Name == "_" {
 		return
 	}
 	lhsObj := f.info.ObjectOf(id)
@@ -1170,6 +1239,10 @@ func (f *funcFlow) applySingleAssign(
 
 	// Clear any facts written by an earlier duplicate LHS slot (e.g. p, p = &S{}, nil).
 	f.killVar(out, lhsObj)
+	delete(out.closureHolders, lhsObj)
+	if carriesClosure {
+		out.addClosureHolder(lhsObj)
+	}
 
 	if lhsPID, ok := f.paths.lookupVar(lhsObj); ok {
 		f.applyPointerAssign(lhsPID, rhs, in, lhsKilled, allEffects, out)
@@ -1256,7 +1329,21 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 	}
 }
 
-func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, out *flowState) {
+func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, carriesClosure bool, out *flowState) {
+	if carriesClosure {
+		for i, l := range lhs {
+			root := rootIdentOf(l)
+			if root == nil || root.Name == "_" {
+				continue
+			}
+			obj := f.info.ObjectOf(root)
+			if obj == nil || (i == len(lhs)-1 && implementsError(obj.Type())) {
+				continue
+			}
+			out.addClosureHolder(obj)
+		}
+	}
+
 	unwrapped := unwrapParen(rhs)
 	switch r := unwrapped.(type) {
 	case *ast.CallExpr:
@@ -1341,13 +1428,14 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object) {
 
 // killExprSideEffects invalidates variables whose address is taken in expr,
 // records outer variables mutated by any FuncLit evaluated in expr as escaped
-// to a closure writer, and kills all escaped closure-written variables when
-// expr invokes any non-builtin call.
+// to a closure writer, and kills escaped closure-written variables when expr
+// invokes a call that can reach a mutating closure (immediate/indirect calls or
+// calls receiving a mutating FuncLit or closure-holding variable).
 func (f *funcFlow) killExprSideEffects(expr ast.Expr, state *flowState, recorded map[types.Object]bool) {
 	if expr == nil {
 		return
 	}
-	hasRealCall := false
+	var realCalls []*ast.CallExpr
 	ast.Inspect(expr, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -1363,7 +1451,7 @@ func (f *funcFlow) killExprSideEffects(expr ast.Expr, state *flowState, recorded
 				return false
 			}
 			if isRealCall(f.info, x) {
-				hasRealCall = true
+				realCalls = append(realCalls, x)
 			}
 		case *ast.UnaryExpr:
 			if x.Op == token.AND {
@@ -1379,12 +1467,79 @@ func (f *funcFlow) killExprSideEffects(expr ast.Expr, state *flowState, recorded
 		}
 		return true
 	})
-	if hasRealCall && len(state.closureEscaped) > 0 {
-		for obj := range state.closureEscaped {
-			f.killVar(state, obj)
-			if recorded != nil {
-				recorded[obj] = true
+	if len(realCalls) == 0 || len(state.closureEscaped) == 0 {
+		return
+	}
+	for _, call := range realCalls {
+		if f.callMayInvokeClosure(call, *state) {
+			for obj := range state.closureEscaped {
+				f.killVar(state, obj)
+				if recorded != nil {
+					recorded[obj] = true
+				}
 			}
+			return
+		}
+	}
+}
+
+func (f *funcFlow) callMayInvokeClosure(call *ast.CallExpr, state flowState) bool {
+	if fn, _ := calleeFunc(f.info, call); fn == nil {
+		// Immediate FuncLit or indirect func-value call (e.g. h(), fn(), cb()).
+		return true
+	}
+	if f.exprCarriesClosure(call.Fun, state) {
+		return true
+	}
+	for _, arg := range call.Args {
+		if f.exprCarriesClosure(arg, state) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) exprCarriesClosure(expr ast.Expr, state flowState) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			if len(f.closureMutates[x]) > 0 {
+				found = true
+			}
+			return false
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) {
+				return false
+			}
+		case *ast.Ident:
+			if state.closureHolders[f.info.ObjectOf(x)] {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func rootIdentOf(expr ast.Expr) *ast.Ident {
+	for {
+		switch e := unwrapParen(expr).(type) {
+		case *ast.Ident:
+			return e
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		default:
+			return nil
 		}
 	}
 }
@@ -1393,15 +1548,38 @@ func (f *funcFlow) killDeferSideEffects(call *ast.CallExpr, state *flowState) {
 	if call == nil {
 		return
 	}
-	// Deferred calls execute at function return, not here, but their callee
-	// expression (unless a direct FuncLit that only runs at return) and
-	// argument expressions are evaluated immediately.
+	// Deferred calls execute at function return, not here. Evaluate side
+	// effects of callee/argument subexpressions that run immediately while
+	// skipping direct deferred FuncLits and direct &x arguments.
 	if _, isLit := unwrapParen(call.Fun).(*ast.FuncLit); !isLit {
 		f.killExprSideEffects(call.Fun, state, nil)
 	}
 	for _, arg := range call.Args {
+		if _, isLit := unwrapParen(arg).(*ast.FuncLit); isLit {
+			continue
+		}
+		if isDirectAddrOfIdent(f.info, arg) {
+			continue
+		}
 		f.killExprSideEffects(arg, state, nil)
 	}
+}
+
+func isDirectAddrOfIdent(info *types.Info, expr ast.Expr) bool {
+	for {
+		expr = unwrapParen(expr)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			break
+		}
+		tv, ok := info.Types[call.Fun]
+		if !ok || !tv.IsType() {
+			break
+		}
+		expr = call.Args[0]
+	}
+	u, ok := expr.(*ast.UnaryExpr)
+	return ok && u.Op == token.AND && baseIdentOf(u.X) != nil
 }
 
 // isRealCall reports whether call invokes a runtime function, method, or
@@ -1427,7 +1605,7 @@ func isRealCall(info *types.Info, call *ast.CallExpr) bool {
 }
 
 func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit bool) {
-	if !emit || !state.reachable {
+	if !state.reachable {
 		return
 	}
 	obj := f.info.ObjectOf(id)
@@ -1438,18 +1616,32 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	if !ok || state.nonNil.has(pid) {
 		return
 	}
+	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) {
+		return
+	}
+	lineNoLint := f.noLint.hasLine(f.pass.Fset, pos)
+	if !f.cfg.DisableNoLint && lineNoLint {
+		return
+	}
+
+	// Execution only reaches subsequent statements/blocks if this dereference
+	// did not panic; recording pid in both fixpoint (Phase A) and emit
+	// (Phase B) avoids cascading duplicate reports across dominating blocks.
+	// Never record pid on //nolint:nilguard-annotated lines (even when
+	// DisableNoLint is true in golangci-lint plugin mode) so a suppressed use
+	// cannot silently hide subsequent unannotated uses of the same pointer.
+	if !lineNoLint {
+		state.nonNil.set(pid)
+	}
+	if !emit {
+		return
+	}
+
 	key := emittedKey{pos: pos, id: pid}
 	if f.emitted[key] {
 		return
 	}
 	f.emitted[key] = true
-
-	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) {
-		return
-	}
-	if f.noLint.hasLine(f.pass.Fset, pos) {
-		return
-	}
 
 	category := CategoryUnguardedPointer
 	message := fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name())
@@ -1467,10 +1659,6 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 		category: category,
 		message:  message,
 	})
-	// Execution only reaches later statements in this block if this
-	// dereference did not panic; avoid cascading duplicate reports while
-	// keeping //nolint-suppressed uses from silencing subsequent lines.
-	state.nonNil.set(pid)
 }
 
 // isGuaranteedNonNilExpr reports whether expr is a local allocation or address

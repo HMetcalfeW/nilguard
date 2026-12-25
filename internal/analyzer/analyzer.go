@@ -136,10 +136,7 @@ func parseTrustedTypes(s string) ([]string, error) {
 func run(pass *analysis.Pass, cfg Config) (any, error) {
 	ins := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	var noLint *noLintIndex
-	if !cfg.DisableNoLint {
-		noLint = buildNoLintIndex(pass)
-	}
+	noLint := buildNoLintIndex(pass)
 	var generatedFiles map[*token.File]generatedFileKind
 	if !cfg.IncludeGenerated {
 		generatedFiles = buildGeneratedFileIndex(pass)

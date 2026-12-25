@@ -226,13 +226,25 @@ func selectReceiveOkDoesNotGuard(ch <-chan *S) {
 	}
 }
 
-func selectOverwriteKillsChosenAndMerge(p *S, ch1, ch2 <-chan *S) {
+func selectOverwriteKillsChosen(p *S, ch1, ch2 <-chan *S) {
 	if p == nil {
 		return
 	}
 	select {
 	case p = <-ch1:
 		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	case <-ch2:
+		_ = p.X
+	}
+}
+
+func selectOverwriteKillsMerge(p *S, ch1, ch2 <-chan *S) {
+	if p == nil {
+		return
+	}
+	select {
+	case p = <-ch1:
+		_ = p
 	case <-ch2:
 		_ = p.X
 	}

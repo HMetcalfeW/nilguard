@@ -401,11 +401,15 @@ func copyAliasAndSwap(p, q *S) {
 	_ = q.X
 }
 
-func ptrEqualityWithNonNil(p *S) {
+func ptrEqualityWithNonNil(p, q *S) {
 	known := &S{}
 	if p == known {
 		_ = p.X
 	}
+	if q != known {
+		return
+	}
+	_ = q.X
 }
 
 // --- Loops, switch, select, unsafe ---
@@ -522,7 +526,7 @@ func (b *Box[T]) Get() *T {
 	return b.V
 }
 
-// --- F1: Double err/ok checks and retry loops ---
+// --- Double err/ok checks and retry loops ---
 
 func logErr(_ error) {}
 func logNil()        {}
@@ -564,6 +568,21 @@ func retryLoopConstBound() {
 	_ = p.X
 }
 
+func retryLoopRangeConstInt() {
+	var p *S
+	var err error
+	for range 3 {
+		p, err = open()
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return
+	}
+	_ = p.X
+}
+
 func retryLoopWhileErr() {
 	p, err := open()
 	for i := 0; i < 3 && err != nil; i++ {
@@ -585,7 +604,7 @@ func doubleOkCheck(x any) {
 	}
 }
 
-// --- F2: Address-of package var and guarded pointer field ---
+// --- Address-of package var, guarded pointer fields, and defer &x ---
 
 type TLSConfig struct {
 	Enabled bool
@@ -594,6 +613,19 @@ type TLSConfig struct {
 type ServerConfig struct {
 	TLS TLSConfig
 }
+
+type Conn struct {
+	ID int
+}
+
+func (c *Conn) Do() error {
+	if c == nil {
+		return nil
+	}
+	return nil
+}
+
+func closeConn(_ **Conn) {}
 
 func addrOfPkgVarAndGuardedField(cfg *ServerConfig) {
 	outPtr := &os.Stdout
@@ -606,7 +638,24 @@ func addrOfPkgVarAndGuardedField(cfg *ServerConfig) {
 	_ = t.Enabled
 }
 
-// --- F3: Read-only and shadowing closures preserve non-nil facts ---
+func deferAddrOfGuardedConn(conn *Conn) error {
+	if conn == nil {
+		return nil
+	}
+	defer closeConn(&conn)
+	return conn.Do()
+}
+
+// --- Closures preserving non-nil facts ---
+
+type Req struct {
+	A int
+	B int
+	C int
+}
+
+func serveReq(h func(*Req)) { h(&Req{A: 1, B: 2, C: 3}) }
+func checkInt(_ int)        {}
 
 func readOnlyClosureKeepsGuard(p *S) {
 	if p == nil {
@@ -626,7 +675,17 @@ func shadowedParamClosureKeepsGuard(p *S) {
 	_ = p.X
 }
 
-// --- F4: Negative boolean-variable alias ---
+func directCallsAfterClosureCaptureSafe(t *testing.T) {
+	var got *Req
+	h := func(r *Req) { got = r }
+	serveReq(h)
+	require.NotNil(t, got)
+	checkInt(got.A)
+	checkInt(got.B)
+	checkInt(got.C)
+}
+
+// --- Negative boolean-variable alias and boolean constant comparisons ---
 
 func negativeBoolAlias(p *S) {
 	missing := p == nil
@@ -642,6 +701,28 @@ func negativeBoolAliasNot(p *S) {
 		_ = p.X
 	}
 	if missing == false {
+		_ = p.X
+	}
+}
+
+func boolConstComparisons(t *testing.T, p *S, err error) {
+	var target *MyErr
+	if errors.As(err, &target) == false {
+		return
+	}
+	_ = target.Msg
+
+	if assert.NotNil(t, p) == false {
+		return
+	}
+	_ = p.X
+
+	if (p != nil) == true {
+		_ = p.X
+	}
+
+	switch true {
+	case p != nil:
 		_ = p.X
 	}
 }

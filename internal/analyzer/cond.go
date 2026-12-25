@@ -63,6 +63,12 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool) (flowS
 		return meetFlowState(tA, tB), fB
 
 	case token.EQL, token.NEQ:
+		if val, isBool := boolConstVal(f.info, e.Y); isBool {
+			return f.condBoolConst(e.X, e.Op, val, in, emit)
+		}
+		if val, isBool := boolConstVal(f.info, e.X); isBool {
+			return f.condBoolConst(e.Y, e.Op, val, in, emit)
+		}
 		base := in.clone()
 		f.evalExpr(e.X, &base, emit)
 		f.evalExpr(e.Y, &base, emit)
@@ -73,6 +79,14 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool) (flowS
 	default:
 		return f.condFallback(e, in, emit)
 	}
+}
+
+func (f *funcFlow) condBoolConst(expr ast.Expr, op token.Token, val bool, in flowState, emit bool) (flowState, flowState) {
+	t, fl := f.cond(expr, in, emit)
+	if (op == token.EQL && !val) || (op == token.NEQ && val) {
+		return fl, t
+	}
+	return t, fl
 }
 
 // condEq computes branch refinements for `lhs == rhs` or `lhs != rhs` without
@@ -93,21 +107,17 @@ func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState) (flow
 		return whenTrue, whenFalse
 	}
 
-	if okVal, isBool := boolConstVal(f.info, rhs); isBool {
-		if id := baseIdentOf(lhs); id != nil {
-			f.applyBoolCompare(id, op, okVal, &whenTrue, &whenFalse)
-		}
-		return whenTrue, whenFalse
+	if val, isBool := boolConstVal(f.info, rhs); isBool {
+		return f.condBoolConst(lhs, op, val, in, false)
 	}
-	if okVal, isBool := boolConstVal(f.info, lhs); isBool {
-		if id := baseIdentOf(rhs); id != nil {
-			f.applyBoolCompare(id, op, okVal, &whenTrue, &whenFalse)
-		}
-		return whenTrue, whenFalse
+	if val, isBool := boolConstVal(f.info, lhs); isBool {
+		return f.condBoolConst(rhs, op, val, in, false)
 	}
 
 	if op == token.EQL {
 		f.applyPtrEq(lhs, rhs, in, &whenTrue)
+	} else {
+		f.applyPtrEq(lhs, rhs, in, &whenFalse)
 	}
 	return whenTrue, whenFalse
 }
@@ -131,21 +141,6 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 		whenFalse.promoteErrLink(obj)
 	} else {
 		whenTrue.promoteErrLink(obj)
-	}
-}
-
-func (f *funcFlow) applyBoolCompare(id *ast.Ident, op token.Token, val bool, whenTrue, whenFalse *flowState) {
-	obj := f.info.ObjectOf(id)
-	if obj == nil {
-		return
-	}
-	trueWhenEq := (op == token.EQL && val) || (op == token.NEQ && !val)
-	if trueWhenEq {
-		whenTrue.promoteOkLink(obj)
-		whenFalse.promoteFalseOkLink(obj)
-	} else {
-		whenFalse.promoteOkLink(obj)
-		whenTrue.promoteFalseOkLink(obj)
 	}
 }
 
@@ -237,10 +232,8 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
 			t, fl := f.cond(e, *state, emit)
-			if emit {
-				merged := meetFlowState(t, fl)
-				state.nonNil.union(merged.nonNil)
-			}
+			merged := meetFlowState(t, fl)
+			state.nonNil.union(merged.nonNil)
 			return
 		}
 		f.evalExpr(e.X, state, emit)

@@ -314,7 +314,7 @@ func lineSuppressed(a, b *S) {
 
 func samePointerFirstSuppressed(p *S) {
 	_ = p.X //nolint:nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.X
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 }
 `
 
@@ -331,10 +331,10 @@ func samePointerFirstSuppressed(p *S) {
 			wantCount:     1,
 		},
 		{
-			name:          "nolint ignored when DisableNoLint is true and first use reported",
+			name:          "nolint ignored when DisableNoLint is true without hiding later unannotated use",
 			disableNoLint: true,
 			src:           srcDisabled,
-			wantCount:     6,
+			wantCount:     7,
 		},
 	}
 
