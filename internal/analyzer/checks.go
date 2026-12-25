@@ -124,6 +124,14 @@ func exitsEarly(b *ast.BlockStmt) bool {
 	return false
 }
 
+// classifyNoLintComment parses a single-line comment and reports:
+//   - strict: whether it is a strict //nolint:nilguard directive for
+//     standalone mode (case-insensitive on "nolint" and linter names).
+//   - plugin: whether golangci-lint v2 would treat it as suppressing nilguard.
+func classifyNoLintComment(text string) (strict, plugin bool) {
+	return isNoLintNilguardComment(text), isPluginNoLintNilguardComment(text)
+}
+
 // isNoLintNilguardComment reports whether text is a strict //nolint:nilguard
 // directive (case-insensitive on "nolint" and linter names).
 //
@@ -139,17 +147,21 @@ func isNoLintNilguardComment(text string) bool {
 	}
 	s = strings.TrimLeft(s[2:], " \t")
 
-	const prefix = "nolint:"
-	if len(s) < len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
+	const word = "nolint"
+	if len(s) < len(word) || !strings.EqualFold(s[:len(word)], word) {
+		return false
+	}
+	after := s[len(word):]
+	if !strings.HasPrefix(after, ":") {
 		return false
 	}
 
-	rest := s[len(prefix):]
+	rest := after[1:]
 	if idx := strings.Index(rest, "//"); idx >= 0 {
 		rest = rest[:idx]
 	}
 
-	matched := false
+	matchedNilguard := false
 	for rest != "" {
 		end := strings.IndexAny(rest, ", \t\r\n")
 		var name string
@@ -164,7 +176,7 @@ func isNoLintNilguardComment(text string) bool {
 			return false
 		}
 		if strings.EqualFold(name, "nilguard") {
-			matched = true
+			matchedNilguard = true
 		}
 		rest = strings.TrimLeft(rest, " \t\r\n")
 		if rest == "" {
@@ -178,10 +190,47 @@ func isNoLintNilguardComment(text string) bool {
 			return false
 		}
 	}
-	return matched
+	return matchedNilguard
 }
 
-// commentGroupHasNoLint reports whether cg contains any valid //nolint:nilguard directive.
+// isPluginNoLintNilguardComment reports whether golangci-lint v2's nolint
+// filter would treat text as suppressing nilguard.
+//
+// Matches golangci-lint v2's directive parser: line comments starting with
+// "//" where trimming leading '/' and ASCII spaces yields lowercase "nolint"
+// followed by end-of-comment, an ASCII space, ":all", or ":<list>" (taking
+// text before any trailing "//", splitting on ",", trimming each item, and
+// matching "nilguard" or "all" case-insensitively while ignoring empty or
+// malformed sibling items).
+func isPluginNoLintNilguardComment(text string) bool {
+	s := strings.TrimRight(text, "\r\n")
+	if !strings.HasPrefix(s, "//") {
+		return false
+	}
+	s = strings.TrimLeft(s, "/ ")
+	if !strings.HasPrefix(s, "nolint") {
+		return false
+	}
+	if s == "nolint" || strings.HasPrefix(s, "nolint ") || strings.HasPrefix(s, "nolint:all") {
+		return true
+	}
+	rest, ok := strings.CutPrefix(s, "nolint:")
+	if !ok {
+		return false
+	}
+	if idx := strings.Index(rest, "//"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	for item := range strings.SplitSeq(rest, ",") {
+		name := strings.TrimSpace(item)
+		if strings.EqualFold(name, "nilguard") || strings.EqualFold(name, "all") {
+			return true
+		}
+	}
+	return false
+}
+
+// commentGroupHasNoLint reports whether cg contains any strict //nolint:nilguard directive.
 func commentGroupHasNoLint(cg *ast.CommentGroup) bool {
 	if cg == nil {
 		return false
@@ -194,8 +243,36 @@ func commentGroupHasNoLint(cg *ast.CommentGroup) bool {
 	return false
 }
 
-// buildNoLintIndex constructs a per-file index of strict //nolint:nilguard
-// directives across the package.
+// commentGroupHasAnyNoLint reports whether cg contains any strict or
+// plugin-mode nolint directive for nilguard.
+func commentGroupHasAnyNoLint(cg *ast.CommentGroup) bool {
+	if cg == nil {
+		return false
+	}
+	for _, c := range cg.List {
+		if c == nil {
+			continue
+		}
+		strict, plugin := classifyNoLintComment(c.Text)
+		if strict || plugin {
+			return true
+		}
+	}
+	return false
+}
+
+func fileLineKey(tf *token.File, pos token.Pos) lineKey {
+	posn := tf.Position(pos)
+	return lineKey{file: posn.Filename, line: posn.Line}
+}
+
+func positionKey(fset *token.FileSet, pos token.Pos) lineKey {
+	posn := fset.Position(pos)
+	return lineKey{file: posn.Filename, line: posn.Line}
+}
+
+// buildNoLintIndex constructs a per-file index of strict //nolint:nilguard and
+// broad plugin-mode nolint directives across the package.
 func buildNoLintIndex(pass *analysis.Pass) *noLintIndex {
 	idx := &noLintIndex{files: make(map[*token.File]*fileNoLint)}
 	if pass == nil || pass.Fset == nil {
@@ -221,7 +298,7 @@ func buildNoLintIndex(pass *analysis.Pass) *noLintIndex {
 func indexFileNoLint(tf *token.File, f *ast.File) *fileNoLint {
 	hasAny := false
 	for _, cg := range f.Comments {
-		if commentGroupHasNoLint(cg) {
+		if commentGroupHasAnyNoLint(cg) {
 			hasAny = true
 			break
 		}
@@ -230,67 +307,127 @@ func indexFileNoLint(tf *token.File, f *ast.File) *fileNoLint {
 		return nil
 	}
 
-	// Only compute AST code lines for files that actually contain a directive.
-	codeLines := buildCodeLines(tf, f)
+	// Only compute AST code lines and node spans for files that contain a directive.
+	codeLines, nodeEnds := buildFileLineInfo(tf, f)
 	entry := &fileNoLint{
-		inlineLines:         make(map[int]bool),
-		standaloneLines:     make(map[int]bool),
-		standaloneGroupEnds: make(map[int]bool),
+		inlineLines:         make(map[lineKey]bool),
+		standaloneLines:     make(map[lineKey]bool),
+		standaloneGroupEnds: make(map[lineKey]bool),
+		pluginInlineLines:   make(map[lineKey]bool),
+		pluginRanges:        make(map[string][]lineRange),
 	}
 
 	for _, cg := range f.Comments {
 		if cg == nil || len(cg.List) == 0 {
 			continue
 		}
-		recordCommentGroup(tf, cg, codeLines, entry)
+		recordCommentGroup(tf, cg, codeLines, nodeEnds, entry)
 	}
 
 	return entry
 }
 
-func recordCommentGroup(tf *token.File, cg *ast.CommentGroup, codeLines map[int]bool, entry *fileNoLint) {
-	trailingStandaloneNoLint := false
-	lastLine := 0
+func recordCommentGroup(tf *token.File, cg *ast.CommentGroup, codeLines map[lineKey]bool, nodeEnds map[lineKey]int, entry *fileNoLint) {
+	trailingStrictStandalone := false
+	trailingPluginStandalone := false
+	var lastKey lineKey
 
 	for _, c := range cg.List {
 		if c == nil {
 			continue
 		}
-		startLine := tf.Line(c.Slash)
-		if startLine <= 0 {
+		startKey := fileLineKey(tf, c.Slash)
+		if startKey.line <= 0 {
 			continue
 		}
-		endLine := startLine
-		if end := c.End(); end.IsValid() && end > c.Pos() {
-			if l := tf.Line(end - 1); l > 0 {
-				endLine = l
+		endKey := commentEndKey(tf, c, startKey)
+		if lastKey.line > 0 && (lastKey.file != startKey.file || startKey.line < lastKey.line || startKey.line > lastKey.line+1) {
+			trailingStrictStandalone = false
+			trailingPluginStandalone = false
+		}
+		lastKey = endKey
+		standalone := !codeLines[startKey] && !codeLines[endKey]
+		if !standalone {
+			trailingStrictStandalone = false
+			trailingPluginStandalone = false
+		}
+		strict, plugin := classifyNoLintComment(c.Text)
+		if plugin {
+			entry.pluginInlineLines[startKey] = true
+			if standalone {
+				trailingPluginStandalone = true
 			}
 		}
-		lastLine = endLine
-		standalone := !codeLines[startLine] && !codeLines[endLine]
-		if !standalone {
-			trailingStandaloneNoLint = false
-		}
-		if !isNoLintNilguardComment(c.Text) {
-			continue
-		}
-		entry.inlineLines[startLine] = true
-		if standalone {
-			entry.standaloneLines[startLine] = true
-			trailingStandaloneNoLint = true
+		if strict {
+			entry.inlineLines[startKey] = true
+			if standalone {
+				entry.standaloneLines[startKey] = true
+				trailingStrictStandalone = true
+			}
 		}
 	}
 
-	if trailingStandaloneNoLint && lastLine > 0 {
-		entry.standaloneGroupEnds[lastLine] = true
+	if lastKey.line <= 0 {
+		return
+	}
+	if trailingStrictStandalone {
+		entry.standaloneGroupEnds[lastKey] = true
+	}
+	if trailingPluginStandalone {
+		targetKey := lineKey{file: lastKey.file, line: lastKey.line + 1}
+		if endLine, ok := nodeEnds[targetKey]; ok {
+			entry.pluginRanges[targetKey.file] = append(entry.pluginRanges[targetKey.file], lineRange{
+				start: targetKey.line,
+				end:   endLine,
+			})
+		}
 	}
 }
 
-// buildCodeLines records line numbers that contain at least one non-comment AST
-// token so standalone comments can be distinguished from inline comments without
-// reading source files from disk.
-func buildCodeLines(tf *token.File, f *ast.File) map[int]bool {
-	lines := make(map[int]bool)
+func commentEndKey(tf *token.File, c *ast.Comment, fallback lineKey) lineKey {
+	if end := c.End(); end.IsValid() && end > c.Pos() {
+		if k := fileLineKey(tf, end-1); k.line > 0 {
+			return k
+		}
+	}
+	return fallback
+}
+
+type lineStartInfo struct {
+	minPos token.Pos
+	maxEnd int
+}
+
+// buildFileLineInfo walks f once to collect:
+//   - codeLines: //line-adjusted (filename, line) keys containing at least one
+//     non-comment AST token, so standalone comments can be distinguished from
+//     inline comments without reading source files from disk.
+//   - nodeEnds: for each (filename, line) whose earliest AST token starts an
+//     expandable AST node (excluding labeled statements, which golangci-lint
+//     does not expand), the maximum ending line of any such node in the same
+//     logical source file.
+func buildFileLineInfo(tf *token.File, f *ast.File) (codeLines map[lineKey]bool, nodeEnds map[lineKey]int) {
+	codeLines = make(map[lineKey]bool)
+	starts := make(map[lineKey]lineStartInfo)
+
+	recordToken := func(tokPos token.Pos) lineKey {
+		if !tokPos.IsValid() {
+			return lineKey{}
+		}
+		key := fileLineKey(tf, tokPos)
+		if key.line <= 0 {
+			return lineKey{}
+		}
+		codeLines[key] = true
+		info := starts[key]
+		if info.minPos == 0 || tokPos < info.minPos {
+			info.minPos = tokPos
+			info.maxEnd = 0
+			starts[key] = info
+		}
+		return key
+	}
+
 	ast.Inspect(f, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -299,24 +436,49 @@ func buildCodeLines(tf *token.File, f *ast.File) map[int]bool {
 		case *ast.Comment, *ast.CommentGroup:
 			return false
 		}
-		if pos := n.Pos(); pos.IsValid() {
-			if line := tf.Line(pos); line > 0 {
-				lines[line] = true
-			}
+		pos := n.Pos()
+		startKey := recordToken(pos)
+		var endKey lineKey
+		if end := n.End(); end.IsValid() && end > pos {
+			endKey = recordToken(end - 1)
 		}
-		if end := n.End(); end.IsValid() && end > n.Pos() {
-			if line := tf.Line(end - 1); line > 0 {
-				lines[line] = true
+		if _, isLabeled := n.(*ast.LabeledStmt); isLabeled {
+			return true
+		}
+		if startKey.line > 0 && endKey.file == startKey.file && endKey.line >= startKey.line {
+			info := starts[startKey]
+			if pos == info.minPos && endKey.line > info.maxEnd {
+				info.maxEnd = endKey.line
+				starts[startKey] = info
 			}
 		}
 		return true
 	})
-	return lines
+
+	nodeEnds = make(map[lineKey]int, len(starts))
+	for k, info := range starts {
+		if info.maxEnd > 0 {
+			nodeEnds[k] = info.maxEnd
+		}
+	}
+	return codeLines, nodeEnds
 }
 
-// hasLine reports whether pos is suppressed by an inline directive on its line
-// or a standalone directive on the immediately preceding line.
+// hasLine reports whether pos is suppressed by a strict inline //nolint:nilguard
+// directive on its line or a standalone directive on the immediately preceding
+// line in the same logical source file.
 func (idx *noLintIndex) hasLine(fset *token.FileSet, pos token.Pos) bool {
+	return idx.matchLine(fset, pos, false)
+}
+
+// hasPluginNoLintLine reports whether pos is covered by a nolint directive
+// recognized by golangci-lint for nilguard, either inline on the same line or
+// within the AST node range following a standalone directive.
+func (idx *noLintIndex) hasPluginNoLintLine(fset *token.FileSet, pos token.Pos) bool {
+	return idx.matchLine(fset, pos, true)
+}
+
+func (idx *noLintIndex) matchLine(fset *token.FileSet, pos token.Pos, plugin bool) bool {
 	if idx == nil || fset == nil {
 		return false
 	}
@@ -328,11 +490,15 @@ func (idx *noLintIndex) hasLine(fset *token.FileSet, pos token.Pos) bool {
 	if !ok {
 		return false
 	}
-	line := tf.Line(pos)
-	if line <= 0 {
+	key := fileLineKey(tf, pos)
+	if key.line <= 0 {
 		return false
 	}
-	return entry.inlineLines[line] || entry.standaloneLines[line-1]
+	if plugin {
+		return entry.pluginInlineLines[key] || entry.hasPluginRange(key)
+	}
+	prevKey := lineKey{file: key.file, line: key.line - 1}
+	return entry.inlineLines[key] || entry.standaloneLines[prevKey]
 }
 
 // hasFunc reports whether the function declaration or function literal n is
@@ -355,14 +521,15 @@ func (idx *noLintIndex) hasFunc(fset *token.FileSet, n ast.Node) bool {
 		if entry == nil {
 			return false
 		}
-		return entry.inlineLines[tf.Line(fn.Pos())]
+		return entry.inlineLines[fileLineKey(tf, fn.Pos())]
 
 	case *ast.FuncLit:
 		if entry == nil {
 			return false
 		}
-		line := tf.Line(fn.Pos())
-		return entry.inlineLines[line] || entry.standaloneLines[line-1] || entry.standaloneGroupEnds[line-1]
+		key := fileLineKey(tf, fn.Pos())
+		prevKey := lineKey{file: key.file, line: key.line - 1}
+		return entry.inlineLines[key] || entry.standaloneLines[prevKey] || entry.standaloneGroupEnds[prevKey]
 	}
 
 	return false

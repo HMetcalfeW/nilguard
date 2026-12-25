@@ -137,10 +137,7 @@ func parseTrustedTypes(s string) ([]string, error) {
 func run(pass *analysis.Pass, cfg Config) (any, error) {
 	ins := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	var noLint *noLintIndex
-	if !cfg.DisableNoLint {
-		noLint = buildNoLintIndex(pass)
-	}
+	noLint := buildNoLintIndex(pass)
 	generatedFiles := buildGeneratedFileIndex(pass)
 	fileIndex := buildFileIndex(pass)
 
@@ -175,7 +172,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if body == nil {
 			return false
 		}
-		pending = append(pending, checkFunc(pass, body, noLint, fileIndex, inCgoFile)...)
+		pending = append(pending, checkFunc(pass, body, noLint, cfg.DisableNoLint, fileIndex, inCgoFile)...)
 		return true
 	})
 
@@ -224,11 +221,21 @@ func sortDiagnostics(diags []pendingDiagnostic) {
 }
 
 type funcTracker struct {
-	fset      *token.FileSet
-	info      *types.Info
-	noLint    *noLintIndex
-	inCgoFile bool
-	ptrs      map[types.Object]*pointerUseInfo
+	fset          *token.FileSet
+	info          *types.Info
+	noLint        *noLintIndex
+	disableNoLint bool
+	inCgoFile     bool
+	ptrs          map[types.Object]*pointerUseInfo
+}
+
+func (t *funcTracker) ensurePtr(obj types.Object) *pointerUseInfo {
+	info, ok := t.ptrs[obj]
+	if !ok {
+		info = &pointerUseInfo{}
+		t.ptrs[obj] = info
+	}
+	return info
 }
 
 func (t *funcTracker) recordUse(id *ast.Ident, pos token.Pos) {
@@ -238,15 +245,26 @@ func (t *funcTracker) recordUse(id *ast.Ident, pos token.Pos) {
 	if t.inCgoFile && isCgoSyntheticIdent(id.Name) {
 		return
 	}
-	if t.noLint.hasLine(t.fset, pos) {
+	if !t.disableNoLint && t.noLint.hasLine(t.fset, pos) {
 		return
 	}
 	obj := t.info.ObjectOf(id)
 	if obj == nil {
 		return
 	}
-	if _, ok := t.ptrs[obj]; !ok {
-		t.ptrs[obj] = &pointerUseInfo{firstPos: pos}
+	info := t.ensurePtr(obj)
+	if t.disableNoLint && t.noLint.hasPluginNoLintLine(t.fset, pos) {
+		key := positionKey(t.fset, pos)
+		for _, prev := range info.annotatedUses {
+			if positionKey(t.fset, prev) == key {
+				return
+			}
+		}
+		info.annotatedUses = append(info.annotatedUses, pos)
+		return
+	}
+	if info.firstPos == 0 {
+		info.firstPos = pos
 	}
 }
 
@@ -261,12 +279,7 @@ func (t *funcTracker) markCheckedByObj(obj types.Object) {
 	if obj == nil {
 		return
 	}
-	info, ok := t.ptrs[obj]
-	if !ok {
-		info = &pointerUseInfo{}
-		t.ptrs[obj] = info
-	}
-	info.hasCheck = true
+	t.ensurePtr(obj).hasCheck = true
 }
 
 func (t *funcTracker) inspectNode(n ast.Node) bool {
@@ -354,34 +367,44 @@ func (t *funcTracker) handleTypeSwitch(x *ast.TypeSwitchStmt) {
 
 // checkFunc performs per-function analysis for a single function body and
 // returns unsuppressed pending diagnostics.
-func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
+func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, noLint *noLintIndex, disableNoLint bool, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
 	tracker := &funcTracker{
-		fset:      pass.Fset,
-		info:      pass.TypesInfo,
-		noLint:    noLint,
-		inCgoFile: inCgoFile,
-		ptrs:      make(map[types.Object]*pointerUseInfo),
+		fset:          pass.Fset,
+		info:          pass.TypesInfo,
+		noLint:        noLint,
+		disableNoLint: disableNoLint,
+		inCgoFile:     inCgoFile,
+		ptrs:          make(map[types.Object]*pointerUseInfo),
 	}
 
 	ast.Inspect(body, tracker.inspectNode)
 
 	var diags []pendingDiagnostic
 	for obj, info := range tracker.ptrs {
-		if info.firstPos == 0 || info.hasCheck {
+		if info.hasCheck {
 			continue
 		}
-		if !isFileInPackage(pass.Fset, fileIndex, info.firstPos) {
-			continue
+		for _, pos := range info.annotatedUses {
+			diags = appendPointerDiagnostic(diags, pass.Fset, fileIndex, obj, pos)
 		}
-		posn := pass.Fset.Position(info.firstPos)
-		diags = append(diags, pendingDiagnostic{
-			file:     posn.Filename,
-			line:     posn.Line,
-			col:      posn.Column,
-			pos:      info.firstPos,
-			category: CategoryUnguardedPointer,
-			message:  fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name()),
-		})
+		if info.firstPos != 0 {
+			diags = appendPointerDiagnostic(diags, pass.Fset, fileIndex, obj, info.firstPos)
+		}
 	}
 	return diags
+}
+
+func appendPointerDiagnostic(diags []pendingDiagnostic, fset *token.FileSet, fileIndex map[string]bool, obj types.Object, pos token.Pos) []pendingDiagnostic {
+	if !isFileInPackage(fset, fileIndex, pos) {
+		return diags
+	}
+	posn := fset.Position(pos)
+	return append(diags, pendingDiagnostic{
+		file:     posn.Filename,
+		line:     posn.Line,
+		col:      posn.Column,
+		pos:      pos,
+		category: CategoryUnguardedPointer,
+		message:  fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name()),
+	})
 }

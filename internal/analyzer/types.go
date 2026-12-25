@@ -41,10 +41,16 @@ func DefaultConfig() Config {
 //   - whether we have seen at least one qualifying nil-check for this pointer
 //     in the same function body.
 type pointerUseInfo struct {
-	// firstPos is the position of the first recorded use of this pointer in
-	// the current function body. It is used as the position for any diagnostic
-	// we emit about this pointer.
+	// firstPos is the position of the first recorded non-annotated use of this
+	// pointer in the current function body. It is used as the position for any
+	// diagnostic we emit about this pointer.
 	firstPos token.Pos
+
+	// annotatedUses records distinct-line positions of uses annotated with a
+	// plugin-recognized nolint directive when Config.DisableNoLint is true, so
+	// plugin hosts (e.g. golangci-lint / nolintlint) see diagnostics on
+	// annotated lines without hiding subsequent unannotated uses in firstPos.
+	annotatedUses []token.Pos
 
 	// hasCheck is true if we have observed at least one qualifying nil-check
 	// anywhere in the current function body for this pointer. A qualifying
@@ -63,16 +69,47 @@ type pendingDiagnostic struct {
 	message  string
 }
 
-// fileNoLint records nilguard nolint directive line positions for a single file.
+// lineKey identifies a //line-adjusted source line within a token.File so two
+// logical sources mapped into the same physical file cannot collide on line
+// numbers.
+type lineKey struct {
+	file string
+	line int
+}
+
+// lineRange is an inclusive line range [start, end] within a single logical
+// source file.
+type lineRange struct {
+	start int
+	end   int
+}
+
+// fileNoLint records nolint directive line positions for a single file.
 type fileNoLint struct {
-	// inlineLines holds lines with any valid //nolint:nilguard directive.
-	inlineLines map[int]bool
-	// standaloneLines holds lines whose //nolint:nilguard directive has no Go
-	// code on the same line, allowing it to suppress line+1.
-	standaloneLines map[int]bool
+	// inlineLines holds lines with any strict //nolint:nilguard directive.
+	inlineLines map[lineKey]bool
+	// standaloneLines holds lines whose strict //nolint:nilguard directive has
+	// no Go code on the same line, allowing it to suppress line+1 in the same
+	// logical source file.
+	standaloneLines map[lineKey]bool
 	// standaloneGroupEnds holds the final line of each standalone comment group
-	// containing a valid //nolint:nilguard directive, used for FuncLit headers.
-	standaloneGroupEnds map[int]bool
+	// containing a strict //nolint:nilguard directive, used for FuncLit headers.
+	standaloneGroupEnds map[lineKey]bool
+	// pluginInlineLines holds lines with any directive recognized by
+	// golangci-lint for nilguard.
+	pluginInlineLines map[lineKey]bool
+	// pluginRanges maps logical filenames to inclusive AST node line ranges
+	// covered by standalone plugin-mode nolint directives.
+	pluginRanges map[string][]lineRange
+}
+
+func (f *fileNoLint) hasPluginRange(key lineKey) bool {
+	for _, r := range f.pluginRanges[key.file] {
+		if key.line >= r.start && key.line <= r.end {
+			return true
+		}
+	}
+	return false
 }
 
 // noLintIndex indexes valid //nolint:nilguard directives across a pass.
