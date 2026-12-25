@@ -12,7 +12,7 @@ jobs:
   test-build:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -20,10 +20,23 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Test
+      - name: Test (Unix)
+        if: runner.os != 'Windows'
+        run: go test -race ./...
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
         run: go test ./...
-      - name: Build
+      - name: Build (Unix)
+        if: runner.os != 'Windows'
         run: make build
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          go build -o bin/nilguard.exe ./cmd/nilguard
+          go build -o bin/nilguard-vet.exe ./cmd/nilguard-vet
 
   lint:
     runs-on: ubuntu-latest
@@ -34,10 +47,8 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Install golangci-lint
-        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.8.0
       - name: golangci-lint
-        run: golangci-lint run --timeout=5m
-      - name: staticcheck
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
-          staticcheck ./...
+          golangci-lint config verify
+          golangci-lint run --timeout=5m

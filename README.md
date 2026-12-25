@@ -1,27 +1,99 @@
 # nilguard
 
 `nilguard` is a Go static analyzer that enforces a defensive coding policy:
-**any pointer used in a function must be nil-checked somewhere in that function**.
+**pointers used in a function must be nil-checked in that function**.
 
 ## Why This Exists
 
 `go vet` and Staticcheck catch *definite* or *inconsistent* nil dereferences. They do **not**
-enforce the absence of a nil guard as a policy. `nilguard` fills that gap.
+enforce missing nil checks as a defensive policy. `nilguard` fills that gap.
 
-## Installation
+## Installation & Usage
 
-### Go Install
+A Go static analyzer compiled with an older Go toolchain cannot analyze modules targeting a newer Go
+version, so prebuilt binaries go stale across Go toolchain releases. Prefer installation paths that
+compile with your active Go toolchain.
+
+### `go get -tool` + `go vet` (Recommended)
+
+Pin and cache `nilguard` per module with Go's tool directive:
+
+```bash
+go get -tool github.com/HMetcalfeW/nilguard/cmd/nilguard-vet@latest
+go vet -vettool="$(go tool -n nilguard-vet)" ./...
+```
+
+Or run the standalone `singlechecker` CLI via `go tool`:
+
+```bash
+go get -tool github.com/HMetcalfeW/nilguard/cmd/nilguard@latest
+go tool nilguard ./...
+```
+
+### `go install`
+
+Install standalone binaries compiled with your active Go toolchain:
 
 ```bash
 go install github.com/HMetcalfeW/nilguard/cmd/nilguard@latest
+nilguard ./...
 ```
 
-### Homebrew (macOS/Linux)
+Or run via `go vet`:
 
 ```bash
-brew tap hmetcalfew/tap
-brew install nilguard
+go install github.com/HMetcalfeW/nilguard/cmd/nilguard-vet@latest
+go vet -vettool="$(command -v nilguard-vet)" ./...
 ```
+
+### `golangci-lint` v2 Module Plugin
+
+`nilguard` ships a cross-platform `golangci-lint` v2 Module Plugin (`github.com/HMetcalfeW/nilguard/golangci`).
+
+1. Add `.custom-gcl.yml` to build a custom `golangci-lint` binary:
+
+```yaml
+version: v2.8.0 # match your golangci-lint v2 version
+plugins:
+  - module: github.com/HMetcalfeW/nilguard
+    import: github.com/HMetcalfeW/nilguard/golangci
+    version: v0.2.0 # target release tag (or path: . for local pre-release builds)
+```
+
+2. Build the custom binary:
+
+```bash
+golangci-lint custom
+```
+
+3. Enable and configure `nilguard` in `.golangci.yml`:
+
+```yaml
+version: "2"
+
+linters:
+  enable:
+    - nilguard
+  settings:
+    custom:
+      nilguard:
+        type: module
+        description: "Enforces defensive nil-check policy before pointer dereferences"
+        original-url: "https://github.com/HMetcalfeW/nilguard"
+        settings:
+          exclude-tests: false
+          include-generated: false
+```
+
+4. Run the custom binary:
+
+```bash
+./custom-gcl run
+```
+
+In module plugin mode, `nilguard` disables its internal `//nolint:nilguard` filter so
+`golangci-lint` handles suppression directives natively and `nolintlint` never reports them as
+unused.
 
 ### From Source
 
@@ -31,45 +103,20 @@ cd nilguard
 make build
 ```
 
-## Usage
+### Homebrew (macOS/Linux)
 
-### Standalone CLI
-
-```bash
-nilguard ./...
-```
-
-### Via go vet
+> Prebuilt binaries can lag behind new Go toolchain releases; prefer `go get -tool` or `go install`
+> when upgrading Go.
 
 ```bash
-go install github.com/HMetcalfeW/nilguard/cmd/nilguard-vet@latest
-go vet -vettool=$(which nilguard-vet) ./...
-```
-
-### golangci-lint Plugin
-
-Build the plugin and reference it in `.golangci.yml`:
-
-```bash
-make plugin   # builds bin/nilguard.so (Linux only)
-```
-
-```yaml
-linters:
-  enable:
-    - nilguard
-
-linters-settings:
-  custom:
-    nilguard:
-      path: ./bin/nilguard.so
-      description: "Flags pointer uses without a nil check"
-      original-url: "https://github.com/HMetcalfeW/nilguard"
+brew tap hmetcalfew/tap
+brew install nilguard
 ```
 
 ## What It Detects
 
-nilguard flags pointer **uses** that lack a nil-check anywhere in the same function:
+`nilguard` currently performs whole-function checking and flags pointer **uses** that lack a
+nil-check anywhere in the same function (diagnostic category `NG001`):
 
 | Use Pattern | Example |
 |---|---|
@@ -86,34 +133,45 @@ nilguard flags pointer **uses** that lack a nil-check anywhere in the same funct
 - Two-value type assertion: `v, ok := x.(*T)` (marks `v` as checked)
 - Type switch: `switch v := x.(type) { case *T: }` (marks `v` as checked per case)
 
-A single qualifying check anywhere in the function satisfies all uses of that pointer.
+Generated files matching Go's standard `// Code generated ... DO NOT EDIT.` header are skipped by
+default.
 
-### Suppression
+## Configuration & Suppression
 
-Add `//nolint:nilguard` to suppress a specific line:
+CLI flags (and equivalent `.golangci.yml` plugin `settings` keys):
+
+| Flag / Setting | Default | Description |
+|---|---|---|
+| `-exclude-tests` / `exclude-tests` | `false` | Exclude `_test.go` files from analysis |
+| `-include-generated` / `include-generated` | `false` | Analyze generated files (`// Code generated ... DO NOT EDIT.`) |
+| `-disable-nolint` | `false` | Disable built-in `//nolint:nilguard` filtering (forced `true` in `golangci-lint` plugin) |
+| `-strict` / `strict` | `false` | Reserved for upcoming `v0.2.0` flow-sensitive and strict policy rules |
+| `-trusted-types` / `trusted-types` | `""` / `[]` | Accepted and validated; reserved for upcoming `v0.2.0` policy rules |
+
+Suppress an intentional non-nil caller contract with an exact `//nolint:nilguard` directive
+(inline end-of-line, standalone immediately preceding line, or enclosing function header; bare
+`//nolint`, prose comments, and file-level directives do not suppress):
 
 ```go
-_ = p.X //nolint:nilguard
+_ = p.X //nolint:nilguard // caller guarantees non-nil pointer
 ```
 
 ## Known Limitations
 
+- **No flow-sensitive dominance yet** — a qualifying nil-check anywhere in the function currently satisfies all uses; flow-sensitive dominance and `NG002`–`NG004` diagnostics are planned for `v0.2.0`
 - **No alias tracking** — `q := p; q.Method()` is not traced back to `p`
 - **No cross-function analysis** — constructors and factory functions are not treated specially
-- **No flow-sensitive dominance** — a nil-check anywhere in the function satisfies all uses
 - **Nested function literals** — analyzed independently; a check in the outer function does not satisfy uses in a closure
-- **No `errors.As` tracking** — `errors.As(err, &target)` is not recognized as a nil guard for `target`
-- **golangci-lint plugin** — requires `-buildmode=plugin`, which only works on Linux
+- **No `errors.As` tracking yet** — `errors.As(err, &target)` is not yet recognized as a nil guard for `target`
 
 ## Development
 
 Requires Go 1.25+.
 
 ```bash
-make test       # run tests
-make lint       # golangci-lint + staticcheck
+make test       # run tests with -race
+make lint       # run golangci-lint v2
 make build      # build CLI + vettool
-make plugin     # build golangci-lint plugin (Linux only)
 make clean      # remove bin/
 ```
 
@@ -122,8 +180,8 @@ make clean      # remove bin/
 Pushing a version tag triggers the GitHub Actions release pipeline:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## License
