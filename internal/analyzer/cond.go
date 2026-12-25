@@ -226,6 +226,10 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 
 	switch e := expr.(type) {
 	case *ast.FuncLit:
+		if f.inCgoFile && isCgoSynthesizedFuncLit(e) {
+			f.evalCgoFuncLit(e, state, emit)
+			return
+		}
 		// Nested function literals are analyzed independently by run().
 		return
 

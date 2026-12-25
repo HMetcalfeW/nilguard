@@ -383,7 +383,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if _, ok := boolConstVal(nil, nil); ok {
 		t.Error("boolConstVal(nil, nil) should be false")
 	}
-	if checkFunc(nil, nil, DefaultConfig(), nil, nil) != nil {
+	if checkFunc(nil, nil, DefaultConfig(), nil, nil, false) != nil {
 		t.Error("checkFunc(nil, nil, ...) should be nil")
 	}
 	if forLoopEntersFirstIter(nil, nil) {

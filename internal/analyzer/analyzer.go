@@ -137,10 +137,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	ins := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
 	noLint := buildNoLintIndex(pass)
-	var generatedFiles map[*token.File]generatedFileKind
-	if !cfg.IncludeGenerated {
-		generatedFiles = buildGeneratedFileIndex(pass)
-	}
+	generatedFiles := buildGeneratedFileIndex(pass)
 	fileIndex := buildFileIndex(pass)
 
 	nodeFilter := []ast.Node{
@@ -159,6 +156,13 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if !cfg.IncludeGenerated && isGeneratedFile(pass.Fset, generatedFiles, n.Pos()) {
 			return false
 		}
+		inCgoFile := isCgoFile(pass.Fset, generatedFiles, n.Pos())
+		if fl, ok := n.(*ast.FuncLit); ok && inCgoFile && isCgoSynthesizedFuncLit(fl) {
+			// Synthesized cmd/cgo IIFEs are walked as part of their enclosing
+			// function; keep descending so user-written closures in call args
+			// are still visited independently.
+			return true
+		}
 		if !cfg.DisableNoLint && noLint.hasFunc(pass.Fset, n) {
 			return false
 		}
@@ -167,7 +171,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if body == nil {
 			return false
 		}
-		pending = append(pending, checkFunc(pass, body, cfg, noLint, fileIndex)...)
+		pending = append(pending, checkFunc(pass, body, cfg, noLint, fileIndex, inCgoFile)...)
 		return true
 	})
 
@@ -205,12 +209,12 @@ func sortDiagnostics(diags []pendingDiagnostic) {
 		if c := cmp.Compare(a.col, b.col); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.pos, b.pos); c != 0 {
-			return c
-		}
 		if c := cmp.Compare(a.category, b.category); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.message, b.message)
+		if c := cmp.Compare(a.message, b.message); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pos, b.pos)
 	})
 }

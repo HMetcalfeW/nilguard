@@ -294,6 +294,7 @@ type funcFlow struct {
 	cfg                  Config
 	noLint               *noLintIndex
 	fileIndex            map[string]bool
+	inCgoFile            bool
 	paths                *pathTable
 	hasTrackedUse        bool
 	hasNilCheck          map[types.Object]bool
@@ -314,7 +315,7 @@ type funcFlow struct {
 // checkFunc runs the flow-sensitive forward must-non-nil Kildall fixpoint
 // analysis on a single function body, skipping CFG construction when no
 // tracked pointer dereferences exist.
-func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool) []pendingDiagnostic {
+func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
 	if body == nil || pass == nil || pass.TypesInfo == nil {
 		return nil
 	}
@@ -325,6 +326,7 @@ func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint 
 		cfg:                  cfgOpts,
 		noLint:               noLint,
 		fileIndex:            fileIndex,
+		inCgoFile:            inCgoFile,
 		paths:                newPathTable(),
 		hasNilCheck:          make(map[types.Object]bool),
 		caseToSwitch:         make(map[*ast.CaseClause]*ast.SwitchStmt),
@@ -376,6 +378,10 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
+			if f.inCgoFile && isCgoSynthesizedFuncLit(x) {
+				// Walk cmd/cgo-synthesized IIFEs as part of the enclosing function.
+				return true
+			}
 			f.prescanFuncLit(x)
 			return false
 		case *ast.CallExpr:
@@ -387,7 +393,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.SelectorExpr:
 			f.prescanDerefBase(x.X)
 		case *ast.Ident:
-			if isPointerIdent(f.info, x) {
+			if isPointerIdent(f.info, x) && !f.isCgoSynthetic(x) {
 				if obj := f.info.ObjectOf(x); obj != nil {
 					f.paths.internVar(obj)
 				}
@@ -549,9 +555,13 @@ func isOrderOrEqOp(op token.Token) bool {
 	}
 }
 
+func (f *funcFlow) isCgoSynthetic(id *ast.Ident) bool {
+	return f.inCgoFile && id != nil && isCgoSyntheticIdent(id.Name)
+}
+
 func (f *funcFlow) prescanDerefBase(base ast.Expr) {
 	id := unwrapPtrIdent(f.info, base)
-	if id == nil {
+	if id == nil || f.isCgoSynthetic(id) {
 		return
 	}
 	obj := f.info.ObjectOf(id)
@@ -1442,6 +1452,9 @@ func (f *funcFlow) killExprSideEffects(expr ast.Expr, state *flowState, recorded
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
+			if f.inCgoFile && isCgoSynthesizedFuncLit(x) {
+				return true
+			}
 			if muts := f.closureMutates[x]; len(muts) > 0 {
 				state.addClosureEscaped(muts)
 			}
@@ -1510,6 +1523,9 @@ func (f *funcFlow) exprCarriesClosure(expr ast.Expr, state flowState) bool {
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
+			if f.inCgoFile && isCgoSynthesizedFuncLit(x) {
+				return true
+			}
 			if len(f.closureMutates[x]) > 0 {
 				found = true
 			}
@@ -1604,8 +1620,45 @@ func isRealCall(info *types.Info, call *ast.CallExpr) bool {
 	return true
 }
 
+// evalCgoFuncLit evaluates statements inside a cmd/cgo-synthesized IIFE under
+// the enclosing function's flow state so dereferences in rewritten C call
+// arguments observe dominating nil checks and report unguarded uses.
+func (f *funcFlow) evalCgoFuncLit(fl *ast.FuncLit, state *flowState, emit bool) {
+	if fl == nil || fl.Body == nil || !state.reachable {
+		return
+	}
+	cur := state.clone()
+	for _, stmt := range fl.Body.List {
+		cur = f.evalCgoStmt(stmt, cur, emit)
+	}
+	state.nonNil.union(cur.nonNil)
+}
+
+func (f *funcFlow) evalCgoStmt(stmt ast.Stmt, state flowState, emit bool) flowState {
+	switch s := stmt.(type) {
+	case *ast.DeclStmt:
+		gd, ok := s.Decl.(*ast.GenDecl)
+		if !ok {
+			return state
+		}
+		for _, spec := range gd.Specs {
+			if vs, ok := spec.(*ast.ValueSpec); ok {
+				state = f.transferValueSpec(vs, state, emit)
+			}
+		}
+		return state
+	case *ast.BlockStmt:
+		for _, inner := range s.List {
+			state = f.evalCgoStmt(inner, state, emit)
+		}
+		return state
+	default:
+		return f.transferNode(stmt, state, emit)
+	}
+}
+
 func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit bool) {
-	if !state.reachable {
+	if !state.reachable || f.isCgoSynthetic(id) {
 		return
 	}
 	obj := f.info.ObjectOf(id)
