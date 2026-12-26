@@ -1,0 +1,1800 @@
+package corpus
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/HMetcalfeW/nilguard"
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/packages"
+)
+
+// GuardSite identifies a nil guard (bare pointer, stable field/index path up to
+// depth 3, or map) eligible for deletion recall evaluation.
+type GuardSite struct {
+	File    string
+	Line    int
+	Pointer string
+	Kind    string
+}
+
+// DeletionResult records the outcome of deleting one GuardSite and re-running
+// nilguard on the mutated package.
+type DeletionResult struct {
+	Site             GuardSite
+	Detected         bool
+	BaselineConflict bool
+	Diagnostics      []Finding
+	Err              error
+}
+
+// RecallReport summarizes guard-deletion recall across a target directory.
+// Ineligible guards (trusted types, non-nil origins, error-guarded calls,
+// redundant guards, suppressed uses, expected baseline-reported uses, and
+// non-panicking uses) and out-of-scope unsupported guards (compound conditions,
+// paths deeper than depth 3, non-stable paths, closure-only derefs, etc.) are
+// reported separately and excluded from TotalGuards and RecallRate.
+//
+// BaselineConflicts counts eligible guards whose post-guard uses were already
+// reported by the analyzer on the unmodified baseline despite no post-guard
+// invalidation (preventing a faulty analyzer from shrinking its denominator).
+type RecallReport struct {
+	TotalGuards         int
+	Detected            int
+	Missed              int
+	Errors              int
+	BaselineConflicts   int
+	Ineligible          int
+	Unsupported         int
+	RecallRate          float64
+	Results             []DeletionResult
+	IneligibleGuards    []IneligibleGuard
+	UnsupportedByReason map[string]int
+}
+
+type posSpan struct {
+	startLine int
+	startCol  int
+	endLine   int
+	endCol    int
+}
+
+func (s posSpan) contains(line, col int) bool {
+	if line < s.startLine || line > s.endLine {
+		return false
+	}
+	if line == s.startLine && col < s.startCol {
+		return false
+	}
+	if line == s.endLine && col > s.endCol {
+		return false
+	}
+	return true
+}
+
+type guardTarget struct {
+	site                GuardSite
+	matchTargets        []string
+	prefixTargets       []string
+	postUses            []guardUseLoc
+	hasPostInvalidation bool
+	basePkg             *packages.Package
+	absFile             string
+	baseFile            string
+	pkgDir              string
+	funcEndLine         int
+	nestedLitSpans      []posSpan
+	condStart           int
+	condEnd             int
+}
+
+func (t guardTarget) matchesDiagTarget(diagTarget string) bool {
+	if diagTarget == "" {
+		return false
+	}
+	if len(t.matchTargets) > 0 {
+		return slices.Contains(t.matchTargets, diagTarget)
+	}
+	return diagTarget == t.site.Pointer
+}
+
+func (t guardTarget) matchesBaselineMaskTarget(diagTarget string) bool {
+	if t.matchesDiagTarget(diagTarget) {
+		return true
+	}
+	return slices.Contains(t.prefixTargets, diagTarget)
+}
+
+type fileGuardCtx struct {
+	pkg                 *packages.Package
+	file                *ast.File
+	tf                  *token.File
+	relFile             string
+	absFile             string
+	baseFile            string
+	pkgDir              string
+	trustedTypes        map[string]bool
+	pkgNonNilVars       map[*types.Var]string
+	disableNoLint       bool
+	noLint              *fileNoLintTracker
+	paths               *pathTable
+	funcScope           *funcScopeInfo
+	deferEnclosingScope *funcScopeInfo
+	activeLoops         map[ast.Node]bool
+	funcSuppressed      bool
+	funcEndLine         int
+	nestedLitSpans      []posSpan
+	targets             []guardTarget
+	ineligible          []IneligibleGuard
+	unsupportedByReason map[string]int
+}
+
+func (c *fileGuardCtx) recordUnsupported(reason string) {
+	if reason == "" {
+		return
+	}
+	c.unsupportedByReason[reason]++
+}
+
+func (c *fileGuardCtx) isPosNoLintSuppressed(pos token.Pos) bool {
+	if c.noLint == nil || !pos.IsValid() {
+		return false
+	}
+	if c.disableNoLint {
+		return c.noLint.hasPluginLine(pos)
+	}
+	return c.noLint.hasLine(pos)
+}
+
+type findingLocation struct {
+	file   string
+	line   int
+	col    int
+	target string
+}
+
+// FindGuards locates standalone nil-guard IfStmts of the form
+// `if x == nil { return ... }` or `if x == nil { panic(...) }` (bare pointers,
+// stable field/index paths up to depth 3, and maps) in non-test, non-generated
+// Go files under dir that are eligible for Gate 4 deletion recall evaluation.
+func FindGuards(dir string) ([]GuardSite, error) {
+	targets, _, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+	if err != nil {
+		return nil, err
+	}
+	sites := make([]GuardSite, len(targets))
+	for i, t := range targets {
+		sites[i] = t.site
+	}
+	return sites, nil
+}
+
+// RunGuardDeletion locates every eligible GuardSite under dir (`./...`), runs
+// an unmodified baseline analysis per package, mutates each guard condition to
+// `false` in memory via packages.Config.Overlay, and reports how many deleted
+// guards produce newly added diagnostics.
+//
+// Gate 4 guard-deletion recall always executes with Strict: true (overriding
+// cfg.Strict when false) so analyzer findings match strict-mode eligibility.
+func RunGuardDeletion(dir string, cfg nilguard.Config) (RecallReport, error) {
+	return RunGuardDeletionPackages(dir, []string{"./..."}, cfg)
+}
+
+// RunGuardDeletionPackages locates every eligible GuardSite in packages
+// matching patterns under dir, runs an unmodified baseline analysis per
+// package, mutates each guard condition to `false` in memory via
+// packages.Config.Overlay, and reports recall over eligible guards alongside
+// excluded ineligible and unsupported guards.
+//
+// Gate 4 guard-deletion recall always executes with Strict: true (overriding
+// cfg.Strict when false) so analyzer findings match strict-mode eligibility.
+func RunGuardDeletionPackages(dir string, patterns []string, cfg nilguard.Config) (RecallReport, error) {
+	return runGuardDeletionPackages(dir, patterns, cfg, nilguard.NewAnalyzer)
+}
+
+func runGuardDeletionPackages(
+	dir string,
+	patterns []string,
+	cfg nilguard.Config,
+	newAnalyzer func(nilguard.Config) (*analysis.Analyzer, error),
+) (RecallReport, error) {
+	cleanPatterns, err := validatePatterns(patterns)
+	if err != nil {
+		return RecallReport{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return RecallReport{}, fmt.Errorf("invalid config: %w", err)
+	}
+
+	strictCfg := cfg
+	strictCfg.Strict = true
+
+	analyzer, err := newAnalyzer(strictCfg)
+	if err != nil {
+		return RecallReport{}, fmt.Errorf("create analyzer: %w", err)
+	}
+
+	targets, ineligible, unsupportedByReason, err := findGuardTargets(dir, cleanPatterns, strictCfg)
+	if err != nil {
+		return RecallReport{}, err
+	}
+
+	unsupportedTotal := 0
+	for _, n := range unsupportedByReason {
+		unsupportedTotal += n
+	}
+
+	baselines := make(map[string]Report)
+	sources := make(map[string][]byte)
+
+	type queuedTarget struct {
+		target           guardTarget
+		baselineConflict bool
+	}
+	eligibleTargets := make([]queuedTarget, 0, len(targets))
+	baselineConflicts := 0
+	for _, target := range targets {
+		baseline, err := loadBaseline(baselines, target.pkgDir, target.basePkg, strictCfg, analyzer)
+		if err != nil {
+			return RecallReport{}, err
+		}
+		conflict := false
+		if allPostUsesReportedInBaseline(baseline, target) {
+			if target.hasPostInvalidation {
+				ineligible = append(ineligible, IneligibleGuard{
+					Site:   target.site,
+					Reason: "already reported in baseline",
+				})
+				continue
+			}
+			conflict = true
+			baselineConflicts++
+		}
+		eligibleTargets = append(eligibleTargets, queuedTarget{
+			target:           target,
+			baselineConflict: conflict,
+		})
+	}
+	sortIneligibleGuards(ineligible)
+
+	report := RecallReport{
+		TotalGuards:         len(eligibleTargets),
+		BaselineConflicts:   baselineConflicts,
+		Ineligible:          len(ineligible),
+		Unsupported:         unsupportedTotal,
+		Results:             make([]DeletionResult, 0, len(eligibleTargets)),
+		IneligibleGuards:    ineligible,
+		UnsupportedByReason: unsupportedByReason,
+	}
+
+	for _, item := range eligibleTargets {
+		target := item.target
+		baseline := baselines[target.pkgDir]
+		src, err := loadSource(sources, target.absFile)
+		if err != nil {
+			return RecallReport{}, err
+		}
+
+		res := evaluateGuardDeletionWithSources(target, src, sources, baseline, strictCfg, analyzer)
+		res.BaselineConflict = item.baselineConflict
+		report.Results = append(report.Results, res)
+		switch {
+		case res.Err != nil:
+			report.Errors++
+		case res.Detected:
+			report.Detected++
+		default:
+			report.Missed++
+		}
+	}
+
+	if report.TotalGuards > 0 {
+		report.RecallRate = float64(report.Detected) / float64(report.TotalGuards)
+	}
+	return report, nil
+}
+
+func loadBaseline(
+	cache map[string]Report,
+	pkgDir string,
+	basePkg *packages.Package,
+	cfg nilguard.Config,
+	analyzer *analysis.Analyzer,
+) (Report, error) {
+	if rep, ok := cache[pkgDir]; ok {
+		return rep, nil
+	}
+	if basePkg != nil {
+		findings, err := runAnalyzerOnPackage(analyzer, basePkg, pkgDir)
+		if err != nil {
+			return Report{}, fmt.Errorf("baseline analysis in %s: %w", pkgDir, err)
+		}
+		rep := Report{
+			Target:     pkgDir,
+			Strict:     cfg.Strict,
+			Findings:   findings,
+			ByCategory: make(map[string]int),
+		}
+		finalizeReport(&rep)
+		cache[pkgDir] = rep
+		return rep, nil
+	}
+	rep, err := analyzePackagesWithAnalyzer(pkgDir, []string{"."}, cfg, nil, analyzer)
+	if err != nil {
+		return Report{}, fmt.Errorf("baseline analysis in %s: %w", pkgDir, err)
+	}
+	cache[pkgDir] = rep
+	return rep, nil
+}
+
+func loadSource(cache map[string][]byte, path string) ([]byte, error) {
+	if data, ok := cache[path]; ok {
+		return data, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	cache[path] = data
+	return data, nil
+}
+
+// allPostUsesReportedInBaseline reports whether every unprotected post-guard
+// dereference/write of target already has a baseline diagnostic for target (or
+// an outer pointer prefix masking target via chain deduplication).
+func allPostUsesReportedInBaseline(baseline Report, target guardTarget) bool {
+	if len(target.postUses) == 0 || len(baseline.Findings) == 0 {
+		return false
+	}
+	type lineCol struct {
+		line int
+		col  int
+	}
+	covered := make(map[lineCol]bool)
+	for _, bf := range baseline.Findings {
+		if _, ok := normalizeTargetFile(bf.File, target); !ok {
+			continue
+		}
+		diagTarget := extractDiagnosticTarget(bf.Message)
+		if !target.matchesBaselineMaskTarget(diagTarget) {
+			continue
+		}
+		covered[lineCol{line: bf.Line, col: bf.Col}] = true
+	}
+	if len(covered) == 0 {
+		return false
+	}
+	for _, use := range target.postUses {
+		if covered[lineCol{line: use.line, col: use.col}] {
+			continue
+		}
+		if use.altCol > 0 && covered[lineCol{line: use.line, col: use.altCol}] {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func findGuardTargets(
+	dir string,
+	patterns []string,
+	cfg nilguard.Config,
+) ([]guardTarget, []IneligibleGuard, map[string]int, error) {
+	rootDir, err := resolveDir(dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	pkgs, err := loadPackages(rootDir, patterns, false, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	selected := selectPackages(pkgs)
+	if len(selected) == 0 {
+		return nil, nil, nil, fmt.Errorf("no Go packages found in %s", dir)
+	}
+
+	trusted := buildTrustedTypeSet(cfg.TrustedTypes)
+
+	var targets []guardTarget
+	var ineligible []IneligibleGuard
+	unsupportedByReason := make(map[string]int)
+	seenFiles := make(map[string]bool)
+	for _, pkg := range selected {
+		if pkg.Fset == nil || pkg.TypesInfo == nil {
+			continue
+		}
+		pkgNonNilVars := collectPkgNonNilVars(pkg)
+		for _, f := range pkg.Syntax {
+			if f == nil || (!cfg.IncludeGenerated && ast.IsGenerated(f)) {
+				continue
+			}
+			tf := pkg.Fset.File(f.Pos())
+			if tf == nil {
+				continue
+			}
+			path := tf.Name()
+			if seenFiles[path] || strings.HasSuffix(path, "_test.go") {
+				continue
+			}
+			seenFiles[path] = true
+			fileTargets, fileIneligible, fileUnsupported := scanFileGuards(
+				pkg, f, tf, rootDir, trusted, pkgNonNilVars, cfg.DisableNoLint,
+			)
+			targets = append(targets, fileTargets...)
+			ineligible = append(ineligible, fileIneligible...)
+			for reason, count := range fileUnsupported {
+				unsupportedByReason[reason] += count
+			}
+		}
+	}
+
+	sortGuardTargets(targets)
+	sortIneligibleGuards(ineligible)
+	return targets, ineligible, unsupportedByReason, nil
+}
+
+func scanFileGuards(
+	pkg *packages.Package,
+	f *ast.File,
+	tf *token.File,
+	rootDir string,
+	trusted map[string]bool,
+	pkgNonNilVars map[*types.Var]string,
+	disableNoLint bool,
+) ([]guardTarget, []IneligibleGuard, map[string]int) {
+	absFile := tf.Name()
+	ctx := &fileGuardCtx{
+		pkg:                 pkg,
+		file:                f,
+		tf:                  tf,
+		relFile:             relSlashPath(rootDir, absFile),
+		absFile:             absFile,
+		baseFile:            filepath.Base(absFile),
+		pkgDir:              filepath.Dir(absFile),
+		trustedTypes:        trusted,
+		pkgNonNilVars:       pkgNonNilVars,
+		disableNoLint:       disableNoLint,
+		noLint:              buildFileNoLintTracker(tf, f),
+		paths:               newPathTable(),
+		activeLoops:         make(map[ast.Node]bool),
+		unsupportedByReason: make(map[string]int),
+	}
+
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body == nil {
+				continue
+			}
+			scanFuncDecl(ctx, d)
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for _, val := range vs.Values {
+						scanExprFuncLits(ctx, val, nil)
+					}
+				}
+			}
+		}
+	}
+
+	return ctx.targets, ctx.ineligible, ctx.unsupportedByReason
+}
+
+func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
+	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, fn.Type, fn.Body, nil)
+	ctx.deferEnclosingScope = nil
+	ctx.funcSuppressed = ctx.noLint.hasFunc(fn)
+	ctx.funcEndLine = ctx.tf.Line(fn.Body.Rbrace)
+	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, fn.Body)
+	clear(ctx.activeLoops)
+
+	initFacts := make(map[pathID]ptrFacts)
+	seedExportedParamOrigins(ctx, fn, initFacts)
+	seedNamedResultNilEvidence(ctx, fn.Type, initFacts)
+	scanStmtListGuards(ctx, fn.Body.List, initFacts)
+	ctx.funcScope = nil
+}
+
+func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathID]ptrFacts) {
+	if node == nil {
+		return
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		scanFuncLitWithDefer(ctx, lit, enclosingFacts, false)
+		return false
+	})
+}
+
+func scanDeferCallFuncLits(ctx *fileGuardCtx, call *ast.CallExpr, enclosingFacts map[pathID]ptrFacts) {
+	if call == nil {
+		return
+	}
+	if lit, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
+		scanFuncLitWithDefer(ctx, lit, enclosingFacts, true)
+		for _, arg := range call.Args {
+			scanExprFuncLits(ctx, arg, enclosingFacts)
+		}
+		return
+	}
+	scanExprFuncLits(ctx, call, enclosingFacts)
+}
+
+func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts map[pathID]ptrFacts, isDefer bool) {
+	if lit == nil || lit.Body == nil {
+		return
+	}
+	childFacts := seedClosureFacts(ctx, lit, enclosingFacts)
+
+	savedScope := ctx.funcScope
+	savedDeferScope := ctx.deferEnclosingScope
+	savedSuppressed := ctx.funcSuppressed
+	savedEndLine := ctx.funcEndLine
+	savedSpans := ctx.nestedLitSpans
+	savedLoops := ctx.activeLoops
+
+	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit.Type, lit.Body, savedScope)
+	if isDefer {
+		ctx.deferEnclosingScope = savedScope
+	} else {
+		ctx.deferEnclosingScope = nil
+	}
+	ctx.funcSuppressed = ctx.noLint.hasFunc(lit)
+	ctx.funcEndLine = ctx.tf.Line(lit.Body.Rbrace)
+	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, lit.Body)
+	ctx.activeLoops = make(map[ast.Node]bool)
+
+	scanStmtListGuards(ctx, lit.Body.List, childFacts)
+
+	ctx.funcScope = savedScope
+	ctx.deferEnclosingScope = savedDeferScope
+	ctx.funcSuppressed = savedSuppressed
+	ctx.funcEndLine = savedEndLine
+	ctx.nestedLitSpans = savedSpans
+	ctx.activeLoops = savedLoops
+
+	if !isDefer && enclosingFacts != nil {
+		applyClosureWritesToEnclosingFacts(ctx, lit, enclosingFacts)
+	}
+}
+
+func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan {
+	var spans []posSpan
+	ast.Inspect(fnBody, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		start := tf.Position(lit.Pos())
+		end := tf.Position(lit.End())
+		spans = append(spans, posSpan{
+			startLine: start.Line,
+			startCol:  start.Column,
+			endLine:   end.Line,
+			endCol:    end.Column,
+		})
+		return false
+	})
+	return spans
+}
+
+func scanStmtListGuards(
+	ctx *fileGuardCtx,
+	stmts []ast.Stmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	cur := facts
+	exited := false
+	for i, stmt := range stmts {
+		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
+			if ctx.funcScope == nil || ctx.funcScope.hasGoto {
+				exited = false
+			}
+		}
+		if ifStmt, ok := stmt.(*ast.IfStmt); ok {
+			if inspectGuardIf(ctx, ifStmt, stmts[i+1:], cur) {
+				// Condition executes unconditionally before entering body or falling through.
+				recordUnconditionalDerefs(ctx, cur, ifStmt.Cond)
+				invalidateAddrTakenVars(ctx, cur, ifStmt.Cond, false)
+
+				// Scan nested guards and closures inside the guard body with branch-true facts.
+				if ifStmt.Body != nil {
+					thenFacts := maps.Clone(cur)
+					applyCondTrueFacts(ctx, thenFacts, ifStmt.Cond)
+					scanStmtListGuards(ctx, ifStmt.Body.List, thenFacts)
+				}
+
+				applyCondFalseFacts(ctx, cur, ifStmt.Cond)
+				continue
+			}
+			if reason := classifyUnsupportedGuard(ctx, ifStmt, cur); reason != "" {
+				ctx.recordUnsupported(reason)
+			}
+		}
+		nextFacts, stmtExits := scanNestedStmtGuards(ctx, stmt, cur)
+		cur = nextFacts
+		if stmtExits {
+			exited = true
+		}
+	}
+	return cur, exited
+}
+
+func scanNestedStmtGuards(
+	ctx *fileGuardCtx,
+	stmt ast.Stmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
+	switch s := stmt.(type) {
+	case *ast.IfStmt:
+		return scanIfStmtGuards(ctx, s, facts)
+
+	case *ast.BlockStmt:
+		return scanStmtListGuards(ctx, s.List, facts)
+
+	case *ast.ForStmt:
+		scanForStmtGuards(ctx, s, facts)
+		return facts, false
+
+	case *ast.RangeStmt:
+		scanRangeStmtGuards(ctx, s, facts)
+		return facts, false
+
+	case *ast.SwitchStmt:
+		return scanSwitchStmtGuards(ctx, s, facts)
+
+	case *ast.TypeSwitchStmt:
+		return scanTypeSwitchStmtGuards(ctx, s, facts)
+
+	case *ast.SelectStmt:
+		if s.Body != nil {
+			scanCommClauses(ctx, s.Body.List, facts)
+		}
+		invalidateMutatedVars(ctx, facts, s.Body)
+		return facts, false
+
+	case *ast.LabeledStmt:
+		// Do not delete a labeled IfStmt directly to avoid leaving a dangling label.
+		// Only clear dominating facts when the function contains a goto; labels used
+		// solely as break/continue targets (e.g., `outer: for ...`) cannot be jumped into.
+		if ctx.funcScope == nil || ctx.funcScope.hasGoto {
+			clear(facts)
+		}
+		if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
+			ctx.recordUnsupported("labeled-guard")
+		}
+		return scanNestedStmtGuards(ctx, s.Stmt, facts)
+
+	case *ast.ReturnStmt:
+		updateFactsForSimpleStmt(ctx, facts, s)
+		return facts, true
+
+	case *ast.BranchStmt:
+		exits := s.Tok == token.BREAK || s.Tok == token.CONTINUE || s.Tok == token.GOTO
+		return facts, exits
+
+	case *ast.ExprStmt:
+		updateFactsForSimpleStmt(ctx, facts, s)
+		return facts, isTerminatingCall(info, s.X)
+
+	default:
+		updateFactsForSimpleStmt(ctx, facts, stmt)
+		return facts, false
+	}
+}
+
+func scanIfStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.IfStmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
+	initFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, initFacts, s.Init)
+	}
+	scanExprFuncLits(ctx, s.Cond, initFacts)
+	recordUnconditionalDerefs(ctx, initFacts, s.Cond)
+	invalidateAddrTakenVars(ctx, initFacts, s.Cond, false)
+
+	thenFacts := maps.Clone(initFacts)
+	applyCondTrueFacts(ctx, thenFacts, s.Cond)
+	thenExit, thenExits := thenFacts, false
+	if s.Body != nil {
+		thenExit, thenExits = scanStmtListGuards(ctx, s.Body.List, thenFacts)
+	}
+
+	// Never treat an `else if` as a standalone guard; only scan inside its branches.
+	elseFacts := maps.Clone(initFacts)
+	applyCondFalseFacts(ctx, elseFacts, s.Cond)
+	elseExit, elseExits := elseFacts, false
+	if s.Else != nil {
+		switch e := s.Else.(type) {
+		case *ast.BlockStmt:
+			elseExit, elseExits = scanStmtListGuards(ctx, e.List, elseFacts)
+		case *ast.IfStmt:
+			if condHasNilEql(info, e.Cond) && blockExitsEarly(info, e.Body) {
+				ctx.recordUnsupported("else-if")
+			}
+			elseExit, elseExits = scanNestedStmtGuards(ctx, e, elseFacts)
+		}
+	}
+
+	switch {
+	case thenExits && elseExits:
+		return initFacts, true
+	case thenExits:
+		return elseExit, false
+	case elseExits:
+		return thenExit, false
+	default:
+		return joinFacts(thenExit, elseExit), false
+	}
+}
+
+func scanSwitchStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.SwitchStmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	swFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, swFacts, s.Init)
+	}
+	scanExprFuncLits(ctx, s.Tag, swFacts)
+	recordUnconditionalDerefs(ctx, swFacts, s.Tag)
+	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
+
+	if s.Body != nil {
+		canRefine := !hasSwitchBreak(s.Body)
+		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, canRefine)
+		if canRefine {
+			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
+		}
+	}
+
+	if s.Init != nil {
+		invalidateMutatedVars(ctx, facts, s.Init)
+	}
+	recordUnconditionalDerefs(ctx, facts, s.Tag)
+	invalidateAddrTakenVars(ctx, facts, s.Tag, false)
+	invalidateMutatedVars(ctx, facts, s.Body)
+	return facts, false
+}
+
+func scanTypeSwitchStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.TypeSwitchStmt,
+	facts map[pathID]ptrFacts,
+) (map[pathID]ptrFacts, bool) {
+	swFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, swFacts, s.Init)
+	}
+	if s.Assign != nil {
+		updateFactsForSimpleStmt(ctx, swFacts, s.Assign)
+	}
+
+	if s.Body != nil {
+		canMerge := !hasSwitchBreak(s.Body)
+		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
+		if canMerge {
+			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
+		}
+	}
+
+	if s.Init != nil {
+		invalidateMutatedVars(ctx, facts, s.Init)
+	}
+	if s.Assign != nil {
+		recordTypeSwitchAssignDerefs(ctx, facts, s.Assign)
+		invalidateMutatedVars(ctx, facts, s.Assign)
+	}
+	invalidateMutatedVars(ctx, facts, s.Body)
+	return facts, false
+}
+
+func mergeSwitchCaseExits(
+	swFacts map[pathID]ptrFacts,
+	nonExiting []map[pathID]ptrFacts,
+	hasDefault bool,
+) (map[pathID]ptrFacts, bool) {
+	if !hasDefault {
+		nonExiting = append(nonExiting, swFacts)
+	}
+	if len(nonExiting) == 0 {
+		return swFacts, true
+	}
+	merged := nonExiting[0]
+	for _, next := range nonExiting[1:] {
+		merged = joinFacts(merged, next)
+	}
+	return merged, false
+}
+
+func hasSwitchBreak(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	for _, item := range body.List {
+		cc, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		for _, stmt := range cc.Body {
+			ast.Inspect(stmt, func(n ast.Node) bool {
+				if n == nil || found {
+					return false
+				}
+				switch x := n.(type) {
+				case *ast.FuncLit:
+					return false
+				case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+					// Unlabeled break inside nested loop/switch targets the inner construct;
+					// conservatively bail if a labeled break appears anywhere inside.
+					ast.Inspect(x, func(inner ast.Node) bool {
+						if inner == nil || found {
+							return false
+						}
+						if _, isLit := inner.(*ast.FuncLit); isLit {
+							return false
+						}
+						if br, isBr := inner.(*ast.BranchStmt); isBr && br.Tok == token.BREAK && br.Label != nil {
+							found = true
+							return false
+						}
+						return true
+					})
+					return false
+				case *ast.BranchStmt:
+					if x.Tok == token.BREAK {
+						found = true
+						return false
+					}
+				}
+				return true
+			})
+			if found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func caseClauseEndsWithFallthrough(stmts []ast.Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	last := stmts[len(stmts)-1]
+	for {
+		lbl, ok := last.(*ast.LabeledStmt)
+		if !ok {
+			break
+		}
+		last = lbl.Stmt
+	}
+	br, ok := last.(*ast.BranchStmt)
+	return ok && br.Tok == token.FALLTHROUGH
+}
+
+func scanForStmtGuards(ctx *fileGuardCtx, s *ast.ForStmt, facts map[pathID]ptrFacts) {
+	loopFacts := maps.Clone(facts)
+	if s.Init != nil {
+		updateFactsForSimpleStmt(ctx, loopFacts, s.Init)
+	}
+	invalidateMutatedVars(ctx, loopFacts, s.Cond)
+	invalidateMutatedVars(ctx, loopFacts, s.Post)
+	invalidateMutatedVars(ctx, loopFacts, s.Body)
+	// s.Cond executes unconditionally before entering every iteration of s.Body.
+	recordUnconditionalDerefs(ctx, loopFacts, s.Cond)
+	invalidateAddrTakenVars(ctx, loopFacts, s.Cond, false)
+	applyCondTrueFacts(ctx, loopFacts, s.Cond)
+
+	ctx.activeLoops[s] = true
+	scanExprFuncLits(ctx, s.Cond, loopFacts)
+	if s.Body != nil {
+		scanStmtListGuards(ctx, s.Body.List, loopFacts)
+	}
+	if s.Post != nil {
+		scanExprFuncLits(ctx, s.Post, loopFacts)
+	}
+	delete(ctx.activeLoops, s)
+
+	if s.Init != nil {
+		invalidateMutatedVars(ctx, facts, s.Init)
+	}
+	recordUnconditionalDerefs(ctx, facts, s.Cond)
+	invalidateAddrTakenVars(ctx, facts, s.Cond, false)
+	invalidateMutatedVars(ctx, facts, s.Cond)
+	invalidateMutatedVars(ctx, facts, s.Post)
+	invalidateMutatedVars(ctx, facts, s.Body)
+}
+
+func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]ptrFacts) {
+	info := ctx.pkg.TypesInfo
+	scanExprFuncLits(ctx, s.X, facts)
+	if !isUnevaluatedRangeExpr(info, s) {
+		recordUnconditionalDerefs(ctx, facts, s.X)
+		invalidateAddrTakenVars(ctx, facts, s.X, false)
+		if gp, st := resolveGuardPath(info, s.X); st == pathOK && !gp.isMap && isPanickingArrayRange(info, s, gp) {
+			if !ctx.isPosNoLintSuppressed(s.Pos()) && !ctx.isPosNoLintSuppressed(s.X.Pos()) {
+				markPathDereferenced(ctx, facts, gp, s.Pos())
+			}
+		}
+	}
+
+	loopFacts := maps.Clone(facts)
+	invalidateMutatedVars(ctx, loopFacts, s)
+	ctx.activeLoops[s] = true
+	if s.Body != nil {
+		scanStmtListGuards(ctx, s.Body.List, loopFacts)
+	}
+	delete(ctx.activeLoops, s)
+	invalidateMutatedVars(ctx, facts, s)
+}
+
+func recordTypeSwitchAssignDerefs(ctx *fileGuardCtx, facts map[pathID]ptrFacts, assign ast.Stmt) {
+	switch a := assign.(type) {
+	case *ast.ExprStmt:
+		recordUnconditionalDerefs(ctx, facts, a.X)
+		invalidateAddrTakenVars(ctx, facts, a.X, false)
+	case *ast.AssignStmt:
+		for _, rhs := range a.Rhs {
+			recordUnconditionalDerefs(ctx, facts, rhs)
+			invalidateAddrTakenVars(ctx, facts, rhs, false)
+		}
+	}
+}
+
+func scanCaseClauses(
+	ctx *fileGuardCtx,
+	stmts []ast.Stmt,
+	baseFacts map[pathID]ptrFacts,
+	tag ast.Expr,
+	refineConds bool,
+) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
+	var nonExiting []map[pathID]ptrFacts
+	hasDefault := false
+
+	// Precompute facts after all non-default case expressions fail so a default
+	// clause placed anywhere in the switch sees every negated non-default case.
+	allNonDefaultRemaining := maps.Clone(baseFacts)
+	if refineConds {
+		for _, stmt := range stmts {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok || len(cc.List) == 0 {
+				continue
+			}
+			for _, expr := range cc.List {
+				invalidateAddrTakenVars(ctx, allNonDefaultRemaining, expr, false)
+				applyCondFalseFacts(ctx, allNonDefaultRemaining, switchCaseCondExpr(tag, expr))
+			}
+		}
+	}
+
+	remaining := maps.Clone(baseFacts)
+	var prevFallthrough map[pathID]ptrFacts
+
+	for _, stmt := range stmts {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+
+		var entryFacts map[pathID]ptrFacts
+		if len(cc.List) == 0 {
+			hasDefault = true
+			if refineConds {
+				entryFacts = maps.Clone(allNonDefaultRemaining)
+			} else {
+				entryFacts = maps.Clone(baseFacts)
+			}
+		} else {
+			if refineConds {
+				entryFacts = maps.Clone(remaining)
+			} else {
+				entryFacts = maps.Clone(baseFacts)
+			}
+			for _, expr := range cc.List {
+				scanExprFuncLits(ctx, expr, entryFacts)
+				invalidateAddrTakenVars(ctx, entryFacts, expr, false)
+				if refineConds {
+					invalidateAddrTakenVars(ctx, remaining, expr, false)
+				}
+			}
+			if refineConds {
+				if len(cc.List) == 1 {
+					cond := switchCaseCondExpr(tag, cc.List[0])
+					applyCondTrueFacts(ctx, entryFacts, cond)
+					applyCondFalseFacts(ctx, remaining, cond)
+				} else {
+					for _, expr := range cc.List {
+						applyCondFalseFacts(ctx, remaining, switchCaseCondExpr(tag, expr))
+					}
+				}
+			}
+		}
+
+		caseFacts := entryFacts
+		if prevFallthrough != nil {
+			caseFacts = joinFacts(entryFacts, prevFallthrough)
+		}
+
+		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, caseFacts)
+		if !exited && caseClauseEndsWithFallthrough(cc.Body) {
+			prevFallthrough = exitFacts
+			continue
+		}
+		prevFallthrough = nil
+		if !exited {
+			nonExiting = append(nonExiting, exitFacts)
+		}
+	}
+
+	return nonExiting, remaining, hasDefault
+}
+
+func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
+	if tag == nil {
+		return caseExpr
+	}
+	return &ast.BinaryExpr{X: tag, Op: token.EQL, Y: caseExpr}
+}
+
+func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) {
+	for _, stmt := range stmts {
+		if cc, ok := stmt.(*ast.CommClause); ok {
+			commFacts := maps.Clone(baseFacts)
+			if cc.Comm != nil {
+				updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
+			}
+			scanStmtListGuards(ctx, cc.Body, commFacts)
+		}
+	}
+}
+
+func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, facts map[pathID]ptrFacts) bool {
+	info := ctx.pkg.TypesInfo
+	targetPath, kind, ok := matchGuardIf(info, stmt)
+	if !ok {
+		return false
+	}
+	// Policy §4 & §7 Gate 4: depth cap (> 3) applies only to selector/index
+	// paths, never to bare local variables.
+	if len(targetPath.segs) > 0 && effectivePathDepth(ctx, targetPath, facts) > maxTrackedPathDepth {
+		return false
+	}
+
+	site := GuardSite{
+		File:    ctx.relFile,
+		Line:    ctx.tf.Line(stmt.Pos()),
+		Pointer: targetPath.display,
+		Kind:    kind,
+	}
+
+	if !hasSubsequentUse(info, trailing, targetPath) {
+		if hasNonPanickingUse(info, trailing, targetPath) {
+			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+				Site:   site,
+				Reason: "only used in non-panicking operation",
+			})
+			return true
+		}
+		if hasClosureOnlyUse(info, trailing, targetPath) {
+			ctx.recordUnsupported("closure-only-deref")
+			return true
+		}
+		return false
+	}
+
+	if isUnsupportedDeferNamedResult(ctx, targetPath, facts) {
+		ctx.recordUnsupported("defer-named-result")
+		return true
+	}
+
+	postUses := collectPostGuardUses(ctx, trailing, targetPath, facts)
+	if reason := classifyGuardIneligibility(ctx, targetPath, facts, trailing, postUses); reason != "" {
+		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+			Site:   site,
+			Reason: reason,
+		})
+		return true
+	}
+
+	ctx.targets = append(ctx.targets, guardTarget{
+		site:                site,
+		matchTargets:        targetPath.matchTargets(),
+		prefixTargets:       targetPath.prefixTargetNames(),
+		postUses:            postUses,
+		hasPostInvalidation: hasPostGuardInvalidation(info, ctx.funcScope, trailing, targetPath, postUses),
+		basePkg:             ctx.pkg,
+		absFile:             ctx.absFile,
+		baseFile:            ctx.baseFile,
+		pkgDir:              ctx.pkgDir,
+		funcEndLine:         ctx.funcEndLine,
+		nestedLitSpans:      slices.Clone(ctx.nestedLitSpans),
+		condStart:           ctx.tf.Offset(stmt.Cond.Pos()),
+		condEnd:             ctx.tf.Offset(stmt.Cond.End()),
+	})
+	return true
+}
+
+func matchGuardIf(info *types.Info, stmt *ast.IfStmt) (guardPath, string, bool) {
+	if stmt == nil || stmt.Init != nil || stmt.Else != nil {
+		return guardPath{}, "", false
+	}
+
+	bin, ok := unwrapParens(stmt.Cond).(*ast.BinaryExpr)
+	if !ok || bin.Op != token.EQL {
+		return guardPath{}, "", false
+	}
+
+	other := otherSideOfNil(info, bin)
+	if other == nil {
+		return guardPath{}, "", false
+	}
+	gp, status := resolveGuardPath(info, other)
+	if status != pathOK {
+		return guardPath{}, "", false
+	}
+
+	kind := guardExitKind(info, stmt.Body)
+	if kind == "" {
+		return guardPath{}, "", false
+	}
+	return gp, kind, true
+}
+
+func guardExitKind(info *types.Info, body *ast.BlockStmt) string {
+	if body == nil || len(body.List) == 0 {
+		return ""
+	}
+	switch last := body.List[len(body.List)-1].(type) {
+	case *ast.ReturnStmt:
+		return "return"
+	case *ast.ExprStmt:
+		if isPanicCall(info, last.X) {
+			return "panic"
+		}
+	}
+	return ""
+}
+
+func isPanicCall(info *types.Info, e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := unwrapParens(call.Fun).(*ast.Ident)
+	if !ok || id.Name != "panic" {
+		return false
+	}
+	_, isBuiltin := info.Uses[id].(*types.Builtin)
+	return isBuiltin
+}
+
+func hasSubsequentUse(info *types.Info, trailing []ast.Stmt, target guardPath) bool {
+	for _, stmt := range trailing {
+		if stmtHasUse(info, stmt, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtHasUse(info *types.Info, stmt ast.Stmt, target guardPath) bool {
+	return nodeHasUse(info, stmt, target)
+}
+
+func nodeHasUse(info *types.Info, node ast.Node, target guardPath) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	calledSels := make(map[*ast.SelectorExpr]bool)
+	ast.Inspect(node, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if isUnsafeCompileTimeCall(info, x) || isNonPanickingLenCapCall(info, x) {
+				return false
+			}
+			if sel, ok := unwrapParens(x.Fun).(*ast.SelectorExpr); ok {
+				calledSels[sel] = true
+			}
+		case *ast.RangeStmt:
+			if isUnevaluatedRangeExpr(info, x) {
+				if nodeHasUse(info, x.Key, target) || nodeHasUse(info, x.Body, target) {
+					found = true
+				}
+				return false
+			}
+		}
+		if isUseOfPath(info, n, target, calledSels) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func isUseOfPath(info *types.Info, n ast.Node, target guardPath, calledSels map[*ast.SelectorExpr]bool) bool {
+	if target.isMap {
+		return isMapWriteOfPath(info, n, target)
+	}
+	switch x := n.(type) {
+	case *ast.StarExpr:
+		return exprMatchesPath(info, x.X, target)
+	case *ast.SelectorExpr:
+		for _, ev := range selectorDerefs(info, x, calledSels[x]) {
+			if ev.path.equal(target) {
+				return true
+			}
+		}
+		return false
+	case *ast.IndexExpr:
+		return isArrayPointer(target.typ) && exprMatchesPath(info, x.X, target)
+	case *ast.SliceExpr:
+		return isArrayPointer(target.typ) && exprMatchesPath(info, x.X, target)
+	case *ast.RangeStmt:
+		return isPanickingArrayRange(info, x, target)
+	default:
+		return false
+	}
+}
+
+func isMapWriteOfPath(info *types.Info, n ast.Node, target guardPath) bool {
+	switch x := n.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range x.Lhs {
+			if idx, ok := unwrapParens(lhs).(*ast.IndexExpr); ok && exprMatchesPath(info, idx.X, target) {
+				return true
+			}
+		}
+	case *ast.IncDecStmt:
+		if idx, ok := unwrapParens(x.X).(*ast.IndexExpr); ok && exprMatchesPath(info, idx.X, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPointerVar(info *types.Info, expr ast.Expr) (*types.Var, bool) {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	v, ok := info.ObjectOf(id).(*types.Var)
+	if !ok || !isPointerType(v.Type()) {
+		return nil, false
+	}
+	return v, true
+}
+
+func isPtrOrMapVar(info *types.Info, expr ast.Expr) (*types.Var, bool) {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	v, ok := info.ObjectOf(id).(*types.Var)
+	if !ok || !isPtrOrMapType(v.Type()) {
+		return nil, false
+	}
+	return v, true
+}
+
+func isNilExpr(info *types.Info, expr ast.Expr) bool {
+	id, ok := unwrapParens(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, isNil := info.Uses[id].(*types.Nil)
+	return isNil
+}
+
+func unwrapParens(expr ast.Expr) ast.Expr {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.X
+	}
+}
+
+var errFallbackPackagesLoad = errors.New("fallback to packages.Load")
+
+type baselinePkgImporter struct {
+	imports       map[string]*packages.Package
+	missingImport bool
+}
+
+func (imp *baselinePkgImporter) Import(path string) (*types.Package, error) {
+	if p, ok := imp.imports[path]; ok && p != nil && p.Types != nil {
+		return p.Types, nil
+	}
+	imp.missingImport = true
+	return nil, fmt.Errorf("import %q not in baseline package imports", path)
+}
+
+func evaluateGuardDeletion(
+	target guardTarget,
+	src []byte,
+	baseline Report,
+	cfg nilguard.Config,
+	analyzer *analysis.Analyzer,
+) DeletionResult {
+	return evaluateGuardDeletionWithSources(target, src, nil, baseline, cfg, analyzer)
+}
+
+func evaluateGuardDeletionWithSources(
+	target guardTarget,
+	src []byte,
+	sources map[string][]byte,
+	baseline Report,
+	cfg nilguard.Config,
+	analyzer *analysis.Analyzer,
+) DeletionResult {
+	res := DeletionResult{Site: target.site}
+
+	mutated := replaceCondWithFalse(src, target.condStart, target.condEnd)
+	report, err := analyzeMutatedTarget(target, mutated, sources, cfg, analyzer)
+	if err != nil {
+		res.Err = err
+		return res
+	}
+
+	diff := DiffReports(baseline, report)
+	matched := matchDeletionFindings(baseline, diff, target)
+	res.Diagnostics = matched
+	res.Detected = len(matched) > 0
+	return res
+}
+
+func analyzeMutatedTarget(
+	target guardTarget,
+	mutated []byte,
+	sources map[string][]byte,
+	cfg nilguard.Config,
+	analyzer *analysis.Analyzer,
+) (Report, error) {
+	if target.basePkg != nil {
+		mutPkg, err := retypecheckMutatedPackage(target.basePkg, target.absFile, mutated, sources)
+		if err == nil {
+			findings, runErr := runAnalyzerOnPackage(analyzer, mutPkg, target.pkgDir)
+			if runErr != nil {
+				return Report{}, runErr
+			}
+			rep := Report{
+				Target:     target.pkgDir,
+				Strict:     cfg.Strict,
+				Findings:   findings,
+				ByCategory: make(map[string]int),
+			}
+			finalizeReport(&rep)
+			return rep, nil
+		}
+		if !errors.Is(err, errFallbackPackagesLoad) {
+			return Report{}, err
+		}
+	}
+
+	overlay := map[string][]byte{target.absFile: mutated}
+	return analyzePackagesWithAnalyzer(target.pkgDir, []string{"."}, cfg, overlay, analyzer)
+}
+
+// retypecheckMutatedPackage re-parses and type-checks only the mutated package
+// in memory, reusing basePkg.Imports to avoid spawning `go list` per guard.
+func retypecheckMutatedPackage(
+	basePkg *packages.Package,
+	absFile string,
+	mutated []byte,
+	sources map[string][]byte,
+) (*packages.Package, error) {
+	files := basePkg.CompiledGoFiles
+	if len(files) == 0 {
+		files = basePkg.GoFiles
+	}
+	if len(files) == 0 {
+		return nil, errFallbackPackagesLoad
+	}
+
+	fset := token.NewFileSet()
+	astFiles := make([]*ast.File, len(files))
+	matchedTarget := false
+	for i, filePath := range files {
+		var fileSrc []byte
+		if sameFilePath(filePath, absFile) {
+			fileSrc = mutated
+			matchedTarget = true
+		} else if sources != nil {
+			var err error
+			fileSrc, err = loadSource(sources, filePath)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			var err error
+			fileSrc, err = os.ReadFile(filePath)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", filePath, err)
+			}
+		}
+		parsed, err := parser.ParseFile(fset, filePath, fileSrc, parser.ParseComments)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", filePath, err)
+		}
+		astFiles[i] = parsed
+	}
+	if !matchedTarget {
+		return nil, errFallbackPackagesLoad
+	}
+
+	imp := &baselinePkgImporter{imports: basePkg.Imports}
+	info := &types.Info{
+		Types:        make(map[ast.Expr]types.TypeAndValue),
+		Instances:    make(map[*ast.Ident]types.Instance),
+		Defs:         make(map[*ast.Ident]types.Object),
+		Uses:         make(map[*ast.Ident]types.Object),
+		Implicits:    make(map[ast.Node]types.Object),
+		Selections:   make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:       make(map[ast.Node]*types.Scope),
+		FileVersions: make(map[*ast.File]string),
+	}
+	tcfg := &types.Config{
+		Importer:  imp,
+		Sizes:     basePkg.TypesSizes,
+		GoVersion: goVersionForPkg(basePkg),
+	}
+	tpkg, err := tcfg.Check(basePkg.PkgPath, fset, astFiles, info)
+	if err != nil {
+		if imp.missingImport {
+			return nil, errFallbackPackagesLoad
+		}
+		return nil, fmt.Errorf("type-check %s: %w", basePkg.PkgPath, err)
+	}
+
+	return &packages.Package{
+		ID:              basePkg.ID,
+		Name:            basePkg.Name,
+		PkgPath:         basePkg.PkgPath,
+		GoFiles:         basePkg.GoFiles,
+		CompiledGoFiles: files,
+		OtherFiles:      basePkg.OtherFiles,
+		IgnoredFiles:    basePkg.IgnoredFiles,
+		Fset:            fset,
+		Syntax:          astFiles,
+		Types:           tpkg,
+		TypesInfo:       info,
+		TypesSizes:      basePkg.TypesSizes,
+		Imports:         basePkg.Imports,
+		Module:          basePkg.Module,
+	}, nil
+}
+
+func sameFilePath(a, b string) bool {
+	if a == b || filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
+func goVersionForPkg(pkg *packages.Package) string {
+	if pkg == nil || pkg.Module == nil || pkg.Module.GoVersion == "" {
+		return ""
+	}
+	v := strings.TrimSpace(pkg.Module.GoVersion)
+	if v == "" {
+		return ""
+	}
+	if !strings.HasPrefix(v, "go") {
+		v = "go" + v
+	}
+	return v
+}
+
+// replaceCondWithFalse overwrites only src[condStart:condEnd] with space-padded
+// "false" so variables and imports referenced in the guard body remain used
+// while preserving exact line numbers and column offsets throughout the file.
+func replaceCondWithFalse(src []byte, condStart, condEnd int) []byte {
+	const repl = "false"
+	start := max(0, condStart)
+	end := min(len(src), condEnd)
+	if start >= end {
+		return slices.Clone(src)
+	}
+
+	region := src[start:end]
+	lastNL := strings.LastIndexByte(string(region), '\n')
+	if lastNL < 0 {
+		// Single-line condition (`x == nil` is always >= 6 bytes >= len("false")).
+		out := slices.Clone(src)
+		if end-start >= len(repl) {
+			copy(out[start:], repl)
+			for i := start + len(repl); i < end; i++ {
+				out[i] = ' '
+			}
+			return out
+		}
+		var b []byte
+		b = append(b, src[:start]...)
+		b = append(b, repl...)
+		b = append(b, src[end:]...)
+		return b
+	}
+
+	// Multi-line condition: blank non-newline bytes on earlier lines and place
+	// "false" on the final line so Go does not insert an automatic semicolon
+	// between "false" and the opening '{'.
+	lastLineStart := start + lastNL + 1
+	lastLineLen := end - lastLineStart
+	if lastLineLen >= len(repl) {
+		out := slices.Clone(src)
+		for i := start; i < lastLineStart; i++ {
+			if out[i] != '\n' && out[i] != '\r' {
+				out[i] = ' '
+			}
+		}
+		copy(out[lastLineStart:], repl)
+		for i := lastLineStart + len(repl); i < end; i++ {
+			out[i] = ' '
+		}
+		return out
+	}
+
+	out := make([]byte, 0, len(src)+len(repl))
+	out = append(out, src[:start]...)
+	for i := start; i < lastLineStart; i++ {
+		if src[i] == '\n' || src[i] == '\r' {
+			out = append(out, src[i])
+		} else {
+			out = append(out, ' ')
+		}
+	}
+	out = append(out, repl...)
+	out = append(out, src[end:]...)
+	return out
+}
+
+func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget) []Finding {
+	baselineLocs := make(map[findingLocation]struct{}, len(baseline.Findings))
+	for _, bf := range baseline.Findings {
+		normFile, ok := normalizeTargetFile(bf.File, target)
+		if !ok {
+			continue
+		}
+		baselineLocs[findingLocation{
+			file:   normFile,
+			line:   bf.Line,
+			col:    bf.Col,
+			target: extractDiagnosticTarget(bf.Message),
+		}] = struct{}{}
+	}
+
+	var matched []Finding
+	for _, f := range diff.Added {
+		normFile, ok := normalizeTargetFile(f.File, target)
+		if !ok {
+			continue
+		}
+		diagTarget := extractDiagnosticTarget(f.Message)
+		loc := findingLocation{
+			file:   normFile,
+			line:   f.Line,
+			col:    f.Col,
+			target: diagTarget,
+		}
+		if _, existed := baselineLocs[loc]; existed {
+			continue
+		}
+		if f.Line <= target.site.Line || f.Line > target.funcEndLine {
+			continue
+		}
+		if inAnySpan(target.nestedLitSpans, f.Line, f.Col) {
+			continue
+		}
+		if !matchesGuardTarget(f.Message, diagTarget, target) {
+			continue
+		}
+		f.File = normFile
+		matched = append(matched, f)
+	}
+	return matched
+}
+
+func matchesGuardTarget(msg, diagTarget string, target guardTarget) bool {
+	if diagTarget != "" {
+		return target.matchesDiagTarget(diagTarget)
+	}
+	for _, cand := range target.matchTargets {
+		if strings.Contains(msg, fmt.Sprintf("%q", cand)) || strings.Contains(msg, `"`+cand+`"`) {
+			return true
+		}
+	}
+	return strings.Contains(msg, fmt.Sprintf("%q", target.site.Pointer))
+}
+
+// extractDiagnosticTarget extracts the first double-quoted identifier or path
+// (for example, "req", "req.User", or map-indexed "m[\"k\"]" / "m["k"]") from
+// a nilguard diagnostic message.
+func extractDiagnosticTarget(msg string) string {
+	start := strings.IndexByte(msg, '"')
+	if start < 0 {
+		return ""
+	}
+	s := msg[start:]
+
+	var fallback string
+	if quoted, err := strconv.QuotedPrefix(s); err == nil {
+		if unquoted, uerr := strconv.Unquote(quoted); uerr == nil {
+			if hasBalancedBrackets(unquoted) {
+				return unquoted
+			}
+			fallback = unquoted
+		}
+	}
+	if balanced, ok := scanPlainQuotedTarget(s); ok {
+		return balanced
+	}
+	return fallback
+}
+
+func hasBalancedBrackets(s string) bool {
+	depth := 0
+	inString := false
+	inRaw := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inRaw:
+			if ch == '`' {
+				inRaw = false
+			}
+		case inString:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '"' {
+				inString = false
+			}
+		default:
+			switch ch {
+			case '"':
+				inString = true
+			case '`':
+				inRaw = true
+			case '[':
+				depth++
+			case ']':
+				if depth == 0 {
+					return false
+				}
+				depth--
+			}
+		}
+	}
+	return depth == 0 && !inString && !inRaw
+}
+
+func scanPlainQuotedTarget(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", false
+	}
+	depth := 0
+	inInnerString := false
+	inRaw := false
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inRaw:
+			if ch == '`' {
+				inRaw = false
+			}
+		case inInnerString:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '"' {
+				inInnerString = false
+			}
+		default:
+			switch ch {
+			case '"':
+				if depth == 0 {
+					return s[1:i], i > 1
+				}
+				inInnerString = true
+			case '`':
+				if depth > 0 {
+					inRaw = true
+				}
+			case '[':
+				depth++
+			case ']':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func normalizeTargetFile(file string, target guardTarget) (string, bool) {
+	slash := filepath.ToSlash(filepath.Clean(file))
+	targetSite := filepath.ToSlash(filepath.Clean(target.site.File))
+	if slash == targetSite || (target.baseFile != "" && slash == target.baseFile) {
+		return targetSite, true
+	}
+	return "", false
+}
+
+func inAnySpan(spans []posSpan, line, col int) bool {
+	for _, s := range spans {
+		if s.contains(line, col) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortGuardTargets(targets []guardTarget) {
+	slices.SortFunc(targets, func(a, b guardTarget) int {
+		if c := cmp.Compare(a.site.File, b.site.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.site.Line, b.site.Line); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.site.Pointer, b.site.Pointer); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.site.Kind, b.site.Kind)
+	})
+}
+
+func sortIneligibleGuards(guards []IneligibleGuard) {
+	slices.SortFunc(guards, func(a, b IneligibleGuard) int {
+		if c := cmp.Compare(a.Site.File, b.Site.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Site.Line, b.Site.Line); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Site.Pointer, b.Site.Pointer); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Site.Kind, b.Site.Kind); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Reason, b.Reason)
+	})
+}

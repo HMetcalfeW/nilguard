@@ -1,0 +1,4636 @@
+package corpus
+
+import (
+	"fmt"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/HMetcalfeW/nilguard"
+	"golang.org/x/tools/go/analysis"
+)
+
+// newTestFlowAnalyzer returns a compact flow-aware *analysis.Analyzer modeling
+// v0.2.0 Gate 4 semantics (NG001 bare pointers with non-propagating pointer-
+// receiver calls, NG002 depth-1..3 stable paths, NG003 nil-map writes, and
+// NG004 invalidated guards) for end-to-end recall harness testing.
+func newTestFlowAnalyzer(cfg nilguard.Config) (*analysis.Analyzer, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &analysis.Analyzer{
+		Name: "nilguard_test_flow",
+		Doc:  "test flow-aware analyzer for Gate 4 harness verification",
+		Run: func(pass *analysis.Pass) (any, error) {
+			runTestFlowPass(pass, cfg)
+			return nil, nil
+		},
+	}, nil
+}
+
+func runTestFlowPass(pass *analysis.Pass, cfg nilguard.Config) {
+	for _, f := range pass.Files {
+		if f == nil || (!cfg.IncludeGenerated && ast.IsGenerated(f)) {
+			continue
+		}
+		tf := pass.Fset.File(f.Pos())
+		if tf == nil {
+			continue
+		}
+		noLint := buildFileNoLintTracker(tf, f)
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			if !cfg.DisableNoLint && noLint.hasFunc(fn) {
+				continue
+			}
+			pt := newPathTable()
+			checked := make(map[pathID]bool)
+			hadGuard := make(map[pathID]bool)
+			walkTestFlowStmts(pass, tf, noLint, cfg, pt, fn.Body.List, checked, hadGuard)
+		}
+	}
+}
+
+func walkTestFlowFuncLits(
+	pass *analysis.Pass,
+	tf *token.File,
+	noLint *fileNoLintTracker,
+	cfg nilguard.Config,
+	enclosingPT *pathTable,
+	enclosingChecked map[pathID]bool,
+	node ast.Node,
+) {
+	if node == nil {
+		return
+	}
+	info := pass.TypesInfo
+	ast.Inspect(node, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok || lit.Body == nil {
+			return true
+		}
+		if !cfg.DisableNoLint && noLint.hasFunc(lit) {
+			return false
+		}
+		pt := newPathTable()
+		checked := make(map[pathID]bool)
+		hadGuard := make(map[pathID]bool)
+		walkTestFlowStmts(pass, tf, noLint, cfg, pt, lit.Body.List, checked, hadGuard)
+		if enclosingPT != nil && enclosingChecked != nil {
+			ast.Inspect(lit.Body, func(inner ast.Node) bool {
+				switch s := inner.(type) {
+				case *ast.AssignStmt:
+					for i, lhs := range s.Lhs {
+						if len(s.Lhs) == len(s.Rhs) && guaranteedNonNilOrigin(info, s.Rhs[i]) != "" {
+							continue
+						}
+						invalidateTestFlowLHS(info, enclosingPT, lhs, enclosingChecked)
+					}
+				case *ast.IncDecStmt:
+					invalidateTestFlowLHS(info, enclosingPT, s.X, enclosingChecked)
+				}
+				return true
+			})
+		}
+		return false
+	})
+}
+
+func intersectTestFlowChecked(a, b map[pathID]bool) map[pathID]bool {
+	out := make(map[pathID]bool)
+	for id, ok := range a {
+		if ok && b[id] {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func applyTestFlowCondChecked(info *types.Info, pt *pathTable, cond ast.Expr, condTrue bool, checked map[pathID]bool) {
+	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, true) {
+		checked[pt.intern(gp)] = true
+	}
+	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, false) {
+		delete(checked, pt.intern(gp))
+	}
+}
+
+func walkTestFlowStmts(
+	pass *analysis.Pass,
+	tf *token.File,
+	noLint *fileNoLintTracker,
+	cfg nilguard.Config,
+	pt *pathTable,
+	stmts []ast.Stmt,
+	checked map[pathID]bool,
+	hadGuard map[pathID]bool,
+) bool {
+	info := pass.TypesInfo
+	exited := false
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *ast.IfStmt:
+			if s.Init != nil {
+				walkTestFlowStmts(pass, tf, noLint, cfg, pt, []ast.Stmt{s.Init}, checked, hadGuard)
+			}
+			checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.Cond, checked, hadGuard)
+			if gp, _, ok := matchGuardIf(info, s); ok {
+				if s.Body != nil {
+					thenChecked := maps.Clone(checked)
+					applyTestFlowCondChecked(info, pt, s.Cond, true, thenChecked)
+					walkTestFlowStmts(pass, tf, noLint, cfg, pt, s.Body.List, thenChecked, hadGuard)
+				}
+				id := pt.intern(gp)
+				checked[id] = true
+				hadGuard[id] = true
+				continue
+			}
+			thenChecked := maps.Clone(checked)
+			applyTestFlowCondChecked(info, pt, s.Cond, true, thenChecked)
+			thenExits := false
+			if s.Body != nil {
+				thenExits = walkTestFlowStmts(pass, tf, noLint, cfg, pt, s.Body.List, thenChecked, hadGuard)
+			}
+			elseChecked := maps.Clone(checked)
+			applyTestFlowCondChecked(info, pt, s.Cond, false, elseChecked)
+			elseExits := false
+			if s.Else != nil {
+				switch e := s.Else.(type) {
+				case *ast.BlockStmt:
+					elseExits = walkTestFlowStmts(pass, tf, noLint, cfg, pt, e.List, elseChecked, hadGuard)
+				case *ast.IfStmt:
+					elseExits = walkTestFlowStmts(pass, tf, noLint, cfg, pt, []ast.Stmt{e}, elseChecked, hadGuard)
+				}
+			}
+			switch {
+			case thenExits && elseExits:
+				exited = true
+			case thenExits:
+				clear(checked)
+				maps.Copy(checked, elseChecked)
+			case elseExits:
+				clear(checked)
+				maps.Copy(checked, thenChecked)
+			default:
+				merged := intersectTestFlowChecked(thenChecked, elseChecked)
+				clear(checked)
+				maps.Copy(checked, merged)
+			}
+
+		case *ast.AssignStmt:
+			for _, rhs := range s.Rhs {
+				walkTestFlowFuncLits(pass, tf, noLint, cfg, pt, checked, rhs)
+				checkTestFlowExpr(pass, tf, noLint, cfg, pt, rhs, checked, hadGuard)
+			}
+			for i, lhs := range s.Lhs {
+				if idx, ok := unwrapParens(lhs).(*ast.IndexExpr); ok {
+					if mp, st := resolveGuardPath(info, idx.X); st == pathOK && mp.isMap {
+						checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.X, checked, hadGuard)
+						checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.Index, checked, hadGuard)
+						reportTestFlowUse(pass, tf, noLint, cfg, pt, mp, idx.Pos(), true, checked, hadGuard)
+						continue
+					}
+				}
+				checkTestFlowExpr(pass, tf, noLint, cfg, pt, lhs, checked, hadGuard)
+				invalidateTestFlowLHS(info, pt, lhs, checked)
+				if gp, st := resolveGuardPath(info, lhs); st == pathOK {
+					id := pt.intern(gp)
+					if (s.Tok == token.ASSIGN || s.Tok == token.DEFINE) && len(s.Lhs) == len(s.Rhs) && guaranteedNonNilOrigin(info, s.Rhs[i]) != "" {
+						checked[id] = true
+					} else {
+						delete(checked, id)
+					}
+				}
+			}
+
+		case *ast.IncDecStmt:
+			if idx, ok := unwrapParens(s.X).(*ast.IndexExpr); ok {
+				if mp, st := resolveGuardPath(info, idx.X); st == pathOK && mp.isMap {
+					checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.X, checked, hadGuard)
+					checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.Index, checked, hadGuard)
+					reportTestFlowUse(pass, tf, noLint, cfg, pt, mp, idx.Pos(), true, checked, hadGuard)
+					continue
+				}
+			}
+			checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.X, checked, hadGuard)
+			invalidateTestFlowLHS(info, pt, s.X, checked)
+
+		case *ast.ExprStmt:
+			walkTestFlowFuncLits(pass, tf, noLint, cfg, pt, checked, s.X)
+			checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.X, checked, hadGuard)
+			invalidateTestFlowAddrTaken(info, pt, s.X, checked)
+			if isTerminatingCall(info, s.X) {
+				exited = true
+			}
+
+		case *ast.ReturnStmt:
+			for _, r := range s.Results {
+				walkTestFlowFuncLits(pass, tf, noLint, cfg, pt, checked, r)
+				checkTestFlowExpr(pass, tf, noLint, cfg, pt, r, checked, hadGuard)
+			}
+			exited = true
+		}
+	}
+	return exited
+}
+
+func invalidateTestFlowLHS(info *types.Info, pt *pathTable, lhs ast.Expr, checked map[pathID]bool) {
+	switch ul := unwrapParens(lhs).(type) {
+	case *ast.Ident:
+		if v, ok := info.ObjectOf(ul).(*types.Var); ok {
+			for id := range checked {
+				gp := pt.get(id)
+				if gp.root == v || gp.usesIndexVar(v) {
+					delete(checked, id)
+				}
+			}
+		}
+	case *ast.SelectorExpr:
+		if sel, ok := info.Selections[ul]; ok && sel.Kind() == types.FieldVal {
+			if fld, ok := sel.Obj().(*types.Var); ok {
+				for id := range checked {
+					if pt.get(id).usesIndexField(fld) {
+						delete(checked, id)
+					}
+				}
+			}
+		}
+	}
+}
+
+func invalidateTestFlowAddrTaken(info *types.Info, pt *pathTable, expr ast.Expr, checked map[pathID]bool) {
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			if gp, st := resolveGuardPath(info, u.X); st == pathOK {
+				delete(checked, pt.intern(gp))
+			}
+		}
+		return true
+	})
+}
+
+func checkTestFlowExpr(
+	pass *analysis.Pass,
+	tf *token.File,
+	noLint *fileNoLintTracker,
+	cfg nilguard.Config,
+	pt *pathTable,
+	expr ast.Expr,
+	checked map[pathID]bool,
+	hadGuard map[pathID]bool,
+) {
+	if expr == nil {
+		return
+	}
+	info := pass.TypesInfo
+	calledSels := make(map[*ast.SelectorExpr]bool)
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if sel, ok := unwrapParens(x.Fun).(*ast.SelectorExpr); ok {
+				calledSels[sel] = true
+			}
+		case *ast.SelectorExpr:
+			for _, ev := range selectorDerefs(info, x, calledSels[x]) {
+				reportTestFlowUse(pass, tf, noLint, cfg, pt, ev.path, x.Pos(), ev.panicking, checked, hadGuard)
+			}
+		case *ast.StarExpr:
+			if gp, st := resolveGuardPath(info, x.X); st == pathOK && !gp.isMap {
+				reportTestFlowUse(pass, tf, noLint, cfg, pt, gp, x.Pos(), true, checked, hadGuard)
+			}
+		}
+		return true
+	})
+}
+
+func reportTestFlowUse(
+	pass *analysis.Pass,
+	tf *token.File,
+	noLint *fileNoLintTracker,
+	cfg nilguard.Config,
+	pt *pathTable,
+	gp guardPath,
+	pos token.Pos,
+	panicking bool,
+	checked map[pathID]bool,
+	hadGuard map[pathID]bool,
+) {
+	id := pt.intern(gp)
+	if checked[id] {
+		return
+	}
+	// Left-to-right chain deduplication: skip if any strict pointer prefix is unguarded.
+	for _, pref := range gp.strictPointerPrefixes() {
+		if !checked[pt.intern(pref)] {
+			return
+		}
+	}
+	if !cfg.DisableNoLint && noLint != nil && noLint.hasLine(pos) {
+		return
+	}
+	cat := nilguard.CategoryUnguardedPointer
+	if hadGuard[id] {
+		cat = nilguard.CategoryIncompleteGuard
+	} else if gp.isMap {
+		cat = nilguard.CategoryNilMapWrite
+	} else if gp.depth > 0 {
+		cat = nilguard.CategoryUnguardedPath
+	}
+	targetName := gp.canonDisplay
+	if targetName == "" {
+		targetName = gp.display
+	}
+	pass.Report(analysis.Diagnostic{
+		Pos:      pos,
+		Category: cat,
+		Message:  fmt.Sprintf("unguarded use of %q (strict=%t)", targetName, cfg.Strict),
+	})
+	pluginNoLint := cfg.DisableNoLint && noLint != nil && noLint.hasPluginLine(pos)
+	if panicking && !pluginNoLint {
+		checked[id] = true
+	}
+}
+
+func TestRunGuardDeletionFlowAndGate4(t *testing.T) {
+	t.Run("Finding 1: direct pointer-receiver call before guard stays eligible and is detected", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/ptrrecv\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "server.go"), `package ptrrecv
+
+type Server struct{ Name string }
+
+func (s *Server) Handle()    {}
+func (s Server) ValueHandle() {}
+
+type Outer struct {
+	*Server
+	Label string
+}
+
+func DirectPtrMethodBeforeGuard(s *Server) string {
+	s.Handle()
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func ValueMethodBeforeGuard(s *Server) string {
+	s.ValueHandle()
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func PromotedMethodBeforeGuard(o *Outer) string {
+	o.Handle()
+	if o == nil {
+		return ""
+	}
+	return o.Label
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(ptrrecv): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("ptrrecv report = %+v, want Total=1 Detected=1 Missed=0 Errors=0 Recall=1.0", rep)
+		}
+		if rep.Ineligible != 2 {
+			t.Fatalf("ptrrecv Ineligible = %d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason != "already dereferenced before guard" {
+				t.Errorf("unexpected ineligible reason for %+v: %q", ig.Site, ig.Reason)
+			}
+		}
+	})
+
+	t.Run("Finding 2: guards whose post-guard uses are already reported in baseline become ineligible", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/baselinereported\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package baselinereported
+
+type User struct {
+	Name  string
+	Other string
+}
+
+func decode(dst **User) { _ = dst }
+
+func AddrTakenBeforeUse(u *User) string {
+	if u == nil {
+		return ""
+	}
+	decode(&u)
+	return u.Name
+}
+
+func AddrTakenWithSequentialPropagation(u *User) string {
+	if u == nil {
+		return ""
+	}
+	decode(&u)
+	_ = u.Name
+	return u.Other
+}
+
+func BranchReassignBeforeUse(cond bool, u, alt *User) string {
+	if u == nil {
+		return ""
+	}
+	if cond {
+		u = alt
+	}
+	return u.Name
+}
+
+func PartialBaselineBranchStaysEligible(cond bool, u *User) string {
+	if u == nil {
+		return ""
+	}
+	if cond {
+		decode(&u)
+		return u.Name
+	}
+	return u.Other
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(baselinereported): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("baselinereported report = %+v, want Total=1 Detected=1 Missed=0 Errors=0 Recall=1.0", rep)
+		}
+		if rep.Ineligible != 3 {
+			t.Fatalf("baselinereported Ineligible = %d, want 3; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason != "already reported in baseline" {
+				t.Errorf("unexpected ineligible reason for %+v: %q", ig.Site, ig.Reason)
+			}
+		}
+	})
+
+	t.Run("Finding 4: end-to-end Gate 4 detection on bare pointers, depth 1..3 paths, promoted paths, and map writes", func(t *testing.T) {
+		dir := filepath.Join("testdata", "path_map_guards")
+		sites, err := FindGuards(dir)
+		if err != nil {
+			t.Fatalf("FindGuards(path_map_guards): %v", err)
+		}
+		// BarePointerGuard(u), Depth1ValueRootPathGuard(w.User),
+		// Depth1PointerRootPathGuard(req, req.User), Depth1PromotedPathGuard(req, req.User),
+		// Depth1IndexPathGuard(items[i]), Depth2PathGuard(a, a.B, a.B.C),
+		// Depth3PathGuard(a, a.B, a.B.C, a.B.C.D), MapAssignGuard(m),
+		// MapCompoundAssignGuard(m), MapIncDecGuard(m), MapFieldPathGuard(req, req.Headers),
+		// MapStringLiteralKeyGuard(m["k"]), MapSelectorKeyGuard(m[req.ID]),
+		// MapSelectorKeyMutationInvalidates(second m[req.ID]).
+		if len(sites) != 22 {
+			t.Fatalf("FindGuards(path_map_guards) len=%d, want 22; got=%+v", len(sites), sites)
+		}
+
+		rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(path_map_guards): %v", err)
+		}
+		if rep.TotalGuards != 22 || rep.Detected != 22 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("path_map_guards report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
+		}
+
+		seenCats := make(map[string]int)
+		for _, res := range rep.Results {
+			for _, d := range res.Diagnostics {
+				seenCats[d.Category]++
+			}
+		}
+		for _, cat := range []string{
+			nilguard.CategoryUnguardedPointer,
+			nilguard.CategoryUnguardedPath,
+			nilguard.CategoryNilMapWrite,
+		} {
+			if seenCats[cat] == 0 {
+				t.Errorf("expected diagnostics in category %s, got counts %v", cat, seenCats)
+			}
+		}
+
+		if rep.Ineligible != 7 {
+			t.Fatalf("path_map_guards Ineligible=%d, want 7; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		var reasons strings.Builder
+		for _, ig := range rep.IneligibleGuards {
+			reasons.WriteString(ig.Reason + "\n")
+		}
+		for _, wantSub := range []string{
+			"only used in non-panicking operation",
+			"make(map...) allocation",
+			"map literal",
+			"already dereferenced before guard",
+			"outer pointer prefix s is unguarded",
+			"reassigned before dereference",
+		} {
+			if !strings.Contains(reasons.String(), wantSub) {
+				t.Errorf("path_map_guards IneligibleGuards missing %q:\n%s", wantSub, reasons.String())
+			}
+		}
+
+		if rep.Unsupported != 2 || rep.UnsupportedByReason["path-too-deep"] != 1 || rep.UnsupportedByReason["non-stable-path"] != 1 {
+			t.Errorf("path_map_guards Unsupported=%d (%v), want 2 (path-too-deep=1, non-stable-path=1)",
+				rep.Unsupported, rep.UnsupportedByReason)
+		}
+	})
+
+	t.Run("Finding 8: RunGuardDeletionPackages enforces Strict: true even when caller passes DefaultConfig", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/strictcheck\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package strictcheck
+
+type User struct{ Name string }
+
+func Check(u *User) string {
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+`)
+		var observedCfg nilguard.Config
+		factory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			observedCfg = cfg
+			return newTestFlowAnalyzer(cfg)
+		}
+
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.DefaultConfig(), factory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(DefaultConfig): %v", err)
+		}
+		if !observedCfg.Strict {
+			t.Errorf("analyzer received Strict=false, want Strict=true")
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Errors != 0 {
+			t.Fatalf("report = %+v, want Total=1 Detected=1 Errors=0", rep)
+		}
+		if len(rep.Results[0].Diagnostics) == 0 || !strings.Contains(rep.Results[0].Diagnostics[0].Message, "strict=true") {
+			t.Errorf("diagnostics = %+v, want strict=true in message", rep.Results[0].Diagnostics)
+		}
+	})
+}
+
+func TestRunGuardDeletionConditionOnlyMutation(t *testing.T) {
+	t.Run("err and fmt.Errorf used only in guard body compile cleanly and detect guard deletion", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/condonly\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package condonly
+
+import "fmt"
+
+type User struct{ Name string }
+
+func fetch() (*User, error) { return &User{Name: "a"}, nil }
+
+func LoadUser() (string, error) {
+	u, err := fetch()
+	if u == nil {
+		return "", fmt.Errorf("%w", err)
+	}
+	return u.Name, nil
+}
+`)
+		rep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(condonly): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("condonly report = %+v, want Total=1 Detected=1 Missed=0 Errors=0 Recall=1.0", rep)
+		}
+	})
+
+	t.Run("multi-line guard condition mutates cleanly preserving line numbers", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/multiline\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package multiline
+
+type User struct{ Name string }
+
+func IndentedMultiLine(u *User) string {
+	if u ==
+		nil {
+		return ""
+	}
+	return u.Name
+}
+
+func UnindentedMultiLine(u *User) string {
+	if u ==
+nil {
+		return ""
+	}
+	return u.Name
+}
+`)
+		rep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(multiline): %v", err)
+		}
+		if rep.TotalGuards != 2 || rep.Detected != 2 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("multiline report = %+v, want Total=2 Detected=2 Errors=0 Recall=1.0", rep)
+		}
+		if rep.Results[0].Diagnostics[0].Line != 10 {
+			t.Errorf("IndentedMultiLine diagnostic line = %d, want 10", rep.Results[0].Diagnostics[0].Line)
+		}
+		if rep.Results[1].Diagnostics[0].Line != 18 {
+			t.Errorf("UnindentedMultiLine diagnostic line = %d, want 18", rep.Results[1].Diagnostics[0].Line)
+		}
+	})
+
+	t.Run("replaceCondWithFalse preserves byte length and line count on single and multi-line inputs", func(t *testing.T) {
+		src := []byte("if u == nil {\n\treturn\n}\n")
+		got := string(replaceCondWithFalse(src, 3, 11))
+		want := "if false    {\n\treturn\n}\n"
+		if got != want {
+			t.Errorf("replaceCondWithFalse(single-line) = %q, want %q", got, want)
+		}
+
+		multiIndented := []byte("if u ==\n     nil {\n\treturn\n}\n")
+		gotMulti := string(replaceCondWithFalse(multiIndented, 3, 16))
+		wantMulti := "if     \nfalse    {\n\treturn\n}\n"
+		if gotMulti != wantMulti {
+			t.Errorf("replaceCondWithFalse(multi-line indented) = %q, want %q", gotMulti, wantMulti)
+		}
+
+		empty := string(replaceCondWithFalse(src, 5, 5))
+		if empty != string(src) {
+			t.Errorf("replaceCondWithFalse(empty range) mutated source: %q", empty)
+		}
+	})
+
+	t.Run("evaluateGuardDeletion records compile error when overlay fails to load", func(t *testing.T) {
+		tmp := t.TempDir()
+		filePath := filepath.Join(tmp, "sample.go")
+		src := []byte("package broken\n\ntype U struct{ X int }\n\nfunc F(u *U) int {\n\tif u == nil {\n\t\treturn 0\n\t}\n\treturn u.X\n}\n")
+		writeTestFile(t, filePath, string(src))
+
+		a, err := nilguard.NewAnalyzer(nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("NewAnalyzer: %v", err)
+		}
+		// Corrupting bytes outside the condition simulates an uncompilable overlay.
+		target := guardTarget{
+			site:      GuardSite{File: "sample.go", Line: 6, Pointer: "u", Kind: "return"},
+			absFile:   filePath,
+			baseFile:  "sample.go",
+			pkgDir:    tmp,
+			condStart: 0,
+			condEnd:   7,
+		}
+		res := evaluateGuardDeletion(target, src, Report{}, nilguard.Config{Strict: true}, a)
+		if res.Err == nil {
+			t.Fatalf("evaluateGuardDeletion(broken overlay) Err = nil, want compile error")
+		}
+	})
+}
+
+func TestRunGuardDeletionConfigFlags(t *testing.T) {
+	t.Run("Finding 8: IncludeGenerated toggles scanning generated files", func(t *testing.T) {
+		dir := filepath.Join("testdata", "guards")
+
+		withoutGen, _, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true, IncludeGenerated: false})
+		if err != nil {
+			t.Fatalf("findGuardTargets(IncludeGenerated=false): %v", err)
+		}
+		for _, gt := range withoutGen {
+			if gt.site.File == "gen.go" {
+				t.Errorf("found gen.go guard when IncludeGenerated=false: %+v", gt.site)
+			}
+		}
+
+		withGen, _, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true, IncludeGenerated: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(IncludeGenerated=true): %v", err)
+		}
+		foundGen := false
+		for _, gt := range withGen {
+			if gt.site.File == "gen.go" {
+				foundGen = true
+				break
+			}
+		}
+		if !foundGen {
+			t.Fatalf("expected gen.go guard when IncludeGenerated=true")
+		}
+
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/genonly\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "gen.go"), `// Code generated by mock. DO NOT EDIT.
+
+package genonly
+
+type User struct{ Name string }
+
+func GeneratedGuard(u *User) string {
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+`)
+		skippedRep, err := RunGuardDeletion(tmp, nilguard.Config{IncludeGenerated: false})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(genonly, IncludeGenerated=false): %v", err)
+		}
+		if skippedRep.TotalGuards != 0 || skippedRep.Ineligible != 0 {
+			t.Errorf("IncludeGenerated=false report = %+v, want 0 guards", skippedRep)
+		}
+
+		includedRep, err := RunGuardDeletion(tmp, nilguard.Config{IncludeGenerated: true, DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(genonly, IncludeGenerated=true): %v", err)
+		}
+		if includedRep.TotalGuards != 1 || includedRep.Detected != 1 || includedRep.Errors != 0 {
+			t.Errorf("IncludeGenerated=true report = %+v, want Total=1 Detected=1 Errors=0", includedRep)
+		}
+	})
+
+	t.Run("Finding 8: standalone line-1, FuncLit header, and partial nolint suppression", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/nolintmodes\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package nolintmodes
+
+type User struct {
+	Name  string
+	Other string
+}
+
+func StandalonePrevLine(u *User) string {
+	if u == nil {
+		return ""
+	}
+	//nolint:nilguard // caller guarantees non-nil
+	return u.Name
+}
+
+func PartialSuppressedStaysEligible(u *User) string {
+	if u == nil {
+		return ""
+	}
+	_ = u.Name //nolint:nilguard // only first use suppressed
+	return u.Other
+}
+
+func FuncLitHeaderSuppressed() func(*User) string {
+	//nolint:nilguard // entire closure suppressed
+	return func(u *User) string {
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+}
+`)
+		standaloneRep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: false})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(DisableNoLint=false): %v", err)
+		}
+		// PartialSuppressedStaysEligible remains eligible (1), while StandalonePrevLine
+		// and FuncLitHeaderSuppressed are ineligible ("suppressed by nolint").
+		if standaloneRep.TotalGuards != 1 || standaloneRep.Detected != 1 || standaloneRep.Ineligible != 2 {
+			t.Fatalf("DisableNoLint=false report = %+v, want Total=1 Detected=1 Ineligible=2", standaloneRep)
+		}
+		for _, ig := range standaloneRep.IneligibleGuards {
+			if ig.Reason != "suppressed by nolint" {
+				t.Errorf("unexpected ineligible reason for %+v: %q", ig.Site, ig.Reason)
+			}
+		}
+
+		pluginRep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(DisableNoLint=true): %v", err)
+		}
+		if pluginRep.TotalGuards != 3 || pluginRep.Detected != 3 || pluginRep.Ineligible != 0 {
+			t.Fatalf("DisableNoLint=true report = %+v, want Total=3 Detected=3 Ineligible=0", pluginRep)
+		}
+	})
+}
+
+func TestRunGuardDeletionClosureAndRangeEdgeCases(t *testing.T) {
+	t.Run("Go 1.22+ per-iteration range loop var inherits non-nil while closure-mutated var does not", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/closureloop\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package closureloop
+
+type User struct{ Name string }
+
+func LoopInheritSafe(users []*User) {
+	for _, u := range users {
+		if u != nil {
+			go func() {
+				if u == nil {
+					return
+				}
+				_ = u.Name
+			}()
+		}
+	}
+}
+
+func ClosureWritesVarDisqualifies(u *User) string {
+	if u != nil {
+		mut := func() { u = nil }
+		fn := func() string {
+			if u == nil {
+				return ""
+			}
+			return u.Name
+		}
+		mut()
+		return fn()
+	}
+	return ""
+}
+`)
+		rep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(closureloop): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Ineligible != 1 {
+			t.Fatalf("closureloop report = %+v, want Total=1 Detected=1 Ineligible=1", rep)
+		}
+		if rep.IneligibleGuards[0].Reason != "inherited non-nil from enclosing scope" {
+			t.Errorf("IneligibleGuards[0].Reason = %q, want inherited non-nil from enclosing scope", rep.IneligibleGuards[0].Reason)
+		}
+	})
+
+	t.Run("index variable mutation invalidates guarded index path", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/idxmut\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package idxmut
+
+type User struct{ Name string }
+
+func GuardAfterIndexInc(items []*User, i int) string {
+	if items[i] == nil {
+		return ""
+	}
+	i++
+	if items[i] == nil {
+		return ""
+	}
+	return items[i].Name
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(idxmut): %v", err)
+		}
+		// First guard is invalidated by `i++` before any deref (ineligible);
+		// second guard is NOT marked redundant because `i++` cleared items[i]'s guard fact.
+		if len(targets) != 1 || targets[0].site.Line != 10 {
+			t.Fatalf("targets = %+v, want single eligible guard at line 10", targets)
+		}
+		if len(ineligible) != 1 || ineligible[0].Site.Line != 6 {
+			t.Fatalf("ineligible = %+v, want single ineligible guard at line 6", ineligible)
+		}
+	})
+}
+
+func TestPackagesEnvOverridesPollutedGoVars(t *testing.T) {
+	t.Run("buildPackagesEnv strips polluted Go env vars and enforces hermetic offline settings", func(t *testing.T) {
+		base := []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=/tmp/home",
+			"GOFLAGS=-mod=mod -tags=integration",
+			"GOWORK=/tmp/custom.work",
+			"GOPROXY=https://proxy.golang.org,direct",
+			"GOSUMDB=sum.golang.org",
+			"GO111MODULE=off",
+			"GOPACKAGESDRIVER=/tmp/evil-driver",
+			"GOENV=/tmp/custom-goenv",
+			"GOTOOLCHAIN=auto",
+			"GOPRIVATE=corp.example.com",
+			"GONOPROXY=corp.example.com",
+			"GONOSUMDB=corp.example.com",
+			"GOOS=windows",
+			"GOARCH=386",
+			"CGO_ENABLED=1",
+			"GOEXPERIMENT=rangefunc",
+		}
+
+		withMod := buildPackagesEnv(base, true)
+		wantWithMod := []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=/tmp/home",
+			"GOPROXY=off",
+			"GOSUMDB=off",
+			"GOFLAGS=-mod=readonly",
+			"GOWORK=off",
+			"GOPACKAGESDRIVER=off",
+			"GOENV=off",
+			"GOTOOLCHAIN=local",
+			"GOPRIVATE=",
+			"GONOPROXY=",
+			"GONOSUMDB=",
+			"GOOS=" + runtime.GOOS,
+			"GOARCH=" + runtime.GOARCH,
+			"CGO_ENABLED=0",
+			"GOEXPERIMENT=",
+		}
+		if !slices.Equal(withMod, wantWithMod) {
+			t.Errorf("buildPackagesEnv(hasMod=true) = %v, want %v", withMod, wantWithMod)
+		}
+
+		withoutMod := buildPackagesEnv(base, false)
+		wantWithoutMod := append(slices.Clone(wantWithMod), "GO111MODULE=off")
+		if !slices.Equal(withoutMod, wantWithoutMod) {
+			t.Errorf("buildPackagesEnv(hasMod=false) = %v, want %v", withoutMod, wantWithoutMod)
+		}
+	})
+
+	t.Run("packagesEnv overrides process environment via t.Setenv", func(t *testing.T) {
+		t.Setenv("GOFLAGS", "-mod=mod -tags=bogus")
+		t.Setenv("GOWORK", "/nonexistent/go.work")
+		t.Setenv("GOPROXY", "https://example.invalid")
+		t.Setenv("GOSUMDB", "example.invalid")
+		t.Setenv("GOPACKAGESDRIVER", "/nonexistent/driver")
+		t.Setenv("GOENV", "/nonexistent/goenv")
+		t.Setenv("GOTOOLCHAIN", "auto")
+		t.Setenv("GOPRIVATE", "corp.example.com")
+		t.Setenv("GONOPROXY", "corp.example.com")
+		t.Setenv("GONOSUMDB", "corp.example.com")
+		t.Setenv("GOOS", "windows")
+		t.Setenv("GOARCH", "386")
+		t.Setenv("CGO_ENABLED", "1")
+		t.Setenv("GOEXPERIMENT", "rangefunc")
+
+		env := packagesEnv(true)
+		wantVals := map[string]string{
+			"GOFLAGS":          "-mod=readonly",
+			"GOWORK":           "off",
+			"GOPROXY":          "off",
+			"GOSUMDB":          "off",
+			"GOPACKAGESDRIVER": "off",
+			"GOENV":            "off",
+			"GOTOOLCHAIN":      "local",
+			"GOPRIVATE":        "",
+			"GONOPROXY":        "",
+			"GONOSUMDB":        "",
+			"GOOS":             runtime.GOOS,
+			"GOARCH":           runtime.GOARCH,
+			"CGO_ENABLED":      "0",
+			"GOEXPERIMENT":     "",
+		}
+		gotVals := make(map[string][]string)
+		for _, kv := range env {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			if _, tracked := wantVals[k]; tracked {
+				gotVals[k] = append(gotVals[k], v)
+			}
+		}
+		for k, want := range wantVals {
+			if !slices.Equal(gotVals[k], []string{want}) {
+				t.Errorf("%s entries = %v, want [%q]", k, gotVals[k], want)
+			}
+		}
+
+		// Verify AnalyzeDir still loads cleanly despite polluted ambient Go env vars.
+		rep, err := AnalyzeDir(filepath.Join("testdata", "clean"), nilguard.DefaultConfig())
+		if err != nil {
+			t.Fatalf("AnalyzeDir(clean) failed with polluted Go env vars: %v", err)
+		}
+		if rep.Files != 1 {
+			t.Errorf("Files = %d, want 1", rep.Files)
+		}
+	})
+}
+
+func TestAllPostUsesReportedInBaseline(t *testing.T) {
+	target := guardTarget{
+		site:          GuardSite{File: "sub/server.go", Line: 10, Pointer: "s.db", Kind: "return"},
+		matchTargets:  []string{"s.db"},
+		prefixTargets: []string{"s"},
+		baseFile:      "server.go",
+		postUses: []guardUseLoc{
+			{line: 14, col: 2},
+		},
+	}
+
+	t.Run("matches baseline diagnostic on exact target", func(t *testing.T) {
+		baseline := Report{
+			Findings: []Finding{
+				{File: "server.go", Line: 14, Col: 2, Category: nilguard.CategoryIncompleteGuard, Message: `unguarded use of "s.db"`},
+			},
+		}
+		if !allPostUsesReportedInBaseline(baseline, target) {
+			t.Errorf("expected true when exact target is reported in baseline")
+		}
+	})
+
+	t.Run("matches baseline diagnostic on strict outer prefix (chain dedup masking)", func(t *testing.T) {
+		baseline := Report{
+			Findings: []Finding{
+				{File: "server.go", Line: 14, Col: 2, Category: nilguard.CategoryUnguardedPointer, Message: `unguarded use of "s"`},
+			},
+		}
+		if !allPostUsesReportedInBaseline(baseline, target) {
+			t.Errorf("expected true when outer prefix s masks s.db in baseline")
+		}
+	})
+
+	t.Run("does not match baseline diagnostic on strictly deeper path", func(t *testing.T) {
+		outerTarget := guardTarget{
+			site:         GuardSite{File: "sub/server.go", Line: 10, Pointer: "req", Kind: "return"},
+			matchTargets: []string{"req"},
+			baseFile:     "server.go",
+			postUses:     []guardUseLoc{{line: 14, col: 2}},
+		}
+		baseline := Report{
+			Findings: []Finding{
+				{File: "server.go", Line: 14, Col: 2, Category: nilguard.CategoryUnguardedPath, Message: `unguarded use of "req.User"`},
+			},
+		}
+		if allPostUsesReportedInBaseline(baseline, outerTarget) {
+			t.Errorf("expected false when baseline only reports deeper path req.User")
+		}
+	})
+
+	t.Run("matches alternate column on same line for range statements", func(t *testing.T) {
+		rangeTarget := guardTarget{
+			site:         GuardSite{File: "a.go", Line: 5, Pointer: "p", Kind: "return"},
+			matchTargets: []string{"p"},
+			baseFile:     "a.go",
+			postUses:     []guardUseLoc{{line: 8, col: 2, altCol: 18}},
+		}
+		baseline := Report{
+			Findings: []Finding{
+				{File: "a.go", Line: 8, Col: 18, Category: nilguard.CategoryIncompleteGuard, Message: `unguarded use of "p"`},
+			},
+		}
+		if !allPostUsesReportedInBaseline(baseline, rangeTarget) {
+			t.Errorf("expected true when baseline matches altCol")
+		}
+	})
+}
+
+func TestGuardEligibilityPathAliasingAndPostGuardShapes(t *testing.T) {
+	t.Run("field-aliasing, slice/map invalidation, promoted method value, and post-guard control flow", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/aliasing\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package aliasing
+
+type User struct {
+	Name string
+	V    int
+}
+
+type Box struct {
+	User *User
+}
+
+type Srv struct{ Name string }
+
+func (s *Srv) Handle() {}
+
+type ValueOuter struct {
+	*Srv
+}
+
+func register(fn func()) { _ = fn }
+func useName(s string)   { _ = s }
+
+func FieldAliasingNilInvalidates(a, b *Box) string {
+	if a == nil {
+		return ""
+	}
+	if a.User == nil {
+		return ""
+	}
+	b.User = nil
+	if a.User == nil {
+		return ""
+	}
+	return a.User.Name
+}
+
+func FieldAliasingNonNilPreserves(a, b *Box) string {
+	if a == nil {
+		return ""
+	}
+	if a.User == nil {
+		return ""
+	}
+	b.User = &User{Name: "safe"}
+	if a.User == nil {
+		return ""
+	}
+	return a.User.Name
+}
+
+func MapDeleteInvalidatesMapPath(m map[string]*User, k string) string {
+	if m[k] == nil {
+		return ""
+	}
+	delete(m, k)
+	if m[k] == nil {
+		return ""
+	}
+	return m[k].Name
+}
+
+func SliceElemNilInvalidates(items []*User, i, j int) string {
+	if items[i] == nil {
+		return ""
+	}
+	items[j] = nil
+	if items[i] == nil {
+		return ""
+	}
+	return items[i].Name
+}
+
+func PromotedPtrMethodValueNonPanicking(o ValueOuter) {
+	if o.Srv == nil {
+		return
+	}
+	register(o.Handle)
+}
+
+func PostGuardSwitch(u *User, kind int) {
+	if u == nil {
+		return
+	}
+	switch kind {
+	case 1:
+		defer useName(u.Name)
+	default:
+		go useName(u.Name)
+	}
+}
+
+func PostGuardTypeSwitch(u *User, v any, ch chan string) {
+	if u == nil {
+		return
+	}
+	switch v.(type) {
+	case int:
+		ch <- u.Name
+	}
+}
+
+func PostGuardSelect(u *User, ch chan string) {
+	if u == nil {
+		return
+	}
+	select {
+	case ch <- u.Name:
+	default:
+	}
+}
+
+func PostGuardForAndDecl(u *User, n int) {
+	if u == nil {
+		return
+	}
+	for i := 0; i < n; i++ {
+		var name = u.Name
+		_ = name
+	}
+}
+
+func PostGuardIfElseBothStop(u *User, flag bool) string {
+	if u == nil {
+		return ""
+	}
+	if flag {
+		return u.Name
+	} else {
+		return u.Name
+	}
+}
+
+func PostGuardLabeledAndRangeMap(m map[string]int, u *User) int {
+	if u == nil {
+		return 0
+	}
+lbl:
+	for k := range m {
+		if k == u.Name {
+			break lbl
+		}
+	}
+	return u.V
+}
+
+func IneligibleMapRangeOnly(m map[string]int) int {
+	if m == nil {
+		return 0
+	}
+	n := 0
+	for range m {
+		n++
+	}
+	return n
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(aliasing): %v", err)
+		}
+
+		// Verify FieldAliasingNilInvalidates keeps second `if a.User == nil` eligible,
+		// FieldAliasingNonNilPreserves marks second `if a.User == nil` ineligible,
+		// MapDeleteInvalidatesMapPath & SliceElemNilInvalidates keep second guards eligible,
+		// PromotedPtrMethodValueNonPanicking & IneligibleMapRangeOnly are ineligible.
+		var eligiblePtrs []string
+		for _, gt := range targets {
+			eligiblePtrs = append(eligiblePtrs, fmt.Sprintf("%s@%d", gt.site.Pointer, gt.site.Line))
+		}
+		if len(targets) < 6 {
+			t.Fatalf("expected >= 6 eligible guards, got %d: %v (ineligible=%+v)", len(targets), eligiblePtrs, ineligible)
+		}
+
+		foundNonNilPreserved := false
+		foundNonPanicking := 0
+		for _, ig := range ineligible {
+			if ig.Site.Pointer == "a.User" && ig.Reason == "already guarded by dominating nil check" {
+				foundNonNilPreserved = true
+			}
+			if ig.Reason == "only used in non-panicking operation" {
+				foundNonPanicking++
+			}
+		}
+		if !foundNonNilPreserved {
+			t.Errorf("expected FieldAliasingNonNilPreserves second guard to be ineligible (already guarded); ineligible=%+v", ineligible)
+		}
+		if foundNonPanicking < 2 {
+			t.Errorf("expected >= 2 non-panicking ineligible guards (promoted method value + map range), got %d; ineligible=%+v", foundNonPanicking, ineligible)
+		}
+	})
+
+	t.Run("Go 1.21 loop-var semantics disqualify closure inheritance in for and range loops", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/go121loop\n\ngo 1.21\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package go121loop
+
+type User struct{ Name string }
+
+func RangeLoopGo121(users []*User) {
+	for _, u := range users {
+		if u != nil {
+			go func() {
+				if u == nil {
+					return
+				}
+				_ = u.Name
+			}()
+		}
+	}
+}
+
+func ForInitLoopGo121(users []*User) {
+	for i := 0; i < len(users); i++ {
+		if u := users[i]; u != nil {
+			go func() {
+				if u == nil {
+					return
+				}
+				_ = u.Name
+			}()
+		}
+	}
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(go121loop): %v", err)
+		}
+		// Under go 1.21, range var `u` is NOT inherited into the goroutine closure (stays eligible),
+		// while block-scoped `if u := users[i]` is fresh per iteration (inherited -> ineligible).
+		if len(targets) != 1 || targets[0].site.Line != 9 {
+			t.Fatalf("targets = %+v, want single eligible guard at line 9", targets)
+		}
+		if len(ineligible) != 1 || ineligible[0].Reason != "inherited non-nil from enclosing scope" {
+			t.Fatalf("ineligible = %+v, want single inherited ineligible guard", ineligible)
+		}
+	})
+
+	t.Run("ignoredPathAffectsGoBuild inspects ignored directories containing Go vs non-Go files", func(t *testing.T) {
+		tmp := t.TempDir()
+		goSub := filepath.Join(tmp, "gen_pkg")
+		binSub := filepath.Join(tmp, "bin_out")
+		if err := os.MkdirAll(goSub, 0o755); err != nil {
+			t.Fatalf("mkdir gen_pkg: %v", err)
+		}
+		if err := os.MkdirAll(binSub, 0o755); err != nil {
+			t.Fatalf("mkdir bin_out: %v", err)
+		}
+		writeTestFile(t, filepath.Join(goSub, "extra.go"), "package gen\n")
+		writeTestFile(t, filepath.Join(binSub, "app"), "binary")
+
+		dirty, err := ignoredPathAffectsGoBuild(tmp, "gen_pkg/")
+		if err != nil || !dirty {
+			t.Errorf("ignoredPathAffectsGoBuild(gen_pkg/) = (%v, %v), want (true, nil)", dirty, err)
+		}
+		clean, err := ignoredPathAffectsGoBuild(tmp, "bin_out/")
+		if err != nil || clean {
+			t.Errorf("ignoredPathAffectsGoBuild(bin_out/) = (%v, %v), want (false, nil)", clean, err)
+		}
+	})
+
+	t.Run("struct pointer passed to call downgrades sub-field local nil-evidence", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/subdowngrade\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package subdowngrade
+
+import "net/http"
+
+type Holder struct {
+	Req *http.Request
+}
+
+func populate(h *Holder) { _ = h }
+
+func SubFieldDowngraded(h *Holder) string {
+	if h == nil {
+		return ""
+	}
+	h.Req = nil
+	populate(h)
+	if h.Req == nil {
+		return ""
+	}
+	return h.Req.URL.Path
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(subdowngrade): %v", err)
+		}
+		if len(targets) != 1 || targets[0].site.Pointer != "h" {
+			t.Fatalf("targets = %+v, want only outer guard on h", targets)
+		}
+		if len(ineligible) != 1 || ineligible[0].Site.Pointer != "h.Req" || !strings.Contains(ineligible[0].Reason, "trusted type *net/http.Request") {
+			t.Fatalf("ineligible = %+v, want h.Req trusted type *net/http.Request", ineligible)
+		}
+	})
+}
+
+func TestExtractDiagnosticTarget(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		want string
+	}{
+		{name: "bare pointer", msg: `pointer "req" is used in this function`, want: "req"},
+		{name: "field path", msg: `pointer path "req.User" is dereferenced`, want: "req.User"},
+		{name: "percent-q string map key", msg: `pointer "m[\"k\"]" is dereferenced`, want: `m["k"]`},
+		{name: "percent-q string map key with field", msg: `unguarded use of "m[\"k\"].X" (strict=true)`, want: `m["k"].X`},
+		{name: "percent-q escaped inner quote", msg: `pointer "m[\"a\\\"b\"]" is dereferenced`, want: `m["a\"b"]`},
+		{name: "percent-q bracket inside key", msg: `pointer "m[\"a[b\"]" is dereferenced`, want: `m["a[b"]`},
+		{name: "percent-q empty string key", msg: `pointer "m[\"\"]" is dereferenced`, want: `m[""]`},
+		{name: "plain quoted string map key", msg: `pointer "m["k"]" is dereferenced`, want: `m["k"]`},
+		{name: "plain quoted string map key with field", msg: `pointer "m["k"].X" is dereferenced`, want: `m["k"].X`},
+		{name: "plain quoted bracket inside key", msg: `pointer "m["a]b"].X" is dereferenced`, want: `m["a]b"].X`},
+		{name: "plain quoted escaped inner quote", msg: `pointer "m["a\"b"]" is dereferenced`, want: `m["a\"b"]`},
+		{name: "plain quoted empty string key", msg: `pointer "m[""]" is dereferenced`, want: `m[""]`},
+		{name: "plain quoted multi-index path", msg: `pointer "a["k1"]["k2"].Field" is dereferenced`, want: `a["k1"]["k2"].Field`},
+		{name: "raw string key", msg: "pointer \"m[`k`]\" is dereferenced", want: "m[`k`]"},
+		{name: "no quotes", msg: "unguarded pointer dereference", want: ""},
+		{name: "empty quotes", msg: `pointer "" is empty`, want: ""},
+		{name: "unterminated quote", msg: `pointer "req`, want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractDiagnosticTarget(tc.msg); got != tc.want {
+				t.Errorf("extractDiagnosticTarget(%q) = %q, want %q", tc.msg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNestedGuardAndCFGBranchMerges(t *testing.T) {
+	t.Run("Finding 2: nested guard inside guard body is found, eligible, and detected", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/nestedguard\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package nestedguard
+
+import "net/http"
+
+type Config struct{ X int }
+type DB struct{}
+
+func (db *DB) Load() *Config { return &Config{X: 1} }
+
+func NestedInEligibleGuard(c *Config, db *DB) *Config {
+	if c == nil {
+		if db == nil {
+			return nil
+		}
+		c = db.Load()
+		return c
+	}
+	_ = c.X
+	return c
+}
+
+func NestedInIneligibleOuterGuard(r *http.Request, db *DB) *Config {
+	if r == nil {
+		if db == nil {
+			return nil
+		}
+		return db.Load()
+	}
+	_ = r.Method
+	return nil
+}
+
+func NestedUsesNilOuterPrefix(r *http.Request) string {
+	if r == nil {
+		if r.URL == nil {
+			return ""
+		}
+		return r.URL.Path
+	}
+	return r.Method
+}
+`)
+		// Both c and db in NestedInEligibleGuard, plus db in NestedInIneligibleOuterGuard = 3 eligible.
+		// Outer r (trusted) in NestedInIneligibleOuterGuard, outer r (trusted) + inner r.URL (prefix r is nil)
+		// in NestedUsesNilOuterPrefix = 3 ineligible.
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(nestedguard): %v", err)
+		}
+		if rep.TotalGuards != 3 || rep.Detected != 3 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("nestedguard report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
+		}
+		if rep.Ineligible != 3 {
+			t.Fatalf("nestedguard Ineligible=%d, want 3; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		foundOuterNilPrefix := false
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Site.Pointer == "r.URL" && strings.Contains(ig.Reason, "outer pointer prefix r is unguarded") {
+				foundOuterNilPrefix = true
+			}
+		}
+		if !foundOuterNilPrefix {
+			t.Errorf("expected inner r.URL inside `if r == nil` to be excluded as outer prefix r unguarded; got=%+v", rep.IneligibleGuards)
+		}
+
+		// Also confirm real nilguard analyzer detects the nested `db` guards too.
+		realRep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(nestedguard): %v", err)
+		}
+		if realRep.TotalGuards != 3 || realRep.Detected != 3 || realRep.Missed != 0 || realRep.Errors != 0 {
+			t.Fatalf("RunGuardDeletion(nestedguard) = Total:%d Detected:%d Missed:%d Errors:%d; results=%+v",
+				realRep.TotalGuards, realRep.Detected, realRep.Missed, realRep.Errors, realRep.Results)
+		}
+	})
+
+	t.Run("Finding 3: CFG branch merge preserves defaulted non-nil prefix and joined err links", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/cfgmerge\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package cfgmerge
+
+import "errors"
+
+type Logger struct{ Level int }
+type Options struct{ Logger *Logger }
+type Resource struct{ X int }
+
+func loadA() (*Resource, error) { return &Resource{X: 1}, nil }
+func loadB() (*Resource, error) { return &Resource{X: 2}, nil }
+func maybeRes() *Resource       { return nil }
+
+func EligibleDefaultedOuterPrefix(opts *Options) int {
+	if opts == nil {
+		opts = &Options{}
+	}
+	if opts.Logger == nil {
+		return 0
+	}
+	return opts.Logger.Level
+}
+
+func IneligibleMergedErrLink(c bool) (int, error) {
+	var r *Resource
+	var err error
+	if c {
+		r, err = loadA()
+	} else {
+		r, err = loadB()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, errors.New("nil")
+	}
+	return r.X, nil
+}
+
+func IneligibleVacuousErrLinkJoin(c bool) (int, error) {
+	var r *Resource
+	var err error
+	if c {
+		r, err = loadA()
+	} else {
+		r = &Resource{X: 9}
+	}
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, errors.New("nil")
+	}
+	return r.X, nil
+}
+
+func EligiblePartialErrLinkJoin(c bool) (int, error) {
+	var r *Resource
+	var err error
+	if c {
+		r, err = loadA()
+	} else {
+		r = maybeRes()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, errors.New("nil")
+	}
+	return r.X, nil
+}
+
+func IneligibleBothBranchesDeref(c bool, r *Resource) int {
+	if c {
+		_ = r.X
+	} else {
+		_ = r.X
+	}
+	if r == nil {
+		return 0
+	}
+	return r.X
+}
+
+func IneligibleSwitchMergedErrLink(kind int) (int, error) {
+	var r *Resource
+	var err error
+	switch kind {
+	case 1:
+		r, err = loadA()
+	default:
+		r, err = loadB()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, errors.New("nil")
+	}
+	return r.X, nil
+}
+
+func EligibleSwitchMissingDefault(kind int) (int, error) {
+	var r *Resource
+	var err error
+	switch kind {
+	case 1:
+		r, err = loadA()
+	}
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, errors.New("nil")
+	}
+	return r.X, nil
+}
+
+func IneligibleBothBranchesExitBeforeDeadGuard(c bool, r *Resource) int {
+	if c {
+		return 1
+	} else {
+		return 2
+	}
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(cfgmerge): %v", err)
+		}
+		// Eligible: opts.Logger in EligibleDefaultedOuterPrefix, r in EligiblePartialErrLinkJoin,
+		// r in EligibleSwitchMissingDefault = 3 eligible, all 3 detected!
+		if rep.TotalGuards != 3 || rep.Detected != 3 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("cfgmerge report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
+		}
+		if rep.Ineligible != 4 {
+			t.Fatalf("cfgmerge Ineligible=%d, want 4; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		var errGuarded, derefed int
+		for _, ig := range rep.IneligibleGuards {
+			switch {
+			case strings.Contains(ig.Reason, "error-checked (T, error) call"):
+				errGuarded++
+			case strings.Contains(ig.Reason, "already dereferenced before guard"):
+				derefed++
+			}
+		}
+		if errGuarded != 3 || derefed != 1 {
+			t.Errorf("cfgmerge ineligible breakdown: errGuarded=%d derefed=%d, want 3 and 1; got=%+v",
+				errGuarded, derefed, rep.IneligibleGuards)
+		}
+	})
+}
+
+func TestCompositeLitPropagationAndTrustedRequestURL(t *testing.T) {
+	t.Run("Finding 5: composite-literal field propagation and default-trusted (*net/http.Request).URL", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/compliturl\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package compliturl
+
+import (
+	"net/http"
+	"net/url"
+)
+
+type DB struct{ Name string }
+
+type Config struct {
+	DB *DB
+	M  map[string]int
+}
+
+func IneligiblePtrCompositeLitField() string {
+	cfg := &Config{DB: &DB{Name: "main"}}
+	if cfg.DB == nil {
+		return ""
+	}
+	return cfg.DB.Name
+}
+
+func IneligibleValueCompositeLitField() string {
+	cfg := Config{DB: &DB{Name: "val"}}
+	if cfg.DB == nil {
+		return ""
+	}
+	return cfg.DB.Name
+}
+
+func IneligiblePositionalCompositeLitField() string {
+	cfg := &Config{&DB{Name: "pos"}, make(map[string]int)}
+	if cfg.DB == nil {
+		return ""
+	}
+	if cfg.M == nil {
+		return ""
+	}
+	cfg.M["k"] = 1
+	return cfg.DB.Name
+}
+
+func IneligibleStarAssignCompositeLitField(cfg *Config) string {
+	*cfg = Config{DB: &DB{Name: "star"}}
+	if cfg.DB == nil {
+		return ""
+	}
+	return cfg.DB.Name
+}
+
+func EligibleOmittedCompositeLitField() string {
+	cfg := &Config{}
+	if cfg.DB == nil {
+		return ""
+	}
+	return cfg.DB.Name
+}
+
+func EligibleExplicitNilCompositeLitField() string {
+	cfg := &Config{DB: nil}
+	if cfg.DB == nil {
+		return ""
+	}
+	return cfg.DB.Name
+}
+
+func IneligibleTrustedHTTPRequestURL(r *http.Request) string {
+	if r.URL == nil {
+		return ""
+	}
+	return r.URL.Path
+}
+
+func IneligibleHTTPRequestWithExplicitNonNilURL() string {
+	r := &http.Request{URL: &url.URL{Path: "/ok"}}
+	if r.URL == nil {
+		return ""
+	}
+	return r.URL.Path
+}
+
+func EligibleOmittedHTTPRequestURL() string {
+	r := &http.Request{}
+	if r.URL == nil {
+		return ""
+	}
+	return r.URL.Path
+}
+
+func EligibleNewHTTPRequestURL() string {
+	r := new(http.Request)
+	if r.URL == nil {
+		return ""
+	}
+	return r.URL.Path
+}
+
+func EligibleExplicitNilHTTPRequestURL(r *http.Request) string {
+	r.URL = nil
+	if r.URL == nil {
+		return ""
+	}
+	return r.URL.Path
+}
+
+func EligibleDirectMapLookupHTTPRequest(m map[string]*http.Request, k string) string {
+	if m[k] == nil {
+		return ""
+	}
+	return m[k].Method
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(compliturl): %v", err)
+		}
+		// Eligible:
+		// EligibleOmittedCompositeLitField (cfg.DB),
+		// EligibleExplicitNilCompositeLitField (cfg.DB),
+		// EligibleOmittedHTTPRequestURL (r.URL),
+		// EligibleNewHTTPRequestURL (r.URL),
+		// EligibleExplicitNilHTTPRequestURL (r.URL),
+		// EligibleDirectMapLookupHTTPRequest (m[k]) = 6 eligible!
+		// Note: EligibleExplicitNilHTTPRequestURL has outer prefix `r` (*http.Request) which is trusted,
+		// while newTestFlowAnalyzer does not track trusted-types so it would mask `r.URL` unless `r` is checked;
+		// verify eligibility & reasons directly plus flow detection on the non-param-prefix guards.
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true, DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(compliturl): %v", err)
+		}
+		if len(targets) != 6 {
+			t.Fatalf("compliturl eligible len=%d, want 6; targets=%+v (ineligible=%+v)", len(targets), targets, ineligible)
+		}
+		if len(ineligible) != 7 {
+			t.Fatalf("compliturl ineligible len=%d, want 7; got=%+v", len(ineligible), ineligible)
+		}
+		var reasons strings.Builder
+		for _, ig := range ineligible {
+			reasons.WriteString(ig.Reason + "\n")
+		}
+		for _, wantSub := range []string{
+			"non-nil origin: address-of expression",
+			"non-nil origin: make(map...) allocation",
+			"trusted type (*net/http.Request).URL",
+		} {
+			if !strings.Contains(reasons.String(), wantSub) {
+				t.Errorf("compliturl ineligible reasons missing %q:\n%s", wantSub, reasons.String())
+			}
+		}
+		// All 5 guards whose outer prefix is guaranteed non-nil or map are detected by newTestFlowAnalyzer.
+		if rep.Detected < 5 || rep.Errors != 0 {
+			t.Errorf("compliturl Detected=%d Errors=%d, want >=5 and 0; results=%+v", rep.Detected, rep.Errors, rep.Results)
+		}
+	})
+}
+
+func TestSelectorKeyAliasingAndNoLintPreGuardDeref(t *testing.T) {
+	t.Run("Finding 6: selector-chain map key handles promoted fields, aliased writes, and root writes", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/selkey\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package selkey
+
+type User struct{ Name string }
+type Meta struct{ ID string }
+type Req struct{ Meta }
+
+func PromotedSelectorKeyMatch(m map[string]*User, req *Req) string {
+	if req == nil {
+		return ""
+	}
+	if m[req.ID] == nil {
+		return ""
+	}
+	return m[req.Meta.ID].Name
+}
+
+func AliasedFieldWriteInvalidatesKey(m map[string]*User, req, other *Req) string {
+	if req == nil {
+		return ""
+	}
+	if other == nil {
+		return ""
+	}
+	if m[req.ID] == nil {
+		return ""
+	}
+	other.ID = "changed"
+	if m[req.ID] == nil {
+		return ""
+	}
+	return m[req.ID].Name
+}
+
+func RootReassignInvalidatesKey(m map[string]*User, req, other Req) string {
+	if m[req.ID] == nil {
+		return ""
+	}
+	req = other
+	if m[req.ID] == nil {
+		return ""
+	}
+	return m[req.ID].Name
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(selkey): %v", err)
+		}
+		// Eligible:
+		// PromotedSelectorKeyMatch: req, m[req.ID] (2)
+		// AliasedFieldWriteInvalidatesKey: req, other, second m[req.ID] (3; first m[req.ID] ineligible due to other.ID = "changed")
+		// RootReassignInvalidatesKey: second m[req.ID] (1; first m[req.ID] ineligible due to req = other)
+		// Total = 6 eligible, all 6 detected!
+		if rep.TotalGuards != 6 || rep.Detected != 6 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("selkey report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
+		}
+		if rep.Ineligible != 2 {
+			t.Fatalf("selkey Ineligible=%d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 7: nolint blocks markPathDereferenced in standalone and plugin modes", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/nolintpre\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package nolintpre
+
+type User struct {
+	X int
+	Y int
+}
+
+func StrictNoLintBeforeGuard(p *User) int {
+	_ = p.X //nolint:nilguard
+	if p == nil {
+		return 0
+	}
+	return p.Y
+}
+
+func BareNoLintBeforeGuard(p *User) int {
+	_ = p.X //nolint
+	if p == nil {
+		return 0
+	}
+	return p.Y
+}
+
+func AllNoLintBeforeGuard(p *User) int {
+	_ = p.X //nolint:all
+	if p == nil {
+		return 0
+	}
+	return p.Y
+}
+
+func StandaloneBlockNoLintBeforeGuard(p *User) int {
+	//nolint
+	{
+		_ = p.X
+	}
+	if p == nil {
+		return 0
+	}
+	return p.Y
+}
+`)
+		// Standalone mode (DisableNoLint=false): only StrictNoLintBeforeGuard stays eligible;
+		// bare //nolint, //nolint:all, and standalone block //nolint are NOT strict directives,
+		// so p is marked dereferenced before the guard (3 ineligible).
+		standaloneRep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: false})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(nolintpre, standalone): %v", err)
+		}
+		if standaloneRep.TotalGuards != 1 || standaloneRep.Detected != 1 || standaloneRep.Missed != 0 || standaloneRep.Ineligible != 3 {
+			t.Fatalf("standalone report = Total:%d Detected:%d Missed:%d Ineligible:%d; results=%+v; ineligible=%+v",
+				standaloneRep.TotalGuards, standaloneRep.Detected, standaloneRep.Missed, standaloneRep.Ineligible,
+				standaloneRep.Results, standaloneRep.IneligibleGuards)
+		}
+		for _, ig := range standaloneRep.IneligibleGuards {
+			if ig.Reason != "already dereferenced before guard" {
+				t.Errorf("standalone ineligible reason = %q, want already dereferenced before guard", ig.Reason)
+			}
+		}
+
+		// Plugin mode (DisableNoLint=true): ALL 4 directives suppress pre-guard non-nil propagation,
+		// so ALL 4 guards remain eligible and are detected by real nilguard!
+		pluginRep, err := RunGuardDeletion(tmp, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(nolintpre, plugin): %v", err)
+		}
+		if pluginRep.TotalGuards != 4 || pluginRep.Detected != 4 || pluginRep.Missed != 0 || pluginRep.Ineligible != 0 || pluginRep.RecallRate != 1.0 {
+			t.Fatalf("plugin report = Total:%d Detected:%d Missed:%d Ineligible:%d Recall:%.2f; results=%+v; ineligible=%+v",
+				pluginRep.TotalGuards, pluginRep.Detected, pluginRep.Missed, pluginRep.Ineligible, pluginRep.RecallRate,
+				pluginRep.Results, pluginRep.IneligibleGuards)
+		}
+	})
+
+	t.Run("unit coverage for joinPtrFacts, plugin nolint grammar, and switch break/fallthrough", func(t *testing.T) {
+		errVar := types.NewVar(token.NoPos, nil, "err", types.Universe.Lookup("error").Type())
+		okVar := types.NewVar(token.NoPos, nil, "ok", types.Typ[types.Bool])
+
+		// Same nonNilOrigin vs differing nonNilOrigin.
+		jSame := joinPtrFacts(ptrFacts{nonNilOrigin: "a"}, ptrFacts{nonNilOrigin: "a"})
+		if jSame.nonNilOrigin != "a" {
+			t.Errorf("joinPtrFacts(same origin) = %+v", jSame)
+		}
+		jDiff := joinPtrFacts(ptrFacts{nonNilOrigin: "a"}, ptrFacts{nonNilOrigin: "b"})
+		if jDiff.nonNilOrigin != "non-nil on all branches" {
+			t.Errorf("joinPtrFacts(diff origin) = %+v", jDiff)
+		}
+		// Specific must-fact intersections.
+		if !joinPtrFacts(ptrFacts{errGuarded: true}, ptrFacts{errGuarded: true}).errGuarded {
+			t.Errorf("expected errGuarded intersection")
+		}
+		if !joinPtrFacts(ptrFacts{errorsAsGuarded: true}, ptrFacts{errorsAsGuarded: true}).errorsAsGuarded {
+			t.Errorf("expected errorsAsGuarded intersection")
+		}
+		if !joinPtrFacts(ptrFacts{inheritedNonNil: true}, ptrFacts{inheritedNonNil: true}).inheritedNonNil {
+			t.Errorf("expected inheritedNonNil intersection")
+		}
+		// Vacuous link join from both sides for err, errors.AsType ok, and comma-ok.
+		if joinPtrFacts(ptrFacts{nilGuarded: true}, ptrFacts{fromErrVar: errVar, localNilEvidence: true}).fromErrVar != errVar {
+			t.Errorf("expected vacuous fromErrVar join from right")
+		}
+		if joinPtrFacts(ptrFacts{fromAsTypeOk: okVar}, ptrFacts{nilGuarded: true}).fromAsTypeOk != okVar {
+			t.Errorf("expected vacuous fromAsTypeOk join from left")
+		}
+		if joinPtrFacts(ptrFacts{nilGuarded: true}, ptrFacts{fromAsTypeOk: okVar}).fromAsTypeOk != okVar {
+			t.Errorf("expected vacuous fromAsTypeOk join from right")
+		}
+		if joinPtrFacts(ptrFacts{fromCommaOk: okVar, localNilEvidence: true}, ptrFacts{}).fromCommaOk != okVar {
+			t.Errorf("expected vacuous fromCommaOk join from left")
+		}
+		if joinPtrFacts(ptrFacts{}, ptrFacts{fromCommaOk: okVar, localNilEvidence: true}).fromCommaOk != okVar {
+			t.Errorf("expected vacuous fromCommaOk join from right")
+		}
+
+		// Plugin-mode nolint parser cases.
+		for _, tc := range []struct {
+			text string
+			want bool
+		}{
+			{"//nolint", true},
+			{"// nolint // reason", true},
+			{"//nolint:all", true},
+			{"//nolint:errcheck, nilguard // reason", true},
+			{"//nolint:errcheck, ALL", true},
+			{"/// nolint:nilguard", true},
+			{"//nolint:errcheck", false},
+			{"//nolintx", false},
+			{"/* nolint */", false},
+		} {
+			if got := isPluginNoLintNilguardComment(tc.text); got != tc.want {
+				t.Errorf("isPluginNoLintNilguardComment(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		}
+
+		// Switch break, fallthrough, type-switch break, bool comparison, &req.ID, ctx.Req.URL, and zero-value struct decl.
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/swcases\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package swcases
+
+import "net/http"
+
+type Res struct{ X int }
+type Inner struct{ R *Res }
+type Holder struct {
+	Inner
+	Req *http.Request
+}
+type Key struct{ ID string }
+
+func mutateStr(s *string) { _ = s }
+
+func SwitchWithBreak(kind int, r *Res) int {
+	switch kind {
+	case 1:
+		if r == nil {
+			break
+		}
+		r = &Res{X: 1}
+	default:
+		r = &Res{X: 2}
+	}
+	if r == nil {
+		return 0
+	}
+	return r.X
+}
+
+func SwitchWithFallthrough(kind int, r *Res) int {
+	switch kind {
+	case 1:
+		fallthrough
+	default:
+		r = &Res{X: 2}
+	}
+	if r == nil {
+		return 0
+	}
+	return r.X
+}
+
+func TypeSwitchDefaultExits(v any, r *Res) int {
+	switch v.(type) {
+	case int:
+		r = &Res{X: 1}
+	default:
+		return 0
+	}
+	if r == nil {
+		return 0
+	}
+	return r.X
+}
+
+func TypeSwitchWithBreak(v any, r *Res) int {
+	switch x := v.(type) {
+	case int:
+		_ = x
+		if r == nil {
+			break
+		}
+		r = &Res{X: 1}
+	default:
+		r = &Res{X: 2}
+	}
+	if r == nil {
+		return 0
+	}
+	return r.X
+}
+
+func TrustedDepth2RequestURL(h *Holder) string {
+	if h == nil {
+		return ""
+	}
+	if h.Req.URL == nil {
+		return ""
+	}
+	return h.Req.URL.Path
+}
+
+func ZeroValueStructDeclAndNestedOmit() int {
+	var h Holder
+	if h.R == nil {
+		return 0
+	}
+	return h.R.X
+}
+
+func CommaOkExplicitBoolCompare(m map[string]*http.Request, k string) string {
+	r, ok := m[k]
+	if ok == false {
+		return ""
+	}
+	if r == nil {
+		return ""
+	}
+	return r.Method
+}
+
+func CommaOkExplicitTrueCompare(m map[string]*http.Request, k string) string {
+	if r, ok := m[k]; true == ok {
+		if r == nil {
+			return ""
+		}
+		return r.Method
+	}
+	return ""
+}
+
+func AddrOfSelectorKeyFieldInvalidates(m map[string]*Res, key Key) int {
+	if m[key.ID] == nil {
+		return 0
+	}
+	mutateStr(&key.ID)
+	if m[key.ID] == nil {
+		return 0
+	}
+	return m[key.ID].X
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(swcases): %v", err)
+		}
+		// Eligible: SwitchWithBreak (r), TypeSwitchWithBreak (r),
+		// TrustedDepth2RequestURL (h), ZeroValueStructDeclAndNestedOmit (h.R),
+		// AddrOfSelectorKeyFieldInvalidates (second m[key.ID], NOT redundant because &key.ID
+		// invalidated the first guard!) -> 5 eligible, 6 ineligible
+		// (SwitchWithFallthrough r via joined fallthrough -> non-nil origin,
+		// TypeSwitchDefaultExits r, TrustedDepth2RequestURL h.Req.URL, CommaOkExplicitBoolCompare r,
+		// CommaOkExplicitTrueCompare r, AddrOfSelectorKeyFieldInvalidates first m[key.ID]).
+		if len(targets) != 5 || len(ineligible) != 6 {
+			t.Fatalf("swcases targets=%d ineligible=%d, want 5 and 6; targets=%+v ineligible=%+v",
+				len(targets), len(ineligible), targets, ineligible)
+		}
+
+		// Direct check for matchesGuardTarget fallback when diagTarget is empty.
+		gt := guardTarget{
+			site:         GuardSite{Pointer: `m["k"]`},
+			matchTargets: []string{`m["k"]`},
+		}
+		if !matchesGuardTarget(`unguarded "m["k"]" here`, "", gt) {
+			t.Errorf("expected matchesGuardTarget fallback to match raw quoted candidate")
+		}
+		if !matchesGuardTarget(`unguarded "m[\"k\"]" here`, "", gt) {
+			t.Errorf("expected matchesGuardTarget fallback to match percent-q quoted candidate")
+		}
+		if matchesGuardTarget(`unguarded other here`, "", gt) {
+			t.Errorf("expected matchesGuardTarget fallback to reject unrelated message")
+		}
+	})
+}
+
+func TestOuterPrefixMaskingCompoundAssignAndMapWritePrefix(t *testing.T) {
+	t.Run("Finding 2: unguarded outer prefix masks guard only when no unmasked post-guard use remains", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/prefixmask\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package prefixmask
+
+type DB struct{ Host string }
+
+func (d *DB) Ping()  {}
+func (d *DB) Close() {}
+
+type Svc struct {
+	db *DB
+}
+
+func EligibleTwoUsesUnmasksSecond(s *Svc) {
+	if s.db == nil {
+		return
+	}
+	s.db.Ping()
+	s.db.Close()
+}
+
+func IneligibleSingleUseMasked(s *Svc) {
+	if s.db == nil {
+		return
+	}
+	s.db.Ping()
+}
+
+func IneligibleConditionalFirstUseStaysMasked(s *Svc, flag bool) {
+	if s.db == nil {
+		return
+	}
+	if flag {
+		s.db.Ping()
+	}
+	s.db.Close()
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(prefixmask): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("prefixmask report = Total:%d Detected:%d Missed:%d Errors:%d Recall:%.2f; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.RecallRate, rep.Results)
+		}
+		if rep.Ineligible != 2 {
+			t.Fatalf("prefixmask Ineligible=%d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if !strings.Contains(ig.Reason, "outer pointer prefix s is unguarded") {
+				t.Errorf("unexpected ineligible reason: %+v", ig)
+			}
+		}
+	})
+
+	t.Run("Finding 3: compound assignments invalidate index vars and selector keys", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/compoundkey\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package compoundkey
+
+type User struct{ Name string }
+type KeyReq struct{ ID string }
+
+func CompoundIndexVarInvalidates(items []*User, i int) string {
+	if items[i] == nil {
+		return ""
+	}
+	i += 1
+	if items[i] == nil {
+		return ""
+	}
+	return items[i].Name
+}
+
+func CompoundSelectorKeyInvalidates(m map[string]*User, req KeyReq) string {
+	if m[req.ID] == nil {
+		return ""
+	}
+	req.ID += "x"
+	if m[req.ID] == nil {
+		return ""
+	}
+	return m[req.ID].Name
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(compoundkey): %v", err)
+		}
+		// Both first guards are invalidated before deref (ineligible: reassigned before dereference);
+		// both second guards stay eligible and are detected.
+		if rep.TotalGuards != 2 || rep.Detected != 2 || rep.Missed != 0 || rep.Errors != 0 || rep.Ineligible != 2 {
+			t.Fatalf("compoundkey report = Total:%d Detected:%d Missed:%d Errors:%d Ineligible:%d; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Ineligible, rep.Results, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason != "reassigned before dereference" {
+				t.Errorf("compoundkey ineligible reason = %q, want reassigned before dereference", ig.Reason)
+			}
+		}
+	})
+
+	t.Run("Finding 4: map writes record outer prefix dereferences on AssignStmt and IncDecStmt", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/mapwritepref\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package mapwritepref
+
+type DB struct{}
+
+func (d *DB) Ping() {}
+
+type Svc struct {
+	Name  string
+	cache map[string]string
+	n     map[string]int
+	db    *DB
+}
+
+func IneligibleMapAssignDerefsPrefix(s *Svc, k, v string) string {
+	s.cache[k] = v
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func IneligibleMapIncDecDerefsPrefix(s *Svc, k string) string {
+	s.n[k]++
+	if s == nil {
+		return ""
+	}
+	return s.Name
+}
+
+func EligibleSubFieldGuardAfterMapWrite(s *Svc, k, v string) {
+	s.cache[k] = v
+	if s.db == nil {
+		return
+	}
+	s.db.Ping()
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(mapwritepref): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.Errors != 0 || rep.Ineligible != 2 {
+			t.Fatalf("mapwritepref report = Total:%d Detected:%d Missed:%d Errors:%d Ineligible:%d; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Ineligible, rep.Results, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason != "already dereferenced before guard" {
+				t.Errorf("mapwritepref ineligible reason = %q, want already dereferenced before guard", ig.Reason)
+			}
+		}
+	})
+}
+
+func TestAccumulatedDepthRebaseClosureLinksAndFlowRefinements(t *testing.T) {
+	t.Run("Finding 5: accumulatedDepth tracks copy chains and caps at depth 3", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/accumdepth\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package accumdepth
+
+type Owner struct{ Name string }
+type Addr struct{ Owner *Owner }
+type Profile struct{ Addr *Addr }
+type User struct{ Profile *Profile }
+type Req struct{ User *User }
+
+type Node struct {
+	Next *Node
+	Val  int
+}
+
+func CopyExceedsDepth3(req *Req) string {
+	if req == nil {
+		return ""
+	}
+	if req.User == nil {
+		return ""
+	}
+	u := req.User.Profile
+	if u == nil {
+		return ""
+	}
+	if u.Addr == nil {
+		return ""
+	}
+	if u.Addr.Owner == nil {
+		return ""
+	}
+	return u.Addr.Owner.Name
+}
+
+func SequentialNextChainExceedsDepth3(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	n = n.Next
+	if n == nil {
+		return 0
+	}
+	n = n.Next
+	if n == nil {
+		return 0
+	}
+	n = n.Next
+	if n == nil {
+		return 0
+	}
+	if n.Next == nil {
+		return 0
+	}
+	return n.Next.Val
+}
+
+func BareLocalFromDeepPathStaysEligible(req *Req) string {
+	if req == nil || req.User == nil || req.User.Profile == nil || req.User.Profile.Addr == nil {
+		return ""
+	}
+	owner := req.User.Profile.Addr.Owner
+	if owner == nil {
+		return ""
+	}
+	return owner.Name
+}
+
+func BranchMinDepthStaysInScope(flag bool, req *Req, fresh *Profile) string {
+	if req == nil || req.User == nil {
+		return ""
+	}
+	var u *Profile
+	if flag {
+		u = req.User.Profile
+	} else {
+		u = fresh
+	}
+	if u == nil {
+		return ""
+	}
+	if u.Addr == nil {
+		return ""
+	}
+	if u.Addr.Owner == nil {
+		return ""
+	}
+	return u.Addr.Owner.Name
+}
+`)
+		targets, _, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(accumdepth): %v", err)
+		}
+		// CopyExceedsDepth3: u.Addr.Owner has accumulated depth 2+2=4 -> path-too-deep (1).
+		// SequentialNextChainExceedsDepth3: bare local `n` stays eligible, while compound path
+		// `n.Next` after 3 hops has accumulated depth 3+1=4 -> path-too-deep (1).
+		// BareLocalFromDeepPathStaysEligible: bare local `owner` copied from depth-4 path stays eligible!
+		// BranchMinDepthStaysInScope: min(2, 0)=0, so u.Addr.Owner has depth 2 <= 3 -> eligible!
+		if unsupported["path-too-deep"] != 2 {
+			t.Fatalf("accumdepth unsupported = %v, want path-too-deep=2", unsupported)
+		}
+		foundBranchOwner := false
+		foundBareOwner := false
+		for _, gt := range targets {
+			if gt.site.Pointer == "u.Addr.Owner" {
+				foundBranchOwner = true
+			}
+			if gt.site.Pointer == "owner" {
+				foundBareOwner = true
+			}
+		}
+		if !foundBranchOwner {
+			t.Errorf("expected BranchMinDepthStaysInScope u.Addr.Owner to stay eligible via min-depth join; targets=%+v", targets)
+		}
+		if !foundBareOwner {
+			t.Errorf("expected BareLocalFromDeepPathStaysEligible bare local `owner` to remain eligible; targets=%+v", targets)
+		}
+
+		// Verify bare local copied from depth-4 path is detected end-to-end.
+		flowRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(accumdepth): %v", err)
+		}
+		detectedBareOwner := false
+		for _, res := range flowRep.Results {
+			if res.Site.Pointer == "owner" && res.Detected {
+				detectedBareOwner = true
+			}
+		}
+		if !detectedBareOwner {
+			t.Errorf("expected BareLocalFromDeepPathStaysEligible `owner` guard to be detected; results=%+v", flowRep.Results)
+		}
+	})
+
+	t.Run("Finding 6: struct/pointer copy rebases sub-path facts and closures inherit companion links", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/copyclosure\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package copyclosure
+
+import "net/http"
+
+type DB struct{ Name string }
+type Config struct{ DB *DB }
+type Res struct{ Name string }
+
+func fetch() (*Res, error) { return &Res{Name: "ok"}, nil }
+
+func IneligibleStructDerefCopyRebase(in *Config) string {
+	if in == nil || in.DB == nil {
+		return ""
+	}
+	cfg := *in
+	if cfg.DB == nil {
+		return ""
+	}
+	return cfg.DB.Name
+}
+
+func EligibleRebasedLocalNilEvidence() string {
+	r := &http.Request{}
+	r2 := r
+	if r2.URL == nil {
+		return ""
+	}
+	return r2.URL.Path
+}
+
+func IneligibleClosureInheritedErrLink() {
+	res, err := fetch()
+	defer func() {
+		if err == nil {
+			if res == nil {
+				return
+			}
+			_ = res.Name
+		}
+	}()
+}
+
+func EligibleClosureMutatedErrCompanion() {
+	res, err := fetch()
+	defer func() {
+		if err == nil {
+			if res == nil {
+				return
+			}
+			_ = res.Name
+		}
+	}()
+	err = nil
+}
+
+func IneligibleClosureInheritedCommaOk(m map[string]*http.Request, k string) string {
+	r, ok := m[k]
+	fn := func() string {
+		if ok {
+			if r == nil {
+				return ""
+			}
+			return r.Method
+		}
+		return ""
+	}
+	return fn()
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(copyclosure): %v", err)
+		}
+		// Eligible: r2.URL in EligibleRebasedLocalNilEvidence, res in EligibleClosureMutatedErrCompanion = 2.
+		// Ineligible: cfg.DB (rebased nilGuarded), res (inherited err link), r (inherited comma-ok -> trusted) = 3.
+		if len(targets) != 2 || len(ineligible) != 3 {
+			t.Fatalf("copyclosure targets=%d ineligible=%d, want 2 and 3; targets=%+v; ineligible=%+v",
+				len(targets), len(ineligible), targets, ineligible)
+		}
+		var reasons strings.Builder
+		for _, ig := range ineligible {
+			reasons.WriteString(ig.Reason + "\n")
+		}
+		for _, wantSub := range []string{
+			"already guarded by dominating nil check",
+			"error-checked (T, error) call",
+			"trusted type *net/http.Request",
+		} {
+			if !strings.Contains(reasons.String(), wantSub) {
+				t.Errorf("copyclosure ineligible reasons missing %q:\n%s", wantSub, reasons.String())
+			}
+		}
+	})
+
+	t.Run("Finding 7: non-goto labels, switch condition cases, and distinct constant indices/keys", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/flowrefine\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package flowrefine
+
+type User struct{ Name string }
+
+func fetch() (*User, error) { return &User{Name: "a"}, nil }
+
+func IneligibleNonGotoLabelPreservesFact(u *User, xs []int) string {
+	if u == nil {
+		return ""
+	}
+outer:
+	for _, x := range xs {
+		if x < 0 {
+			break outer
+		}
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+	return u.Name
+}
+
+func IneligibleTaglessSwitchErrGuard() (string, error) {
+	res, err := fetch()
+	switch {
+	case err != nil:
+		return "", err
+	}
+	if res == nil {
+		return "", nil
+	}
+	return res.Name, nil
+}
+
+func IneligibleTaglessSwitchDefaultErrGuard() (string, error) {
+	res, err := fetch()
+	switch {
+	case err != nil:
+		return "", err
+	default:
+		if res == nil {
+			return "", nil
+		}
+		return res.Name, nil
+	}
+}
+
+func IneligibleTaggedSwitchNilCase(u *User) string {
+	switch u {
+	case nil:
+		return ""
+	}
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleDistinctConstSliceIndex(items []*User) string {
+	if items[1] == nil {
+		return ""
+	}
+	items[0] = nil
+	if items[1] == nil {
+		return ""
+	}
+	return items[1].Name
+}
+
+func IneligibleDistinctConstMapDelete(m map[string]*User) string {
+	if m["b"] == nil {
+		return ""
+	}
+	delete(m, "a")
+	if m["b"] == nil {
+		return ""
+	}
+	return m["b"].Name
+}
+
+func EligibleClearMapInvalidatesConstKey(m map[string]*User) string {
+	if m["b"] == nil {
+		return ""
+	}
+	clear(m)
+	if m["b"] == nil {
+		return ""
+	}
+	return m["b"].Name
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(flowrefine): %v", err)
+		}
+		// Ineligible guards at lines 16, 30, 42, 54, 65, 76 cover non-goto label
+		// preservation, tagless/tagged switch err/nil guards, and distinct constant
+		// slice-index / map-delete preservation. In IneligibleDistinctConstSliceIndex
+		// and IneligibleDistinctConstMapDelete, the first guard is redundant before
+		// the second, and the second is already guarded by the dominating first check.
+		// EligibleClearMapInvalidatesConstKey keeps the second guard at line 87 eligible.
+		ineligibleByLine := make(map[int]IneligibleGuard)
+		for _, ig := range ineligible {
+			ineligibleByLine[ig.Site.Line] = ig
+		}
+		for _, wantLine := range []int{16, 30, 42, 54, 65, 76} {
+			if _, ok := ineligibleByLine[wantLine]; !ok {
+				t.Errorf("expected guard at line %d to be ineligible; targets=%+v; ineligible=%+v", wantLine, targets, ineligible)
+			}
+		}
+		foundClearSecond := false
+		for _, gt := range targets {
+			if gt.site.Line == 87 && gt.site.Pointer == `m["b"]` {
+				foundClearSecond = true
+			}
+		}
+		if !foundClearSecond {
+			t.Errorf("expected EligibleClearMapInvalidatesConstKey second guard at line 87 to remain eligible; targets=%+v", targets)
+		}
+	})
+}
+
+func TestBaselineConflictAndFastRetypecheck(t *testing.T) {
+	t.Run("Finding 8: faulty analyzer reporting cleanly guarded use records BaselineConflict instead of shrinking denominator", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/baselineconflict\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package baselineconflict
+
+type User struct{ Name string }
+
+func decode(dst **User) { _ = dst }
+
+func CleanlyGuarded(u *User) string {
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func InvalidatedBeforeUse(u *User) string {
+	if u == nil {
+		return ""
+	}
+	decode(&u)
+	return u.Name
+}
+`)
+		// Faulty analyzer unconditionally reports every SelectorExpr dereference,
+		// even when properly guarded.
+		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "faulty_nilguard",
+				Doc:  "reports every selector deref regardless of guards",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						ast.Inspect(f, func(n ast.Node) bool {
+							sel, ok := n.(*ast.SelectorExpr)
+							if !ok {
+								return true
+							}
+							if id, ok := sel.X.(*ast.Ident); ok {
+								pass.Report(analysis.Diagnostic{
+									Pos:      sel.Pos(),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  fmt.Sprintf("pointer %q is unguarded", id.Name),
+								})
+							}
+							return true
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, faultyFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(faulty): %v", err)
+		}
+		// InvalidatedBeforeUse has decode(&u) -> expected baseline finding -> Ineligible ("already reported in baseline").
+		// CleanlyGuarded has NO post-guard invalidation -> stays in TotalGuards with BaselineConflict=true!
+		if rep.TotalGuards != 1 || rep.BaselineConflicts != 1 || rep.Ineligible != 1 || rep.Detected != 0 || rep.Missed != 1 || rep.RecallRate != 0 {
+			t.Fatalf("faulty report = Total:%d BaselineConflicts:%d Ineligible:%d Detected:%d Missed:%d Recall:%.2f; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.BaselineConflicts, rep.Ineligible, rep.Detected, rep.Missed, rep.RecallRate, rep.Results, rep.IneligibleGuards)
+		}
+		if !rep.Results[0].BaselineConflict {
+			t.Errorf("expected Results[0].BaselineConflict = true, got false")
+		}
+		if rep.IneligibleGuards[0].Reason != "already reported in baseline" {
+			t.Errorf("IneligibleGuards[0].Reason = %q, want already reported in baseline", rep.IneligibleGuards[0].Reason)
+		}
+	})
+
+	t.Run("Finding 11: in-memory retypecheck handles syntax/type errors and falls back when target or import missing", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/fastrecheck\n\ngo 1.25\n")
+		fileA := filepath.Join(tmp, "a.go")
+		fileB := filepath.Join(tmp, "b.go")
+		writeTestFile(t, fileA, `package fastrecheck
+
+import "fmt"
+
+type User struct{ Name string }
+
+func Greet(u *User) string {
+	if u == nil {
+		return ""
+	}
+	return fmt.Sprint(u.Name)
+}
+`)
+		writeTestFile(t, fileB, `package fastrecheck
+
+func Helper() string { return "ok" }
+`)
+		targets, _, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil || len(targets) != 1 || targets[0].basePkg == nil {
+			t.Fatalf("findGuardTargets(fastrecheck) targets=%+v err=%v", targets, err)
+		}
+		basePkg := targets[0].basePkg
+
+		// Syntax error in mutated bytes returns parse error (not fallback).
+		if _, err := retypecheckMutatedPackage(basePkg, targets[0].absFile, []byte("package fastrecheck\nfunc ("), nil); err == nil || !strings.Contains(err.Error(), "parse") {
+			t.Errorf("retypecheckMutatedPackage(syntax err) = %v, want parse error", err)
+		}
+
+		// Type error in mutated bytes returns type-check error (not fallback).
+		if _, err := retypecheckMutatedPackage(basePkg, targets[0].absFile, []byte("package fastrecheck\nfunc Bad() { _ = missingSym }\n"), nil); err == nil || !strings.Contains(err.Error(), "type-check") {
+			t.Errorf("retypecheckMutatedPackage(type err) = %v, want type-check error", err)
+		}
+
+		// Missing target file triggers clean fallback sentinel.
+		if _, err := retypecheckMutatedPackage(basePkg, filepath.Join(tmp, "other.go"), []byte("package fastrecheck\n"), nil); err != errFallbackPackagesLoad {
+			t.Errorf("retypecheckMutatedPackage(missing target) = %v, want errFallbackPackagesLoad", err)
+		}
+
+		// Missing import in basePkg.Imports triggers clean fallback sentinel.
+		if _, err := retypecheckMutatedPackage(basePkg, targets[0].absFile, []byte("package fastrecheck\nimport \"strings\"\nfunc F() string { return strings.ToUpper(\"a\") }\n"), nil); err != errFallbackPackagesLoad {
+			t.Errorf("retypecheckMutatedPackage(missing import) = %v, want errFallbackPackagesLoad", err)
+		}
+	})
+}
+
+func TestLoopSwitchGuardsAndInterveningPrefixDerefs(t *testing.T) {
+	t.Run("Finding 1: for-loop and switch conditions act as independent guards", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/loopswitch\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package loopswitch
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+type Point struct {
+	X int
+}
+
+func IneligibleForCondGuardsBody(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	total := 0
+	for n != nil {
+		total += n.Val
+		n = n.Next
+	}
+	return total
+}
+
+func IneligibleForCompoundCondGuardsBody(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	total := 0
+	for n != nil && n.Val > 0 {
+		total += n.Val
+		n = n.Next
+	}
+	return total
+}
+
+func IneligibleTaglessSwitchCaseGuard(p *Point) int {
+	if p == nil {
+		return 0
+	}
+	switch {
+	case p != nil:
+		return p.X
+	}
+	return 0
+}
+
+func IneligibleTaggedSwitchNilCaseDefault(p *Point) int {
+	if p == nil {
+		return 0
+	}
+	switch p {
+	case nil:
+		return 0
+	default:
+		return p.X
+	}
+}
+
+func IneligibleTaggedSwitchNilCaseProtectsAfter(p *Point) int {
+	if p == nil {
+		return 0
+	}
+	switch p {
+	case nil:
+		return 0
+	}
+	return p.X
+}
+
+func IneligibleMultiCaseAndCaseExprProtected(p, other *Point) int {
+	if p == nil {
+		return 0
+	}
+	switch p {
+	case nil, other:
+		return 0
+	default:
+		return p.X
+	}
+}
+
+func IneligibleTaglessCaseExprProtectedByPriorCase(p *Point) int {
+	if p == nil {
+		return 0
+	}
+	switch {
+	case p == nil:
+		return 0
+	case p.X > 0:
+		return 1
+	}
+	return 0
+}
+
+func EligibleForLoopWithoutNilCond(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	total := 0
+	for i := 0; i < 3; i++ {
+		total += n.Val
+	}
+	return total
+}
+
+func EligibleTaggedSwitchFallthroughToDefault(p *Point) int {
+	if p == nil {
+		return 0
+	}
+	switch p {
+	case nil:
+		fallthrough
+	default:
+		return p.X
+	}
+}
+
+func EligibleTaglessSwitchUnrelatedCase(p *Point, flag bool) int {
+	if p == nil {
+		return 0
+	}
+	switch {
+	case flag:
+		return p.X
+	}
+	return 0
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(loopswitch): %v", err)
+		}
+		if len(targets) != 3 {
+			t.Fatalf("loopswitch eligible len=%d, want 3; targets=%+v; ineligible=%+v", len(targets), targets, ineligible)
+		}
+		if len(ineligible) != 7 {
+			t.Fatalf("loopswitch ineligible len=%d, want 7; ineligible=%+v", len(ineligible), ineligible)
+		}
+		for _, ig := range ineligible {
+			if ig.Reason != "subsequent dereference independently nil-guarded" {
+				t.Errorf("unexpected ineligible reason for %+v: %q", ig.Site, ig.Reason)
+			}
+		}
+	})
+
+	t.Run("Finding 2: intervening unconditional dereference of outer prefix unmasks target", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/prefixunmask\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package prefixunmask
+
+import "sync"
+
+type DB struct {
+	Host string
+	Name string
+}
+
+func (d *DB) Ping() {}
+
+type Svc struct {
+	mu      sync.Mutex
+	db      *DB
+	headers map[string]string
+}
+
+func (s *Svc) Log() {}
+
+func EligibleInterveningFieldDeref(s *Svc) {
+	if s.db == nil {
+		return
+	}
+	s.mu.Lock()
+	s.db.Ping()
+}
+
+func EligibleTwoFieldUsesUnmasksSecond(s *Svc) string {
+	if s.db == nil {
+		return ""
+	}
+	_ = s.db.Host
+	return s.db.Name
+}
+
+func EligibleInterveningDerefForMapField(s *Svc) {
+	if s.headers == nil {
+		return
+	}
+	s.mu.Lock()
+	s.headers["k"] = "v"
+}
+
+func EligibleInterveningPrefixGuardAndBranches(s *Svc, flag bool) {
+	if s.db == nil {
+		return
+	}
+	if flag {
+		s.mu.Lock()
+	} else {
+		s.mu.Lock()
+	}
+	s.db.Ping()
+}
+
+func EligibleInterveningPrefixNilGuard(s *Svc) {
+	if s.db == nil {
+		return
+	}
+	if s == nil {
+		return
+	}
+	s.db.Ping()
+}
+
+func IneligibleInterveningPtrMethodDoesNotUnmask(s *Svc) {
+	if s.db == nil {
+		return
+	}
+	s.Log()
+	s.db.Ping()
+}
+
+func IneligibleInterveningNoLintDoesNotUnmask(s *Svc) {
+	if s.db == nil {
+		return
+	}
+	s.mu.Lock() //nolint:nilguard
+	s.db.Ping()
+}
+
+func IneligibleConditionalInterveningDoesNotUnmask(s *Svc, flag bool) {
+	if s.db == nil {
+		return
+	}
+	if flag {
+		s.mu.Lock()
+	}
+	s.db.Ping()
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(prefixunmask): %v", err)
+		}
+		// Eligible: EligibleInterveningFieldDeref (s.db), EligibleTwoFieldUsesUnmasksSecond (s.db),
+		// EligibleInterveningDerefForMapField (s.headers), EligibleInterveningPrefixGuardAndBranches (s.db),
+		// EligibleInterveningPrefixNilGuard (s.db); `if s == nil` in EligibleInterveningPrefixNilGuard is
+		// ineligible because `s.db == nil` already dereferenced `s` before `if s == nil`!
+		if rep.TotalGuards != 5 || rep.Detected != 5 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 {
+			t.Fatalf("prefixunmask report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.Results, rep.IneligibleGuards)
+		}
+		if rep.Ineligible != 4 {
+			t.Fatalf("prefixunmask Ineligible=%d, want 4; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		maskedCount := 0
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason == "outer pointer prefix s is unguarded" {
+				maskedCount++
+			}
+		}
+		if maskedCount != 3 {
+			t.Errorf("prefixunmask masked count = %d, want 3; ineligible=%+v", maskedCount, rep.IneligibleGuards)
+		}
+	})
+}
+
+func TestImplicitAddrTakenClosureOrderLoopBackEdgeAndSinglePropagation(t *testing.T) {
+	t.Run("Finding 4: implicit (&x).M() calls, method values, and errors.As exemption", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/addrhelpers\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package addrhelpers
+
+import "errors"
+
+type DB struct{ X int }
+
+type Config struct{ DB *DB }
+
+func (c *Config) Load() { c.DB = nil }
+
+type MyMap map[string]int
+
+func (m *MyMap) Reset() { *m = nil }
+
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string { return e.Msg }
+
+var pkgMap = make(MyMap)
+var pkgErr = &MyErr{Msg: "pkg-init"}
+
+func resetPkgMap() { pkgMap.Reset() }
+
+func checkPkgErr(err error) bool { return errors.As(err, &pkgErr) }
+
+func IneligiblePkgErrExemptFromErrorsAs(err error) string {
+	_ = checkPkgErr(err)
+	if pkgErr == nil {
+		return ""
+	}
+	return pkgErr.Msg
+}
+
+func PostGuardImplicitAddrInvalidates(cfg Config) int {
+	if cfg.DB == nil {
+		return 0
+	}
+	cfg.Load()
+	return cfg.DB.X
+}
+
+func ImplicitAddrClearsPriorGuard(cfg Config) int {
+	if cfg.DB == nil {
+		return 0
+	}
+	cfg.Load()
+	if cfg.DB == nil {
+		return 0
+	}
+	return cfg.DB.X
+}
+
+func ImplicitMethodCallBlocksClosureInherit() {
+	m := make(MyMap)
+	m.Reset()
+	fn := func() {
+		if m == nil {
+			return
+		}
+		m["k"] = 1
+	}
+	fn()
+}
+
+func ImplicitMethodValueBlocksClosureInherit() {
+	m := make(MyMap)
+	reset := m.Reset
+	fn := func() {
+		if m == nil {
+			return
+		}
+		m["k"] = 1
+	}
+	reset()
+	fn()
+}
+
+func PkgVarPrunedByImplicitAddr() {
+	resetPkgMap()
+	if pkgMap == nil {
+		return
+	}
+	pkgMap["k"] = 1
+}
+
+func ErrorsAsExemptFromAddrTakenAllowsClosureInherit(err error) {
+	var t *MyErr
+	if !errors.As(err, &t) {
+		return
+	}
+	go func() {
+		if t == nil {
+			return
+		}
+		_ = t.Msg
+	}()
+}
+
+func ErrorsAsAfterClosureStillBlocksInherit(err error) {
+	t := &MyErr{Msg: "init"}
+	fn := func() {
+		if t == nil {
+			return
+		}
+		_ = t.Msg
+	}
+	_ = errors.As(err, &t)
+	fn()
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(addrhelpers): %v", err)
+		}
+		// Eligible:
+		// - PostGuardImplicitAddrInvalidates (cfg.DB, hasPostInvalidation=true!)
+		// - ImplicitAddrClearsPriorGuard (first cfg.DB hasPostInvalidation=true, second cfg.DB eligible!)
+		//   Wait: in ImplicitAddrClearsPriorGuard, first cfg.DB is followed by `if cfg.DB == nil` before deref,
+		//   so first cfg.DB is ineligible ("redundant before subsequent nil check") and second cfg.DB is eligible!
+		// - ImplicitMethodCallBlocksClosureInherit (m)
+		// - ImplicitMethodValueBlocksClosureInherit (m)
+		// - PkgVarPrunedByImplicitAddr (pkgMap)
+		// - ErrorsAsAfterClosureStillBlocksInherit (t)
+		// Total eligible = 6.
+		// Ineligible:
+		// - ImplicitAddrClearsPriorGuard first cfg.DB ("redundant before subsequent nil check")
+		// - ErrorsAsExemptFromAddrTakenAllowsClosureInherit inner t ("inherited non-nil from enclosing scope")
+		if len(targets) != 6 {
+			t.Fatalf("addrhelpers targets len=%d, want 6; targets=%+v; ineligible=%+v", len(targets), targets, ineligible)
+		}
+		foundPostGuardCfgDB := false
+		for _, gt := range targets {
+			if gt.site.Pointer == "cfg.DB" && gt.hasPostInvalidation {
+				foundPostGuardCfgDB = true
+			}
+		}
+		if !foundPostGuardCfgDB {
+			t.Errorf("expected PostGuardImplicitAddrInvalidates cfg.DB with hasPostInvalidation=true in targets; got=%+v", targets)
+		}
+
+		foundErrorsAsInherit := false
+		foundPkgErrNonNil := false
+		for _, ig := range ineligible {
+			if ig.Site.Pointer == "t" && ig.Reason == "inherited non-nil from enclosing scope" {
+				foundErrorsAsInherit = true
+			}
+			if ig.Site.Pointer == "pkgErr" && strings.Contains(ig.Reason, "non-nil package var") {
+				foundPkgErrNonNil = true
+			}
+		}
+		if !foundErrorsAsInherit {
+			t.Errorf("expected ErrorsAsExemptFromAddrTakenAllowsClosureInherit inner t to be ineligible via closure inheritance; got=%+v", ineligible)
+		}
+		if !foundPkgErrNonNil {
+			t.Errorf("expected pkgErr passed to errors.As to remain non-nil package var; got=%+v", ineligible)
+		}
+
+		// Verify cfg.Load() baseline NG004 becomes Ineligible ("already reported in baseline"), NOT BaselineConflict!
+		cfgDBOnlyDir := t.TempDir()
+		writeTestFile(t, filepath.Join(cfgDBOnlyDir, "go.mod"), "module example.com/cfgload\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(cfgDBOnlyDir, "sample.go"), `package cfgload
+
+type DB struct{ X int }
+type Config struct{ DB *DB }
+func (c *Config) Load() { c.DB = nil }
+
+func Use(cfg Config) int {
+	if cfg.DB == nil {
+		return 0
+	}
+	cfg.Load()
+	return cfg.DB.X
+}
+`)
+		baselineReporter := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "mock_cfgload",
+				Doc:  "reports baseline NG004 at line 12 col 9 for cfg.DB",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(12) + 8, // `cfg.DB.X` at col 9 (`\treturn ` = 8 bytes)
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer path "cfg.DB" guard invalidated by implicit address-take`,
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		rep, err := runGuardDeletionPackages(cfgDBOnlyDir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, baselineReporter)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(cfgload): %v", err)
+		}
+		if rep.TotalGuards != 0 || rep.BaselineConflicts != 0 || rep.Ineligible != 1 {
+			t.Fatalf("cfgload report = Total:%d Conflicts:%d Ineligible:%d; ineligible=%+v",
+				rep.TotalGuards, rep.BaselineConflicts, rep.Ineligible, rep.IneligibleGuards)
+		}
+		if rep.IneligibleGuards[0].Reason != "already reported in baseline" {
+			t.Errorf("cfgload ineligible reason = %q, want already reported in baseline", rep.IneligibleGuards[0].Reason)
+		}
+	})
+
+	t.Run("Finding 5: closure write ordering uses statement End() and preserves sync IIFE inheritance", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/closureend\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package closureend
+
+type S struct{ X int }
+
+func wrap(fn func()) *S {
+	fn()
+	return nil
+}
+
+func EligibleAssignEndAfterClosure() {
+	srv := &S{X: 1}
+	srv = wrap(func() {
+		if srv == nil {
+			return
+		}
+		_ = srv.X
+	})
+	_ = srv
+}
+
+func IneligibleSyncIIFENotBlockedByLaterWrite(s *S) {
+	if s == nil {
+		return
+	}
+	func() {
+		if s == nil {
+			return
+		}
+		_ = s.X
+	}()
+	s = nil
+	_ = s
+}
+
+func EligibleDeferBlockedByLaterWrite(s *S) {
+	if s == nil {
+		return
+	}
+	defer func() {
+		if s == nil {
+			return
+		}
+		_ = s.X
+	}()
+	s = nil
+	_ = s
+}
+
+func EligibleGoBlockedByLaterWrite(s *S) {
+	if s == nil {
+		return
+	}
+	go func() {
+		if s == nil {
+			return
+		}
+		_ = s.X
+	}()
+	s = nil
+	_ = s
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(closureend): %v", err)
+		}
+		// Eligible:
+		// - EligibleAssignEndAfterClosure inner srv (line 13)
+		// - EligibleDeferBlockedByLaterWrite inner s (line 40)
+		// - EligibleGoBlockedByLaterWrite inner s (line 54)
+		// (Outer `if s == nil` in IneligibleSyncIIFENotBlockedByLaterWrite/Defer/Go have no direct outer deref -> closure-only-deref.)
+		// Ineligible:
+		// - IneligibleSyncIIFENotBlockedByLaterWrite inner s (line 26, "inherited non-nil from enclosing scope").
+		if len(targets) != 3 {
+			t.Fatalf("closureend targets len=%d, want 3; targets=%+v; ineligible=%+v", len(targets), targets, ineligible)
+		}
+		if len(ineligible) != 1 || ineligible[0].Reason != "inherited non-nil from enclosing scope" {
+			t.Fatalf("closureend ineligible = %+v, want single inherited non-nil from enclosing scope", ineligible)
+		}
+	})
+
+	t.Run("Findings 6 & 7: loop back-edge invalidation and single propagating post-guard use", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/backedge\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package backedge
+
+import "errors"
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+type User struct {
+	Name  string
+	Other string
+}
+
+type Box struct{ User *User }
+
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string { return e.Msg }
+
+func decode(dst **User) { _ = dst }
+
+func LoopBackEdgeInvalidates(n *Node, k int) int {
+	if n == nil {
+		return 0
+	}
+	sum := 0
+	for i := 0; i < k; i++ {
+		sum += n.Val
+		n = n.Next
+	}
+	return sum
+}
+
+func PostLoopWriteDoesNotInvalidateLoopUse(n *Node, k int) int {
+	if n == nil {
+		return 0
+	}
+	sum := 0
+	for i := 0; i < k; i++ {
+		sum += n.Val
+	}
+	n = n.Next
+	return sum
+}
+
+func SameExprPropagatingDerefs(u *User) string {
+	if u == nil {
+		return ""
+	}
+	decode(&u)
+	return u.Name + u.Other
+}
+
+func RangeLoopBackEdgeInvalidates(n, next *Node, xs []int) int {
+	if n == nil {
+		return 0
+	}
+	sum := 0
+	for _, x := range xs {
+		sum += n.Val + x
+		n = next
+	}
+	return sum
+}
+
+func PostGuardMapDeleteFieldAliasAndSliceInvalidations(
+	m map[string]*User,
+	a, b *Box,
+	items []*User,
+	i, j int,
+	t *MyErr,
+	err error,
+) string {
+	if a == nil || b == nil {
+		return ""
+	}
+	if m["a"] == nil {
+		return ""
+	}
+	delete(m, "a")
+	_ = m["a"].Name
+
+	if a.User == nil {
+		return ""
+	}
+	b.User = nil
+	_ = a.User.Name
+
+	if items[i] == nil {
+		return ""
+	}
+	items[j] = nil
+	_ = items[i].Name
+
+	if t == nil {
+		return ""
+	}
+	_ = errors.As(err, &t)
+	return t.Msg
+}
+`)
+		targets, _, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(backedge): %v", err)
+		}
+		if len(targets) != 8 {
+			t.Fatalf("backedge targets len=%d, want 8; got=%+v", len(targets), targets)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		if !byLine[24].hasPostInvalidation {
+			t.Errorf("LoopBackEdgeInvalidates (line 24) hasPostInvalidation=false, want true")
+		}
+		if byLine[36].hasPostInvalidation {
+			t.Errorf("PostLoopWriteDoesNotInvalidateLoopUse (line 36) hasPostInvalidation=true, want false")
+		}
+		if !byLine[48].hasPostInvalidation || len(byLine[48].postUses) != 1 {
+			t.Errorf("SameExprPropagatingDerefs (line 48) hasPostInvalidation=%v postUses=%+v, want true and len 1",
+				byLine[48].hasPostInvalidation, byLine[48].postUses)
+		}
+		if !byLine[56].hasPostInvalidation {
+			t.Errorf("RangeLoopBackEdgeInvalidates (line 56) hasPostInvalidation=false, want true")
+		}
+		if !byLine[78].hasPostInvalidation {
+			t.Errorf("map delete m[\"a\"] (line 78) hasPostInvalidation=false, want true")
+		}
+		if !byLine[84].hasPostInvalidation {
+			t.Errorf("aliased field b.User=nil (line 84) hasPostInvalidation=false, want true")
+		}
+		if !byLine[90].hasPostInvalidation {
+			t.Errorf("slice elem items[j]=nil (line 90) hasPostInvalidation=false, want true")
+		}
+		if byLine[96].hasPostInvalidation {
+			t.Errorf("exempted errors.As(err, &t) (line 96) hasPostInvalidation=true, want false")
+		}
+
+		// End-to-end check on isolated package: when baseline reports NG004 at loop back-edge
+		// and first propagating expr use ONLY, both become Ineligible ("already reported in baseline")
+		// with BaselineConflicts == 0!
+		e2eDir := t.TempDir()
+		writeTestFile(t, filepath.Join(e2eDir, "go.mod"), "module example.com/backedgee2e\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(e2eDir, "sample.go"), `package backedgee2e
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+type User struct {
+	Name  string
+	Other string
+}
+
+func decode(dst **User) { _ = dst }
+
+func LoopBackEdgeInvalidates(n *Node, k int) int {
+	if n == nil {
+		return 0
+	}
+	sum := 0
+	for i := 0; i < k; i++ {
+		sum += n.Val
+		n = n.Next
+	}
+	return sum
+}
+
+func PostLoopWriteDoesNotInvalidateLoopUse(n *Node, k int) int {
+	if n == nil {
+		return 0
+	}
+	sum := 0
+	for i := 0; i < k; i++ {
+		sum += n.Val
+	}
+	n = n.Next
+	return sum
+}
+
+func SameExprPropagatingDerefs(u *User) string {
+	if u == nil {
+		return ""
+	}
+	decode(&u)
+	return u.Name + u.Other
+}
+`)
+		mockFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "mock_backedge",
+				Doc:  "reports baseline NG004 at loop back-edge and first propagating expr use",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						// Line 21: `\t\tsum += n.Val` -> col 10 (offset 9)
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(21) + 9,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "n" guard invalidated on loop back-edge`,
+						})
+						// Line 44: `\treturn u.Name + u.Other` -> u.Name at col 9 (offset 8); u.Other suppressed by Policy §5!
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(44) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "u" guard invalidated by decode(&u)`,
+						})
+						// Line 28 deleted -> line 33 `\t\tsum += n.Val` (col 10) newly exposed!
+						ast.Inspect(f, func(n ast.Node) bool {
+							ifStmt, ok := n.(*ast.IfStmt)
+							if !ok || tf.Line(ifStmt.Pos()) != 28 {
+								return true
+							}
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(33) + 9,
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `pointer "n" is unguarded`,
+								})
+							}
+							return true
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+
+		rep, err := runGuardDeletionPackages(e2eDir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, mockFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(backedgee2e): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.BaselineConflicts != 0 || rep.Ineligible != 2 || rep.Errors != 0 {
+			t.Fatalf("backedgee2e report = Total:%d Detected:%d Conflicts:%d Ineligible:%d Errors:%d; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.BaselineConflicts, rep.Ineligible, rep.Errors, rep.Results, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason != "already reported in baseline" {
+				t.Errorf("backedgee2e ineligible reason = %q, want already reported in baseline", ig.Reason)
+			}
+		}
+	})
+}
+
+func TestIndependentHandWrittenOracleRecall(t *testing.T) {
+	// Finding 8: completely independent hand-written oracle with ZERO shared
+	// calls into guard_paths.go, selectorDerefs, or matchGuardIf.
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/oracle\n\ngo 1.25\n")
+	writeTestFile(t, filepath.Join(tmp, "oracle.go"), `package oracle
+
+type User struct{ Name string }
+type Req struct{ User *User }
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+func BarePtr(u *User) string {
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func NestedPath(req *Req) string {
+	if req == nil {
+		return ""
+	}
+	if req.User == nil {
+		return ""
+	}
+	return req.User.Name
+}
+
+func StringKeyMap(m map[string]*User) string {
+	if m["k"] == nil {
+		return ""
+	}
+	return m["k"].Name
+}
+
+func NilMapWrite(m map[string]int) {
+	if m == nil {
+		return
+	}
+	m["k"] = 1
+}
+
+func LoopGuarded(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	total := 0
+	for n != nil {
+		total += n.Val
+		n = n.Next
+	}
+	return total
+}
+
+func LoopInvalidated(n *Node, k int) int {
+	if n == nil {
+		return 0
+	}
+	sum := 0
+	for i := 0; i < k; i++ {
+		sum += n.Val
+		n = n.Next
+	}
+	return sum
+}
+
+type LevelC struct{ Name string }
+type LevelB struct{ C *LevelC }
+type LevelA struct{ B *LevelB }
+type Config struct{ DB *User }
+
+func UnrelatedStarWriteKeepsPrefix(a *LevelA, n *int) string {
+	if a == nil {
+		return ""
+	}
+	if a.B == nil {
+		return ""
+	}
+	*n = 1
+	if a.B.C == nil {
+		return ""
+	}
+	return a.B.C.Name
+}
+
+func ClosureWriteNilReopensGuard() string {
+	u := &User{Name: "init"}
+	func() { u = nil }()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func NonAliasingStructCopy(good Config) string {
+	if good.DB == nil {
+		return ""
+	}
+	bad := good
+	bad.DB = nil
+	return good.DB.Name
+}
+
+func AliasedGuaranteedNonNilWrite(a, b *Req) string {
+	if a == nil || b == nil {
+		return ""
+	}
+	if a.User == nil {
+		return ""
+	}
+	b.User = &User{Name: "safe"}
+	return a.User.Name
+}
+`)
+
+	type oracleRule struct {
+		guardLine int // 0 means always emitted (baseline + mutated)
+		diagLine  int
+		diagCol   int // 1-based byte column on diagLine
+		category  string
+		message   string
+	}
+	rules := []oracleRule{
+		// BarePtr: guard at line 11, deref `u.Name` at line 14 col 9.
+		{guardLine: 11, diagLine: 14, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "u"`},
+		// NestedPath: guard `req` at line 18 (deref `req.User` at line 21 col 5),
+		// guard `req.User` at line 21 (deref `req.User.Name` at line 24 col 9).
+		{guardLine: 18, diagLine: 21, diagCol: 5, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "req"`},
+		{guardLine: 21, diagLine: 24, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded deref of "req.User"`},
+		// StringKeyMap: guard `m["k"]` at line 28, deref `m["k"].Name` at line 31 col 9.
+		{guardLine: 28, diagLine: 31, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded deref of "m[\"k\"]"`},
+		// NilMapWrite: guard `m` at line 35, map write `m["k"] = 1` at line 38 col 2.
+		{guardLine: 35, diagLine: 38, diagCol: 2, category: nilguard.CategoryNilMapWrite, message: `nil map write on "m"`},
+		// LoopInvalidated: baseline NG004 always emitted at line 59 col 10 (`n.Val`).
+		{guardLine: 0, diagLine: 59, diagCol: 10, category: nilguard.CategoryIncompleteGuard, message: `invalidated guard on "n"`},
+		// UnrelatedStarWriteKeepsPrefix: `*n = 1` leaves `a` (71) and `a.B` (74) intact so `a.B.C` (78) stays eligible.
+		{guardLine: 71, diagLine: 74, diagCol: 5, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "a"`},
+		{guardLine: 74, diagLine: 78, diagCol: 5, category: nilguard.CategoryUnguardedPath, message: `unguarded deref of "a.B"`},
+		{guardLine: 78, diagLine: 81, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded deref of "a.B.C"`},
+		// ClosureWriteNilReopensGuard: closure write `u = nil` clears `&User{}` origin so guard at line 87 is eligible.
+		{guardLine: 87, diagLine: 90, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "u"`},
+		// NonAliasingStructCopy: `bad := good; bad.DB = nil` does not invalidate `good.DB` (line 94).
+		{guardLine: 94, diagLine: 99, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded deref of "good.DB"`},
+		// AliasedGuaranteedNonNilWrite: `b.User = &User{}` does not invalidate `a.User` (line 106).
+		{guardLine: 106, diagLine: 110, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded deref of "a.User"`},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "handwritten_oracle",
+			Doc:  "independent hand-written diagnostic table oracle",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						ifStmt, ok := n.(*ast.IfStmt)
+						if !ok {
+							return true
+						}
+						if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+							mutatedLines[tf.Line(ifStmt.Pos())] = true
+						}
+						return true
+					})
+					for _, r := range rules {
+						if r.guardLine == 0 || mutatedLines[r.guardLine] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(r.diagLine) + token.Pos(r.diagCol-1),
+								Category: r.category,
+								Message:  r.message,
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(oracle): %v", err)
+	}
+	// Eligible & detected: BarePtr(u), NestedPath(req, req.User), StringKeyMap(m["k"]),
+	// NilMapWrite(m), UnrelatedStarWriteKeepsPrefix(a, a.B, a.B.C),
+	// ClosureWriteNilReopensGuard(u), NonAliasingStructCopy(good.DB),
+	// AliasedGuaranteedNonNilWrite(a.User) = 11.
+	// Ineligible: LoopGuarded (independently guarded), LoopInvalidated (already reported in baseline) = 2.
+	if rep.TotalGuards != 11 || rep.Detected != 11 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v; ineligible=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results, rep.IneligibleGuards)
+	}
+	if rep.Ineligible != 2 {
+		t.Fatalf("oracle Ineligible=%d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+	}
+	gotIneligible := map[int]string{}
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if gotIneligible[42] != "subsequent dereference independently nil-guarded" {
+		t.Errorf("LoopGuarded (line 42) ineligible reason = %q, want independently nil-guarded", gotIneligible[42])
+	}
+	if gotIneligible[54] != "already reported in baseline" {
+		t.Errorf("LoopInvalidated (line 54) ineligible reason = %q, want already reported in baseline", gotIneligible[54])
+	}
+}
+
+func TestRemainingPolicyGapsForPostDeferNamedResultAndFallthrough(t *testing.T) {
+	t.Run("Finding 11a: Go 1.22+ 3-clause for-post write allows closure inheritance while pre-1.22 and outer var stay blocked", func(t *testing.T) {
+		tmp125 := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp125, "go.mod"), "module example.com/forpost125\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp125, "sample.go"), `package forpost125
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+func IneligibleGo122ForInitPost(head *Node) {
+	for p := head; p != nil; p = p.Next {
+		go func() {
+			if p == nil {
+				return
+			}
+			_ = p.Val
+		}()
+	}
+}
+
+func EligibleOuterVarMutatedInForPost(head *Node) {
+	p := head
+	for ; p != nil; p = p.Next {
+		go func() {
+			if p == nil {
+				return
+			}
+			_ = p.Val
+		}()
+	}
+}
+
+func EligibleGo122BodyMutatesLoopVar(head *Node) {
+	for p := head; p != nil; p = p.Next {
+		go func() {
+			if p == nil {
+				return
+			}
+			_ = p.Val
+		}()
+		p = nil
+	}
+}
+`)
+		targets125, ineligible125, _, err := findGuardTargets(tmp125, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(forpost125): %v", err)
+		}
+		if len(targets125) != 2 || len(ineligible125) != 1 {
+			t.Fatalf("forpost125 targets=%d ineligible=%d, want 2 and 1; targets=%+v; ineligible=%+v",
+				len(targets125), len(ineligible125), targets125, ineligible125)
+		}
+		if ineligible125[0].Reason != "inherited non-nil from enclosing scope" {
+			t.Errorf("forpost125 ineligible reason = %q, want inherited non-nil from enclosing scope", ineligible125[0].Reason)
+		}
+
+		// Pre-1.22 module: same 3-clause loop shares p across iterations -> MUST stay eligible!
+		tmp121 := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp121, "go.mod"), "module example.com/forpost121\n\ngo 1.21\n")
+		writeTestFile(t, filepath.Join(tmp121, "sample.go"), `package forpost121
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+func EligibleGo121ForInitPost(head *Node) {
+	for p := head; p != nil; p = p.Next {
+		go func() {
+			if p == nil {
+				return
+			}
+			_ = p.Val
+		}()
+	}
+}
+`)
+		targets121, ineligible121, _, err := findGuardTargets(tmp121, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(forpost121): %v", err)
+		}
+		if len(targets121) != 1 || len(ineligible121) != 0 {
+			t.Fatalf("forpost121 targets=%d ineligible=%d, want 1 and 0; targets=%+v; ineligible=%+v",
+				len(targets121), len(ineligible121), targets121, ineligible121)
+		}
+	})
+
+	t.Run("Finding 11b: defer named-result exit slots classify non-trivial result returns as unsupported", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/defernr\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package defernr
+
+type Conn struct{ ID int }
+
+func (c *Conn) Close() {}
+
+func openConn() (*Conn, error) { return &Conn{ID: 1}, nil }
+
+func UnsupportedDeferNonNilReturn() (c *Conn, err error) {
+	defer func() {
+		if c == nil {
+			return
+		}
+		c.Close()
+	}()
+	return &Conn{ID: 2}, nil
+}
+
+func UnsupportedDeferForwardedReturn() (c *Conn, err error) {
+	defer func() {
+		if err == nil {
+			if c == nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	return openConn()
+}
+
+func EligibleDeferExplicitNilReturn() (c *Conn, err error) {
+	c = &Conn{ID: 3}
+	defer func() {
+		if c == nil {
+			return
+		}
+		c.Close()
+	}()
+	return nil, nil
+}
+`)
+		targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(defernr): %v", err)
+		}
+		if len(targets) != 1 || targets[0].site.Line != 34 {
+			t.Fatalf("defernr targets = %+v, want single eligible guard at line 34", targets)
+		}
+		if len(ineligible) != 0 {
+			t.Fatalf("defernr ineligible = %+v, want empty", ineligible)
+		}
+		if unsupported["defer-named-result"] != 2 {
+			t.Fatalf("defernr unsupported = %v, want defer-named-result=2", unsupported)
+		}
+	})
+
+	t.Run("Finding 11c: switch fallthrough joins previous clause exit facts into next clause", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/swfall\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package swfall
+
+type User struct{ Name string }
+
+func EligibleFallthroughInvalidatesBeforeDefault(kind int) string {
+	u := &User{Name: "init"}
+	switch kind {
+	case 1:
+		u = nil
+		fallthrough
+	default:
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+}
+
+func IneligibleFallthroughPreservesNonNil(kind int) string {
+	u := &User{Name: "init"}
+	switch kind {
+	case 1:
+		u = &User{Name: "other"}
+		fallthrough
+	default:
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+}
+
+func EligibleFallthroughFromNilCaseIntoDefault(u *User) string {
+	switch u {
+	case nil:
+		fallthrough
+	default:
+		if u == nil {
+			return ""
+		}
+		return u.Name
+	}
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(swfall): %v", err)
+		}
+		if len(targets) != 2 {
+			t.Fatalf("swfall targets len=%d, want 2; targets=%+v; ineligible=%+v", len(targets), targets, ineligible)
+		}
+		if len(ineligible) != 1 || !strings.Contains(ineligible[0].Reason, "non-nil origin") {
+			t.Fatalf("swfall ineligible = %+v, want single non-nil origin", ineligible)
+		}
+	})
+}
+
+func TestTypeFilteredStarClosureWritesAliasingOriginJoinAndSelectorErrLink(t *testing.T) {
+	t.Run("Finding 1: *q = v type-filters invalidation for unrelated vs matching pointer types", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/starfilter\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package starfilter
+
+type C struct{ Name string }
+type B struct{ C *C }
+type A struct{ B *B }
+type WrapA struct{ Inner A }
+
+func UnrelatedIntPtrLeavesPrefixIntact(a *A, n *int) string {
+	if a == nil {
+		return ""
+	}
+	if a.B == nil {
+		return ""
+	}
+	*n = 1
+	if a.B.C == nil {
+		return ""
+	}
+	return a.B.C.Name
+}
+
+func MatchingStructPtrInvalidatesPrefix(a, pA *A) string {
+	if a == nil || pA == nil {
+		return ""
+	}
+	if a.B == nil {
+		return ""
+	}
+	*pA = A{}
+	if a.B == nil {
+		return ""
+	}
+	return a.B.C.Name
+}
+
+func MatchingOuterStructPtrInvalidatesNestedPrefix(a *A, w *WrapA) string {
+	if a == nil || w == nil {
+		return ""
+	}
+	if a.B == nil {
+		return ""
+	}
+	*w = WrapA{}
+	if a.B == nil {
+		return ""
+	}
+	return a.B.C.Name
+}
+
+func MatchingBareAddrTakenVarInvalidated(u *C) string {
+	if u == nil {
+		return ""
+	}
+	q := &u
+	*q = nil
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func UnrelatedStarWriteLeavesBareAddrTakenVar(u *C, n *int) string {
+	_ = &u
+	if u == nil {
+		return ""
+	}
+	*n = 1
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+type KeyStruct struct{ ID string }
+
+func StarWriteMatchesIndexVarAndKeyPathAndSlice(
+	items []*C,
+	m map[string]*C,
+	i int,
+	key *KeyStruct,
+	pKey *KeyStruct,
+	pElem **C,
+) string {
+	if key == nil || pKey == nil || pElem == nil {
+		return ""
+	}
+	pi := &i
+	if items[i] == nil {
+		return ""
+	}
+	*pi = 0
+	if items[i] == nil {
+		return ""
+	}
+	*pElem = nil
+	if items[i] == nil {
+		return ""
+	}
+	if m[key.ID] == nil {
+		return ""
+	}
+	*pKey = KeyStruct{ID: "other"}
+	if m[key.ID] == nil {
+		return ""
+	}
+	return items[i].Name + m[key.ID].Name
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(starfilter): %v", err)
+		}
+		// UnrelatedIntPtrLeavesPrefixIntact: a, a.B, a.B.C ALL eligible (a.B NOT cleared by *n = 1)!
+		// MatchingStructPtrInvalidatesPrefix: second `if a.B == nil` eligible (NOT redundant because *pA = A{} cleared first!).
+		// MatchingOuterStructPtrInvalidatesNestedPrefix: second `if a.B == nil` eligible (*w = WrapA{} cleared first!).
+		// MatchingBareAddrTakenVarInvalidated: second `if u == nil` eligible (*q = nil cleared first!).
+		// UnrelatedStarWriteLeavesBareAddrTakenVar: second `if u == nil` INELIGIBLE (already guarded, *n = 1 didn't clear u!).
+		// StarWriteMatchesIndexVarAndKeyPathAndSlice: *pi=0 clears items[i], *pElem=nil clears items[i], *pKey=KeyStruct{} clears m[key.ID]!
+		eligibleKeys := make(map[string]bool)
+		for _, gt := range targets {
+			eligibleKeys[fmt.Sprintf("%s@%d", gt.site.Pointer, gt.site.Line)] = true
+		}
+		for _, want := range []string{"a@9", "a.B@12", "a.B.C@16", "a.B@30", "a.B@44", "u@56", "items[i]@96", "m[key.ID]@103"} {
+			if !eligibleKeys[want] {
+				t.Errorf("expected %s to be eligible; targets=%+v; ineligible=%+v", want, targets, ineligible)
+			}
+		}
+		foundBareUnrelatedDominated := false
+		for _, ig := range ineligible {
+			if ig.Site.Pointer == "u" && ig.Site.Line == 68 && ig.Reason == "already guarded by dominating nil check" {
+				foundBareUnrelatedDominated = true
+			}
+		}
+		if !foundBareUnrelatedDominated {
+			t.Errorf("expected UnrelatedStarWriteLeavesBareAddrTakenVar second u (line 68) to stay dominated after *n=1; ineligible=%+v", ineligible)
+		}
+		// Ensure *n = 1 in UnrelatedIntPtrLeavesPrefixIntact does NOT set hasPostInvalidation on a.B!
+		for _, gt := range targets {
+			if gt.site.Pointer == "a.B" && gt.site.Line == 12 && gt.hasPostInvalidation {
+				t.Errorf("UnrelatedIntPtrLeavesPrefixIntact a.B hasPostInvalidation=true, want false")
+			}
+		}
+	})
+
+	t.Run("Finding 2: closure writes update enclosing scope facts (explicit nil, unknown downgrade, guaranteed non-nil)", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/closureenclosing\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package closureenclosing
+
+import "net/http"
+
+type User struct{ Name string }
+
+func loadReq() *http.Request { return &http.Request{} }
+
+func EligibleClosureWritesNil() string {
+	u := &User{Name: "init"}
+	func() { u = nil }()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleClosureWritesUnknownDowngradesTrusted() string {
+	var req *http.Request
+	fill := func() { req = loadReq() }
+	fill()
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
+func IneligibleClosureWritesGuaranteedNonNilPreservesNonNil() string {
+	u := &User{Name: "init"}
+	func() { u = &User{Name: "updated"} }()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleClosureWritesNonNilDowngradesZeroTrusted() string {
+	var req *http.Request
+	func() { req = &http.Request{} }()
+	if req == nil {
+		return ""
+	}
+	return req.URL.Path
+}
+
+type Holder struct{ U *User }
+
+func (h *Holder) Reload() { h.U = nil }
+
+func EligibleClosureFieldIndexAndAddrMutations(items []*User, i int, h Holder, pH *Holder) string {
+	if items[i] == nil {
+		return ""
+	}
+	func() {
+		i++
+		items[0] = nil
+		h.Reload()
+		*pH = Holder{}
+	}()
+	if items[i] == nil {
+		return ""
+	}
+	if h.U == nil {
+		return ""
+	}
+	return items[i].Name + h.U.Name
+}
+`)
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(closureenclosing): %v", err)
+		}
+		// Eligible:
+		// - EligibleClosureWritesNil (u)
+		// - EligibleClosureFieldIndexAndAddrMutations (second items[i], h.U)
+		// (First items[i] is followed by second items[i] before deref -> redundant before subsequent nil check.)
+		// Ineligible:
+		// - IneligibleClosureWritesUnknownDowngradesTrusted (req -> trusted type *net/http.Request)
+		// - IneligibleClosureWritesGuaranteedNonNilPreservesNonNil (u -> non-nil origin)
+		// - IneligibleClosureWritesNonNilDowngradesZeroTrusted (req -> trusted type *net/http.Request)
+		// - EligibleClosureFieldIndexAndAddrMutations first items[i] (redundant before subsequent nil check)
+		if rep.TotalGuards != 3 || rep.Detected != 3 || rep.Missed != 0 || rep.Errors != 0 {
+			t.Fatalf("closureenclosing report = Total:%d Detected:%d Missed:%d Errors:%d; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Results, rep.IneligibleGuards)
+		}
+		if rep.Ineligible != 4 {
+			t.Fatalf("closureenclosing Ineligible=%d, want 4; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		trustedCount, nonNilCount := 0, 0
+		for _, ig := range rep.IneligibleGuards {
+			switch {
+			case strings.Contains(ig.Reason, "trusted type *net/http.Request"):
+				trustedCount++
+			case strings.Contains(ig.Reason, "non-nil origin"):
+				nonNilCount++
+			}
+		}
+		if trustedCount != 2 || nonNilCount != 1 {
+			t.Errorf("closureenclosing ineligible breakdown: trusted=%d nonNil=%d, want 2 and 1; got=%+v",
+				trustedCount, nonNilCount, rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 3: Policy §4 non-aliasing struct copy and guaranteed non-nil aliased write trigger BaselineConflicts on faulty baseline", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/aliasconflict\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package aliasconflict
+
+type DB struct{ Host string }
+type Config struct{ DB *DB }
+type Profile struct{ Name string }
+type User struct {
+	Name    string
+	Profile *Profile
+}
+type Box struct{ User *User }
+
+func NonAliasingStructCopyGuard(good Config) string {
+	if good.DB == nil {
+		return ""
+	}
+	bad := good
+	bad.DB = nil
+	return good.DB.Host
+}
+
+func GuaranteedNonNilAliasedWriteGuard(a, b *Box) string {
+	if a == nil || b == nil {
+		return ""
+	}
+	if a.User == nil {
+		return ""
+	}
+	b.User = &User{Name: "safe"}
+	return a.User.Name
+}
+
+func GuaranteedNonNilStillInvalidatesDeeperSubPath(a, b *Box) string {
+	if a == nil || b == nil {
+		return ""
+	}
+	if a.User == nil {
+		return ""
+	}
+	if a.User.Profile == nil {
+		return ""
+	}
+	b.User = &User{Name: "safe"}
+	return a.User.Profile.Name
+}
+
+func NonAliasingStructCopyDoesNotClearPriorGuard(good Config) string {
+	if good.DB == nil {
+		return ""
+	}
+	bad := good
+	bad.DB = nil
+	if good.DB == nil {
+		return ""
+	}
+	return good.DB.Host
+}
+
+type KeyVal struct{ ID string }
+
+func NonAliasingStructCopyIndexKey(m map[string]*User, good KeyVal) string {
+	if m[good.ID] == nil {
+		return ""
+	}
+	bad := good
+	bad.ID = "changed"
+	if m[good.ID] == nil {
+		return ""
+	}
+	return m[good.ID].Name
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(aliasconflict): %v", err)
+		}
+		// Check NonAliasingStructCopyDoesNotClearPriorGuard (line 52) and
+		// NonAliasingStructCopyIndexKey (line 66): second guards MUST stay dominated!
+		foundSecondGoodIneligible := false
+		foundSecondKeyIneligible := false
+		for _, ig := range ineligible {
+			if ig.Site.Line == 52 && ig.Reason == "already guarded by dominating nil check" {
+				foundSecondGoodIneligible = true
+			}
+			if ig.Site.Line == 66 && ig.Reason == "already guarded by dominating nil check" {
+				foundSecondKeyIneligible = true
+			}
+		}
+		if !foundSecondGoodIneligible {
+			t.Errorf("expected second good.DB guard (line 52) to stay dominated after bad.DB=nil; ineligible=%+v", ineligible)
+		}
+		if !foundSecondKeyIneligible {
+			t.Errorf("expected second m[good.ID] guard (line 66) to stay dominated after bad.ID=\"changed\"; ineligible=%+v", ineligible)
+		}
+
+		// Verify hasPostInvalidation flags:
+		// - line 13 (`good.DB`): false (`bad.DB = nil` does NOT alias `good.DB`!)
+		// - line 25 (`a.User`): false (`b.User = &User{}` is guaranteed non-nil at final segment!)
+		// - line 39 (`a.User.Profile`): true (`b.User = &User{}` invalidates deeper sub-path `a.User.Profile`!)
+		byLine := make(map[int]guardTarget)
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		if byLine[13].hasPostInvalidation {
+			t.Errorf("NonAliasingStructCopyGuard (line 13) hasPostInvalidation=true, want false")
+		}
+		if byLine[25].hasPostInvalidation {
+			t.Errorf("GuaranteedNonNilAliasedWriteGuard (line 25) hasPostInvalidation=true, want false")
+		}
+		if !byLine[39].hasPostInvalidation {
+			t.Errorf("GuaranteedNonNilStillInvalidatesDeeperSubPath (line 39) hasPostInvalidation=false, want true")
+		}
+
+		// Faulty baseline analyzer reporting all three uses:
+		// - line 18 (`good.DB.Host`) & line 29 (`a.User.Name`) MUST become BaselineConflicts (2)!
+		// - line 43 (`a.User.Profile.Name`) legitimately has post-guard invalidation -> Ineligible ("already reported in baseline")!
+		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "faulty_alias",
+				Doc:  "reports baseline diagnostics on good.DB, a.User, and a.User.Profile",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						// Line 18: `\treturn good.DB.Host` -> col 9 (offset 8)
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(18) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer path "good.DB" unguarded`,
+						})
+						// Line 29: `\treturn a.User.Name` -> col 9 (offset 8)
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(29) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer path "a.User" unguarded`,
+						})
+						// Line 43: `\treturn a.User.Profile.Name` -> col 9 (offset 8)
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(43) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer path "a.User.Profile" invalidated`,
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, faultyFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(aliasconflict): %v", err)
+		}
+		if rep.BaselineConflicts != 2 {
+			t.Fatalf("aliasconflict BaselineConflicts = %d, want 2 (good.DB + a.User); results=%+v; ineligible=%+v",
+				rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
+		}
+		foundDeeperBaselineIneligible := false
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Site.Line == 39 && ig.Reason == "already reported in baseline" {
+				foundDeeperBaselineIneligible = true
+			}
+		}
+		if !foundDeeperBaselineIneligible {
+			t.Errorf("expected a.User.Profile (line 39) to be classified already reported in baseline; ineligible=%+v", rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 5: pairwise (originExported, accumulatedDepth) join preserves exported depth across default-trusted join", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/originjoin\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package originjoin
+
+type Owner struct{ Name string }
+type Addr struct{ Owner *Owner }
+type Profile struct{ Addr *Addr }
+type User struct{ Profile *Profile }
+type Req struct{ User *User }
+
+func lookupProfile() *Profile { return &Profile{} }
+
+func ExportedMixedJoinKeepsExportedDepth(c bool, req *Req) string {
+	if req == nil || req.User == nil {
+		return ""
+	}
+	p := req.User.Profile
+	if c {
+		p = lookupProfile()
+	}
+	if p == nil {
+		return ""
+	}
+	if p.Addr == nil {
+		return ""
+	}
+	if p.Addr.Owner == nil {
+		return ""
+	}
+	return p.Addr.Owner.Name
+}
+
+func ExportedBothExportedTakesMinDepth(c bool, req *Req, fresh *Profile) string {
+	if req == nil || req.User == nil {
+		return ""
+	}
+	p := req.User.Profile
+	if c {
+		p = fresh
+	}
+	if p == nil {
+		return ""
+	}
+	if p.Addr == nil {
+		return ""
+	}
+	if p.Addr.Owner == nil {
+		return ""
+	}
+	return p.Addr.Owner.Name
+}
+`)
+		targets, _, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(originjoin): %v", err)
+		}
+		// ExportedMixedJoinKeepsExportedDepth: p joins (exported, 2) with (default-trusted, 0) -> keeps (exported, 2)!
+		// So p.Addr (2+1=3) stays eligible, and p.Addr.Owner (2+2=4 > 3) is unsupported path-too-deep (1)!
+		// ExportedBothExportedTakesMinDepth: p joins (exported, 2) with (exported, 0) -> min(2,0)=0!
+		// So p.Addr.Owner (0+2=2 <= 3) stays eligible!
+		if unsupported["path-too-deep"] != 1 {
+			t.Fatalf("originjoin unsupported = %v, want path-too-deep=1", unsupported)
+		}
+		eligibleLines := make(map[int]string)
+		for _, gt := range targets {
+			eligibleLines[gt.site.Line] = gt.site.Pointer
+		}
+		if eligibleLines[22] != "p.Addr" {
+			t.Errorf("expected ExportedMixedJoinKeepsExportedDepth p.Addr (line 22) eligible; targets=%+v", targets)
+		}
+		if _, hasTooDeep := eligibleLines[25]; hasTooDeep {
+			t.Errorf("expected ExportedMixedJoinKeepsExportedDepth p.Addr.Owner (line 25) to be path-too-deep, got eligible")
+		}
+		if eligibleLines[45] != "p.Addr.Owner" {
+			t.Errorf("expected ExportedBothExportedTakesMinDepth p.Addr.Owner (line 45) eligible; targets=%+v", targets)
+		}
+	})
+
+	t.Run("Finding 6: applyMultiReturnCallFacts links trackable selector paths to err", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/selerrlink\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package selerrlink
+
+import "net/http"
+
+type DB struct{}
+
+func (d *DB) Ping() {}
+
+type Svc struct {
+	db  *DB
+	req *http.Request
+}
+
+func openDB() (*DB, error)         { return &DB{}, nil }
+func loadReq() (*http.Request, error) { return &http.Request{}, nil }
+
+func IneligibleSelectorErrChecked(s *Svc) error {
+	if s == nil {
+		return nil
+	}
+	var err error
+	s.db, err = openDB()
+	if err != nil {
+		return err
+	}
+	if s.db == nil {
+		return nil
+	}
+	s.db.Ping()
+	return nil
+}
+
+func EligibleSelectorDiscardedErr(s *Svc) string {
+	if s == nil {
+		return ""
+	}
+	s.req, _ = loadReq()
+	if s.req == nil {
+		return ""
+	}
+	return s.req.Method
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(selerrlink): %v", err)
+		}
+		// Eligible: IneligibleSelectorErrChecked outer `s`, EligibleSelectorDiscardedErr outer `s` & `s.req` (3).
+		// Ineligible: IneligibleSelectorErrChecked `s.db` ("pointer from error-checked (T, error) call") (1).
+		if len(targets) != 3 {
+			t.Fatalf("selerrlink targets len=%d, want 3; targets=%+v; ineligible=%+v", len(targets), targets, ineligible)
+		}
+		if len(ineligible) != 1 || ineligible[0].Site.Pointer != "s.db" || ineligible[0].Reason != "pointer from error-checked (T, error) call" {
+			t.Fatalf("selerrlink ineligible = %+v, want s.db error-checked (T, error) call", ineligible)
+		}
+	})
+}
