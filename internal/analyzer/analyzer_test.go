@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -16,7 +17,7 @@ import (
 
 func TestNilguard(t *testing.T) {
 	testdata := analysistest.TestData()
-	pkgs := []string{"ok", "bad", "nolint", "bugs", "generated", "nolintstrict"}
+	pkgs := []string{"ok", "bad", "nolint", "bugs", "generated", "nolintstrict", "flow1ok", "flow1bad"}
 
 	cases := []struct {
 		name string
@@ -31,12 +32,44 @@ func TestNilguard(t *testing.T) {
 			results := analysistest.Run(t, testdata, tc.a, pkgs...)
 			for _, res := range results {
 				for _, d := range res.Diagnostics {
-					if d.Category != CategoryUnguardedPointer {
-						t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, CategoryUnguardedPointer)
+					wantCat := CategoryUnguardedPointer
+					if strings.Contains(d.Message, "may not cover") {
+						wantCat = CategoryIncompleteGuard
+					}
+					if d.Category != wantCat {
+						t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, wantCat)
 					}
 				}
 			}
 		})
+	}
+}
+
+func TestFlow1Default(t *testing.T) {
+	testdata := analysistest.TestData()
+	results := analysistest.Run(t, testdata, NewAnalyzer(DefaultConfig()), "flow1default")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	if got := len(results[0].Diagnostics); got != 0 {
+		t.Fatalf("got %d diagnostics in flow1default, want 0: %+v", got, results[0].Diagnostics)
+	}
+}
+
+func TestFlow1Strict(t *testing.T) {
+	testdata := analysistest.TestData()
+	strictAnalyzer := NewAnalyzer(Config{Strict: true})
+	results := analysistest.Run(t, testdata, strictAnalyzer, "flow1strict")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	if got := len(results[0].Diagnostics); got != 5 {
+		t.Fatalf("got %d diagnostics in flow1strict, want 5", got)
+	}
+	for _, d := range results[0].Diagnostics {
+		if d.Category != CategoryUnguardedPointer {
+			t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, CategoryUnguardedPointer)
+		}
 	}
 }
 
@@ -773,9 +806,9 @@ func multiLineCall(p *User) {
 func ifBlock(cond bool, p *User) {
 	//nolint:nilguard
 	if cond {
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID    // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
 	}
-	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
 }
 
 func forBlock(p *User) {
@@ -832,8 +865,8 @@ func blankLineBreaksRange(p *User) {
 func inlineDoesNotExpandRange(cond bool, p, q, r *User) {
 	if cond { //nolint:nilguard
 		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.Email
 	}
-	_ = p.Email
 
 	resp := &Resp{ //nolint:nilguard
 		ID: q.ID, // want "pointer \"q\" is used in this function but never nil-checked"
@@ -859,16 +892,16 @@ loop:
 	//nolint:nilguard
 	_ = 1; if cond {
 		_ = q.ID // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.Email
 	}
-	_ = q.Email
 
 	if cond {
 		_ = 1
 		//nolint:nilguard
 	} else {
 		_ = r.ID // want "pointer \"r\" is used in this function but never nil-checked"
+		_ = r.Email
 	}
-	_ = r.Email
 }
 `
 	srcStandalone := `package multiline
@@ -905,8 +938,8 @@ func ifBlock(cond bool, p *User) {
 	//nolint:nilguard
 	if cond {
 		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.Email
 	}
-	_ = p.Email
 }
 
 func forBlock(p *User) {
@@ -1465,35 +1498,15 @@ func TestHelperEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("isPointerIdent nil safety", func(t *testing.T) {
+	t.Run("isPointerIdent and isPointerType nil safety", func(t *testing.T) {
 		if isPointerIdent(nil, &ast.Ident{Name: "p"}) {
 			t.Error("expected false with nil info")
 		}
 		if isPointerIdent(nil, nil) {
 			t.Error("expected false with nil ident")
 		}
-	})
-
-	t.Run("exitsEarly variants", func(t *testing.T) {
-		if exitsEarly(nil) {
-			t.Error("expected nil block not to exit early")
-		}
-		if exitsEarly(&ast.BlockStmt{}) {
-			t.Error("expected empty block not to exit early")
-		}
-		panicBlock := &ast.BlockStmt{
-			List: []ast.Stmt{
-				&ast.ExprStmt{X: &ast.CallExpr{Fun: &ast.Ident{Name: "panic"}}},
-			},
-		}
-		if !exitsEarly(panicBlock) {
-			t.Error("expected panic block to exit early")
-		}
-		breakBlock := &ast.BlockStmt{
-			List: []ast.Stmt{&ast.BranchStmt{Tok: token.BREAK}},
-		}
-		if !exitsEarly(breakBlock) {
-			t.Error("expected break block to exit early")
+		if isPointerType(nil) {
+			t.Error("expected false with nil type")
 		}
 	})
 

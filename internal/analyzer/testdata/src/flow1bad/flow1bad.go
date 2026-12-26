@@ -1,0 +1,865 @@
+package flow1bad
+
+import (
+	"errors"
+	"log"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct {
+	X    int
+	Next *S
+}
+
+func (s *S) Method()   {}
+func (s S) ValMethod() {}
+
+type Embedded struct{}
+
+func (e *Embedded) PromotedMethod() {}
+
+type Outer struct {
+	Embedded
+	X int
+}
+
+type OuterPtr struct {
+	*Embedded
+	X int
+}
+
+type FnHolder struct {
+	Fn func()
+}
+
+type MyErr struct {
+	Msg string
+}
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func open() (*S, error)    { return &S{}, nil }
+func otherErr() error      { return nil }
+func getPtr() *S           { return &S{} }
+func reset(_ **S)          {}
+func mutatePP(_ **S)       {}
+func resetBool(_ **S) bool { return false }
+func useInt(_ int)         {}
+func die()                 {}
+
+type ResetServer struct {
+	onReset func()
+}
+
+func (srv *ResetServer) OnReset(fn func()) {
+	if srv != nil {
+		srv.onReset = fn
+	}
+}
+
+func (srv *ResetServer) OnResetErr(fn func()) error {
+	if srv != nil {
+		srv.onReset = fn
+	}
+	return nil
+}
+
+func (srv *ResetServer) Reset() {
+	if srv != nil && srv.onReset != nil {
+		srv.onReset()
+	}
+}
+
+// --- Non-dominating / incomplete guards (NG004) ---
+
+func derefBeforeCheck(p *S) {
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	if p != nil {
+		_ = p.X
+	}
+}
+
+func logPrintNoExit(p *S) {
+	if p == nil {
+		log.Print("p is nil")
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func testingErrorNoExit(t *testing.T, p *S) {
+	if p == nil {
+		t.Error("p is nil")
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func customNoReturnHelperNotTrusted(p *S) {
+	if p == nil {
+		die()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func checkOneBranchOnly(cond bool, p *S) {
+	if cond {
+		if p == nil {
+			return
+		}
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func invertedGuard(p *S) {
+	if p != nil {
+		return
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func compoundAndWrongSide(cond bool, p *S) {
+	if p == nil && cond {
+		return
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func compoundOrBrokenGuard(p, q *S) {
+	if p != nil || q != nil {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func shortCircuitWrongCondition(p *S) bool {
+	return p == nil && p.X > 0 // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func shortCircuitOrWrong(p *S) bool {
+	return p != nil || p.X > 0 // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Reassignment kills, check-before-kill, address-taken ---
+
+func reassignKillAfterGuard(p *S) {
+	if p == nil {
+		return
+	}
+	p = getPtr()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func selfAssignUnguarded(p *S) {
+	p = p.Next // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p
+}
+
+func selfAssignGuardedThenKilled(p *S) {
+	if p == nil {
+		return
+	}
+	p = p.Next
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func addrTakenKillsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	reset(&p)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func checkBeforeKillNonNilAssign(p *S) {
+	p = &S{X: p.X} // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X
+}
+
+func addrOfFieldDeref(p *S) {
+	_ = &p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func shadowedPanicAndNew(p *S) {
+	panic := func(any) {}
+	if p == nil {
+		panic("shadowed")
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	new := func() *S { return nil }
+	q := new()
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+// --- Loops (range back-edge leak & for-loop break/kill) ---
+
+func rangeBackEdgeLeak(items []*S) {
+	for _, p := range items {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		if p == nil {
+			return
+		}
+	}
+}
+
+func rangeOverwritesGuarded(p *S, items []*S) {
+	if p == nil {
+		return
+	}
+	for _, p = range items {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func forBreakBypassesGuard(p *S, abort bool) {
+	for p == nil {
+		if abort {
+			break
+		}
+		p = getPtr()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func forLoopKillsOnSecondIter(p *S) {
+	if p == nil {
+		return
+	}
+	for i := 0; i < 3; i++ {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		p = p.Next
+	}
+}
+
+// --- Switch & Select ---
+
+func switchFallthrough(p *S) {
+	switch p {
+	case nil:
+		fallthrough
+	default:
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func switchCaseNilNoExit(p *S) {
+	switch p {
+	case nil:
+		_ = "handled without exit"
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func switchCaseBeforeNil(p, q *S) {
+	switch p {
+	case q:
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	case nil:
+		return
+	}
+}
+
+func selectReceiveUnguarded(ch <-chan *S) {
+	select {
+	case p := <-ch:
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func selectReceiveOkDoesNotGuard(ch <-chan *S) {
+	select {
+	case p, ok := <-ch:
+		if ok {
+			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func selectOverwriteKillsChosen(p *S, ch1, ch2 <-chan *S) {
+	if p == nil {
+		return
+	}
+	select {
+	case p = <-ch1:
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	case <-ch2:
+		_ = p.X
+	}
+}
+
+func selectOverwriteKillsMerge(p *S, ch1, ch2 <-chan *S) {
+	if p == nil {
+		return
+	}
+	select {
+	case p = <-ch1:
+		_ = p
+	case <-ch2:
+		_ = p.X
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func selectSendDeref(p *S, ch chan<- int) {
+	select {
+	case ch <- p.X: // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+// --- err / ok links & errors.As misuse ---
+
+func derefBeforeErrCheck() {
+	res, err := open()
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	if err != nil {
+		return
+	}
+}
+
+func errReassignedBreaksLink() {
+	res, err := open()
+	err = otherErr()
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func ptrReassignedBreaksErrLink() {
+	res, err := open()
+	res = getPtr()
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func typeAssertBlankOk(x any) {
+	v, _ := x.(*S)
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+}
+
+func typeAssertDerefBeforeOk(x any) {
+	v, ok := x.(*S)
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	if ok {
+		_ = v.X
+	}
+}
+
+func errorsAsOutsideBranch(err error) {
+	var target *MyErr
+	if errors.As(err, &target) {
+		_ = target.Msg
+	}
+	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
+}
+
+// --- Testify misuse & reachability after require ---
+
+func bareAssertNotNilDoesNotGuard(t *testing.T, p *S) {
+	assert.NotNil(t, p)
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func bareAssertNoErrorDoesNotGuard(t *testing.T) {
+	res, err := open()
+	assert.NoError(t, err)
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func bareAssertTrueFalseDoNotGuard(t *testing.T, p, q *S) {
+	assert.True(t, p != nil)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	assert.False(t, q == nil)
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func requireTrueFalseWrongPolarity(t *testing.T, p, q *S) {
+	require.True(t, p == nil)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	require.False(t, q != nil)
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func requireKeepsSubsequentCodeReachable(t *testing.T, p, q *S) {
+	require.NotNil(t, p)
+	_ = p.X
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func requireNoErrorKeepsReachable(t *testing.T, q *S) {
+	res, err := open()
+	require.NoError(t, err)
+	_ = res.X
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func testifyMethodExprDoesNotTrustReceiver(req *require.Assertions, a *assert.Assertions, p, q *S) {
+	(*require.Assertions).NotNil(req, p)
+	_ = p.X
+	req.NotNil(p) // want "pointer \"req\" is used in this function but never nil-checked"
+
+	if !(*assert.Assertions).NotNil(a, q) {
+		return
+	}
+	_ = q.X
+	_ = a.NotNil(q) // want "pointer \"a\" is used in this function but never nil-checked"
+}
+
+// --- Generics ---
+
+func GenericUnguarded[T any](p *T) {
+	_ = *p // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func GenericIncomplete[T any](p *T) {
+	_ = *p // want "pointer \"p\" has a nil check that may not cover this use"
+	if p != nil {
+		_ = *p
+	}
+}
+
+// --- Method-registered closure holders & range-over-func mutators ---
+
+func methodRegisteredClosureKillsAfterReset() {
+	var p *S
+	srv := &ResetServer{}
+	srv.OnReset(func() { p = nil })
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func methodRegisteredClosureWithErrKillsAfterReset(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &ResetServer{}
+	if err := srv.OnResetErr(func() { p = nil }); err != nil {
+		return
+	}
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func rangeOverFuncMutatingClosureBody(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	for range seq {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func rangeOverFuncMutatingClosureDone(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	for range seq {
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func rangeOverFuncInlineMutatingClosure(p *S) {
+	if p == nil {
+		return
+	}
+	for range func(yield func() bool) {
+		p = nil
+		yield()
+	} {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func rangeOverFuncMutatesBetweenIterations() {
+	p := &S{}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	for range seq {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		p = &S{}
+	}
+}
+
+// --- Pointer-receiver vs value-receiver vs promoted method calls ---
+
+func ptrMethodCallDoesNotPropagateToField(p *S) {
+	p.Method() // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X    // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func ptrMethodCallDoesNotPropagateToAlias(p *S) {
+	p.Method() // want "pointer \"p\" is used in this function but never nil-checked"
+	q := p
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+func valMethodCallPropagates(p *S) {
+	p.ValMethod() // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X
+}
+
+func valMethodValuePropagates(p *S) {
+	f := p.ValMethod // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = f
+	_ = p.X
+}
+
+func promotedMethodCallPropagates(o *Outer, op *OuterPtr) {
+	o.PromotedMethod() // want "pointer \"o\" is used in this function but never nil-checked"
+	_ = o.X
+	op.PromotedMethod() // want "pointer \"op\" is used in this function but never nil-checked"
+	_ = op.X
+}
+
+// --- Per-holder closures, range-target propagation, and StarExpr holder roots ---
+
+func distinctPointerClosuresFlagMutatedOnly(a, b *S) {
+	if a == nil || b == nil {
+		return
+	}
+	setA := func() { a = nil }
+	setB := func() { b = nil }
+	_ = setA
+	setB()
+	_ = a.X
+	_ = b.X // want "pointer \"b\" has a nil check that may not cover this use"
+}
+
+func rangeOverClosureSliceKills() {
+	var p *S
+	var cbs []func()
+	cbs = append(cbs, func() { p = nil })
+	p = &S{}
+	for _, cb := range cbs {
+		cb()
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func derefStructFieldClosureKills() {
+	var p *S
+	h := &FnHolder{}
+	(*h).Fn = func() { p = nil }
+	p = &S{}
+	h.Fn()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func derefFuncPtrClosureKills() {
+	var p *S
+	var fn func()
+	fp := &fn
+	*fp = func() { p = nil }
+	p = &S{}
+	(*fp)()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+// --- Precise NG001 vs NG004 & switch bool-tag mutation ---
+
+func useBeforeReassignAndNilCheckIsNG001(n *S) {
+	useInt(n.X) // want "pointer \"n\" is used in this function but never nil-checked"
+	n = getPtr()
+	if n == nil {
+		return
+	}
+	_ = n.X
+}
+
+func switchBoolTagMutatedByCase(p *S) {
+	switch p != nil {
+	case resetBool(&p):
+		return
+	case true:
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+// --- Locked flow-1 error/ok branch misuse fixtures ---
+
+func derefOnErrNotNilBranch() {
+	res, err := open()
+	if err != nil {
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	}
+}
+
+func nonExitingIfErrNotNil() {
+	res, err := open()
+	if err != nil {
+		log.Print(err)
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func derefOnNotOkBranch(m map[string]*S, k string) {
+	if v, ok := m[k]; !ok {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}
+
+// --- Indirect writes through local aliases & deferred closure bindings ---
+
+func indirectPtrAliasWriteNilKills(p *S) {
+	pp := &p
+	if p == nil {
+		return
+	}
+	*pp = nil
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func indirectErrAliasWriteNilBreaksLink() {
+	res, err := open()
+	errp := &err
+	*errp = nil
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func indirectErrAliasBeforeCallBreaksLink() {
+	var res *S
+	var err error
+	errp := &err
+	res, err = open()
+	*errp = nil
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func deferredClosureBindingKills(p *S) {
+	if p == nil {
+		return
+	}
+	var reset func()
+	run := func() { reset() }
+	reset = func() { p = nil }
+	p = &S{}
+	run()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Alias call kills, policy-trusted nil revocation, closure alias/receiver writes, err-link merges ---
+
+func aliasCallMutatePPKillsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	mutatePP(pp)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directAddrMutatePPKillsGuard(p *S) {
+	if p == nil {
+		return
+	}
+	mutatePP(&p)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func policyTrustedErrRevokedOnNilBranch() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	if res == nil {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}
+
+func policyTrustedErrRevokedAfterNonExitingNilCheck() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	if res == nil {
+		log.Print("nil")
+	}
+	_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+}
+
+func indirectStarWriteInsideClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	p = &S{}
+	clear := func() {
+		if pp != nil {
+			*pp = nil
+		}
+	}
+	clear()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func capturedReceiverRegistrationInClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &ResetServer{}
+	install := func() {
+		if srv != nil {
+			srv.OnReset(func() { p = nil })
+		}
+	}
+	install()
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func errLinkOneBranchNilNilMergeUnsafe(cond bool) {
+	var res *S
+	var err error
+	if cond {
+		res, err = open()
+	} else {
+		res, err = nil, nil
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func errLinkShortCircuitAndOnErrNotNilUnsafe() {
+	res, err := open()
+	if err != nil && res.X > 0 { // want "pointer \"res\" is used in this function but never nil-checked"
+		return
+	}
+}
+
+func errLinkShortCircuitOrOnErrNotNilUnsafe() {
+	res, err := open()
+	if err == nil || res.X > 0 { // want "pointer \"res\" is used in this function but never nil-checked"
+		return
+	}
+}
+
+// --- Policy revocation vs unrelated bool/err re-checks and non-exiting ok/errors.As fallthrough ---
+
+func policyTrustedRevokedNotRevivedByUnrelatedBool(n int) {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	verbose := n > 1
+	if res == nil {
+		if verbose {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+}
+
+func policyTrustedRevokedNotRevivedByErrRecheck() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	if res == nil {
+		if err == nil {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+}
+
+func mapOkNonExitingFallthroughUnsafe(m map[string]*S, k string) {
+	v, ok := m[k]
+	if !ok {
+		die()
+	}
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+}
+
+func errorsAsNonExitingFallthroughUnsafe(err error) {
+	var target *MyErr
+	if !errors.As(err, &target) {
+		die()
+	}
+	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
+}
+
+// --- Mixed closure writes and known-nil blocking err promotion ---
+
+func closureMixedWriteKillsGuard(p *S, flag bool) {
+	if p == nil {
+		return
+	}
+	reset := func(b bool) {
+		if b {
+			p = &S{}
+		} else {
+			p = nil
+		}
+	}
+	reset(flag)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func nilCheckedBeforeErrCheckStillNilUnsafe() {
+	res, err := open()
+	if res == nil {
+		if err == nil {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+}
+
+func requireNilBeforeRequireNoErrorStillNilUnsafe(t *testing.T) {
+	res, err := open()
+	require.Nil(t, res)
+	require.NoError(t, err)
+	_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+}
+
+// --- Bool-alias nil revocation ---
+
+func boolAliasMissingRevokesPolicyTrustedUnsafe() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	missing := res == nil
+	if missing {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}
+
+func boolAliasNotOkRevokesPolicyTrustedUnsafe() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	ok := res != nil
+	if !ok {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}

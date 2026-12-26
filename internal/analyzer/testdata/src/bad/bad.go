@@ -33,14 +33,13 @@ func nestedLiteralCheckOnly(p *S) {
 	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 }
 
-// badEqualityCheck demonstrates that `if p == nil { ... }` without an early
-// exit is not considered a qualifying check. The function continues after
-// the if, so p must still be treated as unchecked for v1.
-func badEqualityCheck(p *S) {
-	if p == nil {
-		p = &S{} // no early exit; this does not count as a guard in v1
+// checkAfterUse demonstrates that a nil check occurring after a dereference
+// does not dominate the earlier use (NG004).
+func checkAfterUse(p *S) {
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	if p != nil {
+		_ = p.X
 	}
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 }
 
 // multiPointers demonstrates that checks are tracked per-pointer identifier.
@@ -74,13 +73,13 @@ func multiReturnUnchecked() {
 func getPointer() (*S, error) { return nil, nil }
 
 // compoundOrNoExit demonstrates that `if p == nil || q == nil { ... }`
-// without an early exit does NOT count as a qualifying check.
+// without an early exit does NOT dominate uses after the if (NG004).
 func compoundOrNoExit(p, q *S) {
 	if p == nil || q == nil {
 		_ = "handle it" // no early exit
 	}
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
 
 // structFieldUnchecked demonstrates that a pointer extracted from a struct

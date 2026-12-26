@@ -33,31 +33,6 @@ func DefaultConfig() Config {
 	return Config{}
 }
 
-// pointerUseInfo tracks how a single pointer-typed identifier is used within
-// a single function body.
-//
-// The analyzer records:
-//   - the position of the first "use" (selector, method call, or star deref),
-//   - whether we have seen at least one qualifying nil-check for this pointer
-//     in the same function body.
-type pointerUseInfo struct {
-	// firstPos is the position of the first recorded non-annotated use of this
-	// pointer in the current function body. It is used as the position for any
-	// diagnostic we emit about this pointer.
-	firstPos token.Pos
-
-	// annotatedUses records distinct-line positions of uses annotated with a
-	// plugin-recognized nolint directive when Config.DisableNoLint is true, so
-	// plugin hosts (e.g. golangci-lint / nolintlint) see diagnostics on
-	// annotated lines without hiding subsequent unannotated uses in firstPos.
-	annotatedUses []token.Pos
-
-	// hasCheck is true if we have observed at least one qualifying nil-check
-	// anywhere in the current function body for this pointer. A qualifying
-	// check is defined by the policy in doc.go.
-	hasCheck bool
-}
-
 // pendingDiagnostic buffers a diagnostic so all diagnostics for a pass can be
 // emitted in deterministic sorted order.
 type pendingDiagnostic struct {

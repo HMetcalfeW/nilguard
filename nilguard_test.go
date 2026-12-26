@@ -194,8 +194,8 @@ func TestNewAnalyzerValidationAndMetadata(t *testing.T) {
 		if strictFlag == nil {
 			t.Fatal("strict flag not registered")
 		}
-		if !strings.Contains(strictFlag.Usage, "reserved") || !strings.Contains(strictFlag.Usage, "v0.2.0") {
-			t.Errorf("strict Usage = %q, want clear v0.2.0 reservation notice", strictFlag.Usage)
+		if strings.Contains(strictFlag.Usage, "reserved") || strings.Contains(strictFlag.Usage, "no effect") {
+			t.Errorf("strict Usage = %q, should describe active strict nil-check policy", strictFlag.Usage)
 		}
 	})
 }

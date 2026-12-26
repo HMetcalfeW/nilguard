@@ -25,6 +25,20 @@ func baseIdentOf(expr ast.Expr) *ast.Ident {
 	}
 }
 
+// isPointerType reports whether t is a concrete pointer type (including
+// pointers to type parameters like *T), explicitly skipping pointer-constrained
+// type parameters (e.g. P ~*T) to avoid unsoundness or crashes on generics.
+func isPointerType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if _, isTypeParam := t.(*types.TypeParam); isTypeParam {
+		return false
+	}
+	_, ok := t.Underlying().(*types.Pointer)
+	return ok
+}
+
 // isPointerIdent reports whether id refers to a pointer-typed variable value
 // according to info. Type names (such as `*SPtr` in `var pp *SPtr`) return false.
 func isPointerIdent(info *types.Info, id *ast.Ident) bool {
@@ -34,12 +48,10 @@ func isPointerIdent(info *types.Info, id *ast.Ident) bool {
 	if _, ok := info.ObjectOf(id).(*types.Var); !ok {
 		return false
 	}
-	t := info.TypeOf(id)
-	if t == nil {
+	if tv, ok := info.Types[id]; ok && !tv.IsValue() {
 		return false
 	}
-	_, ok := t.Underlying().(*types.Pointer)
-	return ok
+	return isPointerType(info.TypeOf(id))
 }
 
 // isNil reports whether e refers to the predeclared identifier "nil" (not a
@@ -51,77 +63,6 @@ func isNil(info *types.Info, e ast.Expr) bool {
 	}
 	_, ok := info.Uses[id].(*types.Nil)
 	return ok
-}
-
-// binopPtrNil inspects e and, if it is a binary expression of the form
-//
-//	p <op> nil   or   nil <op> p
-//
-// (with optional parentheses around either operand) where <op> matches want
-// and p is a pointer-typed variable identifier, returns the *ast.Ident for p.
-func binopPtrNil(info *types.Info, e ast.Expr, want token.Token) *ast.Ident {
-	b, ok := e.(*ast.BinaryExpr)
-	if !ok || b.Op != want {
-		return nil
-	}
-
-	if id := baseIdentOf(b.X); id != nil && isPointerIdent(info, id) && isNil(info, b.Y) {
-		return id
-	}
-	if id := baseIdentOf(b.Y); id != nil && isPointerIdent(info, id) && isNil(info, b.X) {
-		return id
-	}
-
-	return nil
-}
-
-// collectNilChecks extracts all pointer identifiers that are nil-checked
-// within a (possibly compound) boolean expression.
-func collectNilChecks(info *types.Info, e ast.Expr) (neqIdents, eqlIdents []*ast.Ident) {
-	switch x := e.(type) {
-	case *ast.BinaryExpr:
-		if x.Op == token.LAND || x.Op == token.LOR {
-			lNeq, lEql := collectNilChecks(info, x.X)
-			rNeq, rEql := collectNilChecks(info, x.Y)
-			return append(lNeq, rNeq...), append(lEql, rEql...)
-		}
-		if id := binopPtrNil(info, e, token.NEQ); id != nil {
-			return []*ast.Ident{id}, nil
-		}
-		if id := binopPtrNil(info, e, token.EQL); id != nil {
-			return nil, []*ast.Ident{id}
-		}
-	case *ast.ParenExpr:
-		return collectNilChecks(info, x.X)
-	}
-	return nil, nil
-}
-
-// exitsEarly reports whether the given block ends with an unconditional exit
-// (return, panic, break, continue, or goto).
-func exitsEarly(b *ast.BlockStmt) bool {
-	if b == nil || len(b.List) == 0 {
-		return false
-	}
-
-	last := b.List[len(b.List)-1]
-
-	switch s := last.(type) {
-	case *ast.ReturnStmt:
-		return true
-
-	case *ast.BranchStmt:
-		return s.Tok == token.GOTO || s.Tok == token.BREAK || s.Tok == token.CONTINUE
-
-	case *ast.ExprStmt:
-		if call, ok := s.X.(*ast.CallExpr); ok {
-			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "panic" {
-				return true
-			}
-		}
-	}
-
-	return false
 }
 
 // classifyNoLintComment parses a single-line comment and reports:
