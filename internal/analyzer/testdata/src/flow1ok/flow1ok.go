@@ -2,6 +2,7 @@ package flow1ok
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ type S struct {
 }
 
 func (s *S) Method()   {}
+func (s *S) Close()    {}
 func (s S) ValMethod() {}
 
 func register(_ func()) {}
@@ -1132,4 +1134,94 @@ func concretePtrErrNonSelfLinkSafe() {
 	if perr != nil {
 		_ = perr.Code
 	}
+}
+
+// --- Receiver-path closure tainting, opaque addr receivers, non-nil closure writes, knownNil merges, and deref upgrade ---
+
+type TxStore interface {
+	Tx(fn func() error) error
+}
+
+type InfoLogger interface {
+	Info(msg string)
+}
+
+type AppService struct {
+	store TxStore
+	log   InfoLogger
+}
+
+func receiverPathScopedSiblingCallSafe(s *AppService) {
+	if s == nil {
+		return
+	}
+	var u *User
+	err := s.store.Tx(func() error {
+		u = loadUser()
+		return nil
+	})
+	if err != nil || u == nil {
+		return
+	}
+	s.log.Info("x")
+	_ = u.Name
+}
+
+func jsonDecoderDecodeThenMoreSafe(r io.Reader) {
+	dec := json.NewDecoder(r)
+	if dec == nil {
+		return
+	}
+	var cfg *Config
+	_ = dec.Decode(&cfg)
+	if cfg == nil {
+		return
+	}
+	_ = dec.More()
+	_ = cfg.Name
+}
+
+func sqlRowScanThenErrSafe(row *sql.Row) {
+	if row == nil {
+		return
+	}
+	var u *User
+	_ = row.Scan(&u)
+	if u == nil {
+		return
+	}
+	_ = row.Err()
+	_ = u.Name
+}
+
+func closureGuaranteedNonNilWriteSafe(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = &S{} }
+	reset()
+	_ = p.X
+}
+
+func deferCloseBeforeErrCheckSafe() {
+	res, err := open()
+	if res != nil {
+		defer res.Close()
+	}
+	if err != nil {
+		return
+	}
+	_ = res.X
+}
+
+func derefUpgradesPolicyTrustedToProvenSafe() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	_ = res.X
+	if res == nil {
+		_ = 1
+	}
+	_ = res.X
 }

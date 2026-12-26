@@ -99,16 +99,33 @@ func TestFlowStateLattice(t *testing.T) {
 	}
 
 	// Verify holderMutates and priorNilCheck union across meet and participate in equal/clone.
+	kOk := holderKey{root: vOk}
+	kErr := holderKey{root: vErr}
+	kOkStore := holderKey{root: vOk, fields: "store"}
+	kOkLog := holderKey{root: vOk, fields: "log"}
+	kOkStoreSub := holderKey{root: vOk, fields: "store.sub"}
+	if !kOk.isPrefixOf(kOkStore) || !kOkStore.isPrefixOf(kOkStoreSub) || kOkStore.isPrefixOf(kOkLog) || kOkStore.overlaps(kOkLog) {
+		t.Fatal("holderKey prefix/overlap logic mismatch")
+	}
+	if kOkStore.isPrefixOf(holderKey{root: vOk, fields: "store2"}) {
+		t.Fatal("holderKey prefix must enforce dot boundary")
+	}
+	if got := kOkStore.relativeSuffix(kOkStoreSub); got != "sub" {
+		t.Fatalf("relativeSuffix = %q, want %q", got, "sub")
+	}
+	if got := kOkStore.join("sub"); got != kOkStoreSub {
+		t.Fatalf("join = %+v, want %+v", got, kOkStoreSub)
+	}
 	var mutA, mutB bitSet
 	mutA.set(0)
 	mutB.set(1)
 	e1 := flowState{reachable: true}
 	e1.priorNilCheck.set(0)
-	e1.addHolderMutates(vOk, mutA)
+	e1.addHolderMutates(kOk, mutA)
 	e2 := flowState{reachable: true}
 	e2.priorNilCheck.set(1)
-	e2.addHolderMutates(vOk, mutB)
-	e2.setHolderMutates(vErr, mutA)
+	e2.addHolderMutates(kOk, mutB)
+	e2.setHolderMutates(kErr, mutA)
 	if e1.equal(e2) {
 		t.Fatal("distinct holderMutates/priorNilCheck states should not be equal")
 	}
@@ -116,17 +133,17 @@ func TestFlowStateLattice(t *testing.T) {
 	if !eMerged.priorNilCheck.has(0) || !eMerged.priorNilCheck.has(1) {
 		t.Fatalf("meetFlowState should union priorNilCheck, got %+v", eMerged.priorNilCheck)
 	}
-	if !eMerged.holderMutates[vOk].has(0) || !eMerged.holderMutates[vOk].has(1) {
-		t.Fatalf("meetFlowState should union holderMutates[vOk], got %+v", eMerged.holderMutates[vOk])
+	if !eMerged.holderMutates[kOk].has(0) || !eMerged.holderMutates[kOk].has(1) {
+		t.Fatalf("meetFlowState should union holderMutates[kOk], got %+v", eMerged.holderMutates[kOk])
 	}
-	if !eMerged.holderMutates[vErr].has(0) {
-		t.Fatalf("meetFlowState should preserve holderMutates[vErr], got %+v", eMerged.holderMutates[vErr])
+	if !eMerged.holderMutates[kErr].has(0) {
+		t.Fatalf("meetFlowState should preserve holderMutates[kErr], got %+v", eMerged.holderMutates[kErr])
 	}
 	if !eMerged.equal(eMerged.clone()) {
 		t.Fatal("cloned state with holderMutates/priorNilCheck should equal original")
 	}
-	eMerged.setHolderMutates(vErr, bitSet{})
-	if _, ok := eMerged.holderMutates[vErr]; ok {
+	eMerged.setHolderMutates(kErr, bitSet{})
+	if _, ok := eMerged.holderMutates[kErr]; ok {
 		t.Fatalf("setHolderMutates with empty bitSet should delete entry, got %+v", eMerged.holderMutates)
 	}
 
@@ -186,22 +203,22 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatalf("mergeEvaluatedNonNil failed to upgrade proven bit: %+v", ptMerge)
 	}
 
-	// Verify provenOkLinks / provenFalseOkLinks and addrHolders in clone/equal/meet.
+	// Verify provenOkLinks / provenFalseOkLinks, addrHolders, and knownNil in clone/equal/meet.
 	var plA, plB flowState
 	plA.reachable, plB.reachable = true, true
 	plA.addOkLink(vOk, 0)
 	plA.addProvenOkLink(vOk, 0)
 	plA.addFalseOkLink(vOk, 1)
 	plA.addProvenFalseOkLink(vOk, 1)
-	plA.addAddrHolders(vErr, mutA)
+	plA.addAddrHolders(kErr, mutA)
 	plB.setProvenNonNil(0)
 	plB.setProvenNonNil(1)
-	plB.addAddrHolders(vErr, mutB)
+	plB.addAddrHolders(kErr, mutB)
 	plMeet := meetFlowState(plA, plB)
 	if !plMeet.provenOkLinks[vOk].has(0) || !plMeet.provenFalseOkLinks[vOk].has(1) {
 		t.Fatalf("meetFlowState lost proven ok links: %+v", plMeet)
 	}
-	if !plMeet.addrHolders[vErr].has(0) || !plMeet.addrHolders[vErr].has(1) {
+	if !plMeet.addrHolders[kErr].has(0) || !plMeet.addrHolders[kErr].has(1) {
 		t.Fatalf("meetFlowState failed to union addrHolders: %+v", plMeet.addrHolders)
 	}
 	if !plMeet.equal(plMeet.clone()) {
@@ -215,9 +232,45 @@ func TestFlowStateLattice(t *testing.T) {
 	if !plMeet.nonNil.has(1) || plMeet.policyTrusted.has(1) {
 		t.Fatalf("promoteFalseOkLink should restore Proven status: %+v", plMeet)
 	}
-	plMeet.deleteAddrHolders(vErr)
+	plMeet.deleteAddrSubtree(kErr)
 	if len(plMeet.addrHolders) != 0 {
-		t.Fatalf("deleteAddrHolders failed: %+v", plMeet.addrHolders)
+		t.Fatalf("deleteAddrSubtree failed: %+v", plMeet.addrHolders)
+	}
+
+	// Verify knownNil intersects on meet and blocks err/ok link promotion.
+	knA := flowState{reachable: true}
+	knA.knownNil.set(0)
+	knA.knownNil.set(1)
+	knA.addErrLink(vErr, 0)
+	knA.addOkLink(vOk, 0)
+	knA.addProvenOkLink(vOk, 0)
+	knA.addFalseOkLink(vOk, 1)
+	knA.addProvenFalseOkLink(vOk, 1)
+	knB := flowState{reachable: true}
+	knB.knownNil.set(0)
+	if knA.equal(knB) {
+		t.Fatal("distinct knownNil states should not be equal")
+	}
+	knMeet := meetFlowState(knA, knB)
+	if !knMeet.knownNil.has(0) || knMeet.knownNil.has(1) {
+		t.Fatalf("meetFlowState should intersect knownNil, got %+v", knMeet.knownNil)
+	}
+	if !knMeet.equal(knMeet.clone()) {
+		t.Fatal("cloned state with knownNil should equal original")
+	}
+	knA.promoteErrLink(vErr)
+	knA.promoteOkLink(vOk)
+	knA.promoteFalseOkLink(vOk)
+	if !knA.nonNil.isEmpty() {
+		t.Fatalf("knownNil must block err/ok promotion, got nonNil=%+v", knA.nonNil)
+	}
+	knA.setProvenNonNil(0)
+	if knA.knownNil.has(0) {
+		t.Fatalf("setProvenNonNil should clear knownNil: %+v", knA.knownNil)
+	}
+	knA.setPolicyTrustedNonNil(1)
+	if knA.knownNil.has(1) {
+		t.Fatalf("setPolicyTrustedNonNil should clear knownNil: %+v", knA.knownNil)
 	}
 
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.
@@ -225,26 +278,31 @@ func TestFlowStateLattice(t *testing.T) {
 	wtA.mut.set(0)
 	wtB.refs.set(1)
 	hw1 := flowState{reachable: true}
-	hw1.addHolderTaint(vOk, holderTaint{writes: closureWriteMap{vErr: wtA}})
+	hw1.addHolderTaint(kOkStore, holderTaint{writes: closureWriteMap{kErr: wtA}})
+	hw1.addHolderTaint(kOkLog, holderTaint{mut: mutA})
 	hw2 := flowState{reachable: true}
-	hw2.addHolderTaint(vOk, holderTaint{writes: closureWriteMap{vErr: wtB}})
+	hw2.addHolderTaint(kOkStore, holderTaint{writes: closureWriteMap{kErr: wtB}})
 	if hw1.equal(hw2) {
 		t.Fatal("distinct holderWrites states should not be equal")
 	}
 	hwMerged := meetFlowState(hw1, hw2)
-	if !hwMerged.holderWrites[vOk][vErr].mut.has(0) || !hwMerged.holderWrites[vOk][vErr].refs.has(1) {
+	if !hwMerged.holderWrites[kOkStore][kErr].mut.has(0) || !hwMerged.holderWrites[kOkStore][kErr].refs.has(1) {
 		t.Fatalf("meetFlowState failed to union holderWrites: %+v", hwMerged.holderWrites)
 	}
 	if !hwMerged.equal(hwMerged.clone()) {
 		t.Fatal("cloned state with holderWrites should equal original")
 	}
-	hwMerged.setHolderTaint(vOk, holderTaint{})
+	hwMerged.setHolderTaint(kOkStore, holderTaint{})
 	if len(hwMerged.holderWrites) != 0 {
 		t.Fatalf("setHolderTaint with empty writes should delete entry: %+v", hwMerged.holderWrites)
 	}
-	hw1.deleteHolderTaint(vOk)
-	if len(hw1.holderWrites) != 0 {
-		t.Fatalf("deleteHolderTaint should clear holderWrites: %+v", hw1.holderWrites)
+	hw1.deleteHolderSubtree(kOkStore)
+	if len(hw1.holderWrites) != 0 || !hw1.holderMutates[kOkLog].has(0) {
+		t.Fatalf("deleteHolderSubtree(store) should clear store only and keep sibling log: writes=%+v mut=%+v", hw1.holderWrites, hw1.holderMutates)
+	}
+	hw1.deleteHolderSubtree(kOk)
+	if len(hw1.holderMutates) != 0 {
+		t.Fatalf("deleteHolderSubtree(root) should clear all descendants: %+v", hw1.holderMutates)
 	}
 }
 
@@ -505,7 +563,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isMapType(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil) || isDirectUnsafePointer(nil) {
+	if implementsError(nil) || isMapType(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -3829,5 +3887,643 @@ func deeplyNestedClosuresLinearTime(p *S) {
 				}
 			}
 		})
+	}
+}
+
+func TestTypeCanHoldAddr(t *testing.T) {
+	src := `package addrtypes
+
+import (
+	"database/sql"
+	"encoding/json"
+	"log"
+	"os"
+	"sync"
+	"testing"
+	"unsafe"
+)
+
+type S struct{ X int }
+type NamedPP **S
+type ValErr struct{ Msg string }
+func (ValErr) Error() string { return "" }
+type PtrErr struct{ Msg string }
+func (*PtrErr) Error() string { return "" }
+
+type LocalPP struct{ pp **S }
+type LocalOnlyInt struct{ x int }
+type RecNoAddr struct {
+	next *RecNoAddr
+	x    int
+}
+type RecWithAddr struct {
+	next *RecWithAddr
+	pp   **S
+}
+type Box[T any] struct{ V T }
+
+var (
+	vInt         int
+	vBool        bool
+	vErr         error
+	vUnsafe      unsafe.Pointer
+	vAny         any
+	vPtrS        *S
+	vPP          **S
+	vNamedPP     NamedPP
+	vPtrErr      *error
+	vPtrBool     *bool
+	vPtrValErr   *ValErr
+	vPtrPtrErr   *PtrErr
+	vPPPtrErr    **PtrErr
+	vDecoder     *json.Decoder
+	vSQLRow      *sql.Row
+	vOSFile      *os.File
+	vLogger      *log.Logger
+	vOnce        *sync.Once
+	vTestingT    *testing.T
+	vVoidFn      func()
+	vRetPPFn     func() **S
+	vSlicePP     []**S
+	vSlicePtr    []*S
+	vArrPP       [2]**S
+	vChanPP      chan **S
+	vMapValPP    map[string]**S
+	vMapKeyPP    map[**S]int
+	vLocalPP     *LocalPP
+	vLocalInt    *LocalOnlyInt
+	vRecNoAddr   *RecNoAddr
+	vRecWithAddr *RecWithAddr
+)
+
+func genericParam[T any](x T) { _ = x }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "addrtypes.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("addrtypes", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+	varType := func(name string) types.Type {
+		t.Helper()
+		obj := pkg.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("missing symbol %q", name)
+		}
+		return obj.Type()
+	}
+	tpSig := pkg.Scope().Lookup("genericParam").Type().(*types.Signature)
+	tpType := tpSig.TypeParams().At(0)
+	tupleNoAddr := types.NewTuple(types.NewVar(token.NoPos, pkg, "a", varType("vInt")))
+	tupleWithAddr := types.NewTuple(types.NewVar(token.NoPos, pkg, "a", varType("vPP")))
+
+	tests := []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{name: "nil", typ: nil, want: false},
+		{name: "int", typ: varType("vInt"), want: false},
+		{name: "bool", typ: varType("vBool"), want: false},
+		{name: "error", typ: varType("vErr"), want: false},
+		{name: "unsafe.Pointer", typ: varType("vUnsafe"), want: true},
+		{name: "any", typ: varType("vAny"), want: true},
+		{name: "type param", typ: tpType, want: true},
+		{name: "*S", typ: varType("vPtrS"), want: false},
+		{name: "**S", typ: varType("vPP"), want: true},
+		{name: "named **S", typ: varType("vNamedPP"), want: true},
+		{name: "*error", typ: varType("vPtrErr"), want: true},
+		{name: "*bool", typ: varType("vPtrBool"), want: true},
+		{name: "*ValErr", typ: varType("vPtrValErr"), want: true},
+		{name: "*PtrErr", typ: varType("vPtrPtrErr"), want: false},
+		{name: "**PtrErr", typ: varType("vPPPtrErr"), want: true},
+		{name: "*json.Decoder", typ: varType("vDecoder"), want: false},
+		{name: "*sql.Row", typ: varType("vSQLRow"), want: false},
+		{name: "*os.File", typ: varType("vOSFile"), want: false},
+		{name: "*log.Logger", typ: varType("vLogger"), want: false},
+		{name: "*sync.Once", typ: varType("vOnce"), want: false},
+		{name: "*testing.T", typ: varType("vTestingT"), want: false},
+		{name: "func()", typ: varType("vVoidFn"), want: false},
+		{name: "func() **S", typ: varType("vRetPPFn"), want: true},
+		{name: "[]**S", typ: varType("vSlicePP"), want: true},
+		{name: "[]*S", typ: varType("vSlicePtr"), want: false},
+		{name: "[2]**S", typ: varType("vArrPP"), want: true},
+		{name: "chan **S", typ: varType("vChanPP"), want: true},
+		{name: "map[string]**S", typ: varType("vMapValPP"), want: true},
+		{name: "map[**S]int", typ: varType("vMapKeyPP"), want: true},
+		{name: "local struct with unexported **S", typ: varType("vLocalPP"), want: true},
+		{name: "local struct with int", typ: varType("vLocalInt"), want: false},
+		{name: "recursive without addr", typ: varType("vRecNoAddr"), want: false},
+		{name: "recursive with addr", typ: varType("vRecWithAddr"), want: true},
+		{name: "tuple without addr", typ: tupleNoAddr, want: false},
+		{name: "tuple with addr", typ: tupleWithAddr, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeCanHoldAddr(tc.typ, pkg); got != tc.want {
+				t.Errorf("typeCanHoldAddr(%v) = %v, want %v", tc.typ, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReceiverPathTaintClosureNonNilKnownNilAndDerefUpgrade(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func Nil(_ TestingT, _ any, _ ...any)     {}
+func NoError(_ TestingT, _ error, _ ...any) {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func Nil(_ TestingT, _ any, _ ...any) bool    { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"fix5/fix5.go": `package fix5
+
+import (
+	"errors"
+	"log"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+func (s *S) Method() {}
+func (s *S) Close()  {}
+
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type Store interface {
+	Tx(func() error) error
+	OnReset(func())
+	Reset()
+}
+
+type Logger interface {
+	Info(string)
+}
+
+type Nested struct {
+	b Store
+	c Store
+}
+
+func (n *Nested) Reset() {}
+
+type Box struct {
+	pp **S
+}
+
+func (b *Box) SetPP(pp **S) {
+	if b != nil {
+		b.pp = pp
+	}
+}
+
+func (b *Box) Clear() {}
+
+type Service struct {
+	store Store
+	log   Logger
+	a     *Nested
+	box   *Box
+	cbs   []Store
+}
+
+func (s *Service) OnReset(_ func()) {}
+func (s *Service) Reset()           {}
+
+type EmbeddedSvc struct {
+	Store
+	log Logger
+}
+
+func (e *EmbeddedSvc) Reset() {}
+
+func open() (*S, error)          { return &S{}, nil }
+func openMyErr() (*MyErr, error) { return &MyErr{}, nil }
+func load() *S                   { return &S{} }
+func runAll(_ *Service)          {}
+
+func receiverPathScopeMatrix(s, fresh *Service, freshStore Store) {
+	if s == nil || fresh == nil {
+		return
+	}
+	// Sibling call s.log.Info does not kill u tainted on s.store.
+	var u *S
+	err := s.store.Tx(func() error {
+		u = load()
+		return nil
+	})
+	if err != nil || u == nil {
+		return
+	}
+	s.log.Info("ok")
+	_ = u.X
+
+	// Same path s.store.Reset kills u.
+	s.store.Reset()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Root method s.Reset matches descendant {s, "store"}.
+	u = &S{}
+	s.Reset()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Passing root s to runAll(s) matches descendant {s, "store"}.
+	u = &S{}
+	runAll(s)
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Copying s2 := s preserves path scoping: s2.log is safe, s2.store kills.
+	u = &S{}
+	s2 := s
+	s2.log.Info("still ok")
+	_ = u.X
+	s2.store.Reset()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Overwriting s.store clears {s, "store"} and {s, "store.*"}.
+	u = &S{}
+	s.store = freshStore
+	s.store.Reset()
+	_ = u.X
+
+	// Reassigning root s = fresh clears all {s, *}.
+	var v *S
+	_ = s.store.Tx(func() error {
+		v = load()
+		return nil
+	})
+	if v == nil {
+		return
+	}
+	s = fresh
+	s.store.Reset()
+	_ = v.X
+}
+
+func nestedPathsAndRootTaintAndPromotedMethods(s *Service, es *EmbeddedSvc) {
+	if s == nil || s.a == nil || es == nil {
+		return
+	}
+	// Nested s.a.b vs sibling s.a.c vs ancestor s.a.
+	var p *S
+	s.a.b.OnReset(func() { p = nil })
+	p = &S{}
+	s.a.c.Reset()
+	s.log.Info("ok")
+	_ = p.X
+	s.a.Reset()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Root taint s.OnReset affects s.log.Info.
+	var q *S
+	s.OnReset(func() { q = nil })
+	q = &S{}
+	s.log.Info("root tainted")
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+
+	// Promoted interface method es.Tx taints {es, "Store"}, not es.log.
+	var r *S
+	_ = es.Tx(func() error {
+		r = load()
+		return nil
+	})
+	if r == nil {
+		return
+	}
+	es.log.Info("ok")
+	_ = r.X
+	es.Reset()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+}
+
+func closureInstallAndDeferredRefAndAddrHoldersScoped(s *Service) {
+	if s == nil || s.box == nil {
+		return
+	}
+	var p *S
+	logClosure := func() {
+		if s != nil {
+			s.log.Info("x")
+		}
+	}
+	storeClosure := func() {
+		if s != nil {
+			s.store.Reset()
+		}
+	}
+	install := func() {
+		if s != nil {
+			s.store.OnReset(func() { p = nil })
+		}
+	}
+	install()
+	p = &S{}
+	logClosure()
+	_ = p.X
+	storeClosure()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Receiver-path-scoped addrHolders: s.box.SetPP(&q) does not taint s.log.
+	var q *S
+	s.box.SetPP(&q)
+	q = &S{}
+	s.log.Info("ok")
+	_ = q.X
+	// Copying s2 := s preserves holderRefs, holderWrites, and addrHolders scoping.
+	var r *S
+	var deferred func()
+	s.store.OnReset(func() { deferred() })
+	var writer func()
+	s.store.OnReset(func() { writer = func() { r = nil } })
+	s2 := s
+	s2.log.Info("still ok")
+	_ = q.X
+	deferred = func() { r = nil }
+	r = &S{}
+	s2.store.Reset()
+	_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+	_ = writer
+	s2.box.Clear()
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+
+	// Indexed field path s.cbs[0] does not taint sibling s.log.
+	var idxPtr *S
+	if len(s.cbs) > 0 {
+		s.cbs[0].OnReset(func() { idxPtr = nil })
+		idxPtr = &S{}
+		s.log.Info("ok")
+		_ = idxPtr.X
+		s.cbs[0].Reset()
+		_ = idxPtr.X // want "pointer \"idxPtr\" is used in this function but never nil-checked"
+	}
+
+	// Range overwriting s.store clears {s, "store"} taint.
+	var cleared *S
+	s.store.OnReset(func() { cleared = nil })
+	cleared = &S{}
+	for _, s.store = range s.cbs {
+		s.store.Reset()
+	}
+	_ = cleared
+}
+
+func closureNonNilWriteEdgeCases(p, q *S) {
+	// Unguarded var initialized inside closure is still NG001.
+	var unguarded *S
+	init := func() { unguarded = &S{} }
+	init()
+	_ = unguarded.X // want "pointer \"unguarded\" is used in this function but never nil-checked"
+
+	// Guarded pointer written with new(S) stays safe.
+	if p == nil || q == nil {
+		return
+	}
+	resetNew := func() { p = new(S) }
+	resetNew()
+	_ = p.X
+
+	// Guarded pointer written with unknown call is still killed.
+	resetLoad := func() { q = load() }
+	resetLoad()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func knownNilVariantsBlockPromotion(t *testing.T) {
+	res1, err1 := open()
+	if res1 == nil && err1 == nil {
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+	}
+
+	res2, err2 := open()
+	if res2 != nil {
+		res2.Close()
+	} else {
+		if err2 == nil {
+			_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+		}
+	}
+
+	res3, err3 := open()
+	switch res3 {
+	case nil:
+		if err3 == nil {
+			_ = res3.X // want "pointer \"res3\" has a nil check that may not cover this use"
+		}
+	}
+
+	res4, err4 := open()
+	if assert.Nil(t, res4) {
+		if err4 == nil {
+			_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
+		}
+	}
+
+	res5, err5 := open()
+	if !assert.NotNil(t, res5) {
+		if err5 == nil {
+			_ = res5.X // want "pointer \"res5\" has a nil check that may not cover this use"
+		}
+	}
+
+	res6, err6 := open()
+	if res6 == nil {
+		alias := res6
+		if err6 == nil {
+			_ = alias.X // want "pointer \"alias\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Equality with known-nil var propagates knownNil and blocks promotion.
+	var zero *S
+	res7, err7 := open()
+	if res7 == zero {
+		if err7 == nil {
+			_ = res7.X // want "pointer \"res7\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Typed-nil reassignment kills errLink and sets knownNil.
+	res8, err8 := open()
+	res8 = (*S)(nil)
+	if err8 == nil {
+		_ = res8.X // want "pointer \"res8\" is used in this function but never nil-checked"
+	}
+
+	// Non-exiting nil check before err check clears knownNil at merge.
+	res9, err9 := open()
+	if res9 == nil {
+		log.Print("nil before err")
+	}
+	if err9 != nil {
+		return
+	}
+	_ = res9.X
+
+	// require.Nil followed by require.NoError blocks err promotion.
+	res10, err10 := open()
+	require.Nil(t, res10)
+	require.NoError(t, err10)
+	_ = res10.X // want "pointer \"res10\" has a nil check that may not cover this use"
+}
+
+func knownNilWithErrorsAsEdgeCases(err, otherErr error) {
+	// Explicit nil before ok := errors.As still promotes on ok.
+	var target *MyErr
+	target = nil
+	ok := errors.As(err, &target)
+	if ok {
+		_ = target.Msg
+	}
+
+	// Prior contradicted errLink is not revived by an ignored errors.As call.
+	res, rerr := openMyErr()
+	if res == nil {
+		_ = errors.As(otherErr, &res)
+		if rerr == nil {
+			_ = res.Msg // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+}
+
+func policyTrustedUpgradeVsNonPropagatingAndNoLint() {
+	// Pointer-receiver method call does NOT upgrade PolicyTrusted -> Proven.
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	res1.Method()
+	if res1 == nil {
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+	}
+
+	// Nolint-suppressed deref does NOT upgrade PolicyTrusted -> Proven.
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	_ = res2.X //nolint:nilguard
+	if res2 == nil {
+		_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+	}
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "fix5")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryIncompleteGuard,  // receiverPathScopeMatrix u s.store.Reset
+				CategoryIncompleteGuard,  // receiverPathScopeMatrix u s.Reset
+				CategoryIncompleteGuard,  // receiverPathScopeMatrix u runAll(s)
+				CategoryIncompleteGuard,  // receiverPathScopeMatrix u s2.store.Reset
+				CategoryUnguardedPointer, // nestedPathsAndRootTaintAndPromotedMethods p
+				CategoryUnguardedPointer, // nestedPathsAndRootTaintAndPromotedMethods q
+				CategoryIncompleteGuard,  // nestedPathsAndRootTaintAndPromotedMethods r
+				CategoryUnguardedPointer, // closureInstallAndDeferredRefAndAddrHoldersScoped p
+				CategoryUnguardedPointer, // closureInstallAndDeferredRefAndAddrHoldersScoped r
+				CategoryUnguardedPointer, // closureInstallAndDeferredRefAndAddrHoldersScoped q
+				CategoryUnguardedPointer, // closureInstallAndDeferredRefAndAddrHoldersScoped idxPtr
+				CategoryUnguardedPointer, // closureNonNilWriteEdgeCases unguarded
+				CategoryIncompleteGuard,  // closureNonNilWriteEdgeCases q
+				CategoryIncompleteGuard,  // knownNilVariantsBlockPromotion res1
+				CategoryIncompleteGuard,  // knownNilVariantsBlockPromotion res2
+				CategoryIncompleteGuard,  // knownNilVariantsBlockPromotion res3
+				CategoryIncompleteGuard,  // knownNilVariantsBlockPromotion res4
+				CategoryIncompleteGuard,  // knownNilVariantsBlockPromotion res5
+				CategoryUnguardedPointer, // knownNilVariantsBlockPromotion alias
+				CategoryUnguardedPointer, // knownNilVariantsBlockPromotion res7
+				CategoryUnguardedPointer, // knownNilVariantsBlockPromotion res8
+				CategoryIncompleteGuard,  // knownNilVariantsBlockPromotion res10
+				CategoryIncompleteGuard,  // knownNilWithErrorsAsEdgeCases res
+				CategoryIncompleteGuard,  // policyTrustedUpgradeVsNonPropagatingAndNoLint res1
+				CategoryIncompleteGuard,  // policyTrustedUpgradeVsNonPropagatingAndNoLint res2
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestDefaultModeKnownNilBlocksMapOkPromotion(t *testing.T) {
+	src := `package defkn
+
+type S struct{ X int }
+
+func mapOkBlockedByPriorNilCheck(m map[string]*S, k string) {
+	v, ok := m[k]
+	if v == nil {
+		if ok {
+			_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
+		}
+	}
+}
+`
+	dir := writeTestFiles(t, map[string]string{"defkn/defkn.go": src})
+	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "defkn")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	diags := results[0].Diagnostics
+	if len(diags) != 1 || diags[0].Category != CategoryIncompleteGuard {
+		t.Fatalf("got diagnostics %+v, want 1 NG004", diags)
+	}
+}
+
+func TestDisableNoLintPolicyTrustedDerefDoesNotUpgrade(t *testing.T) {
+	src := `package plugup
+
+type S struct{ X int }
+
+func open() (*S, error) { return &S{}, nil }
+
+func suppressedDerefDoesNotUpgradeInPluginMode() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	_ = res.X //nolint:nilguard
+	if res == nil {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}
+`
+	dir := writeTestFiles(t, map[string]string{"plugup/plugup.go": src})
+	results := analysistest.Run(t, dir, NewAnalyzer(Config{DisableNoLint: true}), "plugup")
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	diags := results[0].Diagnostics
+	if len(diags) != 1 || diags[0].Category != CategoryIncompleteGuard {
+		t.Fatalf("got diagnostics %+v, want 1 NG004", diags)
 	}
 }

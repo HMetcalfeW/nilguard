@@ -140,9 +140,11 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 			if op == token.NEQ {
 				whenTrue.setProvenNonNil(pid)
 				whenFalse.revokePolicyTrusted(pid)
+				whenFalse.knownNil.set(pid)
 			} else {
 				whenFalse.setProvenNonNil(pid)
 				whenTrue.revokePolicyTrusted(pid)
+				whenTrue.knownNil.set(pid)
 			}
 		}
 	}
@@ -170,6 +172,9 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowSta
 		} else {
 			whenTrue.setProvenNonNil(lhsPID)
 		}
+	} else if in.knownNil.has(rhsPID) {
+		whenTrue.revokePolicyTrusted(lhsPID)
+		whenTrue.knownNil.set(lhsPID)
 	}
 	if in.nonNil.has(lhsPID) {
 		if in.policyTrusted.has(lhsPID) {
@@ -177,6 +182,9 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowSta
 		} else {
 			whenTrue.setProvenNonNil(rhsPID)
 		}
+	} else if in.knownNil.has(lhsPID) {
+		whenTrue.revokePolicyTrusted(rhsPID)
+		whenTrue.knownNil.set(rhsPID)
 	}
 }
 
@@ -231,6 +239,7 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 				whenFalse.priorNilCheck.set(pid)
 				whenTrue.setProvenNonNil(pid)
 				whenFalse.revokePolicyTrusted(pid)
+				whenFalse.knownNil.set(pid)
 			}
 		}
 	case testifyAssertNil:
@@ -242,6 +251,7 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 						whenFalse.priorNilCheck.set(pid)
 						whenFalse.setProvenNonNil(pid)
 						whenTrue.revokePolicyTrusted(pid)
+						whenTrue.knownNil.set(pid)
 					}
 				}
 				whenTrue.promoteErrLink(obj)

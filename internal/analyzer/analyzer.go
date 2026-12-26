@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"go/types"
 	"slices"
 	"strings"
 	"unicode"
@@ -140,7 +139,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	noLint := buildNoLintIndex(pass)
 	generatedFiles := buildGeneratedFileIndex(pass)
 	fileIndex := buildFileIndex(pass)
-	closureTypeCache := make(map[types.Type]bool)
+	typeCaches := newFlowTypeCaches()
 
 	nodeFilter := []ast.Node{
 		(*ast.FuncDecl)(nil),
@@ -173,7 +172,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if body == nil {
 			return false
 		}
-		pending = append(pending, checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, closureTypeCache)...)
+		pending = append(pending, checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, typeCaches)...)
 		return true
 	})
 

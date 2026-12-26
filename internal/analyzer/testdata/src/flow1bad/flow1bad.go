@@ -806,3 +806,36 @@ func errorsAsNonExitingFallthroughUnsafe(err error) {
 	}
 	_ = target.Msg // want "pointer \"target\" is used in this function but never nil-checked"
 }
+
+// --- Mixed closure writes and known-nil blocking err promotion ---
+
+func closureMixedWriteKillsGuard(p *S, flag bool) {
+	if p == nil {
+		return
+	}
+	reset := func(b bool) {
+		if b {
+			p = &S{}
+		} else {
+			p = nil
+		}
+	}
+	reset(flag)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func nilCheckedBeforeErrCheckStillNilUnsafe() {
+	res, err := open()
+	if res == nil {
+		if err == nil {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+}
+
+func requireNilBeforeRequireNoErrorStillNilUnsafe(t *testing.T) {
+	res, err := open()
+	require.Nil(t, res)
+	require.NoError(t, err)
+	_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+}
