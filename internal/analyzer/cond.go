@@ -139,12 +139,10 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 			whenFalse.priorNilCheck.set(pid)
 			if op == token.NEQ {
 				whenTrue.setProvenNonNil(pid)
-				whenFalse.revokePolicyTrusted(pid)
-				whenFalse.knownNil.set(pid)
+				whenFalse.revokeAndMarkKnownNil(pid)
 			} else {
 				whenFalse.setProvenNonNil(pid)
-				whenTrue.revokePolicyTrusted(pid)
-				whenTrue.knownNil.set(pid)
+				whenTrue.revokeAndMarkKnownNil(pid)
 			}
 		}
 	}
@@ -173,8 +171,7 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowSta
 			whenTrue.setProvenNonNil(lhsPID)
 		}
 	} else if in.knownNil.has(rhsPID) {
-		whenTrue.revokePolicyTrusted(lhsPID)
-		whenTrue.knownNil.set(lhsPID)
+		whenTrue.revokeAndMarkKnownNil(lhsPID)
 	}
 	if in.nonNil.has(lhsPID) {
 		if in.policyTrusted.has(lhsPID) {
@@ -183,8 +180,7 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowSta
 			whenTrue.setProvenNonNil(rhsPID)
 		}
 	} else if in.knownNil.has(lhsPID) {
-		whenTrue.revokePolicyTrusted(rhsPID)
-		whenTrue.knownNil.set(rhsPID)
+		whenTrue.revokeAndMarkKnownNil(rhsPID)
 	}
 }
 
@@ -202,7 +198,9 @@ func nilCompareIdent(info *types.Info, expr ast.Expr) *ast.Ident {
 func (f *funcFlow) condIdent(id *ast.Ident, in flowState) (flowState, flowState) {
 	whenTrue, whenFalse := in.clone(), in.clone()
 	if obj := f.info.ObjectOf(id); obj != nil {
+		whenTrue.applyNilLinks(whenTrue.trueNilLinks, obj)
 		whenTrue.promoteOkLink(obj)
+		whenFalse.applyNilLinks(whenFalse.falseNilLinks, obj)
 		whenFalse.promoteFalseOkLink(obj)
 	}
 	return whenTrue, whenFalse
@@ -238,8 +236,7 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 				whenTrue.priorNilCheck.set(pid)
 				whenFalse.priorNilCheck.set(pid)
 				whenTrue.setProvenNonNil(pid)
-				whenFalse.revokePolicyTrusted(pid)
-				whenFalse.knownNil.set(pid)
+				whenFalse.revokeAndMarkKnownNil(pid)
 			}
 		}
 	case testifyAssertNil:
@@ -250,8 +247,7 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 						whenTrue.priorNilCheck.set(pid)
 						whenFalse.priorNilCheck.set(pid)
 						whenFalse.setProvenNonNil(pid)
-						whenTrue.revokePolicyTrusted(pid)
-						whenTrue.knownNil.set(pid)
+						whenTrue.revokeAndMarkKnownNil(pid)
 					}
 				}
 				whenTrue.promoteErrLink(obj)

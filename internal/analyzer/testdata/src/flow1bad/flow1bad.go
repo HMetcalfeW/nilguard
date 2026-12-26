@@ -839,3 +839,27 @@ func requireNilBeforeRequireNoErrorStillNilUnsafe(t *testing.T) {
 	require.NoError(t, err)
 	_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
 }
+
+// --- Bool-alias nil revocation ---
+
+func boolAliasMissingRevokesPolicyTrustedUnsafe() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	missing := res == nil
+	if missing {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}
+
+func boolAliasNotOkRevokesPolicyTrustedUnsafe() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	ok := res != nil
+	if !ok {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}

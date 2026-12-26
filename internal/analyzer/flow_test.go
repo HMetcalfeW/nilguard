@@ -9,6 +9,7 @@ import (
 	"go/version"
 	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/analysistest"
@@ -115,6 +116,13 @@ func TestFlowStateLattice(t *testing.T) {
 	}
 	if got := kOkStore.join("sub"); got != kOkStoreSub {
 		t.Fatalf("join = %+v, want %+v", got, kOkStoreSub)
+	}
+	kDeep := kOk.join("a.b.c.d.e")
+	if kDeep.fields != "a.b.c" {
+		t.Fatalf("capHolderKey via join = %q, want %q", kDeep.fields, "a.b.c")
+	}
+	if kDeepAgain := kDeep.join("f"); kDeepAgain != kDeep {
+		t.Fatalf("joining onto depth-capped key grew to %+v, want %+v", kDeepAgain, kDeep)
 	}
 	var mutA, mutB bitSet
 	mutA.set(0)
@@ -237,15 +245,14 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatalf("deleteAddrSubtree failed: %+v", plMeet.addrHolders)
 	}
 
-	// Verify knownNil intersects on meet and blocks err/ok link promotion.
+	// Verify knownNil intersects on meet, blocks policy-trusted err/ok promotion,
+	// and never blocks provenOkLinks / provenFalseOkLinks.
 	knA := flowState{reachable: true}
 	knA.knownNil.set(0)
 	knA.knownNil.set(1)
 	knA.addErrLink(vErr, 0)
 	knA.addOkLink(vOk, 0)
-	knA.addProvenOkLink(vOk, 0)
 	knA.addFalseOkLink(vOk, 1)
-	knA.addProvenFalseOkLink(vOk, 1)
 	knB := flowState{reachable: true}
 	knB.knownNil.set(0)
 	if knA.equal(knB) {
@@ -262,15 +269,41 @@ func TestFlowStateLattice(t *testing.T) {
 	knA.promoteOkLink(vOk)
 	knA.promoteFalseOkLink(vOk)
 	if !knA.nonNil.isEmpty() {
-		t.Fatalf("knownNil must block err/ok promotion, got nonNil=%+v", knA.nonNil)
+		t.Fatalf("knownNil must block policy-trusted err/ok promotion, got nonNil=%+v", knA.nonNil)
 	}
-	knA.setProvenNonNil(0)
-	if knA.knownNil.has(0) {
-		t.Fatalf("setProvenNonNil should clear knownNil: %+v", knA.knownNil)
+	// Proven bool-alias links always promote and clear knownNil.
+	knA.addProvenOkLink(vOk, 0)
+	knA.addProvenFalseOkLink(vOk, 1)
+	knA.promoteOkLink(vOk)
+	if !knA.nonNil.has(0) || knA.policyTrusted.has(0) || knA.knownNil.has(0) {
+		t.Fatalf("provenOkLinks must promote through knownNil and clear it: %+v", knA)
 	}
-	knA.setPolicyTrustedNonNil(1)
-	if knA.knownNil.has(1) {
-		t.Fatalf("setPolicyTrustedNonNil should clear knownNil: %+v", knA.knownNil)
+	knA.promoteFalseOkLink(vOk)
+	if !knA.nonNil.has(1) || knA.policyTrusted.has(1) || knA.knownNil.has(1) {
+		t.Fatalf("provenFalseOkLinks must promote through knownNil and clear it: %+v", knA)
+	}
+
+	// Verify trueNilLinks / falseNilLinks bridge across meet with knownNil.
+	var nlA, nlB flowState
+	nlA.reachable, nlB.reachable = true, true
+	var bit0, bit1 bitSet
+	bit0.set(0)
+	bit1.set(1)
+	nlA.setTrueNilLinkSet(vOk, bit0)
+	nlA.setFalseNilLinkSet(vOk, bit1)
+	nlB.knownNil.set(0)
+	nlB.knownNil.set(1)
+	nlMeet := meetFlowState(nlA, nlB)
+	if !nlMeet.trueNilLinks[vOk].has(0) || !nlMeet.falseNilLinks[vOk].has(1) {
+		t.Fatalf("meetFlowState lost bridged nil links: %+v", nlMeet)
+	}
+	if !nlMeet.equal(nlMeet.clone()) {
+		t.Fatal("cloned state with nil links should equal original")
+	}
+	nlMeet.setPolicyTrustedNonNil(0)
+	nlMeet.applyNilLinks(nlMeet.trueNilLinks, vOk)
+	if nlMeet.nonNil.has(0) || !nlMeet.knownNil.has(0) {
+		t.Fatalf("applyNilLinks failed to revoke policy-trusted and set knownNil: %+v", nlMeet)
 	}
 
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.
@@ -4496,6 +4529,351 @@ func mapOkBlockedByPriorNilCheck(m map[string]*S, k string) {
 	diags := results[0].Diagnostics
 	if len(diags) != 1 || diags[0].Category != CategoryIncompleteGuard {
 		t.Fatalf("got diagnostics %+v, want 1 NG004", diags)
+	}
+}
+
+func TestHolderKeyDepthCapTerminatesOnLinkedListLoops(t *testing.T) {
+	src := `package listloop
+
+type node struct {
+	next   *node
+	parent *node
+	fn     func()
+}
+
+type S struct{ X int }
+
+func prependLinkedListLoop(items []int, p *S) {
+	if p == nil {
+		return
+	}
+	var head *node
+	for range items {
+		n := &node{fn: func() { p = nil }}
+		n.next = head
+		head = n
+	}
+	if head != nil && head.next != nil && head.next.next != nil && head.next.next.next != nil && head.next.next.next.next != nil && head.next.next.next.next.fn != nil {
+		head.next.next.next.next.fn()
+	}
+	_ = p.X
+}
+
+func parentPointerLoop(items []int, p *S) {
+	if p == nil {
+		return
+	}
+	cur := &node{fn: func() { p = nil }}
+	for range items {
+		child := &node{}
+		child.parent = cur
+		cur = child
+	}
+	if cur != nil && cur.parent != nil && cur.parent.fn != nil {
+		cur.parent.fn()
+	}
+	_ = p.X
+}
+
+func selfLinkLoop(items []int, p *S) {
+	if p == nil {
+		return
+	}
+	n := &node{fn: func() { p = nil }}
+	for range items {
+		n.next = n
+	}
+	if n.next != nil && n.next.fn != nil {
+		n.next.fn()
+	}
+	_ = p.X
+}
+
+func depthFourWeakUpdatePreservesSibling(p *S) {
+	type L4 struct {
+		d1 func()
+		d2 func()
+	}
+	type L3 struct{ c *L4 }
+	type L2 struct{ b *L3 }
+	type L1 struct{ a *L2 }
+	if p == nil {
+		return
+	}
+	root := &L1{a: &L2{b: &L3{c: &L4{}}}}
+	if root.a != nil && root.a.b != nil && root.a.b.c != nil {
+		root.a.b.c.d1 = func() { p = nil }
+		root.a.b.c.d2 = func() {}
+		root.a.b.c.d1()
+	}
+	_ = p.X
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "listloop.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("listloop", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := NewAnalyzer(Config{Strict: strict})
+			done := make(chan []analysis.Diagnostic, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				var diags []analysis.Diagnostic
+				pass := &analysis.Pass{
+					Analyzer:  a,
+					Fset:      fset,
+					Files:     []*ast.File{file},
+					Pkg:       pkg,
+					TypesInfo: info,
+					ResultOf: map[*analysis.Analyzer]any{
+						inspect.Analyzer: inspector.New([]*ast.File{file}),
+					},
+					Report: func(d analysis.Diagnostic) {
+						diags = append(diags, d)
+					},
+				}
+				if _, runErr := a.Run(pass); runErr != nil {
+					errCh <- runErr
+					return
+				}
+				done <- diags
+			}()
+
+			select {
+			case runErr := <-errCh:
+				t.Fatalf("strict=%v: analyzer run failed: %v", strict, runErr)
+			case diags := <-done:
+				if len(diags) != 4 {
+					t.Fatalf("strict=%v: got %d diagnostics (%+v), want 4", strict, len(diags), diags)
+				}
+				for i, d := range diags {
+					if d.Category != CategoryIncompleteGuard {
+						t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, CategoryIncompleteGuard)
+					}
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("strict=%v: fixpoint analysis hung on linked-list loop", strict)
+			}
+		})
+	}
+}
+
+func TestNonNilWriteClearsKnownNilAndBoolAliasNilLinks(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func False(_ TestingT, _ bool, _ ...any) {}
+`,
+		"nilalias/nilalias.go": `package nilalias
+
+import (
+	"log"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+type FnHolder struct{ Fn func() }
+
+func open() (*S, error) { return &S{}, nil }
+
+func nonNilWritesClearKnownNilEdgeCases() {
+	// *pp = &S{} clears knownNil without marking p non-nil.
+	var p *S
+	pp := &p
+	*pp = &S{}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// *pp = &S{} inside if res == nil must NOT revive contradicted errLink.
+	res1, err1 := open()
+	rp := &res1
+	if res1 == nil {
+		*rp = &S{}
+		if err1 == nil {
+			_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Closure res = &S{} inside if res == nil must NOT revive contradicted errLink.
+	res2, err2 := open()
+	fix := func() { res2 = &S{} }
+	if res2 == nil {
+		fix()
+		if err2 == nil {
+			_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Closure var and copied holder preserve nonNilWrites and clear knownNil.
+	var q *S
+	var h FnHolder
+	h.Fn = func() { q = &S{} }
+	h2 := h
+	h2.Fn()
+	res3, err3 := open()
+	if res3 == q {
+		if err3 == nil {
+			_ = res3.X
+		}
+	}
+
+	// Indirect *pp = &S{} inside closure also clears knownNil.
+	var r *S
+	rr := &r
+	safeInit := func() {
+		if rr != nil {
+			*rr = &S{}
+		}
+	}
+	safeInit()
+	res4, err4 := open()
+	if res4 == r {
+		if err4 == nil {
+			_ = res4.X
+		}
+	}
+
+	// Stale nil-alias bool captured before once.Do non-nil write is cleared.
+	var u *S
+	var once sync.Once
+	res5, err5 := open()
+	if err5 != nil {
+		return
+	}
+	u = res5
+	staleMissing := u == nil
+	once.Do(func() { u = &S{} })
+	if staleMissing {
+		_ = u.X
+	}
+}
+
+func boolAliasNilRevocationVariants(t *testing.T) {
+	// Chained negation preserves nil-edge revocation.
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	missing1 := res1 == nil
+	notMissing1 := !missing1
+	if !notMissing1 {
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+	}
+
+	// Non-exiting bool-alias nil check revokes policy trust at merge.
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	ok2 := res2 != nil
+	if !ok2 {
+		log.Print("nil")
+	}
+	_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+
+	// Bool-alias nil check before err check blocks err promotion.
+	res3, err3 := open()
+	missing3 := res3 == nil
+	if missing3 {
+		if err3 == nil {
+			_ = res3.X // want "pointer \"res3\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Bool-alias nil link survives a non-exiting !missing branch.
+	res4, err4 := open()
+	missing4 := res4 == nil
+	if !missing4 {
+		log.Print("present")
+	}
+	if missing4 {
+		if err4 == nil {
+			_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Pointer alias copies nil links from policy-trusted source.
+	res5, err5 := open()
+	if err5 != nil {
+		return
+	}
+	missing5 := res5 == nil
+	alias5 := res5
+	if missing5 {
+		_ = alias5.X // want "pointer \"alias5\" has a nil check that may not cover this use"
+	}
+
+	// require.False on bool alias revokes policy trust.
+	res6, err6 := open()
+	if err6 != nil {
+		return
+	}
+	ok6 := res6 != nil
+	require.False(t, ok6)
+	_ = res6.X // want "pointer \"res6\" has a nil check that may not cover this use"
+
+	// Already-proven pointer survives redundant bool-alias nil check.
+	prov := &S{}
+	provMissing := prov == nil
+	if provMissing {
+		log.Print("unreachable")
+	}
+	_ = prov.X
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "nilalias")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryUnguardedPointer, // p after *pp = &S{}
+				CategoryIncompleteGuard,  // res1
+				CategoryIncompleteGuard,  // res2
+				CategoryIncompleteGuard,  // boolAliasNilRevocationVariants res1
+				CategoryIncompleteGuard,  // boolAliasNilRevocationVariants res2
+				CategoryIncompleteGuard,  // boolAliasNilRevocationVariants res3
+				CategoryIncompleteGuard,  // boolAliasNilRevocationVariants res4
+				CategoryIncompleteGuard,  // boolAliasNilRevocationVariants alias5
+				CategoryIncompleteGuard,  // boolAliasNilRevocationVariants res6
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
 	}
 }
 

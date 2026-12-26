@@ -1225,3 +1225,63 @@ func derefUpgradesPolicyTrustedToProvenSafe() {
 	}
 	_ = res.X
 }
+
+// --- Loop proven bool aliases, guaranteed non-nil closure/indirect writes clearing knownNil, and bool-alias inverse ---
+
+func loopProvenBoolAliasSafe(nodes []*S) {
+	var prev *S
+	for _, n := range nodes {
+		hasPrev := prev != nil
+		if hasPrev {
+			_ = prev.X
+		}
+		prev = n
+	}
+
+	var prev2 *S
+	for _, n := range nodes {
+		first := prev2 == nil
+		if !first {
+			_ = prev2.X
+		}
+		prev2 = n
+	}
+}
+
+func onceDoAndIndirectNonNilClearKnownNilSafe() {
+	var p *S
+	var once sync.Once
+	once.Do(func() { p = &S{} })
+	ok := p != nil
+	if ok {
+		_ = p.X
+	}
+
+	res1, err1 := open()
+	if res1 == p {
+		if err1 == nil {
+			_ = res1.X
+		}
+	}
+
+	var q *S
+	qp := &q
+	*qp = &S{}
+	res2, err2 := open()
+	if res2 == q {
+		if err2 == nil {
+			_ = res2.X
+		}
+	}
+}
+
+func boolAliasNilInverseSafe() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	missing := res == nil
+	if !missing {
+		_ = res.X
+	}
+}

@@ -13,11 +13,34 @@ import (
 	"golang.org/x/tools/go/cfg"
 )
 
+// maxHolderKeyDepth caps the number of dot-separated field segments in a
+// holderKey so recursive/linked-list assignments (e.g. n.next = head; head = n)
+// stay in a strictly finite key space and fixpoint iteration always terminates.
+const maxHolderKeyDepth = 3
+
 // holderKey identifies a closure- or address-holding variable or field selector
 // path (e.g. bare `srv` -> {srv, ""}, `s.store` -> {s, "store"}, `s.a.b` -> {s, "a.b"}).
 type holderKey struct {
 	root   types.Object
 	fields string
+}
+
+// capHolderKey truncates k.fields to at most maxHolderKeyDepth dot-separated
+// segments, conservatively collapsing deeper paths onto their depth-3 ancestor.
+func capHolderKey(k holderKey) holderKey {
+	if k.fields == "" {
+		return k
+	}
+	dots := 0
+	for i := 0; i < len(k.fields); i++ {
+		if k.fields[i] == '.' {
+			dots++
+			if dots == maxHolderKeyDepth {
+				return holderKey{root: k.root, fields: k.fields[:i]}
+			}
+		}
+	}
+	return k
 }
 
 func (k holderKey) isZero() bool {
@@ -26,12 +49,12 @@ func (k holderKey) isZero() bool {
 
 func (k holderKey) join(suffix string) holderKey {
 	if suffix == "" {
-		return k
+		return capHolderKey(k)
 	}
 	if k.fields == "" {
-		return holderKey{root: k.root, fields: suffix}
+		return capHolderKey(holderKey{root: k.root, fields: suffix})
 	}
-	return holderKey{root: k.root, fields: k.fields + "." + suffix}
+	return capHolderKey(holderKey{root: k.root, fields: k.fields + "." + suffix})
 }
 
 // isPrefixOf reports whether k equals or is an ancestor path of other.
@@ -78,6 +101,7 @@ func newHolderKeyTable() *holderKeyTable {
 }
 
 func (t *holderKeyTable) internKey(key holderKey) pathID {
+	key = capHolderKey(key)
 	if id, ok := t.byKey[key]; ok {
 		return id
 	}
@@ -119,34 +143,40 @@ type flowState struct {
 	falseOkLinks       map[types.Object]bitSet
 	provenOkLinks      map[types.Object]bitSet
 	provenFalseOkLinks map[types.Object]bitSet
+	trueNilLinks       map[types.Object]bitSet
+	falseNilLinks      map[types.Object]bitSet
 	holderMutates      map[holderKey]bitSet
+	holderNonNilWrites map[holderKey]bitSet
 	holderRefs         map[holderKey]bitSet
 	holderWrites       map[holderKey]closureWriteMap
 	addrHolders        map[holderKey]bitSet
 }
 
 type writeTaint struct {
-	mut      bitSet
-	refs     bitSet
-	addrs    bitSet
-	addrRefs bitSet
+	mut          bitSet
+	nonNilWrites bitSet
+	refs         bitSet
+	addrs        bitSet
+	addrRefs     bitSet
 }
 
 func (w writeTaint) isEmpty() bool {
-	return w.mut.isEmpty() && w.refs.isEmpty() && w.addrs.isEmpty() && w.addrRefs.isEmpty()
+	return w.mut.isEmpty() && w.nonNilWrites.isEmpty() && w.refs.isEmpty() && w.addrs.isEmpty() && w.addrRefs.isEmpty()
 }
 
 func (w writeTaint) clone() writeTaint {
 	return writeTaint{
-		mut:      w.mut.clone(),
-		refs:     w.refs.clone(),
-		addrs:    w.addrs.clone(),
-		addrRefs: w.addrRefs.clone(),
+		mut:          w.mut.clone(),
+		nonNilWrites: w.nonNilWrites.clone(),
+		refs:         w.refs.clone(),
+		addrs:        w.addrs.clone(),
+		addrRefs:     w.addrRefs.clone(),
 	}
 }
 
 func (w writeTaint) equal(other writeTaint) bool {
 	return w.mut.equal(other.mut) &&
+		w.nonNilWrites.equal(other.nonNilWrites) &&
 		w.refs.equal(other.refs) &&
 		w.addrs.equal(other.addrs) &&
 		w.addrRefs.equal(other.addrRefs)
@@ -154,6 +184,7 @@ func (w writeTaint) equal(other writeTaint) bool {
 
 func (w *writeTaint) union(other writeTaint) {
 	w.mut.union(other.mut)
+	w.nonNilWrites.union(other.nonNilWrites)
 	w.refs.union(other.refs)
 	w.addrs.union(other.addrs)
 	w.addrRefs.union(other.addrRefs)
@@ -162,17 +193,19 @@ func (w *writeTaint) union(other writeTaint) {
 type closureWriteMap map[holderKey]writeTaint
 
 type holderTaint struct {
-	mut    bitSet
-	refs   bitSet
-	writes closureWriteMap
+	mut          bitSet
+	nonNilWrites bitSet
+	refs         bitSet
+	writes       closureWriteMap
 }
 
 func (t holderTaint) isEmpty() bool {
-	return t.mut.isEmpty() && t.refs.isEmpty() && len(t.writes) == 0
+	return t.mut.isEmpty() && t.nonNilWrites.isEmpty() && t.refs.isEmpty() && len(t.writes) == 0
 }
 
 func (t *holderTaint) union(other holderTaint) {
 	t.mut.union(other.mut)
+	t.nonNilWrites.union(other.nonNilWrites)
 	t.refs.union(other.refs)
 	unionWriteMap(&t.writes, other.writes)
 }
@@ -237,7 +270,10 @@ func (s flowState) clone() flowState {
 		falseOkLinks:       cloneLinkMap(s.falseOkLinks),
 		provenOkLinks:      cloneLinkMap(s.provenOkLinks),
 		provenFalseOkLinks: cloneLinkMap(s.provenFalseOkLinks),
+		trueNilLinks:       cloneLinkMap(s.trueNilLinks),
+		falseNilLinks:      cloneLinkMap(s.falseNilLinks),
 		holderMutates:      cloneLinkMap(s.holderMutates),
+		holderNonNilWrites: cloneLinkMap(s.holderNonNilWrites),
 		holderRefs:         cloneLinkMap(s.holderRefs),
 		holderWrites:       cloneHolderWrites(s.holderWrites),
 		addrHolders:        cloneLinkMap(s.addrHolders),
@@ -260,7 +296,10 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.falseOkLinks, other.falseOkLinks) &&
 		linkMapsEqual(s.provenOkLinks, other.provenOkLinks) &&
 		linkMapsEqual(s.provenFalseOkLinks, other.provenFalseOkLinks) &&
+		linkMapsEqual(s.trueNilLinks, other.trueNilLinks) &&
+		linkMapsEqual(s.falseNilLinks, other.falseNilLinks) &&
 		linkMapsEqual(s.holderMutates, other.holderMutates) &&
+		linkMapsEqual(s.holderNonNilWrites, other.holderNonNilWrites) &&
 		linkMapsEqual(s.holderRefs, other.holderRefs) &&
 		holderWritesEqual(s.holderWrites, other.holderWrites) &&
 		linkMapsEqual(s.addrHolders, other.addrHolders)
@@ -313,6 +352,37 @@ func (s *flowState) revokePolicyTrusted(pid pathID) {
 	clearBitInLinkMap(s.provenFalseOkLinks, pid)
 }
 
+func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
+	s.revokePolicyTrusted(pid)
+	s.knownNil.set(pid)
+}
+
+func (s *flowState) applyNilLinks(links map[types.Object]bitSet, obj types.Object) {
+	if bs, ok := links[obj]; ok {
+		bs.forEach(func(pid pathID) {
+			s.priorNilCheck.set(pid)
+			s.revokeAndMarkKnownNil(pid)
+		})
+	}
+}
+
+// clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links and any
+// knownNil bit (plus prior contradicted links) on pid when a may-write can
+// assign a guaranteed non-nil pointer without guaranteeing non-nil.
+func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
+	clearBitInLinkMap(s.trueNilLinks, pid)
+	clearBitInLinkMap(s.falseNilLinks, pid)
+	if !s.knownNil.has(pid) {
+		return
+	}
+	s.knownNil.clear(pid)
+	clearBitInLinkMap(s.errLinks, pid)
+	clearBitInLinkMap(s.okLinks, pid)
+	clearBitInLinkMap(s.falseOkLinks, pid)
+	clearBitInLinkMap(s.provenOkLinks, pid)
+	clearBitInLinkMap(s.provenFalseOkLinks, pid)
+}
+
 func (s *flowState) mergeEvaluatedNonNil(other flowState) {
 	newlyAdded := other.nonNil.clone()
 	newlyAdded.andNot(s.nonNil)
@@ -345,9 +415,7 @@ func (s *flowState) promoteOkLink(obj types.Object) {
 		s.setPolicyTrustedBitSet(targets)
 	}
 	if bs, ok := s.provenOkLinks[obj]; ok {
-		targets := bs.clone()
-		targets.andNot(s.knownNil)
-		s.setProvenBitSet(targets)
+		s.setProvenBitSet(bs)
 	}
 }
 
@@ -358,9 +426,7 @@ func (s *flowState) promoteFalseOkLink(obj types.Object) {
 		s.setPolicyTrustedBitSet(targets)
 	}
 	if bs, ok := s.provenFalseOkLinks[obj]; ok {
-		targets := bs.clone()
-		targets.andNot(s.knownNil)
-		s.setProvenBitSet(targets)
+		s.setProvenBitSet(bs)
 	}
 }
 
@@ -425,6 +491,14 @@ func (s *flowState) setProvenFalseOkLinkSet(okObj types.Object, bs bitSet) {
 	setBitSetInMap(&s.provenFalseOkLinks, okObj, bs)
 }
 
+func (s *flowState) setTrueNilLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.trueNilLinks, okObj, bs)
+}
+
+func (s *flowState) setFalseNilLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.falseNilLinks, okObj, bs)
+}
+
 func addBitSetToMap[K comparable](m *map[K]bitSet, key K, bs bitSet) {
 	if bs.isEmpty() {
 		return
@@ -452,21 +526,23 @@ func (s *flowState) addHolderMutates(key holderKey, mut bitSet) {
 	if key.isZero() {
 		return
 	}
-	addBitSetToMap(&s.holderMutates, key, mut)
+	addBitSetToMap(&s.holderMutates, capHolderKey(key), mut)
 }
 
 func (s *flowState) setHolderMutates(key holderKey, mut bitSet) {
 	if key.isZero() {
 		return
 	}
-	setBitSetInMap(&s.holderMutates, key, mut)
+	setBitSetInMap(&s.holderMutates, capHolderKey(key), mut)
 }
 
 func (s *flowState) addHolderTaint(key holderKey, taint holderTaint) {
 	if key.isZero() {
 		return
 	}
+	key = capHolderKey(key)
 	addBitSetToMap(&s.holderMutates, key, taint.mut)
+	addBitSetToMap(&s.holderNonNilWrites, key, taint.nonNilWrites)
 	addBitSetToMap(&s.holderRefs, key, taint.refs)
 	addHolderWrites(&s.holderWrites, key, taint.writes)
 }
@@ -475,7 +551,9 @@ func (s *flowState) setHolderTaint(key holderKey, taint holderTaint) {
 	if key.isZero() {
 		return
 	}
+	key = capHolderKey(key)
 	setBitSetInMap(&s.holderMutates, key, taint.mut)
+	setBitSetInMap(&s.holderNonNilWrites, key, taint.nonNilWrites)
 	setBitSetInMap(&s.holderRefs, key, taint.refs)
 	setHolderWrites(&s.holderWrites, key, taint.writes)
 }
@@ -485,6 +563,7 @@ func (s *flowState) deleteHolderSubtree(prefix holderKey) {
 		return
 	}
 	deleteHolderBitSetSubtree(s.holderMutates, prefix)
+	deleteHolderBitSetSubtree(s.holderNonNilWrites, prefix)
 	deleteHolderBitSetSubtree(s.holderRefs, prefix)
 	for k := range s.holderWrites {
 		if prefix.isPrefixOf(k) {
@@ -497,7 +576,7 @@ func (s *flowState) addAddrHolders(key holderKey, held bitSet) {
 	if key.isZero() {
 		return
 	}
-	addBitSetToMap(&s.addrHolders, key, held)
+	addBitSetToMap(&s.addrHolders, capHolderKey(key), held)
 }
 
 func (s *flowState) deleteAddrSubtree(prefix holderKey) {
@@ -515,13 +594,18 @@ func deleteHolderBitSetSubtree(m map[holderKey]bitSet, prefix holderKey) {
 	}
 }
 
-func (s flowState) collectOverlappingHolderTaint(query holderKey, mut, refs *bitSet, writes *closureWriteMap) {
+func (s flowState) collectOverlappingHolderTaint(query holderKey, mut, nonNilWrites, refs *bitSet, writes *closureWriteMap) {
 	if query.isZero() {
 		return
 	}
 	for k, bs := range s.holderMutates {
 		if k.overlaps(query) {
 			mut.union(bs)
+		}
+	}
+	for k, bs := range s.holderNonNilWrites {
+		if k.overlaps(query) {
+			nonNilWrites.union(bs)
 		}
 	}
 	for k, rs := range s.holderRefs {
@@ -578,7 +662,10 @@ func meetFlowState(a, b flowState) flowState {
 		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, a.nonNil, b.nonNil, nn),
 		provenOkLinks:      meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven, outProven),
 		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, outProven),
+		trueNilLinks:       meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, kn),
+		falseNilLinks:      meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil, kn),
 		holderMutates:      unionLinkMaps(a.holderMutates, b.holderMutates),
+		holderNonNilWrites: unionLinkMaps(a.holderNonNilWrites, b.holderNonNilWrites),
 		holderRefs:         unionLinkMaps(a.holderRefs, b.holderRefs),
 		holderWrites:       unionHolderWrites(a.holderWrites, b.holderWrites),
 		addrHolders:        unionLinkMaps(a.addrHolders, b.addrHolders),
@@ -589,6 +676,7 @@ func addWriteTaint(m *closureWriteMap, target holderKey, wt writeTaint) {
 	if target.isZero() || wt.isEmpty() {
 		return
 	}
+	target = capHolderKey(target)
 	if *m == nil {
 		*m = make(closureWriteMap)
 	}
@@ -853,6 +941,7 @@ type funcFlow struct {
 	guaranteedForStmts   map[*ast.ForStmt]bool
 	guaranteedRangeStmts map[*ast.RangeStmt]bool
 	closureMutates       map[*ast.FuncLit]bitSet
+	closureNonNilWrites  map[*ast.FuncLit]bitSet
 	closureRefs          map[*ast.FuncLit]bitSet
 	closureWrites        map[*ast.FuncLit]closureWriteMap
 	closureReturnAddrs   map[*ast.FuncLit]bitSet
@@ -911,6 +1000,7 @@ func checkFuncWithCache(
 		guaranteedForStmts:   make(map[*ast.ForStmt]bool),
 		guaranteedRangeStmts: make(map[*ast.RangeStmt]bool),
 		closureMutates:       make(map[*ast.FuncLit]bitSet),
+		closureNonNilWrites:  make(map[*ast.FuncLit]bitSet),
 		closureRefs:          make(map[*ast.FuncLit]bitSet),
 		closureWrites:        make(map[*ast.FuncLit]closureWriteMap),
 		closureReturnAddrs:   make(map[*ast.FuncLit]bitSet),
@@ -1046,12 +1136,13 @@ type funcLitTree struct {
 }
 
 type litSummary struct {
-	mut         bitSet
-	refs        bitSet
-	localRefs   map[types.Object]bool
-	returnAddrs bitSet
-	writes      closureWriteMap
-	localWrites map[types.Object]writeTaint
+	mut          bitSet
+	nonNilWrites bitSet
+	refs         bitSet
+	localRefs    map[types.Object]bool
+	returnAddrs  bitSet
+	writes       closureWriteMap
+	localWrites  map[types.Object]writeTaint
 }
 
 func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
@@ -1131,6 +1222,9 @@ func (f *funcFlow) prescanFuncLitTree(tree *funcLitTree) {
 			}
 		})
 	}
+	if !rootSum.nonNilWrites.isEmpty() {
+		f.closureNonNilWrites[tree.root] = rootSum.nonNilWrites
+	}
 	if !rootSum.refs.isEmpty() {
 		f.closureRefs[tree.root] = rootSum.refs
 	}
@@ -1162,6 +1256,7 @@ func (f *funcFlow) summarizeFuncLit(
 	}
 	curPkg := f.curPkg()
 	mutated := make(map[types.Object]bool)
+	nonNilWritten := make(map[types.Object]bool)
 	var topRefExprs []ast.Expr
 	var returnExprs []ast.Expr
 	var edges []litWriteEdge
@@ -1177,6 +1272,7 @@ func (f *funcFlow) summarizeFuncLit(
 			return
 		}
 		if isPointerType(obj.Type()) && rhs != nil && isGuaranteedNonNilExpr(f.info, rhs) {
+			nonNilWritten[obj] = true
 			return
 		}
 		mutated[obj] = true
@@ -1196,6 +1292,7 @@ func (f *funcFlow) summarizeFuncLit(
 				continue
 			}
 			if isPointerType(obj.Type()) && guaranteedNonNil {
+				nonNilWritten[obj] = true
 				continue
 			}
 			mutated[obj] = true
@@ -1246,6 +1343,7 @@ func (f *funcFlow) summarizeFuncLit(
 		case *ast.FuncLit:
 			if cs := summaries[x]; cs != nil {
 				sum.mut.union(cs.mut)
+				sum.nonNilWrites.union(cs.nonNilWrites)
 				unionWriteMap(&sum.writes, cs.writes)
 				if len(cs.localWrites) > 0 {
 					childLocalWrites = append(childLocalWrites, cs.localWrites)
@@ -1329,6 +1427,12 @@ func (f *funcFlow) summarizeFuncLit(
 		}
 		sum.mut.set(f.mutVars.internVar(obj))
 	}
+	for obj := range nonNilWritten {
+		if rootLocalDefs[obj] || mutated[obj] || !isPointerType(obj.Type()) {
+			continue
+		}
+		sum.nonNilWrites.set(f.mutVars.internVar(obj))
+	}
 
 	localTaint := f.resolveLocalLitTaint(edges, childLocalWrites, rootLocalDefs, subLocalDefs, summaries)
 
@@ -1384,6 +1488,7 @@ func (f *funcFlow) evalLitWriteEdge(
 	}
 	if !e.canClosure {
 		wt.mut = bitSet{}
+		wt.nonNilWrites = bitSet{}
 		wt.refs = bitSet{}
 	}
 	if !e.canAddr {
@@ -1509,6 +1614,7 @@ func (f *funcFlow) walkLitExpr(
 		case *ast.FuncLit:
 			if cs := summaries[x]; cs != nil {
 				out.mut.union(cs.mut)
+				out.nonNilWrites.union(cs.nonNilWrites)
 				out.refs.union(cs.refs)
 				out.addrs.union(cs.returnAddrs)
 				for lv := range cs.localRefs {
@@ -2319,8 +2425,7 @@ func (f *funcFlow) transferExprStmt(s *ast.ExprStmt, in flowState, emit bool) fl
 				if isPointerIdent(f.info, id) {
 					if pid, found := f.paths.lookupVar(obj); found {
 						out.priorNilCheck.set(pid)
-						out.revokePolicyTrusted(pid)
-						out.knownNil.set(pid)
+						out.revokeAndMarkKnownNil(pid)
 					}
 				}
 				out.promoteErrLink(obj)
@@ -2487,8 +2592,12 @@ func (f *funcFlow) killIndirectWrite(lhs, rhs ast.Expr, state *flowState, killed
 		}
 		if isPointerType(obj.Type()) && guaranteedNonNil {
 			// Assigning a guaranteed non-nil pointer (e.g. *pp = &S{}) cannot
-			// turn a non-nil pointer into nil; clear only companion links if
-			// obj itself happened to be used as an error key.
+			// turn a non-nil pointer into nil, but it can turn a previously nil
+			// pointer into non-nil: clear knownNil and stale links without
+			// setting nonNil, plus any companion errLinks keyed by obj.
+			if pid, ok := f.paths.lookupVar(obj); ok {
+				state.clearKnownNilOnPossibleNonNilWrite(pid)
+			}
 			delete(state.errLinks, obj)
 			return
 		}
@@ -2540,10 +2649,10 @@ func (f *funcFlow) applySingleAssign(
 		return
 	}
 
-	// Differential ok-link and falseOk-link transfer: only link facts that
-	// actually distinguish the true/false outcomes (not already-invariant facts
-	// that hold on both branches), tracking proven vs policy-trusted links
-	// separately so bool aliases preserve proven status.
+	// Differential ok-link, falseOk-link, and nil-link transfer: only link facts
+	// that actually distinguish the true/false outcomes (not already-invariant
+	// facts that hold on both branches), tracking proven vs policy-trusted links
+	// and nil-edge revocations separately.
 	if isBoolType(lhsObj.Type()) && canRefineBoolExpr(rhs) {
 		condIn := in.clone()
 		f.killObjectsInState(&condIn, lhsEffects)
@@ -2553,12 +2662,14 @@ func (f *funcFlow) applySingleAssign(
 			}
 		}
 		t, fState := f.cond(rhs, condIn, false)
-		okNonNil, okProven, falseNonNil, falseProven := diffBoolOutcomeFacts(condIn, t, fState)
+		facts := diffBoolOutcomeFacts(condIn, t, fState)
 		clearAll := func(objs map[types.Object]bool) {
-			f.clearObjectsFromBitSet(&okNonNil, objs)
-			f.clearObjectsFromBitSet(&okProven, objs)
-			f.clearObjectsFromBitSet(&falseNonNil, objs)
-			f.clearObjectsFromBitSet(&falseProven, objs)
+			f.clearObjectsFromBitSet(&facts.okNonNil, objs)
+			f.clearObjectsFromBitSet(&facts.okProven, objs)
+			f.clearObjectsFromBitSet(&facts.falseNonNil, objs)
+			f.clearObjectsFromBitSet(&facts.falseProven, objs)
+			f.clearObjectsFromBitSet(&facts.trueNil, objs)
+			f.clearObjectsFromBitSet(&facts.falseNil, objs)
 		}
 		clearAll(lhsKilled)
 		clearAll(lhsEffects)
@@ -2567,39 +2678,60 @@ func (f *funcFlow) applySingleAssign(
 				clearAll(taken)
 			}
 		}
-		out.setOkLinkSet(lhsObj, okNonNil)
-		out.setProvenOkLinkSet(lhsObj, okProven)
-		out.setFalseOkLinkSet(lhsObj, falseNonNil)
-		out.setProvenFalseOkLinkSet(lhsObj, falseProven)
+		out.setOkLinkSet(lhsObj, facts.okNonNil)
+		out.setProvenOkLinkSet(lhsObj, facts.okProven)
+		out.setFalseOkLinkSet(lhsObj, facts.falseNonNil)
+		out.setProvenFalseOkLinkSet(lhsObj, facts.falseProven)
+		out.setTrueNilLinkSet(lhsObj, facts.trueNil)
+		out.setFalseNilLinkSet(lhsObj, facts.falseNil)
 	}
 }
 
-func diffBoolOutcomeFacts(in, t, fState flowState) (okNonNil, okProven, falseNonNil, falseProven bitSet) {
+type boolOutcomeFacts struct {
+	okNonNil    bitSet
+	okProven    bitSet
+	falseNonNil bitSet
+	falseProven bitSet
+	trueNil     bitSet
+	falseNil    bitSet
+}
+
+func diffBoolOutcomeFacts(in, t, fState flowState) boolOutcomeFacts {
+	var out boolOutcomeFacts
 	tProven := t.provenNonNil()
 	fProven := fState.provenNonNil()
 	switch {
 	case t.reachable && fState.reachable:
-		okNonNil = t.nonNil.clone()
-		okNonNil.andNot(fState.nonNil)
-		okProven = tProven.clone()
-		okProven.andNot(fProven)
+		out.okNonNil = t.nonNil.clone()
+		out.okNonNil.andNot(fState.nonNil)
+		out.okProven = tProven.clone()
+		out.okProven.andNot(fProven)
 
-		falseNonNil = fState.nonNil.clone()
-		falseNonNil.andNot(t.nonNil)
-		falseProven = fProven.clone()
-		falseProven.andNot(tProven)
+		out.falseNonNil = fState.nonNil.clone()
+		out.falseNonNil.andNot(t.nonNil)
+		out.falseProven = fProven.clone()
+		out.falseProven.andNot(tProven)
+
+		out.trueNil = t.knownNil.clone()
+		out.trueNil.andNot(fState.knownNil)
+		out.falseNil = fState.knownNil.clone()
+		out.falseNil.andNot(t.knownNil)
 	case t.reachable:
-		okNonNil = t.nonNil.clone()
-		okNonNil.andNot(in.nonNil)
-		okProven = tProven.clone()
-		okProven.andNot(in.provenNonNil())
+		out.okNonNil = t.nonNil.clone()
+		out.okNonNil.andNot(in.nonNil)
+		out.okProven = tProven.clone()
+		out.okProven.andNot(in.provenNonNil())
+		out.trueNil = t.knownNil.clone()
+		out.trueNil.andNot(in.knownNil)
 	case fState.reachable:
-		falseNonNil = fState.nonNil.clone()
-		falseNonNil.andNot(in.nonNil)
-		falseProven = fProven.clone()
-		falseProven.andNot(in.provenNonNil())
+		out.falseNonNil = fState.nonNil.clone()
+		out.falseNonNil.andNot(in.nonNil)
+		out.falseProven = fProven.clone()
+		out.falseProven.andNot(in.provenNonNil())
+		out.falseNil = fState.knownNil.clone()
+		out.falseNil.andNot(in.knownNil)
 	}
-	return okNonNil, okProven, falseNonNil, falseProven
+	return out
 }
 
 func (f *funcFlow) killObjectsInState(state *flowState, objs map[types.Object]bool) {
@@ -2640,6 +2772,8 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 	if in.nonNil.has(srcPID) {
 		if in.policyTrusted.has(srcPID) {
 			out.setPolicyTrustedNonNil(lhsPID)
+			copyLinksForVar(in.trueNilLinks, &out.trueNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
+			copyLinksForVar(in.falseNilLinks, &out.falseNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
 		} else {
 			out.setProvenNonNil(lhsPID)
 		}
@@ -2648,29 +2782,24 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 	if in.knownNil.has(srcPID) {
 		out.knownNil.set(lhsPID)
 	}
-	for errObj, bs := range in.errLinks {
-		if !lhsKilled[errObj] && !allEffects[errObj] && bs.has(srcPID) {
-			out.addErrLink(errObj, lhsPID)
-		}
-	}
-	for okObj, bs := range in.okLinks {
-		if !lhsKilled[okObj] && !allEffects[okObj] && bs.has(srcPID) {
-			out.addOkLink(okObj, lhsPID)
-		}
-	}
-	for okObj, bs := range in.falseOkLinks {
-		if !lhsKilled[okObj] && !allEffects[okObj] && bs.has(srcPID) {
-			out.addFalseOkLink(okObj, lhsPID)
-		}
-	}
-	for okObj, bs := range in.provenOkLinks {
-		if !lhsKilled[okObj] && !allEffects[okObj] && bs.has(srcPID) {
-			out.addProvenOkLink(okObj, lhsPID)
-		}
-	}
-	for okObj, bs := range in.provenFalseOkLinks {
-		if !lhsKilled[okObj] && !allEffects[okObj] && bs.has(srcPID) {
-			out.addProvenFalseOkLink(okObj, lhsPID)
+	copyLinksForVar(in.errLinks, &out.errLinks, srcPID, lhsPID, lhsKilled, allEffects)
+	copyLinksForVar(in.okLinks, &out.okLinks, srcPID, lhsPID, lhsKilled, allEffects)
+	copyLinksForVar(in.falseOkLinks, &out.falseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
+	copyLinksForVar(in.provenOkLinks, &out.provenOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
+	copyLinksForVar(in.provenFalseOkLinks, &out.provenFalseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
+	copyLinksForVar(in.trueNilLinks, &out.trueNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
+	copyLinksForVar(in.falseNilLinks, &out.falseNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
+}
+
+func copyLinksForVar(src map[types.Object]bitSet, dst *map[types.Object]bitSet, srcPID, dstPID pathID, lhsKilled, allEffects map[types.Object]bool) {
+	for keyObj, bs := range src {
+		if !lhsKilled[keyObj] && !allEffects[keyObj] && bs.has(srcPID) {
+			if *dst == nil {
+				*dst = make(map[types.Object]bitSet)
+			}
+			cur := (*dst)[keyObj]
+			cur.set(dstPID)
+			(*dst)[keyObj] = cur
 		}
 	}
 }
@@ -2767,12 +2896,16 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object) {
 		clearBitInLinkMap(state.falseOkLinks, pid)
 		clearBitInLinkMap(state.provenOkLinks, pid)
 		clearBitInLinkMap(state.provenFalseOkLinks, pid)
+		clearBitInLinkMap(state.trueNilLinks, pid)
+		clearBitInLinkMap(state.falseNilLinks, pid)
 	}
 	delete(state.errLinks, obj)
 	delete(state.okLinks, obj)
 	delete(state.falseOkLinks, obj)
 	delete(state.provenOkLinks, obj)
 	delete(state.provenFalseOkLinks, obj)
+	delete(state.trueNilLinks, obj)
+	delete(state.falseNilLinks, obj)
 }
 
 // killExprSideEffects propagates per-holder closure taint to method receivers
@@ -2916,13 +3049,8 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, rec
 	for _, arg := range call.Args {
 		if errorsAsAddr != nil && unwrapParen(arg) == errorsAsAddr {
 			if errorsAsTargetID != nil {
-				if pid, ok := f.paths.lookupVar(f.info.ObjectOf(errorsAsTargetID)); ok && state.knownNil.has(pid) {
-					state.knownNil.clear(pid)
-					clearBitInLinkMap(state.errLinks, pid)
-					clearBitInLinkMap(state.okLinks, pid)
-					clearBitInLinkMap(state.falseOkLinks, pid)
-					clearBitInLinkMap(state.provenOkLinks, pid)
-					clearBitInLinkMap(state.provenFalseOkLinks, pid)
+				if pid, ok := f.paths.lookupVar(f.info.ObjectOf(errorsAsTargetID)); ok {
+					state.clearKnownNilOnPossibleNonNilWrite(pid)
 				}
 			}
 			continue
@@ -2982,6 +3110,7 @@ func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, record
 	}
 	expanded := f.expandTaint(taint, *state)
 	f.killMutatedSet(expanded.mut, state, recorded)
+	f.clearKnownNilSet(expanded.nonNilWrites, state)
 	if len(expanded.writes) == 0 {
 		return
 	}
@@ -2998,8 +3127,8 @@ func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, record
 			continue
 		}
 		var ct holderTaint
-		if !wt.mut.isEmpty() || !wt.refs.isEmpty() {
-			ct = f.expandTaint(holderTaint{mut: wt.mut, refs: wt.refs}, *state)
+		if !wt.mut.isEmpty() || !wt.nonNilWrites.isEmpty() || !wt.refs.isEmpty() {
+			ct = f.expandTaint(holderTaint{mut: wt.mut, nonNilWrites: wt.nonNilWrites, refs: wt.refs}, *state)
 		}
 		addrs := wt.addrs.clone()
 		wt.addrRefs.forEach(func(id pathID) {
@@ -3021,6 +3150,21 @@ func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, record
 			state.addAddrHolders(rw.target, rw.addrs)
 		}
 	}
+}
+
+func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState) {
+	if bs.isEmpty() {
+		return
+	}
+	bs.forEach(func(id pathID) {
+		obj := f.mutVars.objOf(id)
+		if obj == nil {
+			return
+		}
+		if pid, ok := f.paths.lookupVar(obj); ok {
+			state.clearKnownNilOnPossibleNonNilWrite(pid)
+		}
+	})
 }
 
 func (f *funcFlow) killMutatedSet(mut bitSet, state *flowState, recorded map[types.Object]bool) {
@@ -3057,6 +3201,11 @@ func (f *funcFlow) snapshotExprHolders(expr ast.Expr, state flowState) holderSub
 			for k, bs := range state.holderMutates {
 				if k.overlaps(srcKey) {
 					snap.addTaint(relativeSuffixOrRoot(srcKey, k), holderTaint{mut: bs})
+				}
+			}
+			for k, bs := range state.holderNonNilWrites {
+				if k.overlaps(srcKey) {
+					snap.addTaint(relativeSuffixOrRoot(srcKey, k), holderTaint{nonNilWrites: bs})
 				}
 			}
 			for k, rs := range state.holderRefs {
@@ -3326,6 +3475,7 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 				return true
 			}
 			out.mut.union(f.closureMutates[x])
+			out.nonNilWrites.union(f.closureNonNilWrites[x])
 			out.refs.union(f.closureRefs[x])
 			unionWriteMap(&out.writes, f.closureWrites[x])
 			return false
@@ -3352,7 +3502,7 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 		case *ast.SelectorExpr:
 			if key, recvType, idxExprs, ok := f.methodValReceiverPath(x); ok {
 				if f.canHoldClosure(recvType) {
-					state.collectOverlappingHolderTaint(key, &out.mut, &out.refs, &out.writes)
+					state.collectOverlappingHolderTaint(key, &out.mut, &out.nonNilWrites, &out.refs, &out.writes)
 				}
 				for _, idx := range idxExprs {
 					f.collectExprTaint(idx, state, out)
@@ -3360,7 +3510,7 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 				return false
 			}
 			if key, _, idxExprs, ok := f.holderPathOf(x); ok {
-				state.collectOverlappingHolderTaint(key, &out.mut, &out.refs, &out.writes)
+				state.collectOverlappingHolderTaint(key, &out.mut, &out.nonNilWrites, &out.refs, &out.writes)
 				for _, idx := range idxExprs {
 					f.collectExprTaint(idx, state, out)
 				}
@@ -3368,7 +3518,7 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 			}
 		case *ast.Ident:
 			if v, ok := f.info.ObjectOf(x).(*types.Var); ok {
-				state.collectOverlappingHolderTaint(holderKey{root: v}, &out.mut, &out.refs, &out.writes)
+				state.collectOverlappingHolderTaint(holderKey{root: v}, &out.mut, &out.nonNilWrites, &out.refs, &out.writes)
 			}
 		}
 		return true
@@ -3380,9 +3530,10 @@ func (f *funcFlow) expandTaint(taint holderTaint, state flowState) holderTaint {
 		return taint
 	}
 	out := holderTaint{
-		mut:    taint.mut.clone(),
-		refs:   taint.refs.clone(),
-		writes: cloneWriteMap(taint.writes),
+		mut:          taint.mut.clone(),
+		nonNilWrites: taint.nonNilWrites.clone(),
+		refs:         taint.refs.clone(),
+		writes:       cloneWriteMap(taint.writes),
 	}
 	var visited bitSet
 	var work []pathID
@@ -3398,7 +3549,7 @@ func (f *funcFlow) expandTaint(taint holderTaint, state flowState) holderTaint {
 			continue
 		}
 		var nextRefs bitSet
-		state.collectOverlappingHolderTaint(key, &out.mut, &nextRefs, &out.writes)
+		state.collectOverlappingHolderTaint(key, &out.mut, &out.nonNilWrites, &nextRefs, &out.writes)
 		if !nextRefs.isEmpty() {
 			out.refs.union(nextRefs)
 			nextRefs.forEach(func(nextID pathID) {
@@ -3522,12 +3673,18 @@ func (f *funcFlow) holderPathOf(expr ast.Expr) (key holderKey, exact bool, index
 			if !isVar {
 				return holderKey{}, false, nil, false
 			}
+			if len(revSegs) > maxHolderKeyDepth {
+				exact = false
+			}
 			return makeHolderKey(v, revSegs), exact, indexExprs, true
 
 		case *ast.SelectorExpr:
 			sel := f.info.Selections[e]
 			if sel == nil {
 				if v, isVar := f.info.ObjectOf(e.Sel).(*types.Var); isVar {
+					if len(revSegs) > maxHolderKeyDepth {
+						exact = false
+					}
 					return makeHolderKey(v, revSegs), exact, indexExprs, true
 				}
 				return holderKey{}, false, nil, false
@@ -3583,10 +3740,13 @@ func makeHolderKey(root types.Object, revSegs []string) holderKey {
 		return holderKey{root: root}
 	}
 	if len(revSegs) == 1 {
-		return holderKey{root: root, fields: revSegs[0]}
+		return capHolderKey(holderKey{root: root, fields: revSegs[0]})
 	}
 	slices.Reverse(revSegs)
-	return holderKey{root: root, fields: strings.Join(revSegs, ".")}
+	if len(revSegs) > maxHolderKeyDepth {
+		revSegs = revSegs[:maxHolderKeyDepth]
+	}
+	return capHolderKey(holderKey{root: root, fields: strings.Join(revSegs, ".")})
 }
 
 func fieldNamesForSelection(sel *types.Selection, fallback string) []string {
