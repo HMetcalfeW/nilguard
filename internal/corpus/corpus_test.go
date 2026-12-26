@@ -390,6 +390,14 @@ func TestVerifyRepoPin(t *testing.T) {
 			t.Errorf("VerifyRepoPin(core.worktree) = %v, want disallowed local git config key core.worktree error", err)
 		}
 		runGit("config", "--unset", "core.worktree")
+
+		// Repo-local extensions.worktreeConfig must be rejected so .git/config.worktree
+		// cannot sneak filter.*.clean past git config --local.
+		runGit("config", "extensions.worktreeConfig", "true")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "extensions.worktreeconfig"`) {
+			t.Errorf("VerifyRepoPin(extensions.worktreeConfig) = %v, want disallowed local git config key extensions.worktreeconfig error", err)
+		}
+		runGit("config", "--unset", "extensions.worktreeConfig")
 	})
 
 	t.Run("isDangerousLocalGitConfigKey classifies disallowed and benign git config keys", func(t *testing.T) {
@@ -409,6 +417,7 @@ func TestVerifyRepoPin(t *testing.T) {
 			{"include.path", true},
 			{"includeIf.gitdir:/tmp/.path", true},
 			{"extensions.partialClone", true},
+			{"extensions.worktreeConfig", true},
 			{"remote.origin.promisor", true},
 			{"core.repositoryformatversion", false},
 			{"core.filemode", false},
@@ -2403,14 +2412,17 @@ func TestOptInLocalCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunGuardDeletionPackages(%s, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
-			t.Logf("guard-deletion recall (%s): total=%d detected=%d missed=%d errors=%d ineligible=%d unsupported=%d (%v) rate=%.2f",
-				spec.Name, recallRep.TotalGuards, recallRep.Detected, recallRep.Missed, recallRep.Errors, recallRep.Ineligible, recallRep.Unsupported, recallRep.UnsupportedByReason, recallRep.RecallRate)
+			t.Logf("guard-deletion recall (%s): total=%d detected=%d missed=%d conflicts=%d errors=%d ineligible=%d unsupported=%d (%v) rate=%.2f",
+				spec.Name, recallRep.TotalGuards, recallRep.Detected, recallRep.Missed, recallRep.BaselineConflicts, recallRep.Errors, recallRep.Ineligible, recallRep.Unsupported, recallRep.UnsupportedByReason, recallRep.RecallRate)
 			if recallRep.TotalGuards == 0 {
 				t.Errorf("RunGuardDeletionPackages(%s) found 0 eligible guards (ineligible=%d, unsupported=%d)",
 					spec.Name, recallRep.Ineligible, recallRep.Unsupported)
 			}
 			if recallRep.Errors > 0 {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d error(s)", spec.Name, recallRep.Errors)
+			}
+			if recallRep.BaselineConflicts > 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d baseline conflict(s)", spec.Name, recallRep.BaselineConflicts)
 			}
 			if recallRep.Missed > 0 {
 				var missed []GuardSite

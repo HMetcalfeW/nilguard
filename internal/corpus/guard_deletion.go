@@ -506,6 +506,7 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	clear(ctx.activeLoops)
 
 	initFacts := make(map[pathID]ptrFacts)
+	seedExportedParamOrigins(ctx, fn, initFacts)
 	seedNamedResultNilEvidence(ctx, fn.Type, initFacts)
 	scanStmtListGuards(ctx, fn.Body.List, initFacts)
 	ctx.funcScope = nil
@@ -571,6 +572,10 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	ctx.funcEndLine = savedEndLine
 	ctx.nestedLitSpans = savedSpans
 	ctx.activeLoops = savedLoops
+
+	if !isDefer && enclosingFacts != nil {
+		applyClosureWritesToEnclosingFacts(ctx, lit, enclosingFacts)
+	}
 }
 
 func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan {
@@ -1124,7 +1129,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		matchTargets:        targetPath.matchTargets(),
 		prefixTargets:       targetPath.prefixTargetNames(),
 		postUses:            postUses,
-		hasPostInvalidation: hasPostGuardInvalidation(info, trailing, targetPath, postUses),
+		hasPostInvalidation: hasPostGuardInvalidation(info, ctx.funcScope, trailing, targetPath, postUses),
 		basePkg:             ctx.pkg,
 		absFile:             ctx.absFile,
 		baseFile:            ctx.baseFile,

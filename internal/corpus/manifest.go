@@ -272,7 +272,7 @@ func isDangerousLocalGitConfigKey(rawKey string) bool {
 		return false
 	}
 	switch key {
-	case "core.worktree", "core.fsmonitor", "core.sshcommand", "core.pager", "extensions.partialclone":
+	case "core.worktree", "core.fsmonitor", "core.sshcommand", "core.pager", "extensions.partialclone", "extensions.worktreeconfig":
 		return true
 	}
 	for _, prefix := range []string{
