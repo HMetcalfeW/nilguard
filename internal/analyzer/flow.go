@@ -15,38 +15,53 @@ import (
 // flowState is the forward must-non-nil abstract state at a CFG program point.
 // Unreachable states (reachable == false) represent lattice bottom.
 type flowState struct {
-	reachable     bool
-	nonNil        bitSet
-	policyTrusted bitSet
-	priorNilCheck bitSet
-	errLinks      map[types.Object]bitSet
-	okLinks       map[types.Object]bitSet
-	falseOkLinks  map[types.Object]bitSet
-	holderMutates map[types.Object]bitSet
-	holderRefs    map[types.Object]bitSet
-	holderWrites  map[types.Object]closureWriteMap
+	reachable          bool
+	nonNil             bitSet
+	policyTrusted      bitSet
+	priorNilCheck      bitSet
+	errLinks           map[types.Object]bitSet
+	okLinks            map[types.Object]bitSet
+	falseOkLinks       map[types.Object]bitSet
+	provenOkLinks      map[types.Object]bitSet
+	provenFalseOkLinks map[types.Object]bitSet
+	holderMutates      map[types.Object]bitSet
+	holderRefs         map[types.Object]bitSet
+	holderWrites       map[types.Object]closureWriteMap
+	addrHolders        map[types.Object]bitSet
 }
 
 type writeTaint struct {
-	mut  bitSet
-	refs bitSet
+	mut      bitSet
+	refs     bitSet
+	addrs    bitSet
+	addrRefs bitSet
 }
 
 func (w writeTaint) isEmpty() bool {
-	return w.mut.isEmpty() && w.refs.isEmpty()
+	return w.mut.isEmpty() && w.refs.isEmpty() && w.addrs.isEmpty() && w.addrRefs.isEmpty()
 }
 
 func (w writeTaint) clone() writeTaint {
-	return writeTaint{mut: w.mut.clone(), refs: w.refs.clone()}
+	return writeTaint{
+		mut:      w.mut.clone(),
+		refs:     w.refs.clone(),
+		addrs:    w.addrs.clone(),
+		addrRefs: w.addrRefs.clone(),
+	}
 }
 
 func (w writeTaint) equal(other writeTaint) bool {
-	return w.mut.equal(other.mut) && w.refs.equal(other.refs)
+	return w.mut.equal(other.mut) &&
+		w.refs.equal(other.refs) &&
+		w.addrs.equal(other.addrs) &&
+		w.addrRefs.equal(other.addrRefs)
 }
 
 func (w *writeTaint) union(other writeTaint) {
 	w.mut.union(other.mut)
 	w.refs.union(other.refs)
+	w.addrs.union(other.addrs)
+	w.addrRefs.union(other.addrRefs)
 }
 
 type closureWriteMap map[types.Object]writeTaint
@@ -72,16 +87,19 @@ func (s flowState) clone() flowState {
 		return flowState{}
 	}
 	return flowState{
-		reachable:     true,
-		nonNil:        s.nonNil.clone(),
-		policyTrusted: s.policyTrusted.clone(),
-		priorNilCheck: s.priorNilCheck.clone(),
-		errLinks:      cloneLinkMap(s.errLinks),
-		okLinks:       cloneLinkMap(s.okLinks),
-		falseOkLinks:  cloneLinkMap(s.falseOkLinks),
-		holderMutates: cloneLinkMap(s.holderMutates),
-		holderRefs:    cloneLinkMap(s.holderRefs),
-		holderWrites:  cloneHolderWrites(s.holderWrites),
+		reachable:          true,
+		nonNil:             s.nonNil.clone(),
+		policyTrusted:      s.policyTrusted.clone(),
+		priorNilCheck:      s.priorNilCheck.clone(),
+		errLinks:           cloneLinkMap(s.errLinks),
+		okLinks:            cloneLinkMap(s.okLinks),
+		falseOkLinks:       cloneLinkMap(s.falseOkLinks),
+		provenOkLinks:      cloneLinkMap(s.provenOkLinks),
+		provenFalseOkLinks: cloneLinkMap(s.provenFalseOkLinks),
+		holderMutates:      cloneLinkMap(s.holderMutates),
+		holderRefs:         cloneLinkMap(s.holderRefs),
+		holderWrites:       cloneHolderWrites(s.holderWrites),
+		addrHolders:        cloneLinkMap(s.addrHolders),
 	}
 }
 
@@ -98,14 +116,28 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.errLinks, other.errLinks) &&
 		linkMapsEqual(s.okLinks, other.okLinks) &&
 		linkMapsEqual(s.falseOkLinks, other.falseOkLinks) &&
+		linkMapsEqual(s.provenOkLinks, other.provenOkLinks) &&
+		linkMapsEqual(s.provenFalseOkLinks, other.provenFalseOkLinks) &&
 		linkMapsEqual(s.holderMutates, other.holderMutates) &&
 		linkMapsEqual(s.holderRefs, other.holderRefs) &&
-		holderWritesEqual(s.holderWrites, other.holderWrites)
+		holderWritesEqual(s.holderWrites, other.holderWrites) &&
+		linkMapsEqual(s.addrHolders, other.addrHolders)
+}
+
+func (s flowState) provenNonNil() bitSet {
+	p := s.nonNil.clone()
+	p.andNot(s.policyTrusted)
+	return p
 }
 
 func (s *flowState) setProvenNonNil(pid pathID) {
 	s.nonNil.set(pid)
 	s.policyTrusted.clear(pid)
+}
+
+func (s *flowState) setProvenBitSet(bs bitSet) {
+	s.nonNil.union(bs)
+	s.policyTrusted.andNot(bs)
 }
 
 func (s *flowState) setPolicyTrustedNonNil(pid pathID) {
@@ -123,10 +155,16 @@ func (s *flowState) setPolicyTrustedBitSet(bs bitSet) {
 }
 
 func (s *flowState) revokePolicyTrusted(pid pathID) {
-	if s.policyTrusted.has(pid) {
-		s.nonNil.clear(pid)
-		s.policyTrusted.clear(pid)
+	if !s.policyTrusted.has(pid) {
+		return
 	}
+	s.nonNil.clear(pid)
+	s.policyTrusted.clear(pid)
+	clearBitInLinkMap(s.errLinks, pid)
+	clearBitInLinkMap(s.okLinks, pid)
+	clearBitInLinkMap(s.falseOkLinks, pid)
+	clearBitInLinkMap(s.provenOkLinks, pid)
+	clearBitInLinkMap(s.provenFalseOkLinks, pid)
 }
 
 func (s *flowState) mergeEvaluatedNonNil(other flowState) {
@@ -134,8 +172,7 @@ func (s *flowState) mergeEvaluatedNonNil(other flowState) {
 	newlyAdded.andNot(s.nonNil)
 	newlyAdded.intersect(other.policyTrusted)
 
-	provenInOther := other.nonNil.clone()
-	provenInOther.andNot(other.policyTrusted)
+	provenInOther := other.provenNonNil()
 
 	s.nonNil.union(other.nonNil)
 	s.policyTrusted.union(newlyAdded)
@@ -153,20 +190,20 @@ func (s *flowState) promoteErrLink(obj types.Object) {
 }
 
 func (s *flowState) promoteOkLink(obj types.Object) {
-	if s.okLinks == nil {
-		return
-	}
 	if bs, ok := s.okLinks[obj]; ok {
 		s.setPolicyTrustedBitSet(bs)
+	}
+	if bs, ok := s.provenOkLinks[obj]; ok {
+		s.setProvenBitSet(bs)
 	}
 }
 
 func (s *flowState) promoteFalseOkLink(obj types.Object) {
-	if s.falseOkLinks == nil {
-		return
-	}
 	if bs, ok := s.falseOkLinks[obj]; ok {
 		s.setPolicyTrustedBitSet(bs)
+	}
+	if bs, ok := s.provenFalseOkLinks[obj]; ok {
+		s.setProvenBitSet(bs)
 	}
 }
 
@@ -197,24 +234,38 @@ func (s *flowState) addFalseOkLink(okObj types.Object, pid pathID) {
 	s.falseOkLinks[okObj] = bs
 }
 
+func (s *flowState) addProvenOkLink(okObj types.Object, pid pathID) {
+	if s.provenOkLinks == nil {
+		s.provenOkLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.provenOkLinks[okObj]
+	bs.set(pid)
+	s.provenOkLinks[okObj] = bs
+}
+
+func (s *flowState) addProvenFalseOkLink(okObj types.Object, pid pathID) {
+	if s.provenFalseOkLinks == nil {
+		s.provenFalseOkLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.provenFalseOkLinks[okObj]
+	bs.set(pid)
+	s.provenFalseOkLinks[okObj] = bs
+}
+
 func (s *flowState) setOkLinkSet(okObj types.Object, bs bitSet) {
-	if bs.isEmpty() {
-		return
-	}
-	if s.okLinks == nil {
-		s.okLinks = make(map[types.Object]bitSet)
-	}
-	s.okLinks[okObj] = bs.clone()
+	setBitSetInMap(&s.okLinks, okObj, bs)
 }
 
 func (s *flowState) setFalseOkLinkSet(okObj types.Object, bs bitSet) {
-	if bs.isEmpty() {
-		return
-	}
-	if s.falseOkLinks == nil {
-		s.falseOkLinks = make(map[types.Object]bitSet)
-	}
-	s.falseOkLinks[okObj] = bs.clone()
+	setBitSetInMap(&s.falseOkLinks, okObj, bs)
+}
+
+func (s *flowState) setProvenOkLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.provenOkLinks, okObj, bs)
+}
+
+func (s *flowState) setProvenFalseOkLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.provenFalseOkLinks, okObj, bs)
 }
 
 func addBitSetToMap(m *map[types.Object]bitSet, obj types.Object, bs bitSet) {
@@ -269,6 +320,18 @@ func (s *flowState) deleteHolderTaint(obj types.Object) {
 	delete(s.holderWrites, obj)
 }
 
+func (s *flowState) addAddrHolders(obj types.Object, held bitSet) {
+	addBitSetToMap(&s.addrHolders, obj, held)
+}
+
+func (s *flowState) setAddrHolders(obj types.Object, held bitSet) {
+	setBitSetInMap(&s.addrHolders, obj, held)
+}
+
+func (s *flowState) deleteAddrHolders(obj types.Object) {
+	delete(s.addrHolders, obj)
+}
+
 func meetFlowState(a, b flowState) flowState {
 	if !a.reachable {
 		return b.clone()
@@ -281,19 +344,26 @@ func meetFlowState(a, b flowState) flowState {
 	pt := a.policyTrusted.clone()
 	pt.union(b.policyTrusted)
 	pt.intersect(nn)
+	aProven := a.provenNonNil()
+	bProven := b.provenNonNil()
+	outProven := nn.clone()
+	outProven.andNot(pt)
 	prior := a.priorNilCheck.clone()
 	prior.union(b.priorNilCheck)
 	return flowState{
-		reachable:     true,
-		nonNil:        nn,
-		policyTrusted: pt,
-		priorNilCheck: prior,
-		errLinks:      meetLinkMaps(a.errLinks, b.errLinks, a.nonNil, b.nonNil, nn),
-		okLinks:       meetLinkMaps(a.okLinks, b.okLinks, a.nonNil, b.nonNil, nn),
-		falseOkLinks:  meetLinkMaps(a.falseOkLinks, b.falseOkLinks, a.nonNil, b.nonNil, nn),
-		holderMutates: unionLinkMaps(a.holderMutates, b.holderMutates),
-		holderRefs:    unionLinkMaps(a.holderRefs, b.holderRefs),
-		holderWrites:  unionHolderWrites(a.holderWrites, b.holderWrites),
+		reachable:          true,
+		nonNil:             nn,
+		policyTrusted:      pt,
+		priorNilCheck:      prior,
+		errLinks:           meetLinkMaps(a.errLinks, b.errLinks, a.nonNil, b.nonNil, nn),
+		okLinks:            meetLinkMaps(a.okLinks, b.okLinks, a.nonNil, b.nonNil, nn),
+		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, a.nonNil, b.nonNil, nn),
+		provenOkLinks:      meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven, outProven),
+		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, outProven),
+		holderMutates:      unionLinkMaps(a.holderMutates, b.holderMutates),
+		holderRefs:         unionLinkMaps(a.holderRefs, b.holderRefs),
+		holderWrites:       unionHolderWrites(a.holderWrites, b.holderWrites),
+		addrHolders:        unionLinkMaps(a.addrHolders, b.addrHolders),
 	}
 }
 
@@ -567,6 +637,8 @@ type funcFlow struct {
 	closureMutates       map[*ast.FuncLit]bitSet
 	closureRefs          map[*ast.FuncLit]bitSet
 	closureWrites        map[*ast.FuncLit]closureWriteMap
+	closureReturnAddrs   map[*ast.FuncLit]bitSet
+	closureTypeCache     map[types.Type]bool
 	anyClosureMutates    map[types.Object]bool
 	preds                [][]*cfg.Block
 	curBlock             *cfg.Block
@@ -580,8 +652,23 @@ type funcFlow struct {
 // analysis on a single function body, skipping CFG construction when no
 // tracked pointer dereferences exist.
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
+	return checkFuncWithCache(pass, body, cfgOpts, noLint, fileIndex, inCgoFile, nil)
+}
+
+func checkFuncWithCache(
+	pass *analysis.Pass,
+	body *ast.BlockStmt,
+	cfgOpts Config,
+	noLint *noLintIndex,
+	fileIndex map[string]bool,
+	inCgoFile bool,
+	closureTypeCache map[types.Type]bool,
+) []pendingDiagnostic {
 	if body == nil || pass == nil || pass.TypesInfo == nil {
 		return nil
+	}
+	if closureTypeCache == nil {
+		closureTypeCache = make(map[types.Type]bool)
 	}
 
 	f := &funcFlow{
@@ -607,6 +694,8 @@ func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint 
 		closureMutates:       make(map[*ast.FuncLit]bitSet),
 		closureRefs:          make(map[*ast.FuncLit]bitSet),
 		closureWrites:        make(map[*ast.FuncLit]closureWriteMap),
+		closureReturnAddrs:   make(map[*ast.FuncLit]bitSet),
+		closureTypeCache:     closureTypeCache,
 		anyClosureMutates:    make(map[types.Object]bool),
 		emitted:              make(map[emittedKey]bool),
 		emittedPluginLine:    make(map[emittedLineKey]bool),
@@ -712,15 +801,16 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		return true
 	})
 
-	// Collect closure-local definitions and any outer address-taken variables
-	// before prescanning FuncLit bodies so indirect *pp = ... writes inside
-	// closures see the complete addrTakenObjs set regardless of AST order.
-	litLocals := make([]map[types.Object]bool, len(funcLits))
+	// Collect each FuncLit tree (post-order), closure-local definitions, and any
+	// outer address-taken variables before summarizing FuncLit bodies so indirect
+	// *pp = ... writes inside closures see the complete addrTakenObjs set
+	// regardless of AST order and each nested FuncLit is analyzed once (O(N)).
+	trees := make([]funcLitTree, len(funcLits))
 	for i, lit := range funcLits {
-		litLocals[i] = f.collectFuncLitLocalDefsAndAddrs(lit)
+		trees[i] = f.collectFuncLitTree(lit)
 	}
-	for i, lit := range funcLits {
-		f.prescanFuncLit(lit, litLocals[i])
+	for i := range trees {
+		f.prescanFuncLitTree(&trees[i])
 	}
 
 	for _, sw := range f.taggedSwitches {
@@ -728,73 +818,136 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 	}
 }
 
-func (f *funcFlow) collectFuncLitLocalDefsAndAddrs(lit *ast.FuncLit) map[types.Object]bool {
-	localDefs := make(map[types.Object]bool)
+type funcLitTree struct {
+	root         *ast.FuncLit
+	postOrder    []*ast.FuncLit
+	rootLocalDef map[types.Object]bool
+	subLocalDef  map[*ast.FuncLit]map[types.Object]bool
+}
+
+type litSummary struct {
+	mut         bitSet
+	refs        bitSet
+	localRefs   map[types.Object]bool
+	returnAddrs bitSet
+	writes      closureWriteMap
+	localWrites map[types.Object]writeTaint
+}
+
+func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
+	tree := funcLitTree{
+		root:         root,
+		rootLocalDef: make(map[types.Object]bool),
+		subLocalDef:  make(map[*ast.FuncLit]map[types.Object]bool),
+	}
 	var addrVars []*types.Var
-	ast.Inspect(lit, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		if implObj := f.info.Implicits[n]; implObj != nil {
-			localDefs[implObj] = true
-		}
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(f.info, x) {
+	var walk func(lit *ast.FuncLit)
+	walk = func(lit *ast.FuncLit) {
+		subDefs := make(map[types.Object]bool)
+		tree.subLocalDef[lit] = subDefs
+		ast.Inspect(lit, func(n ast.Node) bool {
+			if n == nil {
 				return false
 			}
-			if addr, _ := errorsAsAddrAndTarget(f.info, x); addr != nil {
-				f.errorsAsAddrExprs[addr] = true
+			if nested, ok := n.(*ast.FuncLit); ok && nested != lit {
+				walk(nested)
+				return false
 			}
-		case *ast.Ident:
-			if defObj := f.info.Defs[x]; defObj != nil {
-				localDefs[defObj] = true
+			if implObj := f.info.Implicits[n]; implObj != nil {
+				tree.rootLocalDef[implObj] = true
+				subDefs[implObj] = true
 			}
-		case *ast.UnaryExpr:
-			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
-				if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-					if v, ok := f.info.ObjectOf(id).(*types.Var); ok && isFlowTrackedMutObj(v) {
-						addrVars = append(addrVars, v)
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				if isUnsafeNoEvalCall(f.info, x) {
+					return false
+				}
+				if addr, _ := errorsAsAddrAndTarget(f.info, x); addr != nil {
+					f.errorsAsAddrExprs[addr] = true
+				}
+			case *ast.Ident:
+				if defObj := f.info.Defs[x]; defObj != nil {
+					tree.rootLocalDef[defObj] = true
+					subDefs[defObj] = true
+				}
+			case *ast.UnaryExpr:
+				if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
+					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && isFlowTrackedMutObj(v) {
+							addrVars = append(addrVars, v)
+						}
 					}
 				}
 			}
-		}
-		return true
-	})
+			return true
+		})
+		tree.postOrder = append(tree.postOrder, lit)
+	}
+	walk(root)
 	for _, v := range addrVars {
-		if !localDefs[v] {
+		if !tree.rootLocalDef[v] {
 			f.recordAddrTakenObj(v)
 		}
 	}
-	return localDefs
+	return tree
 }
 
-// prescanFuncLit walks lit (including nested FuncLits) to collect outer
-// variables that the closure mutates directly or via alias writes, outer
-// closure-capable references, and per-write RHS closure taint.
-func (f *funcFlow) prescanFuncLit(lit *ast.FuncLit, localDefs map[types.Object]bool) {
-	bs := f.collectFuncLitMutates(lit, localDefs)
-	if !bs.isEmpty() {
-		f.closureMutates[lit] = bs
-		bs.forEach(func(id pathID) {
+// prescanFuncLitTree summarizes all FuncLits in tree bottom-up so each nested
+// FuncLit body is walked once and outer FuncLits reuse child summaries in O(1).
+func (f *funcFlow) prescanFuncLitTree(tree *funcLitTree) {
+	summaries := make(map[*ast.FuncLit]*litSummary, len(tree.postOrder))
+	for _, lit := range tree.postOrder {
+		summaries[lit] = f.summarizeFuncLit(lit, tree.rootLocalDef, tree.subLocalDef[lit], summaries)
+	}
+	rootSum := summaries[tree.root]
+	if rootSum == nil {
+		return
+	}
+	if !rootSum.mut.isEmpty() {
+		f.closureMutates[tree.root] = rootSum.mut
+		rootSum.mut.forEach(func(id pathID) {
 			if obj := f.mutVars.objOf(id); obj != nil {
 				f.anyClosureMutates[obj] = true
 			}
 		})
 	}
-	refs, writes := f.collectFuncLitRefsAndWrites(lit, localDefs)
-	if !refs.isEmpty() {
-		f.closureRefs[lit] = refs
+	if !rootSum.refs.isEmpty() {
+		f.closureRefs[tree.root] = rootSum.refs
 	}
-	if len(writes) > 0 {
-		f.closureWrites[lit] = writes
+	if len(rootSum.writes) > 0 {
+		f.closureWrites[tree.root] = rootSum.writes
+	}
+	if !rootSum.returnAddrs.isEmpty() {
+		f.closureReturnAddrs[tree.root] = rootSum.returnAddrs
 	}
 }
 
-func (f *funcFlow) collectFuncLitMutates(lit *ast.FuncLit, localDefs map[types.Object]bool) bitSet {
-	mutated := make(map[types.Object]bool)
+type litWriteEdge struct {
+	target     *types.Var
+	isLocal    bool
+	canClosure bool
+	canAddr    bool
+	exprs      []ast.Expr
+}
 
-	recordDirect := func(expr ast.Expr) {
+func (f *funcFlow) summarizeFuncLit(
+	lit *ast.FuncLit,
+	rootLocalDefs map[types.Object]bool,
+	subLocalDefs map[types.Object]bool,
+	summaries map[*ast.FuncLit]*litSummary,
+) *litSummary {
+	sum := &litSummary{}
+	if lit == nil || lit.Body == nil {
+		return sum
+	}
+	curPkg := f.curPkg()
+	mutated := make(map[types.Object]bool)
+	var topRefExprs []ast.Expr
+	var returnExprs []ast.Expr
+	var edges []litWriteEdge
+	var childLocalWrites []map[types.Object]writeTaint
+
+	recordDirectMut := func(expr ast.Expr) {
 		id := baseIdentOf(expr)
 		if id == nil || id.Name == "_" {
 			return
@@ -814,7 +967,7 @@ func (f *funcFlow) collectFuncLitMutates(lit *ast.FuncLit, localDefs map[types.O
 		}
 		guaranteedNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
 		for _, obj := range f.addrTakenObjs {
-			if localDefs[obj] || !types.Identical(obj.Type(), elemType) {
+			if rootLocalDefs[obj] || !types.Identical(obj.Type(), elemType) {
 				continue
 			}
 			if isPointerType(obj.Type()) && guaranteedNonNil {
@@ -824,12 +977,12 @@ func (f *funcFlow) collectFuncLitMutates(lit *ast.FuncLit, localDefs map[types.O
 		}
 	}
 
-	recordTarget := func(lhs, rhs ast.Expr) {
+	recordMutTarget := func(lhs, rhs ast.Expr) {
 		if lhs == nil {
 			return
 		}
 		if id := baseIdentOf(lhs); id != nil {
-			recordDirect(lhs)
+			recordDirectMut(lhs)
 			return
 		}
 		if _, isStar := unwrapParen(lhs).(*ast.StarExpr); isStar {
@@ -837,80 +990,14 @@ func (f *funcFlow) collectFuncLitMutates(lit *ast.FuncLit, localDefs map[types.O
 		}
 	}
 
-	ast.Inspect(lit, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(f.info, x) {
-				return false
-			}
-			if isRealCall(f.info, x) && len(f.addrTakenObjs) > 0 {
-				f.forEachCallAddrArg(x, func(arg ast.Expr) {
-					argType := f.info.TypeOf(arg)
-					for _, obj := range f.addrTakenObjs {
-						if !localDefs[obj] && typeMayContainPtrTo(argType, obj.Type()) {
-							mutated[obj] = true
-						}
-					}
-				})
-			}
-		case *ast.AssignStmt:
-			for i, l := range x.Lhs {
-				var rhs ast.Expr
-				if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs) {
-					rhs = x.Rhs[i]
-				}
-				recordTarget(l, rhs)
-			}
-		case *ast.RangeStmt:
-			recordTarget(x.Key, nil)
-			recordTarget(x.Value, nil)
-		case *ast.IncDecStmt:
-			recordTarget(x.X, nil)
-		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				recordDirect(x.X)
-			}
-		}
-		return true
-	})
-
-	var bs bitSet
-	for obj := range mutated {
-		if localDefs[obj] || !isFlowTrackedMutObj(obj) {
-			continue
-		}
-		bs.set(f.mutVars.internVar(obj))
-	}
-	return bs
-}
-
-func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
-	if obj == nil || f.addrTakenSet[obj] {
-		return
-	}
-	f.addrTakenSet[obj] = true
-	f.addrTakenObjs = append(f.addrTakenObjs, obj)
-}
-
-type litWriteEdge struct {
-	target  *types.Var
-	isLocal bool
-	exprs   []ast.Expr
-}
-
-func (f *funcFlow) collectFuncLitRefsAndWrites(lit *ast.FuncLit, localDefs map[types.Object]bool) (bitSet, closureWriteMap) {
-	if lit == nil || lit.Body == nil {
-		return bitSet{}, nil
-	}
-
-	var topRefExprs []ast.Expr
-	var edges []litWriteEdge
-
 	recordWriteEdge := func(targetExpr ast.Expr, exprs []ast.Expr) {
-		if targetExpr == nil || !typeCanHoldClosure(f.lhsTargetType(targetExpr)) {
+		if targetExpr == nil {
+			return
+		}
+		lhsType := f.lhsTargetType(targetExpr)
+		lhsCanClosure := f.canHoldClosure(lhsType)
+		lhsCanAddr := typeCanHoldAddr(lhsType)
+		if !lhsCanClosure && !lhsCanAddr {
 			return
 		}
 		root := rootIdentOf(targetExpr)
@@ -918,10 +1005,21 @@ func (f *funcFlow) collectFuncLitRefsAndWrites(lit *ast.FuncLit, localDefs map[t
 			return
 		}
 		obj, ok := f.info.ObjectOf(root).(*types.Var)
-		if !ok || !typeCanHoldClosure(obj.Type()) {
+		if !ok {
 			return
 		}
-		edges = append(edges, litWriteEdge{target: obj, isLocal: localDefs[obj], exprs: exprs})
+		canClosure := lhsCanClosure && f.canHoldClosure(obj.Type())
+		canAddr := lhsCanAddr && typeCanHoldAddr(obj.Type())
+		if !canClosure && !canAddr {
+			return
+		}
+		edges = append(edges, litWriteEdge{
+			target:     obj,
+			isLocal:    rootLocalDefs[obj],
+			canClosure: canClosure,
+			canAddr:    canAddr,
+			exprs:      exprs,
+		})
 	}
 
 	ast.Inspect(lit.Body, func(n ast.Node) bool {
@@ -929,68 +1027,158 @@ func (f *funcFlow) collectFuncLitRefsAndWrites(lit *ast.FuncLit, localDefs map[t
 			return false
 		}
 		switch x := n.(type) {
+		case *ast.FuncLit:
+			if cs := summaries[x]; cs != nil {
+				sum.mut.union(cs.mut)
+				unionWriteMap(&sum.writes, cs.writes)
+				if len(cs.localWrites) > 0 {
+					childLocalWrites = append(childLocalWrites, cs.localWrites)
+				}
+			}
+			return false
 		case *ast.CallExpr:
 			if isUnsafeNoEvalCall(f.info, x) {
 				return false
 			}
 			if isRealCall(f.info, x) {
+				if len(f.addrTakenObjs) > 0 {
+					f.forEachCallAddrArg(x, func(arg ast.Expr) {
+						argType := f.info.TypeOf(arg)
+						for _, obj := range f.addrTakenObjs {
+							if !rootLocalDefs[obj] && typeMayContainPtrTo(argType, obj.Type(), curPkg) {
+								mutated[obj] = true
+							}
+						}
+					})
+				}
 				topRefExprs = append(topRefExprs, x.Fun)
 				topRefExprs = append(topRefExprs, x.Args...)
 				if recvExpr, args, ok := f.methodCallReceiverAndArgs(x); ok && len(args) > 0 {
 					if root := rootIdentOf(recvExpr); root != nil && root.Name != "_" {
-						if obj, ok := f.info.ObjectOf(root).(*types.Var); ok && typeCanHoldClosure(obj.Type()) {
-							edges = append(edges, litWriteEdge{target: obj, isLocal: localDefs[obj], exprs: args})
+						if obj, ok := f.info.ObjectOf(root).(*types.Var); ok {
+							canClosure := f.canHoldClosure(obj.Type())
+							canAddr := typeCanHoldAddr(obj.Type())
+							if canClosure || canAddr {
+								edges = append(edges, litWriteEdge{
+									target:     obj,
+									isLocal:    rootLocalDefs[obj],
+									canClosure: canClosure,
+									canAddr:    canAddr,
+									exprs:      args,
+								})
+							}
 						}
 					}
 				}
 			}
+		case *ast.AssignStmt:
+			for i, l := range x.Lhs {
+				var rhs ast.Expr
+				if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs) {
+					rhs = x.Rhs[i]
+				}
+				recordMutTarget(l, rhs)
+				if slotRHS := assignSlotRHS(x.Rhs, i); slotRHS != nil {
+					recordWriteEdge(l, []ast.Expr{slotRHS})
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range x.Names {
+				if slotRHS := assignSlotRHS(x.Values, i); slotRHS != nil {
+					recordWriteEdge(name, []ast.Expr{slotRHS})
+				}
+			}
 		case *ast.RangeStmt:
-			if f.isRangeOverFunc(x) || typeCanHoldClosure(f.lhsTargetType(x.Key)) || typeCanHoldClosure(f.lhsTargetType(x.Value)) {
+			recordMutTarget(x.Key, nil)
+			recordMutTarget(x.Value, nil)
+			if f.isRangeOverFunc(x) || f.canHoldClosure(f.lhsTargetType(x.Key)) || f.canHoldClosure(f.lhsTargetType(x.Value)) {
 				topRefExprs = append(topRefExprs, x.X)
 			}
 			recordWriteEdge(x.Key, []ast.Expr{x.X})
 			recordWriteEdge(x.Value, []ast.Expr{x.X})
+		case *ast.IncDecStmt:
+			recordMutTarget(x.X, nil)
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				recordDirectMut(x.X)
+			}
 		case *ast.ReturnStmt:
 			topRefExprs = append(topRefExprs, x.Results...)
+			returnExprs = append(returnExprs, x.Results...)
 		case *ast.SendStmt:
 			topRefExprs = append(topRefExprs, x.Value)
-		case *ast.ValueSpec:
-			for i, name := range x.Names {
-				if rhs := assignSlotRHS(x.Values, i); rhs != nil {
-					recordWriteEdge(name, []ast.Expr{rhs})
-				}
-			}
-		case *ast.AssignStmt:
-			for i, l := range x.Lhs {
-				if rhs := assignSlotRHS(x.Rhs, i); rhs != nil {
-					recordWriteEdge(l, []ast.Expr{rhs})
-				}
-			}
 		}
 		return true
 	})
 
-	localTaint := f.resolveLocalClosureTaint(edges, localDefs)
-
-	var topRefTaint writeTaint
-	for _, expr := range topRefExprs {
-		f.walkClosureExpr(expr, localDefs, localTaint, &topRefTaint, false)
-	}
-
-	var writes closureWriteMap
-	for _, e := range edges {
-		if e.isLocal {
+	for obj := range mutated {
+		if rootLocalDefs[obj] || !isFlowTrackedMutObj(obj) {
 			continue
 		}
-		var wt writeTaint
-		for _, expr := range e.exprs {
-			f.walkClosureExpr(expr, localDefs, localTaint, &wt, true)
+		sum.mut.set(f.mutVars.internVar(obj))
+	}
+
+	localTaint := f.resolveLocalLitTaint(edges, childLocalWrites, rootLocalDefs, subLocalDefs, summaries)
+
+	var topRefTaint writeTaint
+	outLocalRefs := make(map[types.Object]bool)
+	for _, expr := range topRefExprs {
+		f.walkLitExpr(expr, rootLocalDefs, subLocalDefs, localTaint, summaries, &topRefTaint, outLocalRefs)
+	}
+	sum.refs = topRefTaint.refs
+	if len(outLocalRefs) > 0 {
+		sum.localRefs = outLocalRefs
+	}
+
+	var retTaint writeTaint
+	for _, expr := range returnExprs {
+		f.walkLitExpr(expr, rootLocalDefs, subLocalDefs, localTaint, summaries, &retTaint, nil)
+	}
+	sum.returnAddrs = retTaint.addrs
+
+	for _, e := range edges {
+		if e.isLocal {
+			if !subLocalDefs[e.target] {
+				wt := f.evalLitWriteEdge(e, rootLocalDefs, subLocalDefs, localTaint, summaries)
+				if !wt.isEmpty() {
+					if sum.localWrites == nil {
+						sum.localWrites = make(map[types.Object]writeTaint)
+					}
+					cur := sum.localWrites[e.target]
+					cur.union(wt)
+					sum.localWrites[e.target] = cur
+				}
+			}
+			continue
 		}
+		wt := f.evalLitWriteEdge(e, rootLocalDefs, subLocalDefs, localTaint, summaries)
 		if !wt.isEmpty() {
-			addWriteTaint(&writes, e.target, wt)
+			addWriteTaint(&sum.writes, e.target, wt)
 		}
 	}
-	return topRefTaint.refs, writes
+	return sum
+}
+
+func (f *funcFlow) evalLitWriteEdge(
+	e litWriteEdge,
+	rootLocalDefs map[types.Object]bool,
+	subLocalDefs map[types.Object]bool,
+	localTaint map[types.Object]writeTaint,
+	summaries map[*ast.FuncLit]*litSummary,
+) writeTaint {
+	var wt writeTaint
+	for _, expr := range e.exprs {
+		f.walkLitExpr(expr, rootLocalDefs, subLocalDefs, localTaint, summaries, &wt, nil)
+	}
+	if !e.canClosure {
+		wt.mut = bitSet{}
+		wt.refs = bitSet{}
+	}
+	if !e.canAddr {
+		wt.addrs = bitSet{}
+		wt.addrRefs = bitSet{}
+	}
+	return wt
 }
 
 func assignSlotRHS(rhs []ast.Expr, idx int) ast.Expr {
@@ -1003,31 +1191,48 @@ func assignSlotRHS(rhs []ast.Expr, idx int) ast.Expr {
 	return nil
 }
 
-// resolveLocalClosureTaint propagates closure taint through closure-local
-// variables (e.g. `fn := func() { p = nil }; reset = fn`) to a monotone fixpoint.
-func (f *funcFlow) resolveLocalClosureTaint(edges []litWriteEdge, localDefs map[types.Object]bool) map[types.Object]writeTaint {
+// resolveLocalLitTaint propagates closure and address-holder taint through
+// closure-local variables (e.g. `fn := func() { p = nil }; reset = fn`) to a
+// monotone fixpoint using precomputed child FuncLit summaries in O(1).
+func (f *funcFlow) resolveLocalLitTaint(
+	edges []litWriteEdge,
+	childLocalWrites []map[types.Object]writeTaint,
+	rootLocalDefs map[types.Object]bool,
+	subLocalDefs map[types.Object]bool,
+	summaries map[*ast.FuncLit]*litSummary,
+) map[types.Object]writeTaint {
 	var localTaint map[types.Object]writeTaint
+	mergeLocal := func(target types.Object, wt writeTaint) bool {
+		if wt.isEmpty() {
+			return false
+		}
+		if localTaint == nil {
+			localTaint = make(map[types.Object]writeTaint)
+		}
+		cur := localTaint[target]
+		next := cur.clone()
+		next.union(wt)
+		if next.equal(cur) {
+			return false
+		}
+		localTaint[target] = next
+		return true
+	}
+	for _, cw := range childLocalWrites {
+		for target, wt := range cw {
+			if subLocalDefs[target] {
+				mergeLocal(target, wt)
+			}
+		}
+	}
 	for {
 		changed := false
 		for _, e := range edges {
-			if !e.isLocal {
+			if !e.isLocal || !subLocalDefs[e.target] {
 				continue
 			}
-			var wt writeTaint
-			for _, expr := range e.exprs {
-				f.walkClosureExpr(expr, localDefs, localTaint, &wt, true)
-			}
-			if wt.isEmpty() {
-				continue
-			}
-			if localTaint == nil {
-				localTaint = make(map[types.Object]writeTaint)
-			}
-			cur := localTaint[e.target]
-			next := cur.clone()
-			next.union(wt)
-			if !next.equal(cur) {
-				localTaint[e.target] = next
+			wt := f.evalLitWriteEdge(e, rootLocalDefs, subLocalDefs, localTaint, summaries)
+			if mergeLocal(e.target, wt) {
 				changed = true
 			}
 		}
@@ -1038,12 +1243,14 @@ func (f *funcFlow) resolveLocalClosureTaint(edges []litWriteEdge, localDefs map[
 	return localTaint
 }
 
-func (f *funcFlow) walkClosureExpr(
+func (f *funcFlow) walkLitExpr(
 	expr ast.Expr,
-	localDefs map[types.Object]bool,
+	rootLocalDefs map[types.Object]bool,
+	subLocalDefs map[types.Object]bool,
 	localTaint map[types.Object]writeTaint,
+	summaries map[*ast.FuncLit]*litSummary,
 	out *writeTaint,
-	descendFuncLit bool,
+	outLocalRefs map[types.Object]bool,
 ) {
 	if expr == nil {
 		return
@@ -1053,17 +1260,25 @@ func (f *funcFlow) walkClosureExpr(
 			return false
 		}
 		if sub, ok := n.(ast.Expr); ok {
-			if tv, hasType := f.info.Types[sub]; hasType && tv.IsValue() && tv.Type != nil && !typeCanHoldClosure(tv.Type) {
+			if tv, hasType := f.info.Types[sub]; hasType && tv.IsValue() && tv.Type != nil && !f.canHoldClosure(tv.Type) && !typeCanHoldAddr(tv.Type) {
 				return false
 			}
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
-			if !descendFuncLit {
-				return false
+			if cs := summaries[x]; cs != nil {
+				out.mut.union(cs.mut)
+				out.refs.union(cs.refs)
+				out.addrs.union(cs.returnAddrs)
+				for lv := range cs.localRefs {
+					if lt, ok := localTaint[lv]; ok {
+						out.union(lt)
+					}
+					if outLocalRefs != nil && !subLocalDefs[lv] {
+						outLocalRefs[lv] = true
+					}
+				}
 			}
-			out.mut.union(f.collectFuncLitMutates(x, localDefs))
-			f.collectNestedFuncLitRefs(x, localDefs, localTaint, out)
 			return false
 		case *ast.CallExpr:
 			if isUnsafeNoEvalCall(f.info, x) {
@@ -1071,78 +1286,55 @@ func (f *funcFlow) walkClosureExpr(
 			}
 			if tv, ok := f.info.Types[x.Fun]; ok && tv.IsType() {
 				for _, arg := range x.Args {
-					f.walkClosureExpr(arg, localDefs, localTaint, out, descendFuncLit)
+					f.walkLitExpr(arg, rootLocalDefs, subLocalDefs, localTaint, summaries, out, outLocalRefs)
 				}
 				return false
 			}
 			f.walkCallReturnArgs(x, func(sub ast.Expr) {
-				f.walkClosureExpr(sub, localDefs, localTaint, out, descendFuncLit)
+				f.walkLitExpr(sub, rootLocalDefs, subLocalDefs, localTaint, summaries, out, outLocalRefs)
 			})
 			return false
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
+				if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
+					if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !rootLocalDefs[v] && isFlowTrackedMutObj(v) {
+						out.addrs.set(f.mutVars.internVar(v))
+					}
+				}
+			}
 		case *ast.Ident:
 			obj := f.info.ObjectOf(x)
 			if obj == nil {
 				return true
 			}
-			if localDefs[obj] {
+			if rootLocalDefs[obj] {
 				if lt, ok := localTaint[obj]; ok {
 					out.union(lt)
 				}
+				if outLocalRefs != nil && !subLocalDefs[obj] {
+					outLocalRefs[obj] = true
+				}
 				return true
 			}
-			if v, ok := obj.(*types.Var); ok && typeCanHoldClosure(v.Type()) {
-				out.refs.set(f.refVars.internVar(v))
+			if v, ok := obj.(*types.Var); ok {
+				if f.canHoldClosure(v.Type()) {
+					out.refs.set(f.refVars.internVar(v))
+				}
+				if typeCanHoldAddr(v.Type()) {
+					out.addrRefs.set(f.refVars.internVar(v))
+				}
 			}
 		}
 		return true
 	})
 }
 
-func (f *funcFlow) collectNestedFuncLitRefs(
-	lit *ast.FuncLit,
-	localDefs map[types.Object]bool,
-	localTaint map[types.Object]writeTaint,
-	out *writeTaint,
-) {
-	if lit == nil || lit.Body == nil {
+func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
+	if obj == nil || f.addrTakenSet[obj] {
 		return
 	}
-	ast.Inspect(lit.Body, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(f.info, x) {
-				return false
-			}
-			if isRealCall(f.info, x) {
-				f.walkClosureExpr(x.Fun, localDefs, localTaint, out, true)
-				for _, arg := range x.Args {
-					f.walkClosureExpr(arg, localDefs, localTaint, out, true)
-				}
-			}
-		case *ast.RangeStmt:
-			if f.isRangeOverFunc(x) || typeCanHoldClosure(f.lhsTargetType(x.Key)) || typeCanHoldClosure(f.lhsTargetType(x.Value)) {
-				f.walkClosureExpr(x.X, localDefs, localTaint, out, true)
-			}
-		case *ast.ReturnStmt:
-			for _, r := range x.Results {
-				f.walkClosureExpr(r, localDefs, localTaint, out, true)
-			}
-		case *ast.SendStmt:
-			f.walkClosureExpr(x.Value, localDefs, localTaint, out, true)
-		case *ast.ValueSpec:
-			for _, v := range x.Values {
-				f.walkClosureExpr(v, localDefs, localTaint, out, true)
-			}
-		case *ast.AssignStmt:
-			for _, r := range x.Rhs {
-				f.walkClosureExpr(r, localDefs, localTaint, out, true)
-			}
-		}
-		return true
-	})
+	f.addrTakenSet[obj] = true
+	f.addrTakenObjs = append(f.addrTakenObjs, obj)
 }
 
 func isFlowTrackedMutObj(obj types.Object) bool {
@@ -1663,11 +1855,16 @@ func (f *funcFlow) applyBlockEntry(blk *cfg.Block, state *flowState, emit bool) 
 			return 0
 		}
 		srcTaint := f.exprTaint(rs.X, *state)
+		srcAddrs := f.exprAddrHolders(rs.X, *state)
 		f.evalAndKillTarget(rs.Key, state, emit)
 		f.evalAndKillTarget(rs.Value, state, emit)
 		if !srcTaint.isEmpty() {
 			f.propagateHolderTaint(rs.Key, srcTaint, state)
 			f.propagateHolderTaint(rs.Value, srcTaint, state)
+		}
+		if !srcAddrs.isEmpty() {
+			f.propagateAddrHolders(rs.Key, srcAddrs, state)
+			f.propagateAddrHolders(rs.Value, srcAddrs, state)
 		}
 		return 0
 
@@ -1702,6 +1899,7 @@ func (f *funcFlow) evalAndKillTarget(target ast.Expr, state *flowState, emit boo
 		if obj := f.info.ObjectOf(id); obj != nil {
 			f.killVar(state, obj)
 			state.deleteHolderTaint(obj)
+			state.deleteAddrHolders(obj)
 		}
 		return
 	}
@@ -1974,8 +2172,10 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, in flowState, out *
 	}
 
 	rhsTaints := make([]holderTaint, len(rhs))
+	rhsAddrs := make([]bitSet, len(rhs))
 	for i, r := range rhs {
 		rhsTaints[i] = f.exprTaint(r, *out)
+		rhsAddrs[i] = f.exprAddrHolders(r, *out)
 	}
 
 	lhsKilled := make(map[types.Object]bool, len(lhs))
@@ -1984,6 +2184,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, in flowState, out *
 			if obj := f.info.ObjectOf(id); obj != nil {
 				f.killVar(out, obj)
 				out.deleteHolderTaint(obj)
+				out.deleteAddrHolders(obj)
 				lhsKilled[obj] = true
 			}
 			continue
@@ -2002,12 +2203,12 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, in flowState, out *
 	}
 	if len(lhs) == len(rhs) {
 		for i := range lhs {
-			f.applySingleAssign(lhs[i], rhs[i], in, lhsKilled, lhsEffects, rhsEffects, allEffects, i, rhsTaints[i], out)
+			f.applySingleAssign(lhs[i], rhs[i], in, lhsKilled, lhsEffects, rhsEffects, allEffects, i, rhsTaints[i], rhsAddrs[i], out)
 		}
 		return
 	}
 	if len(lhs) >= 2 && len(rhs) == 1 {
-		f.applyMultiAssign(lhs, rhs[0], rhsTaints[0], out)
+		f.applyMultiAssign(lhs, rhs[0], rhsTaints[0], rhsAddrs[0], out)
 	}
 }
 
@@ -2015,26 +2216,39 @@ func (f *funcFlow) killIndirectWrite(lhs, rhs ast.Expr, state *flowState, killed
 	if len(f.addrTakenObjs) == 0 {
 		return
 	}
-	elemType := f.info.TypeOf(unwrapParen(lhs))
+	star, ok := unwrapParen(lhs).(*ast.StarExpr)
+	if !ok {
+		return
+	}
+	elemType := f.info.TypeOf(star)
 	if elemType == nil {
 		return
 	}
 	guaranteedNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
-	for _, obj := range f.addrTakenObjs {
-		if !types.Identical(obj.Type(), elemType) {
-			continue
+	killOne := func(obj types.Object) {
+		if obj == nil || !types.Identical(obj.Type(), elemType) {
+			return
 		}
 		if isPointerType(obj.Type()) && guaranteedNonNil {
 			// Assigning a guaranteed non-nil pointer (e.g. *pp = &S{}) cannot
 			// turn a non-nil pointer into nil; clear only companion links if
 			// obj itself happened to be used as an error key.
 			delete(state.errLinks, obj)
-			continue
+			return
 		}
 		f.killVar(state, obj)
 		if killed != nil {
 			killed[obj] = true
 		}
+	}
+	if held := f.exprAddrHolders(star.X, *state); !held.isEmpty() {
+		held.forEach(func(id pathID) {
+			killOne(f.mutVars.objOf(id))
+		})
+		return
+	}
+	for _, obj := range f.addrTakenObjs {
+		killOne(obj)
 	}
 }
 
@@ -2046,11 +2260,13 @@ func (f *funcFlow) applySingleAssign(
 	allEffects map[types.Object]bool,
 	slot int,
 	rhsTaint holderTaint,
+	rhsAddrs bitSet,
 	out *flowState,
 ) {
 	id := baseIdentOf(lhs)
 	if id == nil {
 		f.propagateHolderTaint(lhs, rhsTaint, out)
+		f.propagateAddrHolders(lhs, rhsAddrs, out)
 		return
 	}
 	if id.Name == "_" {
@@ -2064,8 +2280,12 @@ func (f *funcFlow) applySingleAssign(
 	// Clear any facts written by an earlier duplicate LHS slot (e.g. p, p = &S{}, nil).
 	f.killVar(out, lhsObj)
 	out.deleteHolderTaint(lhsObj)
-	if !rhsTaint.isEmpty() && typeCanHoldClosure(lhsObj.Type()) {
+	out.deleteAddrHolders(lhsObj)
+	if !rhsTaint.isEmpty() && f.canHoldClosure(lhsObj.Type()) {
 		out.setHolderTaint(lhsObj, rhsTaint)
+	}
+	if !rhsAddrs.isEmpty() && typeCanHoldAddr(lhsObj.Type()) {
+		out.setAddrHolders(lhsObj, rhsAddrs)
 	}
 
 	if lhsPID, ok := f.paths.lookupVar(lhsObj); ok {
@@ -2073,10 +2293,10 @@ func (f *funcFlow) applySingleAssign(
 		return
 	}
 
-	// Monotone ok-link and falseOk-link transfer: pre-kill objects mutated by
-	// LHS or other RHS slots before evaluating cond so mutated err/ok/pointer
-	// variables cannot promote stale links, then clear LHS-overwritten and
-	// side-effect-killed paths from both outcome bitsets.
+	// Differential ok-link and falseOk-link transfer: only link facts that
+	// actually distinguish the true/false outcomes (not already-invariant facts
+	// that hold on both branches), tracking proven vs policy-trusted links
+	// separately so bool aliases preserve proven status.
 	if isBoolType(lhsObj.Type()) && canRefineBoolExpr(rhs) {
 		condIn := in.clone()
 		f.killObjectsInState(&condIn, lhsEffects)
@@ -2086,19 +2306,53 @@ func (f *funcFlow) applySingleAssign(
 			}
 		}
 		t, fState := f.cond(rhs, condIn, false)
-		f.clearObjectsFromBitSet(&t.nonNil, lhsKilled)
-		f.clearObjectsFromBitSet(&t.nonNil, lhsEffects)
-		f.clearObjectsFromBitSet(&fState.nonNil, lhsKilled)
-		f.clearObjectsFromBitSet(&fState.nonNil, lhsEffects)
+		okNonNil, okProven, falseNonNil, falseProven := diffBoolOutcomeFacts(condIn, t, fState)
+		clearAll := func(objs map[types.Object]bool) {
+			f.clearObjectsFromBitSet(&okNonNil, objs)
+			f.clearObjectsFromBitSet(&okProven, objs)
+			f.clearObjectsFromBitSet(&falseNonNil, objs)
+			f.clearObjectsFromBitSet(&falseProven, objs)
+		}
+		clearAll(lhsKilled)
+		clearAll(lhsEffects)
 		for j, taken := range rhsEffects {
 			if j != slot {
-				f.clearObjectsFromBitSet(&t.nonNil, taken)
-				f.clearObjectsFromBitSet(&fState.nonNil, taken)
+				clearAll(taken)
 			}
 		}
-		out.setOkLinkSet(lhsObj, t.nonNil)
-		out.setFalseOkLinkSet(lhsObj, fState.nonNil)
+		out.setOkLinkSet(lhsObj, okNonNil)
+		out.setProvenOkLinkSet(lhsObj, okProven)
+		out.setFalseOkLinkSet(lhsObj, falseNonNil)
+		out.setProvenFalseOkLinkSet(lhsObj, falseProven)
 	}
+}
+
+func diffBoolOutcomeFacts(in, t, fState flowState) (okNonNil, okProven, falseNonNil, falseProven bitSet) {
+	tProven := t.provenNonNil()
+	fProven := fState.provenNonNil()
+	switch {
+	case t.reachable && fState.reachable:
+		okNonNil = t.nonNil.clone()
+		okNonNil.andNot(fState.nonNil)
+		okProven = tProven.clone()
+		okProven.andNot(fProven)
+
+		falseNonNil = fState.nonNil.clone()
+		falseNonNil.andNot(t.nonNil)
+		falseProven = fProven.clone()
+		falseProven.andNot(tProven)
+	case t.reachable:
+		okNonNil = t.nonNil.clone()
+		okNonNil.andNot(in.nonNil)
+		okProven = tProven.clone()
+		okProven.andNot(in.provenNonNil())
+	case fState.reachable:
+		falseNonNil = fState.nonNil.clone()
+		falseNonNil.andNot(in.nonNil)
+		falseProven = fProven.clone()
+		falseProven.andNot(in.provenNonNil())
+	}
+	return okNonNil, okProven, falseNonNil, falseProven
 }
 
 func (f *funcFlow) killObjectsInState(state *flowState, objs map[types.Object]bool) {
@@ -2155,12 +2409,27 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 			out.addFalseOkLink(okObj, lhsPID)
 		}
 	}
+	for okObj, bs := range in.provenOkLinks {
+		if !lhsKilled[okObj] && !allEffects[okObj] && bs.has(srcPID) {
+			out.addProvenOkLink(okObj, lhsPID)
+		}
+	}
+	for okObj, bs := range in.provenFalseOkLinks {
+		if !lhsKilled[okObj] && !allEffects[okObj] && bs.has(srcPID) {
+			out.addProvenFalseOkLink(okObj, lhsPID)
+		}
+	}
 }
 
-func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsTaint holderTaint, out *flowState) {
+func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsTaint holderTaint, rhsAddrs bitSet, out *flowState) {
 	if !rhsTaint.isEmpty() {
 		for _, l := range lhs {
 			f.propagateHolderTaint(l, rhsTaint, out)
+		}
+	}
+	if !rhsAddrs.isEmpty() {
+		for _, l := range lhs {
+			f.propagateAddrHolders(l, rhsAddrs, out)
 		}
 	}
 
@@ -2241,10 +2510,14 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object) {
 		clearBitInLinkMap(state.errLinks, pid)
 		clearBitInLinkMap(state.okLinks, pid)
 		clearBitInLinkMap(state.falseOkLinks, pid)
+		clearBitInLinkMap(state.provenOkLinks, pid)
+		clearBitInLinkMap(state.provenFalseOkLinks, pid)
 	}
 	delete(state.errLinks, obj)
 	delete(state.okLinks, obj)
 	delete(state.falseOkLinks, obj)
+	delete(state.provenOkLinks, obj)
+	delete(state.provenFalseOkLinks, obj)
 }
 
 // killExprSideEffects propagates per-holder closure taint to method receivers
@@ -2344,12 +2617,11 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, rec
 				recorded[obj] = true
 			}
 		})
-		if len(f.addrTakenObjs) == 0 {
-			return
+		if held := f.exprAddrHolders(arg, *state); !held.isEmpty() {
+			f.killMutatedSet(held, state, recorded)
 		}
-		argType := f.info.TypeOf(arg)
-		for _, obj := range f.addrTakenObjs {
-			if typeMayContainPtrTo(argType, obj.Type()) {
+		if len(f.addrTakenObjs) > 0 && isDirectUnsafePointer(f.info.TypeOf(arg)) {
+			for _, obj := range f.addrTakenObjs {
 				f.killVar(state, obj)
 				if recorded != nil {
 					recorded[obj] = true
@@ -2360,6 +2632,7 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, rec
 }
 
 func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map[types.Object]bool) bool {
+	curPkg := f.curPkg()
 	found := false
 	f.forEachCallAddrArg(call, func(arg ast.Expr) {
 		if found {
@@ -2375,7 +2648,7 @@ func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map
 		}
 		argType := f.info.TypeOf(arg)
 		for obj := range targets {
-			if f.addrTakenSet[obj] && typeMayContainPtrTo(argType, obj.Type()) {
+			if f.addrTakenSet[obj] && typeMayContainPtrTo(argType, obj.Type(), curPkg) {
 				found = true
 				return
 			}
@@ -2385,6 +2658,7 @@ func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map
 }
 
 func (f *funcFlow) callCanMutateObjViaAddr(call *ast.CallExpr, target types.Object) bool {
+	curPkg := f.curPkg()
 	found := false
 	f.forEachCallAddrArg(call, func(arg ast.Expr) {
 		if found {
@@ -2395,7 +2669,7 @@ func (f *funcFlow) callCanMutateObjViaAddr(call *ast.CallExpr, target types.Obje
 				found = true
 			}
 		})
-		if !found && f.addrTakenSet[target] && typeMayContainPtrTo(f.info.TypeOf(arg), target.Type()) {
+		if !found && f.addrTakenSet[target] && typeMayContainPtrTo(f.info.TypeOf(arg), target.Type(), curPkg) {
 			found = true
 		}
 	})
@@ -2416,19 +2690,38 @@ func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, record
 	type resolvedWrite struct {
 		target types.Object
 		taint  holderTaint
+		addrs  bitSet
 	}
 	resolved := make([]resolvedWrite, 0, len(expanded.writes))
 	for target, wt := range expanded.writes {
 		if target == nil || wt.isEmpty() {
 			continue
 		}
+		var ct holderTaint
+		if !wt.mut.isEmpty() || !wt.refs.isEmpty() {
+			ct = f.expandTaint(holderTaint{mut: wt.mut, refs: wt.refs}, *state)
+		}
+		addrs := wt.addrs.clone()
+		wt.addrRefs.forEach(func(id pathID) {
+			if obj := f.refVars.objOf(id); obj != nil {
+				if held, ok := state.addrHolders[obj]; ok {
+					addrs.union(held)
+				}
+			}
+		})
 		resolved = append(resolved, resolvedWrite{
 			target: target,
-			taint:  f.expandTaint(holderTaint{mut: wt.mut, refs: wt.refs}, *state),
+			taint:  ct,
+			addrs:  addrs,
 		})
 	}
 	for _, rw := range resolved {
-		state.addHolderTaint(rw.target, rw.taint)
+		if !rw.taint.isEmpty() && f.canHoldClosure(rw.target.Type()) {
+			state.addHolderTaint(rw.target, rw.taint)
+		}
+		if !rw.addrs.isEmpty() && typeCanHoldAddr(rw.target.Type()) {
+			state.addAddrHolders(rw.target, rw.addrs)
+		}
 	}
 }
 
@@ -2449,16 +2742,89 @@ func (f *funcFlow) killMutatedSet(mut bitSet, state *flowState, recorded map[typ
 }
 
 func (f *funcFlow) propagateHolderTaint(target ast.Expr, taint holderTaint, state *flowState) {
-	if target == nil || taint.isEmpty() || !typeCanHoldClosure(f.lhsTargetType(target)) {
+	if target == nil || taint.isEmpty() || !f.canHoldClosure(f.lhsTargetType(target)) {
 		return
 	}
 	root := rootIdentOf(target)
 	if root == nil || root.Name == "_" {
 		return
 	}
-	if obj := f.info.ObjectOf(root); obj != nil && typeCanHoldClosure(obj.Type()) {
+	if obj := f.info.ObjectOf(root); obj != nil && f.canHoldClosure(obj.Type()) {
 		state.addHolderTaint(obj, taint)
 	}
+}
+
+func (f *funcFlow) propagateAddrHolders(target ast.Expr, held bitSet, state *flowState) {
+	if target == nil || held.isEmpty() || !typeCanHoldAddr(f.lhsTargetType(target)) {
+		return
+	}
+	root := rootIdentOf(target)
+	if root == nil || root.Name == "_" {
+		return
+	}
+	if obj := f.info.ObjectOf(root); obj != nil && typeCanHoldAddr(obj.Type()) {
+		state.addAddrHolders(obj, held)
+	}
+}
+
+func (f *funcFlow) exprAddrHolders(expr ast.Expr, state flowState) bitSet {
+	var out bitSet
+	if expr == nil {
+		return out
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if sub, ok := n.(ast.Expr); ok {
+			if tv, hasType := f.info.Types[sub]; hasType && tv.IsValue() && tv.Type != nil && !typeCanHoldAddr(tv.Type) {
+				return false
+			}
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			if f.inCgoFile && isCgoSynthesizedFuncLit(x) {
+				return true
+			}
+			out.union(f.closureReturnAddrs[x])
+			return false
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) {
+				return false
+			}
+			if tv, ok := f.info.Types[x.Fun]; ok && tv.IsType() {
+				for _, arg := range x.Args {
+					out.union(f.exprAddrHolders(arg, state))
+				}
+				return false
+			}
+			errorsAsAddr, _ := errorsAsAddrAndTarget(f.info, x)
+			out.union(f.exprAddrHolders(x.Fun, state))
+			for _, arg := range x.Args {
+				if errorsAsAddr != nil && unwrapParen(arg) == errorsAsAddr {
+					continue
+				}
+				out.union(f.exprAddrHolders(arg, state))
+			}
+			return false
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
+				if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
+					if v, ok := f.info.ObjectOf(id).(*types.Var); ok && isFlowTrackedMutObj(v) {
+						out.set(f.mutVars.internVar(v))
+					}
+				}
+			}
+		case *ast.Ident:
+			if obj := f.info.ObjectOf(x); obj != nil {
+				if bs, ok := state.addrHolders[obj]; ok {
+					out.union(bs)
+				}
+			}
+		}
+		return true
+	})
+	return out
 }
 
 func (f *funcFlow) methodCallReceiverAndArgs(call *ast.CallExpr) (ast.Expr, []ast.Expr, bool) {
@@ -2479,8 +2845,8 @@ func (f *funcFlow) methodCallReceiverAndArgs(call *ast.CallExpr) (ast.Expr, []as
 	return selExpr.X, call.Args, true
 }
 
-// taintMethodReceiver unions the closure taint of arguments into the
-// receiver's root variable in state.
+// taintMethodReceiver unions the closure and address-holder taint of arguments
+// into the receiver's root variable in state.
 func (f *funcFlow) taintMethodReceiver(call *ast.CallExpr, state *flowState) {
 	recvExpr, args, ok := f.methodCallReceiverAndArgs(call)
 	if !ok {
@@ -2488,10 +2854,12 @@ func (f *funcFlow) taintMethodReceiver(call *ast.CallExpr, state *flowState) {
 	}
 
 	var argTaint holderTaint
+	var argAddrs bitSet
 	for _, arg := range args {
 		argTaint.union(f.exprTaint(arg, *state))
+		argAddrs.union(f.exprAddrHolders(arg, *state))
 	}
-	if argTaint.isEmpty() {
+	if argTaint.isEmpty() && argAddrs.isEmpty() {
 		return
 	}
 
@@ -2499,8 +2867,13 @@ func (f *funcFlow) taintMethodReceiver(call *ast.CallExpr, state *flowState) {
 	if root == nil || root.Name == "_" {
 		return
 	}
-	if rootVar, ok := f.info.ObjectOf(root).(*types.Var); ok && typeCanHoldClosure(rootVar.Type()) {
-		state.addHolderTaint(rootVar, argTaint)
+	if rootVar, ok := f.info.ObjectOf(root).(*types.Var); ok {
+		if !argTaint.isEmpty() && f.canHoldClosure(rootVar.Type()) {
+			state.addHolderTaint(rootVar, argTaint)
+		}
+		if !argAddrs.isEmpty() && typeCanHoldAddr(rootVar.Type()) {
+			state.addAddrHolders(rootVar, argAddrs)
+		}
 	}
 }
 
@@ -2545,7 +2918,7 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 			return false
 		}
 		if sub, ok := n.(ast.Expr); ok {
-			if tv, hasType := f.info.Types[sub]; hasType && tv.IsValue() && tv.Type != nil && !typeCanHoldClosure(tv.Type) {
+			if tv, hasType := f.info.Types[sub]; hasType && tv.IsValue() && tv.Type != nil && !f.canHoldClosure(tv.Type) {
 				return false
 			}
 		}
@@ -2871,7 +3244,7 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	message := fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name())
 	if f.hasIncompleteNilCheck(obj, pid, pos, state) {
 		category = CategoryIncompleteGuard
-		message = fmt.Sprintf("pointer %q has a nil check that does not dominate this use", obj.Name())
+		message = fmt.Sprintf("pointer %q has a nil check that may not cover this use", obj.Name())
 	}
 
 	posn := f.pass.Fset.Position(pos)
@@ -3371,16 +3744,36 @@ var (
 	errorInterface = errorType.Underlying().(*types.Interface)
 )
 
-// typeCanHoldClosure reports whether a value of type t can store or be a
-// function closure (directly, via a non-error interface, a type parameter, or
-// recursively through composite types). Basic types, plain error, and testing
-// harness types return false so non-closure values such as resp.StatusCode,
-// srv.URL, err, or *testing.T are never tainted as closure holders.
-func typeCanHoldClosure(t types.Type) bool {
-	return typeCanHoldClosureVisited(t, nil)
+func (f *funcFlow) curPkg() *types.Package {
+	if f.pass == nil {
+		return nil
+	}
+	return f.pass.Pkg
 }
 
-func typeCanHoldClosureVisited(t types.Type, visited map[*types.Named]bool) bool {
+func (f *funcFlow) canHoldClosure(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if cached, ok := f.closureTypeCache[t]; ok {
+		return cached
+	}
+	res := typeCanHoldClosure(t, f.curPkg())
+	f.closureTypeCache[t] = res
+	return res
+}
+
+// typeCanHoldClosure reports whether a value of type t can store or be a
+// function closure (directly, via a non-error interface, a type parameter, or
+// recursively through accessible composite types). Unexported struct fields of
+// foreign packages are skipped so opaque stdlib handles (e.g. *os.File,
+// *log.Logger, database handles) are not treated as closure holders. Basic
+// types, plain error, and testing harness types return false.
+func typeCanHoldClosure(t types.Type, curPkg *types.Package) bool {
+	return typeCanHoldClosureVisited(t, curPkg, nil)
+}
+
+func typeCanHoldClosureVisited(t types.Type, curPkg *types.Package, visited map[*types.Named]bool) bool {
 	if t == nil {
 		return false
 	}
@@ -3394,25 +3787,29 @@ func typeCanHoldClosureVisited(t types.Type, visited map[*types.Named]bool) bool
 	case *types.Signature, *types.Interface, *types.TypeParam:
 		return true
 	case *types.Pointer:
-		return typeCanHoldClosureVisited(u.Elem(), visited)
+		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
 	case *types.Slice:
-		return typeCanHoldClosureVisited(u.Elem(), visited)
+		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
 	case *types.Array:
-		return typeCanHoldClosureVisited(u.Elem(), visited)
+		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
 	case *types.Chan:
-		return typeCanHoldClosureVisited(u.Elem(), visited)
+		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
 	case *types.Map:
-		return typeCanHoldClosureVisited(u.Key(), visited) || typeCanHoldClosureVisited(u.Elem(), visited)
+		return typeCanHoldClosureVisited(u.Key(), curPkg, visited) || typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
 	case *types.Struct:
 		for i := range u.NumFields() {
-			if typeCanHoldClosureVisited(u.Field(i).Type(), visited) {
+			field := u.Field(i)
+			if !field.Exported() && curPkg != nil && field.Pkg() != curPkg {
+				continue
+			}
+			if typeCanHoldClosureVisited(field.Type(), curPkg, visited) {
 				return true
 			}
 		}
 		return false
 	case *types.Tuple:
 		for i := range u.Len() {
-			if typeCanHoldClosureVisited(u.At(i).Type(), visited) {
+			if typeCanHoldClosureVisited(u.At(i).Type(), curPkg, visited) {
 				return true
 			}
 		}
@@ -3425,24 +3822,69 @@ func typeCanHoldClosureVisited(t types.Type, visited map[*types.Named]bool) bool
 			visited = make(map[*types.Named]bool)
 		}
 		visited[u] = true
-		return typeCanHoldClosureVisited(u.Underlying(), visited)
+		return typeCanHoldClosureVisited(u.Underlying(), curPkg, visited)
 	default:
 		return false
 	}
 }
 
-// typeMayContainPtrTo reports whether a value of type t can hold a pointer
-// `*target` directly, via unsafe.Pointer, or recursively through composite
-// types (skipping testing receiver types and interfaces to avoid spurious
-// invalidations on logging or assertion calls).
-func typeMayContainPtrTo(t, target types.Type) bool {
+// isDirectUnsafePointer reports whether t's own underlying type is unsafe.Pointer.
+func isDirectUnsafePointer(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if _, isTP := t.(*types.TypeParam); isTP {
+		return false
+	}
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() == types.UnsafePointer
+}
+
+// typeCanHoldAddr reports whether a value of type t can store an address (&v)
+// of a tracked local variable (directly, via unsafe.Pointer, interface, or
+// composite types; excluding plain non-unsafe basic types, plain error, and
+// testing receiver types).
+func typeCanHoldAddr(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if types.Identical(t, errorType) || isTestingReceiverType(t) {
+		return false
+	}
+	if _, isTP := t.(*types.TypeParam); isTP {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Tuple:
+		for i := range u.Len() {
+			if typeCanHoldAddr(u.At(i).Type()) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+// typeMayContainPtrTo reports whether a value of type t can directly hold
+// `*target` (or is itself a direct unsafe.Pointer) through accessible
+// composite types, skipping foreign unexported struct fields and nested
+// unsafe.Pointer fields (such as atomic.Pointer inside *os.File / *log.Logger).
+func typeMayContainPtrTo(t, target types.Type, curPkg *types.Package) bool {
 	if t == nil || target == nil {
 		return false
 	}
-	return typeMayContainPtrToVisited(t, target, nil)
+	if isDirectUnsafePointer(t) {
+		return true
+	}
+	return typeMayContainPtrToVisited(t, target, curPkg, nil)
 }
 
-func typeMayContainPtrToVisited(t, target types.Type, visited map[*types.Named]bool) bool {
+func typeMayContainPtrToVisited(t, target types.Type, curPkg *types.Package, visited map[*types.Named]bool) bool {
 	if t == nil {
 		return false
 	}
@@ -3452,30 +3894,34 @@ func typeMayContainPtrToVisited(t, target types.Type, visited map[*types.Named]b
 	}
 	switch u := t.(type) {
 	case *types.Basic:
-		return u.Kind() == types.UnsafePointer
+		return false
 	case *types.Pointer:
 		if types.Identical(u.Elem(), target) {
 			return true
 		}
-		return typeMayContainPtrToVisited(u.Elem(), target, visited)
+		return typeMayContainPtrToVisited(u.Elem(), target, curPkg, visited)
 	case *types.Slice:
-		return typeMayContainPtrToVisited(u.Elem(), target, visited)
+		return typeMayContainPtrToVisited(u.Elem(), target, curPkg, visited)
 	case *types.Array:
-		return typeMayContainPtrToVisited(u.Elem(), target, visited)
+		return typeMayContainPtrToVisited(u.Elem(), target, curPkg, visited)
 	case *types.Chan:
-		return typeMayContainPtrToVisited(u.Elem(), target, visited)
+		return typeMayContainPtrToVisited(u.Elem(), target, curPkg, visited)
 	case *types.Map:
-		return typeMayContainPtrToVisited(u.Key(), target, visited) || typeMayContainPtrToVisited(u.Elem(), target, visited)
+		return typeMayContainPtrToVisited(u.Key(), target, curPkg, visited) || typeMayContainPtrToVisited(u.Elem(), target, curPkg, visited)
 	case *types.Struct:
 		for i := range u.NumFields() {
-			if typeMayContainPtrToVisited(u.Field(i).Type(), target, visited) {
+			field := u.Field(i)
+			if !field.Exported() && curPkg != nil && field.Pkg() != curPkg {
+				continue
+			}
+			if typeMayContainPtrToVisited(field.Type(), target, curPkg, visited) {
 				return true
 			}
 		}
 		return false
 	case *types.Tuple:
 		for i := range u.Len() {
-			if typeMayContainPtrToVisited(u.At(i).Type(), target, visited) {
+			if typeMayContainPtrToVisited(u.At(i).Type(), target, curPkg, visited) {
 				return true
 			}
 		}
@@ -3488,7 +3934,7 @@ func typeMayContainPtrToVisited(t, target types.Type, visited map[*types.Named]b
 			visited = make(map[*types.Named]bool)
 		}
 		visited[u] = true
-		return typeMayContainPtrToVisited(u.Underlying(), target, visited)
+		return typeMayContainPtrToVisited(u.Underlying(), target, curPkg, visited)
 	default:
 		return false
 	}

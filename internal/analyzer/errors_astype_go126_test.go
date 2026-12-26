@@ -42,6 +42,26 @@ func unguardedBlankOk(err error) {
 	e, _ := errors.AsType[*MyErr](err)
 	_ = e.Msg // want "pointer \"e\" is used in this function but never nil-checked"
 }
+
+func falseBranch(err error) {
+	if e, ok := errors.AsType[*MyErr](err); !ok {
+		_ = e.Msg // want "pointer \"e\" is used in this function but never nil-checked"
+	}
+}
+
+func shortCircuitOk(err error) bool {
+	if e, ok := errors.AsType[*MyErr](err); ok && e.Msg != "" {
+		return true
+	}
+	return false
+}
+
+func shortCircuitNotOk(err error) bool {
+	if e, ok := errors.AsType[*MyErr](err); !ok && e.Msg != "" { // want "pointer \"e\" is used in this function but never nil-checked"
+		return true
+	}
+	return false
+}
 `
 	for _, strict := range []bool{false, true} {
 		name := "default"
@@ -52,11 +72,13 @@ func unguardedBlankOk(err error) {
 			dir := writeTestFiles(t, map[string]string{"astype/astype.go": src})
 			a := NewAnalyzer(Config{Strict: strict})
 			results := analysistest.Run(t, dir, a, "astype")
-			if len(results) != 1 || len(results[0].Diagnostics) != 1 {
+			if len(results) != 1 || len(results[0].Diagnostics) != 3 {
 				t.Fatalf("strict=%v: unexpected diagnostics: %+v", strict, results)
 			}
-			if got := results[0].Diagnostics[0].Category; got != CategoryUnguardedPointer {
-				t.Errorf("strict=%v: category = %q, want %q", strict, got, CategoryUnguardedPointer)
+			for _, d := range results[0].Diagnostics {
+				if got := d.Category; got != CategoryUnguardedPointer {
+					t.Errorf("strict=%v: category = %q, want %q", strict, got, CategoryUnguardedPointer)
+				}
 			}
 		})
 	}

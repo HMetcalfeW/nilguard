@@ -33,7 +33,7 @@ func TestNilguard(t *testing.T) {
 			for _, res := range results {
 				for _, d := range res.Diagnostics {
 					wantCat := CategoryUnguardedPointer
-					if strings.Contains(d.Message, "does not dominate") {
+					if strings.Contains(d.Message, "may not cover") {
 						wantCat = CategoryIncompleteGuard
 					}
 					if d.Category != wantCat {
@@ -63,8 +63,8 @@ func TestFlow1Strict(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
-	if got := len(results[0].Diagnostics); got != 3 {
-		t.Fatalf("got %d diagnostics in flow1strict, want 3", got)
+	if got := len(results[0].Diagnostics); got != 5 {
+		t.Fatalf("got %d diagnostics in flow1strict, want 5", got)
 	}
 	for _, d := range results[0].Diagnostics {
 		if d.Category != CategoryUnguardedPointer {

@@ -2,7 +2,9 @@ package flow1ok
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -1036,4 +1038,98 @@ func errLinkShortCircuitSafe() int {
 		return 1
 	}
 	return 0
+}
+
+// --- Foreign stdlib handles, non-closure receivers, proven bool aliases, concrete ptr error ---
+
+type Config struct {
+	Name string
+}
+
+type User struct {
+	Name string
+}
+
+type Tx struct{}
+
+type DB struct {
+	conn *os.File
+	name string
+}
+
+func (db *DB) View(fn func(*Tx) error) error { return fn(&Tx{}) }
+func (db *DB) Sync()                         {}
+func loadUser() *User                        { return &User{Name: "a"} }
+func wrapErr(errp *error)                    { _ = errp }
+
+type ParseErr struct {
+	Code int
+}
+
+func (e *ParseErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return "parse error"
+}
+
+func parse() (*S, *ParseErr) { return &S{}, nil }
+
+func jsonUnmarshalThenStdlibHandlesSafe(b []byte) {
+	var cfg *Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return
+	}
+	if cfg == nil {
+		return
+	}
+	_, _ = fmt.Fprintln(os.Stderr, "loaded")
+	log.Println("loaded")
+	_ = cfg.Name
+}
+
+func deferWrapErrThenStdlibLogSafe() {
+	res, err := open()
+	defer wrapErr(&err)
+	log.Println("before check")
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintln(os.Stderr, "after check")
+	log.Println("after check")
+	_ = res.X
+}
+
+func dbViewThenSyncSafe(db *DB) {
+	if db == nil {
+		return
+	}
+	var u *User
+	err := db.View(func(_ *Tx) error {
+		u = loadUser()
+		return nil
+	})
+	if err != nil || u == nil {
+		return
+	}
+	db.Sync()
+	_ = u.Name
+}
+
+func negativeBoolAliasPreservesProvenSafe(p *S) {
+	missing := p == nil
+	if missing {
+		return
+	}
+	if p == nil {
+		_ = 1
+	}
+	_ = p.X
+}
+
+func concretePtrErrNonSelfLinkSafe() {
+	_, perr := parse()
+	if perr != nil {
+		_ = perr.Code
+	}
 }

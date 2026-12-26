@@ -169,9 +169,12 @@ func TestFlowStateLattice(t *testing.T) {
 	if !ptMeet.nonNil.has(0) || !ptMeet.policyTrusted.has(0) || ptMeet.nonNil.has(1) || ptMeet.policyTrusted.has(1) {
 		t.Fatalf("unexpected meet of proven and policyTrusted: %+v", ptMeet)
 	}
+	ptMeet.addErrLink(vErr, 0)
+	ptMeet.addOkLink(vOk, 0)
+	ptMeet.addFalseOkLink(vOk, 0)
 	ptMeet.revokePolicyTrusted(0)
-	if ptMeet.nonNil.has(0) || ptMeet.policyTrusted.has(0) {
-		t.Fatalf("revokePolicyTrusted failed to clear policy-trusted bit: %+v", ptMeet)
+	if ptMeet.nonNil.has(0) || ptMeet.policyTrusted.has(0) || len(ptMeet.errLinks) != 0 || len(ptMeet.okLinks) != 0 || len(ptMeet.falseOkLinks) != 0 {
+		t.Fatalf("revokePolicyTrusted failed to clear policy-trusted bit and links: %+v", ptMeet)
 	}
 	ptProven.revokePolicyTrusted(0)
 	if !ptProven.nonNil.has(0) {
@@ -181,6 +184,40 @@ func TestFlowStateLattice(t *testing.T) {
 	ptMerge.mergeEvaluatedNonNil(ptProven)
 	if !ptMerge.nonNil.has(0) || ptMerge.policyTrusted.has(0) || !ptMerge.policyTrusted.has(1) {
 		t.Fatalf("mergeEvaluatedNonNil failed to upgrade proven bit: %+v", ptMerge)
+	}
+
+	// Verify provenOkLinks / provenFalseOkLinks and addrHolders in clone/equal/meet.
+	var plA, plB flowState
+	plA.reachable, plB.reachable = true, true
+	plA.addOkLink(vOk, 0)
+	plA.addProvenOkLink(vOk, 0)
+	plA.addFalseOkLink(vOk, 1)
+	plA.addProvenFalseOkLink(vOk, 1)
+	plA.addAddrHolders(vErr, mutA)
+	plB.setProvenNonNil(0)
+	plB.setProvenNonNil(1)
+	plB.addAddrHolders(vErr, mutB)
+	plMeet := meetFlowState(plA, plB)
+	if !plMeet.provenOkLinks[vOk].has(0) || !plMeet.provenFalseOkLinks[vOk].has(1) {
+		t.Fatalf("meetFlowState lost proven ok links: %+v", plMeet)
+	}
+	if !plMeet.addrHolders[vErr].has(0) || !plMeet.addrHolders[vErr].has(1) {
+		t.Fatalf("meetFlowState failed to union addrHolders: %+v", plMeet.addrHolders)
+	}
+	if !plMeet.equal(plMeet.clone()) {
+		t.Fatal("cloned state with provenOkLinks/addrHolders should equal original")
+	}
+	plMeet.promoteOkLink(vOk)
+	if !plMeet.nonNil.has(0) || plMeet.policyTrusted.has(0) {
+		t.Fatalf("promoteOkLink should restore Proven status: %+v", plMeet)
+	}
+	plMeet.promoteFalseOkLink(vOk)
+	if !plMeet.nonNil.has(1) || plMeet.policyTrusted.has(1) {
+		t.Fatalf("promoteFalseOkLink should restore Proven status: %+v", plMeet)
+	}
+	plMeet.deleteAddrHolders(vErr)
+	if len(plMeet.addrHolders) != 0 {
+		t.Fatalf("deleteAddrHolders failed: %+v", plMeet.addrHolders)
 	}
 
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.
@@ -266,6 +303,26 @@ func badUseBeforeOk(err error) {
 		_ = e.Msg
 	}
 }
+
+func badFalseBranch(err error) {
+	if e, ok := errors.AsType[*MyErr](err); !ok {
+		_ = e.Msg
+	}
+}
+
+func okShortCircuit(err error) bool {
+	if e, ok := errors.AsType[*MyErr](err); ok && e.Msg != "" {
+		return true
+	}
+	return false
+}
+
+func badShortCircuitNotOk(err error) bool {
+	if e, ok := errors.AsType[*MyErr](err); !ok && e.Msg != "" {
+		return true
+	}
+	return false
+}
 `
 	userFile, err := parser.ParseFile(fset, "use.go", userSrc, parser.ParseComments)
 	if err != nil {
@@ -308,8 +365,8 @@ func badUseBeforeOk(err error) {
 			if _, err := a.Run(pass); err != nil {
 				t.Fatalf("Run: %v", err)
 			}
-			if len(diags) != 2 {
-				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 2", strict, len(diags), diags)
+			if len(diags) != 4 {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 4", strict, len(diags), diags)
 			}
 			for _, d := range diags {
 				if d.Category != CategoryUnguardedPointer {
@@ -351,7 +408,7 @@ func noTrackedUses(x int) int {
 }
 
 func deferAndGoAndIncDec(p, q *S, ch chan int) {
-	defer p.Close() // want "pointer \"p\" has a nil check that does not dominate this use"
+	defer p.Close() // want "pointer \"p\" has a nil check that may not cover this use"
 	go q.Close()    // want "pointer \"q\" is used in this function but never nil-checked"
 	if p != nil {
 		p.X++
@@ -448,7 +505,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isMapType(nil) || isBoolType(nil) || typeCanHoldClosure(nil) {
+	if implementsError(nil) || isMapType(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil) || isDirectUnsafePointer(nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -567,7 +624,7 @@ func clearErr(e *error) int {
 func parallelOverwriteInvalidatesOk(p *S) {
 	p, ok := getPtr(), p != nil
 	if ok {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -575,7 +632,7 @@ func parallelOverwriteInvalidatesExistingOk(p *S) {
 	ok := p != nil
 	p, ok = getPtr(), ok
 	if ok {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -610,7 +667,7 @@ func parallelAddrTakenOtherSlotInvalidatesOk() {
 	p := &S{}
 	_, ok := resetInt(&p), p != nil
 	if ok {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 `,
@@ -647,7 +704,7 @@ func condEqlErr(p *S) {
 		return
 	}
 	if resetErr(&p) == nil {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -656,7 +713,7 @@ func condEqlInt(p *S) {
 		return
 	}
 	if resetInt(&p) == 0 {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -665,7 +722,7 @@ func condRelOp(p *S) {
 		return
 	}
 	if resetInt(&p) > 0 {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -675,9 +732,9 @@ func switchCaseAddrTaken(p *S, x int) {
 	}
 	switch x {
 	case resetInt(&p):
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	default:
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -688,7 +745,7 @@ func compoundAssignAddrTaken(p *S) {
 	x := 1
 	x += resetInt(&p)
 	_ = x
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func incDecAndLhsAddrTaken(p *S) {
@@ -697,7 +754,7 @@ func incDecAndLhsAddrTaken(p *S) {
 	}
 	arr := []int{0, 1}
 	arr[resetInt(&p)]++
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func rangeAndSelectLhsAddrTaken(p *S, ch <-chan int) {
@@ -706,14 +763,14 @@ func rangeAndSelectLhsAddrTaken(p *S, ch <-chan int) {
 	}
 	arr := []int{0, 1}
 	for arr[resetInt(&p)] = range arr {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 	if p == nil {
 		return
 	}
 	select {
 	case arr[resetInt(&p)] = <-ch:
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 `,
@@ -747,7 +804,7 @@ func selfLinkedErrorPtr() {
 	var e *MyErr
 	e, e = openErrPtr()
 	if e == nil {
-		_ = e.Msg // want "pointer \"e\" has a nil check that does not dominate this use"
+		_ = e.Msg // want "pointer \"e\" has a nil check that may not cover this use"
 	}
 }
 `,
@@ -832,7 +889,7 @@ func parallelSetTrueBreaksOkIdent(p *S) {
 	ok := p != nil
 	_, ok2 := setTrue(&ok), ok
 	if ok2 {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 `,
@@ -862,7 +919,7 @@ func switchTagMutatedBeforeNilCase(p *S) {
 	case nil:
 		return
 	default:
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -871,9 +928,9 @@ func switchTagMutatedAfterNilCase(p *S) {
 	case nil:
 		return
 	case resetPtr(&p):
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	default:
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -927,7 +984,7 @@ func convertedPtrNilCheckNoExit(p NamedSPtr) {
 	if (*S)(p) == nil {
 		_ = "no exit"
 	}
-	_ = (*S)(p).X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = (*S)(p).X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func interfaceConversionNotUnwrapped(e *MyErr, p *S) {
@@ -1295,7 +1352,7 @@ func deferNestedCallAddrKillsImmediately(conn *Conn) error {
 		return nil
 	}
 	defer closeConn(resetConn(&conn))
-	return conn.Do() // want "pointer \"conn\" has a nil check that does not dominate this use"
+	return conn.Do() // want "pointer \"conn\" has a nil check that may not cover this use"
 }
 `
 	dir := writeTestFiles(t, map[string]string{"defereffects/defer.go": src})
@@ -1343,7 +1400,7 @@ func storedClosureReset(p *S) {
 	}
 	reset := func() { p = nil }
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func immediateClosureReset(p *S) {
@@ -1351,7 +1408,7 @@ func immediateClosureReset(p *S) {
 		return
 	}
 	func() { p = nil }()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func goroutineClosureReset(p *S) {
@@ -1359,7 +1416,7 @@ func goroutineClosureReset(p *S) {
 		return
 	}
 	go func() { p = nil }()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func callbackClosureReset(p *S) {
@@ -1367,7 +1424,7 @@ func callbackClosureReset(p *S) {
 		return
 	}
 	run(func() { p = nil })
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func passedClosureVarKillsTarget() {
@@ -1387,7 +1444,7 @@ func serverHoldingClosureKillsOnServe(p *S) {
 		return
 	}
 	srv.Serve()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func structFieldHoldingClosureKillsOnServe(p *S) {
@@ -1397,7 +1454,7 @@ func structFieldHoldingClosureKillsOnServe(p *S) {
 	var srv Server
 	srv.h = func() { p = nil }
 	srv.Serve()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func nestedClosureReset(p *S) {
@@ -1409,7 +1466,7 @@ func nestedClosureReset(p *S) {
 	}
 	fn := makeReset()
 	fn()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func closureAddrTakenReset(p *S) {
@@ -1418,7 +1475,7 @@ func closureAddrTakenReset(p *S) {
 	}
 	fn := func() { resetPtr(&p) }
 	fn()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func closureMutatesErrLink() {
@@ -1442,7 +1499,7 @@ func closureMutatesSwitchTag(p *S) {
 	case nil:
 		return
 	default:
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -1504,7 +1561,7 @@ func deferEvaluatesArgsAndCalleeNow(p *S) {
 		return func() {}
 	}
 	defer getFn()()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func closureRangeAssignsOuter(p *S, items []*S) {
@@ -1516,7 +1573,7 @@ func closureRangeAssignsOuter(p *S, items []*S) {
 		}
 	}
 	clobber()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func builtinCallDoesNotInvokeClosure(p *S, items []int) {
@@ -1527,7 +1584,7 @@ func builtinCallDoesNotInvokeClosure(p *S, items []int) {
 	_ = len(items)
 	_ = p.X
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 `
 	dir := writeTestFiles(t, map[string]string{"closurekills/closure.go": src})
@@ -1735,7 +1792,7 @@ func missingErrAliasSafe() {
 func missingTrueBranchUnsafe(p *S) {
 	missing := p == nil
 	if missing {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -1745,7 +1802,7 @@ func missingReassignedUnsafe(p *S) {
 	if missing {
 		return
 	}
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 `
 	dir := writeTestFiles(t, map[string]string{"negalias/negalias.go": src})
@@ -1910,9 +1967,24 @@ func standaloneNoLintStillReportsDownstream(p *S, cond bool) {
 }
 
 func TestTypeCanHoldClosure(t *testing.T) {
+	foreignSrc := `package foreign
+
+type OpaqueWithFn struct {
+	fn func()
+}
+
+type ExportedWithFn struct {
+	Fn func()
+}
+`
 	src := `package typecheck
 
-import "testing"
+import (
+	"foreign"
+	"log"
+	"os"
+	"testing"
+)
 
 type ErrAlias = error
 type NamedInt int
@@ -1947,6 +2019,10 @@ var (
 	vNamedInt   NamedInt
 	vTestingT   *testing.T
 	vTestingTB  testing.TB
+	vOSFile     *os.File
+	vLogger     *log.Logger
+	vForeignOpq *foreign.OpaqueWithFn
+	vForeignExp *foreign.ExportedWithFn
 	vFunc       func()
 	vAny        any
 	vPtrInt     *int
@@ -1968,11 +2044,20 @@ var (
 func genericParam[T any](x T) { _ = x }
 `
 	fset := token.NewFileSet()
+	foreignFile, err := parser.ParseFile(fset, "foreign.go", foreignSrc, 0)
+	if err != nil {
+		t.Fatalf("parse foreign: %v", err)
+	}
+	foreignPkg, err := (&types.Config{}).Check("foreign", fset, []*ast.File{foreignFile}, nil)
+	if err != nil {
+		t.Fatalf("typecheck foreign: %v", err)
+	}
 	file, err := parser.ParseFile(fset, "typecheck.go", src, 0)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	pkg, err := (&types.Config{Importer: importer.Default()}).Check("typecheck", fset, []*ast.File{file}, nil)
+	imp := mapImporter{pkgs: map[string]*types.Package{"foreign": foreignPkg}, fallback: importer.Default()}
+	pkg, err := (&types.Config{Importer: imp}).Check("typecheck", fset, []*ast.File{file}, nil)
 	if err != nil {
 		t.Fatalf("typecheck: %v", err)
 	}
@@ -2013,6 +2098,10 @@ func genericParam[T any](x T) { _ = x }
 		{name: "named int", typ: varType("vNamedInt"), want: false},
 		{name: "*testing.T", typ: varType("vTestingT"), want: false},
 		{name: "testing.TB", typ: varType("vTestingTB"), want: false},
+		{name: "*os.File", typ: varType("vOSFile"), want: false},
+		{name: "*log.Logger", typ: varType("vLogger"), want: false},
+		{name: "foreign unexported func field", typ: varType("vForeignOpq"), want: false},
+		{name: "foreign exported func field", typ: varType("vForeignExp"), want: true},
 		{name: "func", typ: varType("vFunc"), want: true},
 		{name: "any", typ: varType("vAny"), want: true},
 		{name: "type param", typ: tp, want: true},
@@ -2036,7 +2125,7 @@ func genericParam[T any](x T) { _ = x }
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := typeCanHoldClosure(tc.typ); got != tc.want {
+			if got := typeCanHoldClosure(tc.typ, pkg); got != tc.want {
 				t.Errorf("typeCanHoldClosure(%v) = %v, want %v", tc.typ, got, tc.want)
 			}
 		})
@@ -2165,7 +2254,7 @@ func structFieldClosureKills(p *S) {
 	var h Holder
 	h.Fn = func() { p = nil }
 	h.Fn()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func mapClosureKills(p *S) {
@@ -2175,7 +2264,7 @@ func mapClosureKills(p *S) {
 	m := map[string]func(){}
 	m["k"] = func() { p = nil }
 	m["k"]()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func conditionalClosureAssignKills(p *S, cond bool) {
@@ -2189,7 +2278,7 @@ func conditionalClosureAssignKills(p *S, cond bool) {
 	if fn != nil {
 		fn()
 	}
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func methodExprReceiverTaintKills(p *S) {
@@ -2200,7 +2289,7 @@ func methodExprReceiverTaintKills(p *S) {
 	(*Resetter).OnReset(srv, func() { p = nil })
 	p = &S{}
 	srv.Reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func chainedMethodReceiverTaintKills(p *S) {
@@ -2209,7 +2298,7 @@ func chainedMethodReceiverTaintKills(p *S) {
 	}
 	srv := &Resetter{}
 	srv.OnResetChain(func() { p = nil }).Reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func wrapperCallingIntClosureKills(p *S) {
@@ -2224,7 +2313,7 @@ func wrapperCallingIntClosureKills(p *S) {
 		checkInt(resetInt())
 	}
 	wrapper()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func wrapperReturningClosureKills(p *S) {
@@ -2235,7 +2324,7 @@ func wrapperReturningClosureKills(p *S) {
 	makeGetter := func() func() { return reset }
 	fn := makeGetter()
 	fn()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func wrapperRangingOverFuncKills(p *S) {
@@ -2251,7 +2340,7 @@ func wrapperRangingOverFuncKills(p *S) {
 		}
 	}
 	ranger()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func rangeOverFuncBreakAfterAssignKills() {
@@ -2275,7 +2364,7 @@ func rangeOverMethodIterKills(p *S) {
 	srv.OnReset(func() { p = nil })
 	p = &S{}
 	for range srv.Iter {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -2384,18 +2473,18 @@ func resetInt(p **S) int {
 }
 
 func requireTrueFormatArgUnguarded(t *testing.T, p *S) {
-	require.True(t, p != nil, p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	require.True(t, p != nil, p.X) // want "pointer \"p\" has a nil check that may not cover this use"
 	_ = p.X
 }
 
 func requireTruePostArgKills(t *testing.T, p *S) {
 	require.True(t, p != nil, resetInt(&p))
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func assertTruePostArgKills(t *testing.T, p *S) {
 	if assert.True(t, p != nil, resetInt(&p)) {
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 }
 
@@ -2552,7 +2641,7 @@ func siblingBranchReassignBeforeNilCheckIsNG001(n *S, cond bool) {
 
 func siblingBranchSameValueNilCheckIsNG004(p *S, cond bool) {
 	if cond {
-		useInt(p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+		useInt(p.X) // want "pointer \"p\" has a nil check that may not cover this use"
 	} else {
 		if p == nil {
 			return
@@ -2561,21 +2650,21 @@ func siblingBranchSameValueNilCheckIsNG004(p *S, cond bool) {
 }
 
 func sameNodePostUseCheckVsInterveningWrite(p, q *S) bool {
-	a := p.X > 0 && p != nil // want "pointer \"p\" has a nil check that does not dominate this use"
+	a := p.X > 0 && p != nil // want "pointer \"p\" has a nil check that may not cover this use"
 	b := q.X > 0 && resetBool(&q) && q != nil // want "pointer \"q\" is used in this function but never nil-checked"
 	return a || b
 }
 
 func requireAndAssertNilChecks(t *testing.T, p, q, r *S) {
 	require.Nil(t, p)
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	if !assert.Nil(t, q) {
 		_ = q.X
 	}
 
 	if assert.Nil(t, r) {
-		_ = r.X // want "pointer \"r\" has a nil check that does not dominate this use"
+		_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
 	}
 }
 
@@ -2655,18 +2744,18 @@ func postUseInterveningIncDecAndRangeOverFunc(p, q *S) {
 }
 
 func postUseTestifyAndSwitchChecksAreNG004(t *testing.T, p, q, r, s *S) {
-	useInt(p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	useInt(p.X) // want "pointer \"p\" has a nil check that may not cover this use"
 	require.NotNil(t, p)
 
-	useInt(q.X) // want "pointer \"q\" has a nil check that does not dominate this use"
+	useInt(q.X) // want "pointer \"q\" has a nil check that may not cover this use"
 	require.True(t, q != nil)
 
-	useInt(r.X) // want "pointer \"r\" has a nil check that does not dominate this use"
+	useInt(r.X) // want "pointer \"r\" has a nil check that may not cover this use"
 	if assert.NotNil(t, r) {
 		_ = r.X
 	}
 
-	useInt(s.X) // want "pointer \"s\" has a nil check that does not dominate this use"
+	useInt(s.X) // want "pointer \"s\" has a nil check that may not cover this use"
 	switch {
 	case s == nil:
 		return
@@ -2696,7 +2785,7 @@ func switchBoolTagClosureMutationAndSafeOrder(p, q *S) {
 	case clobber():
 		return
 	case true:
-		_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 
 	switch q != nil {
@@ -2802,7 +2891,7 @@ func builderChainAndFuncReturnStillKill(p, q *S) {
 	}
 	p = &S{}
 	b.Reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	b2 := (&Builder{}).OnReset(func() { q = nil })
 	if b2 == nil {
@@ -2811,7 +2900,7 @@ func builderChainAndFuncReturnStillKill(p, q *S) {
 	h := b2.Handler()
 	q = &S{}
 	h()
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
 
 func multiHopDeferredAndCycleSafe(p *S) {
@@ -2824,7 +2913,7 @@ func multiHopDeferredAndCycleSafe(p *S) {
 	b = func() { p = nil }
 	p = &S{}
 	run()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	// Cyclic closure refs must converge cleanly without infinite recursion.
 	var c1, c2 func()
@@ -2844,7 +2933,7 @@ func closureWritingClosureVarPropagates(p *S) {
 	install()
 	p = &S{}
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func snapshotReturnedClosureSurvivesLaterClear(p *S) {
@@ -2857,7 +2946,7 @@ func snapshotReturnedClosureSurvivesLaterClear(p *S) {
 	reset = func() {}
 	p = &S{}
 	fn()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func bareAndNegatedAssertNilErrDoNotGuard(t *testing.T) {
@@ -2891,11 +2980,11 @@ func methodExprBuilderAndRangeIndirectTarget(p, q *S, items []*S) {
 	}
 	p = &S{}
 	b.Reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	qq := &q
 	for _, *qq = range items {
-		_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+		_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 	}
 }
 `,
@@ -2940,6 +3029,8 @@ func TestTypeMayContainPtrTo(t *testing.T) {
 	src := `package ptrcontain
 
 import (
+	"log"
+	"os"
 	"testing"
 	"unsafe"
 )
@@ -2955,6 +3046,10 @@ type HolderPP struct {
 	PP **S
 }
 
+type NestedUnsafe struct {
+	U unsafe.Pointer
+}
+
 type RecNoPP struct {
 	Next *RecNoPP
 	P    *S
@@ -2966,24 +3061,27 @@ type RecWithPP struct {
 }
 
 var (
-	vTarget     *S
-	vInt        int
-	vPtrS       *S
-	vPP         **S
-	vNamedPP    NamedPP
-	vUnsafe     unsafe.Pointer
-	vSlicePP    []**S
-	vSlicePtr   []*S
-	vArrPP      [2]**S
-	vChanPP     chan **S
-	vMapValPP   map[string]**S
-	vMapKeyPP   map[**S]int
-	vHolder     HolderPP
-	vPtrHolder  *HolderPP
-	vRecNoPP    *RecNoPP
-	vRecWithPP  *RecWithPP
-	vTestingT   *testing.T
-	vAny        any
+	vTarget       *S
+	vInt          int
+	vPtrS         *S
+	vPP           **S
+	vNamedPP      NamedPP
+	vUnsafe       unsafe.Pointer
+	vNestedUnsafe NestedUnsafe
+	vOSFile       *os.File
+	vLogger       *log.Logger
+	vSlicePP      []**S
+	vSlicePtr     []*S
+	vArrPP        [2]**S
+	vChanPP       chan **S
+	vMapValPP     map[string]**S
+	vMapKeyPP     map[**S]int
+	vHolder       HolderPP
+	vPtrHolder    *HolderPP
+	vRecNoPP      *RecNoPP
+	vRecWithPP    *RecWithPP
+	vTestingT     *testing.T
+	vAny          any
 )
 `
 	fset := token.NewFileSet()
@@ -3017,7 +3115,10 @@ var (
 		{name: "*S", typ: varType("vPtrS"), want: false},
 		{name: "**S", typ: varType("vPP"), want: true},
 		{name: "named **S", typ: varType("vNamedPP"), want: true},
-		{name: "unsafe.Pointer", typ: varType("vUnsafe"), want: true},
+		{name: "direct unsafe.Pointer", typ: varType("vUnsafe"), want: true},
+		{name: "nested unsafe.Pointer in struct", typ: varType("vNestedUnsafe"), want: false},
+		{name: "*os.File", typ: varType("vOSFile"), want: false},
+		{name: "*log.Logger", typ: varType("vLogger"), want: false},
 		{name: "[]**S", typ: varType("vSlicePP"), want: true},
 		{name: "[]*S", typ: varType("vSlicePtr"), want: false},
 		{name: "[2]**S", typ: varType("vArrPP"), want: true},
@@ -3035,12 +3136,12 @@ var (
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := typeMayContainPtrTo(tc.typ, target); got != tc.want {
+			if got := typeMayContainPtrTo(tc.typ, target, pkg); got != tc.want {
 				t.Errorf("typeMayContainPtrTo(%v, %v) = %v, want %v", tc.typ, target, got, tc.want)
 			}
 		})
 	}
-	if typeMayContainPtrTo(varType("vPP"), nil) {
+	if typeMayContainPtrTo(varType("vPP"), nil, pkg) {
 		t.Error("typeMayContainPtrTo with nil target should be false")
 	}
 }
@@ -3125,7 +3226,7 @@ func perWriteIsolatesClientFromReset(p *S) {
 
 	p = &S{}
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 
 func perWriteLocalVarAndOuterRefPropagation(p, q *S) {
@@ -3140,7 +3241,7 @@ func perWriteLocalVarAndOuterRefPropagation(p, q *S) {
 	installLocal()
 	p = &S{}
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	var otherFn func()
 	wrapperLocal := func() {
@@ -3150,7 +3251,7 @@ func perWriteLocalVarAndOuterRefPropagation(p, q *S) {
 	otherFn = func() { q = nil }
 	q = &S{}
 	wrapperLocal()
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
 
 func perWriteNestedFuncLitRefAndMethodExprReceiver(p, q *S) {
@@ -3165,7 +3266,7 @@ func perWriteNestedFuncLitRefAndMethodExprReceiver(p, q *S) {
 	helper = func() { p = nil }
 	p = &S{}
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	srv := &Server{}
 	installSrv := func() {
@@ -3175,7 +3276,7 @@ func perWriteNestedFuncLitRefAndMethodExprReceiver(p, q *S) {
 	installSrv()
 	q = &S{}
 	srv.Reset()
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
 
 func addrTakenCompositeAndOrderIndependentClosureKills(p, q, r, s *S) {
@@ -3188,16 +3289,16 @@ func addrTakenCompositeAndOrderIndependentClosureKills(p, q, r, s *S) {
 	_ = p.X
 	// Passing struct holding &p kills p.
 	mutateHolder(HolderPP{PP: pp})
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	// Receiver holding &q kills q.
 	h := &HolderPP{PP: &q}
 	h.Clear()
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 
 	// Direct &r wrapped in any(...) passed to call kills r.
 	mutateAny(any(&r))
-	_ = r.X // want "pointer \"r\" has a nil check that does not dominate this use"
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
 
 	// Closure *ss = nil declared BEFORE ss = &s still kills s.
 	var ss **S
@@ -3209,7 +3310,7 @@ func addrTakenCompositeAndOrderIndependentClosureKills(p, q, r, s *S) {
 	ss = &s
 	s = &S{}
 	clearLater()
-	_ = s.X // want "pointer \"s\" has a nil check that does not dominate this use"
+	_ = s.X // want "pointer \"s\" has a nil check that may not cover this use"
 }
 
 func closureSafeNonNilStarWriteAndMutatePPCall(p, q *S) {
@@ -3228,11 +3329,11 @@ func closureSafeNonNilStarWriteAndMutatePPCall(p, q *S) {
 	qq := &q
 	clearCall := func() { mutatePP(qq) }
 	clearCall()
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
 
 func addrClassificationTakeOnlyVsAliasCall(p, q *S) {
-	useInt(p.X) // want "pointer \"p\" has a nil check that does not dominate this use"
+	useInt(p.X) // want "pointer \"p\" has a nil check that may not cover this use"
 	pp := &p
 	_ = pp
 	if p == nil {
@@ -3255,7 +3356,7 @@ func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
 	if res1 != nil {
 		_ = res1.X
 	} else {
-		_ = res1.X // want "pointer \"res1\" has a nil check that does not dominate this use"
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
 	}
 
 	res2, err2 := open()
@@ -3264,7 +3365,7 @@ func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
 	}
 	switch res2 {
 	case nil:
-		_ = res2.X // want "pointer \"res2\" has a nil check that does not dominate this use"
+		_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
 	}
 
 	res3, err3 := open()
@@ -3272,14 +3373,14 @@ func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
 		return
 	}
 	require.Nil(t, res3)
-	_ = res3.X // want "pointer \"res3\" has a nil check that does not dominate this use"
+	_ = res3.X // want "pointer \"res3\" has a nil check that may not cover this use"
 
 	res4, err4 := open()
 	if err4 != nil {
 		return
 	}
 	if assert.Nil(t, res4) {
-		_ = res4.X // want "pointer \"res4\" has a nil check that does not dominate this use"
+		_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
 	}
 
 	res5, err5 := open()
@@ -3287,13 +3388,13 @@ func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
 		return
 	}
 	if !assert.NotNil(t, res5) {
-		_ = res5.X // want "pointer \"res5\" has a nil check that does not dominate this use"
+		_ = res5.X // want "pointer \"res5\" has a nil check that may not cover this use"
 	}
 
 	var target *MyErr
 	if errors.As(err, &target) {
 		if target == nil {
-			_ = target.Msg // want "pointer \"target\" has a nil check that does not dominate this use"
+			_ = target.Msg // want "pointer \"target\" has a nil check that may not cover this use"
 		}
 	}
 
@@ -3303,7 +3404,7 @@ func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
 	}
 	alias := res6
 	if alias == nil {
-		_ = alias.X // want "pointer \"alias\" has a nil check that does not dominate this use"
+		_ = alias.X // want "pointer \"alias\" has a nil check that may not cover this use"
 	}
 
 	var mixed *S
@@ -3317,7 +3418,7 @@ func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
 		}
 	}
 	if mixed == nil {
-		_ = mixed.X // want "pointer \"mixed\" has a nil check that does not dominate this use"
+		_ = mixed.X // want "pointer \"mixed\" has a nil check that may not cover this use"
 	}
 }
 
@@ -3345,7 +3446,7 @@ func multiReturnAndNestedRefsInClosure(p, q, r *S, ch chan func()) {
 	installPair()
 	p = &S{}
 	reset()
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 
 	var cbs []func()
 	cbs = append(cbs, func() { q = nil })
@@ -3360,7 +3461,7 @@ func multiReturnAndNestedRefsInClosure(p, q, r *S, ch chan func()) {
 	installRange()
 	q = &S{}
 	runner()
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 
 	other = func() { r = nil }
 	var sender func() func()
@@ -3375,7 +3476,7 @@ func multiReturnAndNestedRefsInClosure(p, q, r *S, ch chan func()) {
 	r = &S{}
 	fn := sender()
 	fn()
-	_ = r.X // want "pointer \"r\" has a nil check that does not dominate this use"
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
 }
 
 func sameNodeAliasCallAndPolicyTrustedPtrEq(p, q *S) bool {
@@ -3388,12 +3489,12 @@ func sameNodeAliasCallAndPolicyTrustedPtrEq(p, q *S) bool {
 	}
 	if p == v {
 		if p == nil {
-			_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 		}
 	}
 	if v == p {
 		if p == nil {
-			_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 		}
 	}
 	return res
@@ -3460,7 +3561,7 @@ type S struct{ X int }
 func mapOkRevokedOnNilBranch(m map[string]*S, k string) {
 	if v, ok := m[k]; ok {
 		if v == nil {
-			_ = v.X // want "pointer \"v\" has a nil check that does not dominate this use"
+			_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
 		}
 	}
 }
@@ -3469,7 +3570,7 @@ func typeSwitchRevokedOnNilBranch(x any) {
 	switch v := x.(type) {
 	case *S:
 		if v == nil {
-			_ = v.X // want "pointer \"v\" has a nil check that does not dominate this use"
+			_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
 		}
 	}
 }
@@ -3477,7 +3578,7 @@ func typeSwitchRevokedOnNilBranch(x any) {
 func typeAssertOkRevokedOnNilBranch(x any) {
 	if v, ok := x.(*S); ok {
 		if v == nil {
-			_ = v.X // want "pointer \"v\" has a nil check that does not dominate this use"
+			_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
 		}
 	}
 }
@@ -3495,5 +3596,238 @@ func typeAssertOkRevokedOnNilBranch(x any) {
 		if d.Category != CategoryIncompleteGuard {
 			t.Errorf("diag[%d] %q category = %q, want %q", i, d.Message, d.Category, CategoryIncompleteGuard)
 		}
+	}
+}
+
+func TestAddrHoldersBoolDiffProvenLinksAndNestedClosures(t *testing.T) {
+	src := `package addrflow
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"unsafe"
+)
+
+type S struct{ X int }
+
+type Box struct{ PP **S }
+func (b *Box) SetPP(pp **S) {
+	if b != nil {
+		b.PP = pp
+	}
+}
+func (b *Box) Clear() {}
+
+func open() (*S, error)       { return &S{}, nil }
+func mutatePP(_ **S)          {}
+func mutateAny(_ any)         {}
+func mutateUnsafe(_ unsafe.Pointer) {}
+func getUnknownPP() **S       { return nil }
+func getUnsafe() unsafe.Pointer { return nil }
+func wrapPP(pp **S) (**S, error) { return pp, nil }
+
+func addrHoldersThroughAnySliceSetterAndClosures(p, q, r, s, u, v *S) {
+	if p == nil || q == nil || r == nil || s == nil || u == nil || v == nil {
+		return
+	}
+	// Stored in any kills p, while unrelated any does not.
+	var a any = &p
+	var unrelated any = 123
+	mutateAny(unrelated)
+	_ = p.X
+	mutateAny(a)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Slice append + range propagates addrHolders.
+	var pps []**S
+	pps = append(pps, &q)
+	for _, pp := range pps {
+		mutatePP(pp)
+	}
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Method setter propagates addrHolders to receiver.
+	b := &Box{}
+	b.SetPP(&r)
+	r = &S{}
+	b.Clear()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Closure writing &s to outer holder propagates addrHolders.
+	var outerPP **S
+	install := func() { outerPP = &s }
+	install()
+	s = &S{}
+	mutatePP(outerPP)
+	_ = s.X // want "pointer \"s\" has a nil check that may not cover this use"
+
+	// Closure returning &u propagates returnAddrs to caller.
+	makePP := func() **S { return &u }
+	up, err := wrapPP(makePP())
+	if err != nil {
+		return
+	}
+	u = &S{}
+	mutatePP(up)
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Direct unsafe.Pointer kills addrTakenObjs even without local holder.
+	_ = &v
+	mutateUnsafe(getUnsafe())
+	_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
+}
+
+func indirectWriteTargetedVsFallbackAndStdlibClean(a, b, c *S) {
+	if a == nil || b == nil || c == nil {
+		return
+	}
+	pp := &a
+	_ = &b
+	*pp = nil
+	// b was NOT held by pp, so b stays safe while a is killed.
+	_, _ = fmt.Fprintln(os.Stderr, "ok")
+	log.Println("ok")
+	_ = b.X
+	_ = a.X // want "pointer \"a\" has a nil check that may not cover this use"
+
+	// Fallback when LHS base is not a tracked local holder.
+	_ = &c
+	if u := getUnknownPP(); u != nil {
+		*u = nil
+	}
+	_ = c.X // want "pointer \"c\" has a nil check that may not cover this use"
+}
+
+func boolConstAndErrAliasRevocationVsProven(p *S) {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	alwaysTrue := true
+	alwaysFalse := false
+	if res == nil {
+		if alwaysTrue {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+		if !alwaysFalse {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+
+	res2, err2 := open()
+	hasErr := err2 != nil
+	if hasErr {
+		return
+	}
+	if res2 == nil {
+		_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+	}
+
+	// Positive proven bool alias stays Proven across later redundant nil check.
+	ok := p != nil
+	if ok {
+		if p == nil {
+			_ = 1
+		}
+		_ = p.X
+	}
+}
+
+func deeplyNestedClosuresLinearTime(p *S) {
+	if p == nil {
+		return
+	}
+	var reset func()
+	f := func() {
+		f1 := func() {
+			f2 := func() {
+				f3 := func() {
+					f4 := func() {
+						f5 := func() {
+							f6 := func() {
+								f7 := func() {
+									f8 := func() {
+										f9 := func() {
+											f10 := func() {
+												f11 := func() {
+													f12 := func() {
+														f13 := func() {
+															f14 := func() {
+																f15 := func() {
+																	f16 := func() {
+																		f17 := func() {
+																			f18 := func() {
+																				f19 := func() {
+																					f20 := func() {
+																						reset = func() { p = nil }
+																					}
+																					f20()
+																				}
+																				f19()
+																			}
+																			f18()
+																		}
+																		f17()
+																	}
+																	f16()
+																}
+																f15()
+															}
+															f14()
+														}
+														f13()
+													}
+													f12()
+												}
+												f11()
+											}
+											f10()
+										}
+										f9()
+									}
+									f8()
+								}
+								f7()
+							}
+							f6()
+						}
+						f5()
+					}
+					f4()
+				}
+				f3()
+			}
+			f2()
+		}
+		f1()
+	}
+	f()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+`
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"addrflow/addrflow.go": src})
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "addrflow")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != 12 {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 12", strict, len(diags), diags)
+			}
+			for i, d := range diags {
+				if d.Category != CategoryIncompleteGuard {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, CategoryIncompleteGuard)
+				}
+			}
+		})
 	}
 }

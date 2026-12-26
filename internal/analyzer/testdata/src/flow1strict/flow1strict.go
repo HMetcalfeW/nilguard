@@ -3,7 +3,8 @@ package flow1strict
 import "errors"
 
 type S struct {
-	X int
+	X      int
+	Active bool
 }
 
 type MyErr struct {
@@ -68,4 +69,20 @@ func typeSwitchGuardedInStrict(x any) {
 			_ = v.X
 		}
 	}
+}
+
+// Comma-ok short-circuit is NOT trusted in -strict mode.
+func mapLookupShortCircuitFlaggedInStrict(m map[string]*S, k string) {
+	if v, ok := m[k]; ok && v.Active { // want "pointer \"v\" is used in this function but never nil-checked"
+		return
+	}
+}
+
+// Comma-ok edge reassignment on !ok does NOT guard the ok path in -strict mode.
+func mapLookupEdgeReassignFlaggedInStrict(m map[string]*S, k string) {
+	p, ok := m[k]
+	if !ok {
+		p = &S{}
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 }

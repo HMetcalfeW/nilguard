@@ -36,7 +36,7 @@ func nestedLiteralCheckOnly(p *S) {
 // checkAfterUse demonstrates that a nil check occurring after a dereference
 // does not dominate the earlier use (NG004).
 func checkAfterUse(p *S) {
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	if p != nil {
 		_ = p.X
 	}
@@ -78,8 +78,8 @@ func compoundOrNoExit(p, q *S) {
 	if p == nil || q == nil {
 		_ = "handle it" // no early exit
 	}
-	_ = p.X // want "pointer \"p\" has a nil check that does not dominate this use"
-	_ = q.X // want "pointer \"q\" has a nil check that does not dominate this use"
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
 
 // structFieldUnchecked demonstrates that a pointer extracted from a struct
