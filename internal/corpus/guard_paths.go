@@ -699,6 +699,7 @@ type guardUseLoc struct {
 	altCol        int // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
 	panicking     bool
 	unconditional bool
+	masked        bool
 }
 
 type noLintLineKey struct {

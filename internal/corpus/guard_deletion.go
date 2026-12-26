@@ -130,6 +130,7 @@ type fileGuardCtx struct {
 	noLint              *fileNoLintTracker
 	paths               *pathTable
 	funcScope           *funcScopeInfo
+	deferEnclosingScope *funcScopeInfo
 	activeLoops         map[ast.Node]bool
 	funcSuppressed      bool
 	funcEndLine         int
@@ -498,6 +499,7 @@ func scanFileGuards(
 
 func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, fn.Type, fn.Body, nil)
+	ctx.deferEnclosingScope = nil
 	ctx.funcSuppressed = ctx.noLint.hasFunc(fn)
 	ctx.funcEndLine = ctx.tf.Line(fn.Body.Rbrace)
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, fn.Body)
@@ -518,24 +520,44 @@ func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathI
 		if !ok {
 			return true
 		}
-		scanFuncLit(ctx, lit, enclosingFacts)
+		scanFuncLitWithDefer(ctx, lit, enclosingFacts, false)
 		return false
 	})
 }
 
-func scanFuncLit(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts map[pathID]ptrFacts) {
+func scanDeferCallFuncLits(ctx *fileGuardCtx, call *ast.CallExpr, enclosingFacts map[pathID]ptrFacts) {
+	if call == nil {
+		return
+	}
+	if lit, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
+		scanFuncLitWithDefer(ctx, lit, enclosingFacts, true)
+		for _, arg := range call.Args {
+			scanExprFuncLits(ctx, arg, enclosingFacts)
+		}
+		return
+	}
+	scanExprFuncLits(ctx, call, enclosingFacts)
+}
+
+func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts map[pathID]ptrFacts, isDefer bool) {
 	if lit == nil || lit.Body == nil {
 		return
 	}
 	childFacts := seedClosureFacts(ctx, lit, enclosingFacts)
 
 	savedScope := ctx.funcScope
+	savedDeferScope := ctx.deferEnclosingScope
 	savedSuppressed := ctx.funcSuppressed
 	savedEndLine := ctx.funcEndLine
 	savedSpans := ctx.nestedLitSpans
 	savedLoops := ctx.activeLoops
 
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit.Type, lit.Body, savedScope)
+	if isDefer {
+		ctx.deferEnclosingScope = savedScope
+	} else {
+		ctx.deferEnclosingScope = nil
+	}
 	ctx.funcSuppressed = ctx.noLint.hasFunc(lit)
 	ctx.funcEndLine = ctx.tf.Line(lit.Body.Rbrace)
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, lit.Body)
@@ -544,6 +566,7 @@ func scanFuncLit(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts map[pathID]
 	scanStmtListGuards(ctx, lit.Body.List, childFacts)
 
 	ctx.funcScope = savedScope
+	ctx.deferEnclosingScope = savedDeferScope
 	ctx.funcSuppressed = savedSuppressed
 	ctx.funcEndLine = savedEndLine
 	ctx.nestedLitSpans = savedSpans
@@ -739,7 +762,7 @@ func scanSwitchStmtGuards(
 	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
 
 	if s.Body != nil {
-		canRefine := !hasSwitchBreakOrFallthrough(s.Body)
+		canRefine := !hasSwitchBreak(s.Body)
 		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, canRefine)
 		if canRefine {
 			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
@@ -769,7 +792,7 @@ func scanTypeSwitchStmtGuards(
 	}
 
 	if s.Body != nil {
-		canMerge := !hasSwitchBreakOrFallthrough(s.Body)
+		canMerge := !hasSwitchBreak(s.Body)
 		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
 		if canMerge {
 			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
@@ -805,7 +828,7 @@ func mergeSwitchCaseExits(
 	return merged, false
 }
 
-func hasSwitchBreakOrFallthrough(body *ast.BlockStmt) bool {
+func hasSwitchBreak(body *ast.BlockStmt) bool {
 	if body == nil {
 		return false
 	}
@@ -841,7 +864,7 @@ func hasSwitchBreakOrFallthrough(body *ast.BlockStmt) bool {
 					})
 					return false
 				case *ast.BranchStmt:
-					if x.Tok == token.BREAK || x.Tok == token.FALLTHROUGH {
+					if x.Tok == token.BREAK {
 						found = true
 						return false
 					}
@@ -854,6 +877,22 @@ func hasSwitchBreakOrFallthrough(body *ast.BlockStmt) bool {
 		}
 	}
 	return false
+}
+
+func caseClauseEndsWithFallthrough(stmts []ast.Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	last := stmts[len(stmts)-1]
+	for {
+		lbl, ok := last.(*ast.LabeledStmt)
+		if !ok {
+			break
+		}
+		last = lbl.Stmt
+	}
+	br, ok := last.(*ast.BranchStmt)
+	return ok && br.Tok == token.FALLTHROUGH
 }
 
 func scanForStmtGuards(ctx *fileGuardCtx, s *ast.ForStmt, facts map[pathID]ptrFacts) {
@@ -933,58 +972,84 @@ func scanCaseClauses(
 	refineConds bool,
 ) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
 	var nonExiting []map[pathID]ptrFacts
-	var defaultClause *ast.CaseClause
+	hasDefault := false
+
+	// Precompute facts after all non-default case expressions fail so a default
+	// clause placed anywhere in the switch sees every negated non-default case.
+	allNonDefaultRemaining := maps.Clone(baseFacts)
+	if refineConds {
+		for _, stmt := range stmts {
+			cc, ok := stmt.(*ast.CaseClause)
+			if !ok || len(cc.List) == 0 {
+				continue
+			}
+			for _, expr := range cc.List {
+				invalidateAddrTakenVars(ctx, allNonDefaultRemaining, expr, false)
+				applyCondFalseFacts(ctx, allNonDefaultRemaining, switchCaseCondExpr(tag, expr))
+			}
+		}
+	}
+
 	remaining := maps.Clone(baseFacts)
+	var prevFallthrough map[pathID]ptrFacts
 
 	for _, stmt := range stmts {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
 			continue
 		}
+
+		var entryFacts map[pathID]ptrFacts
 		if len(cc.List) == 0 {
-			defaultClause = cc
-			continue
-		}
-		caseFacts := maps.Clone(remaining)
-		if !refineConds {
-			caseFacts = maps.Clone(baseFacts)
-		}
-		for _, expr := range cc.List {
-			scanExprFuncLits(ctx, expr, caseFacts)
-			invalidateAddrTakenVars(ctx, caseFacts, expr, false)
+			hasDefault = true
 			if refineConds {
-				invalidateAddrTakenVars(ctx, remaining, expr, false)
-			}
-		}
-		if refineConds {
-			if len(cc.List) == 1 {
-				cond := switchCaseCondExpr(tag, cc.List[0])
-				applyCondTrueFacts(ctx, caseFacts, cond)
-				applyCondFalseFacts(ctx, remaining, cond)
+				entryFacts = maps.Clone(allNonDefaultRemaining)
 			} else {
-				for _, expr := range cc.List {
-					applyCondFalseFacts(ctx, remaining, switchCaseCondExpr(tag, expr))
+				entryFacts = maps.Clone(baseFacts)
+			}
+		} else {
+			if refineConds {
+				entryFacts = maps.Clone(remaining)
+			} else {
+				entryFacts = maps.Clone(baseFacts)
+			}
+			for _, expr := range cc.List {
+				scanExprFuncLits(ctx, expr, entryFacts)
+				invalidateAddrTakenVars(ctx, entryFacts, expr, false)
+				if refineConds {
+					invalidateAddrTakenVars(ctx, remaining, expr, false)
+				}
+			}
+			if refineConds {
+				if len(cc.List) == 1 {
+					cond := switchCaseCondExpr(tag, cc.List[0])
+					applyCondTrueFacts(ctx, entryFacts, cond)
+					applyCondFalseFacts(ctx, remaining, cond)
+				} else {
+					for _, expr := range cc.List {
+						applyCondFalseFacts(ctx, remaining, switchCaseCondExpr(tag, expr))
+					}
 				}
 			}
 		}
+
+		caseFacts := entryFacts
+		if prevFallthrough != nil {
+			caseFacts = joinFacts(entryFacts, prevFallthrough)
+		}
+
 		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, caseFacts)
+		if !exited && caseClauseEndsWithFallthrough(cc.Body) {
+			prevFallthrough = exitFacts
+			continue
+		}
+		prevFallthrough = nil
 		if !exited {
 			nonExiting = append(nonExiting, exitFacts)
 		}
 	}
 
-	if defaultClause != nil {
-		defFacts := maps.Clone(remaining)
-		if !refineConds {
-			defFacts = maps.Clone(baseFacts)
-		}
-		exitFacts, exited := scanStmtListGuards(ctx, defaultClause.Body, defFacts)
-		if !exited {
-			nonExiting = append(nonExiting, exitFacts)
-		}
-		return nonExiting, remaining, true
-	}
-	return nonExiting, remaining, false
+	return nonExiting, remaining, hasDefault
 }
 
 func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
@@ -1012,7 +1077,9 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	if !ok {
 		return false
 	}
-	if effectivePathDepth(ctx, targetPath, facts) > maxTrackedPathDepth {
+	// Policy §4 & §7 Gate 4: depth cap (> 3) applies only to selector/index
+	// paths, never to bare local variables.
+	if len(targetPath.segs) > 0 && effectivePathDepth(ctx, targetPath, facts) > maxTrackedPathDepth {
 		return false
 	}
 
@@ -1038,7 +1105,12 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		return false
 	}
 
-	postUses := collectPostGuardUses(ctx, trailing, targetPath)
+	if isUnsupportedDeferNamedResult(ctx, targetPath, facts) {
+		ctx.recordUnsupported("defer-named-result")
+		return true
+	}
+
+	postUses := collectPostGuardUses(ctx, trailing, targetPath, facts)
 	if reason := classifyGuardIneligibility(ctx, targetPath, facts, trailing, postUses); reason != "" {
 		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 			Site:   site,

@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -28,6 +29,10 @@ type Finding struct {
 type Report struct {
 	Target              string
 	Strict              bool
+	GOOS                string
+	GOARCH              string
+	CGOEnabled          bool
+	GoVersion           string
 	Files               int
 	NonEmptyLOC         int
 	Suppressions        int
@@ -99,6 +104,10 @@ func analyzePackagesWithAnalyzer(
 	report := Report{
 		Target:     filepath.Clean(dir),
 		Strict:     cfg.Strict,
+		GOOS:       runtime.GOOS,
+		GOARCH:     runtime.GOARCH,
+		CGOEnabled: false,
+		GoVersion:  runtime.Version(),
 		ByCategory: make(map[string]int),
 	}
 	seenFiles := make(map[string]bool)
@@ -188,6 +197,9 @@ func FormatReport(r Report) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target: %s (mode: %s)\n", r.Target, mode)
+	if r.GOOS != "" || r.GOARCH != "" || r.GoVersion != "" {
+		fmt.Fprintf(&b, "Platform: %s/%s (cgo=%t, %s)\n", r.GOOS, r.GOARCH, r.CGOEnabled, r.GoVersion)
+	}
 	fmt.Fprintf(&b, "Files: %d | Non-empty LOC: %d | Suppressions: %d (%.2f/KLOC)\n",
 		r.Files, r.NonEmptyLOC, r.Suppressions, r.SuppressionsPerKLOC)
 	fmt.Fprintf(&b, "Findings: %d\n", len(r.Findings))
@@ -273,6 +285,10 @@ var overriddenGoEnvVars = map[string]bool{
 	"GOPRIVATE":        true,
 	"GONOPROXY":        true,
 	"GONOSUMDB":        true,
+	"GOOS":             true,
+	"GOARCH":           true,
+	"CGO_ENABLED":      true,
+	"GOEXPERIMENT":     true,
 }
 
 func packagesEnv(hasMod bool) []string {
@@ -280,7 +296,7 @@ func packagesEnv(hasMod bool) []string {
 }
 
 func buildPackagesEnv(base []string, hasMod bool) []string {
-	out := make([]string, 0, len(base)+11)
+	out := make([]string, 0, len(base)+15)
 	for _, kv := range base {
 		key, _, found := strings.Cut(kv, "=")
 		if found && overriddenGoEnvVars[key] {
@@ -299,6 +315,10 @@ func buildPackagesEnv(base []string, hasMod bool) []string {
 		"GOPRIVATE=",
 		"GONOPROXY=",
 		"GONOSUMDB=",
+		"GOOS="+runtime.GOOS,
+		"GOARCH="+runtime.GOARCH,
+		"CGO_ENABLED=0",
+		"GOEXPERIMENT=",
 	)
 	if !hasMod {
 		out = append(out, "GO111MODULE=off")

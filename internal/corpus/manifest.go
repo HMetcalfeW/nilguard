@@ -176,7 +176,7 @@ func cleanGitEnv() []string {
 }
 
 func buildCleanGitEnv(env []string) []string {
-	out := make([]string, 0, len(env)+4)
+	out := make([]string, 0, len(env)+5)
 	for _, kv := range env {
 		key, _, found := strings.Cut(kv, "=")
 		if !found {
@@ -187,7 +187,8 @@ func buildCleanGitEnv(env []string) []string {
 			key == "GIT_CONFIG" ||
 			strings.HasPrefix(key, "GIT_CONFIG_") ||
 			key == "GIT_OPTIONAL_LOCKS" ||
-			key == "GIT_NO_REPLACE_OBJECTS" {
+			key == "GIT_NO_REPLACE_OBJECTS" ||
+			key == "GIT_NO_LAZY_FETCH" {
 			continue
 		}
 		out = append(out, kv)
@@ -195,6 +196,7 @@ func buildCleanGitEnv(env []string) []string {
 	out = append(out,
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_NO_LAZY_FETCH=1",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 	)
@@ -216,6 +218,10 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 	headSHA, err := gitRevParse(resolvedDir, "HEAD^{commit}")
 	if err != nil {
 		return fmt.Errorf("verify pin for %s in %s: resolve HEAD: %w", spec.Name, repoDir, err)
+	}
+
+	if err := checkCleanLocalGitConfig(resolvedDir, repoDir, spec.Name); err != nil {
+		return err
 	}
 
 	commit := strings.TrimSpace(spec.Commit)
@@ -241,6 +247,47 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 		return fmt.Errorf("verify pin for %s in %s: check index flags: %w", spec.Name, repoDir, err)
 	}
 	return checkCleanGitIndexFlags(repoDir, spec.Name, lsOut)
+}
+
+func checkCleanLocalGitConfig(resolvedDir, repoDir, specName string) error {
+	cfgOut, err := runGitCommand(resolvedDir, "config", "--local", "--no-includes", "--list", "-z")
+	if err != nil {
+		return fmt.Errorf("verify pin for %s in %s: inspect local git config: %w", specName, repoDir, err)
+	}
+	for _, entry := range strings.Split(cfgOut, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, _, _ := strings.Cut(entry, "\n")
+		if isDangerousLocalGitConfigKey(key) {
+			return fmt.Errorf("verify pin for %s in %s: disallowed local git config key %q", specName, repoDir, key)
+		}
+	}
+	return nil
+}
+
+func isDangerousLocalGitConfigKey(rawKey string) bool {
+	key := strings.ToLower(strings.TrimSpace(rawKey))
+	if key == "" {
+		return false
+	}
+	switch key {
+	case "core.worktree", "core.fsmonitor", "core.sshcommand", "core.pager", "extensions.partialclone":
+		return true
+	}
+	for _, prefix := range []string{
+		"filter.",
+		"diff.",
+		"merge.",
+		"credential.",
+		"include.",
+		"includeif.",
+	} {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".promisor")
 }
 
 func checkCleanGitIndexFlags(repoDir, specName, lsOut string) error {
@@ -321,7 +368,11 @@ func gitRevParse(repoDir, rev string) (string, error) {
 }
 
 func runGitCommand(repoDir string, args ...string) (string, error) {
-	fullArgs := append([]string{"-C", repoDir, "-c", "core.fsmonitor=false"}, args...)
+	fullArgs := append([]string{
+		"-C", repoDir,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+	}, args...)
 	cmd := exec.Command("git", fullArgs...)
 	cmd.Env = cleanGitEnv()
 	out, err := cmd.CombinedOutput()

@@ -304,11 +304,13 @@ func TestVerifyRepoPin(t *testing.T) {
 		t.Setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=false'")
 		t.Setenv("GIT_OPTIONAL_LOCKS", "1")
 		t.Setenv("GIT_NO_REPLACE_OBJECTS", "0")
+		t.Setenv("GIT_NO_LAZY_FETCH", "0")
 
 		cleaned := cleanGitEnv()
 		wantEnv := map[string]string{
 			"GIT_OPTIONAL_LOCKS":     "0",
 			"GIT_NO_REPLACE_OBJECTS": "1",
+			"GIT_NO_LAZY_FETCH":      "1",
 			"GIT_CONFIG_NOSYSTEM":    "1",
 			"GIT_CONFIG_GLOBAL":      os.DevNull,
 		}
@@ -360,16 +362,65 @@ func TestVerifyRepoPin(t *testing.T) {
 		}
 		runGit("update-index", "--no-skip-worktree", "a.go")
 
-		// Repo-local core.fsmonitor must never execute during verification.
+		// Repo-local core.fsmonitor must be rejected AND must never execute during verification.
 		marker := filepath.Join(t.TempDir(), "fsmonitor-ran")
 		runGit("config", "core.fsmonitor", "sh -c 'touch "+marker+" && exit 1'")
-		if err := VerifyRepoPin(repoDir, spec); err != nil {
-			t.Errorf("VerifyRepoPin(core.fsmonitor configured) unexpected error: %v", err)
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "core.fsmonitor"`) {
+			t.Errorf("VerifyRepoPin(core.fsmonitor configured) = %v, want disallowed local git config key core.fsmonitor error", err)
 		}
 		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("core.fsmonitor hook executed (marker stat err = %v)", err)
 		}
 		runGit("config", "--unset", "core.fsmonitor")
+
+		// Repo-local filter.evil.clean must be rejected AND must never execute during verification.
+		filterMarker := filepath.Join(t.TempDir(), "filter-ran")
+		runGit("config", "filter.evil.clean", "sh -c 'touch "+filterMarker+" && cat'")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "filter.evil.clean"`) {
+			t.Errorf("VerifyRepoPin(filter.evil.clean) = %v, want disallowed local git config key filter.evil.clean error", err)
+		}
+		if _, err := os.Stat(filterMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("filter.evil.clean executed (marker stat err = %v)", err)
+		}
+		runGit("config", "--unset", "filter.evil.clean")
+
+		// Repo-local core.worktree must be rejected.
+		runGit("config", "core.worktree", t.TempDir())
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "core.worktree"`) {
+			t.Errorf("VerifyRepoPin(core.worktree) = %v, want disallowed local git config key core.worktree error", err)
+		}
+		runGit("config", "--unset", "core.worktree")
+	})
+
+	t.Run("isDangerousLocalGitConfigKey classifies disallowed and benign git config keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			key  string
+			want bool
+		}{
+			{"filter.evil.clean", true},
+			{"filter.lfs.smudge", true},
+			{"core.worktree", true},
+			{"core.fsmonitor", true},
+			{"core.sshCommand", true},
+			{"core.pager", true},
+			{"diff.custom.textconv", true},
+			{"merge.custom.driver", true},
+			{"credential.helper", true},
+			{"include.path", true},
+			{"includeIf.gitdir:/tmp/.path", true},
+			{"extensions.partialClone", true},
+			{"remote.origin.promisor", true},
+			{"core.repositoryformatversion", false},
+			{"core.filemode", false},
+			{"core.bare", false},
+			{"remote.origin.url", false},
+			{"branch.main.remote", false},
+			{"", false},
+		} {
+			if got := isDangerousLocalGitConfigKey(tc.key); got != tc.want {
+				t.Errorf("isDangerousLocalGitConfigKey(%q) = %v, want %v", tc.key, got, tc.want)
+			}
+		}
 	})
 
 	t.Run("rejects dirty worktree, overrides showUntrackedFiles=no, and checks ignored Go files", func(t *testing.T) {
@@ -535,6 +586,10 @@ func TestAnalyzeDir(t *testing.T) {
 		}
 		if rep.Strict {
 			t.Errorf("Strict = true, want false")
+		}
+		if rep.GOOS != runtime.GOOS || rep.GOARCH != runtime.GOARCH || rep.CGOEnabled || rep.GoVersion != runtime.Version() {
+			t.Errorf("Platform = %s/%s cgo=%t go=%q, want %s/%s cgo=false go=%q",
+				rep.GOOS, rep.GOARCH, rep.CGOEnabled, rep.GoVersion, runtime.GOOS, runtime.GOARCH, runtime.Version())
 		}
 	})
 
@@ -859,6 +914,10 @@ func TestDiffReportsAndFormatters(t *testing.T) {
 		strictRep := Report{
 			Target:              "./pkg",
 			Strict:              true,
+			GOOS:                "linux",
+			GOARCH:              "amd64",
+			CGOEnabled:          false,
+			GoVersion:           "go1.25.0",
 			Files:               2,
 			NonEmptyLOC:         200,
 			Suppressions:        1,
@@ -872,6 +931,7 @@ func TestDiffReportsAndFormatters(t *testing.T) {
 		gotStrict := FormatReport(strictRep)
 		for _, want := range []string{
 			"Target: ./pkg (mode: strict)",
+			"Platform: linux/amd64 (cgo=false, go1.25.0)",
 			"Suppressions: 1 (5.00/KLOC)",
 			"Findings: 2",
 			"Categories: NG001=1, NG002=1",
