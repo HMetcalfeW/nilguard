@@ -678,11 +678,10 @@ func retryLoopForTrue() {
 	_ = p.X
 }
 
-func retryLoopForConstTrue() {
-	const always = true
+func retryLoopForNotFalse() {
 	var p *S
 	var err error
-	for always {
+	for !false {
 		p, err = open()
 		if err == nil {
 			break
@@ -1284,4 +1283,44 @@ func boolAliasNilInverseSafe() {
 	if !missing {
 		_ = res.X
 	}
+}
+
+// --- Assigned/returned nested FuncLit precision & unrelated outer closure in nested FuncLit ---
+
+func assignedNestedClosureNotInvokedUntilCalledSafe(p *S) {
+	if p == nil {
+		return
+	}
+	var cleanup func()
+	setup := func() {
+		cleanup = func() { p = nil }
+	}
+	setup()
+	_ = p.X
+	cleanup()
+}
+
+func returnedNestedClosureNotInvokedUntilCalledSafe(p *S) {
+	if p == nil {
+		return
+	}
+	makeReset := func() func() {
+		return func() { p = nil }
+	}
+	fn := makeReset()
+	_ = p.X
+	fn()
+}
+
+func unrelatedOuterClosureDoesNotKillNestedGuardSafe(p *S) {
+	total := 0
+	add := func(n int) { total += n }
+	run := func() {
+		if p == nil {
+			return
+		}
+		add(1)
+		_ = p.X
+	}
+	run()
 }

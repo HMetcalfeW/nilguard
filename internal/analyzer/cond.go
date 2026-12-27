@@ -414,15 +414,60 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool) {
 	}
 }
 
+// boolConstVal reports whether expr is a boolean literal expression composed
+// solely of predeclared true/false identifiers, parentheses, and boolean
+// operators (!, &&, ||, ==, !=), returning its constant value. Named constants
+// and non-boolean constant comparisons (e.g. `runtime.GOOS == "windows"` or
+// `const debug = false`) deliberately return false so build- or config-gated
+// branches are still analyzed rather than pruned.
 func boolConstVal(info *types.Info, expr ast.Expr) (bool, bool) {
 	if info == nil || expr == nil {
 		return false, false
 	}
-	tv, ok := info.Types[unwrapParen(expr)]
-	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+	expr = unwrapParen(expr)
+	switch e := expr.(type) {
+	case *ast.Ident:
+		c, ok := info.ObjectOf(e).(*types.Const)
+		if !ok || c.Pkg() != nil {
+			return false, false
+		}
+		if c.Val() == nil || c.Val().Kind() != constant.Bool {
+			return false, false
+		}
+		return constant.BoolVal(c.Val()), true
+	case *ast.UnaryExpr:
+		if e.Op != token.NOT {
+			return false, false
+		}
+		v, ok := boolConstVal(info, e.X)
+		if !ok {
+			return false, false
+		}
+		return !v, true
+	case *ast.BinaryExpr:
+		lv, lok := boolConstVal(info, e.X)
+		if !lok {
+			return false, false
+		}
+		rv, rok := boolConstVal(info, e.Y)
+		if !rok {
+			return false, false
+		}
+		switch e.Op {
+		case token.LAND:
+			return lv && rv, true
+		case token.LOR:
+			return lv || rv, true
+		case token.EQL:
+			return lv == rv, true
+		case token.NEQ:
+			return lv != rv, true
+		default:
+			return false, false
+		}
+	default:
 		return false, false
 	}
-	return constant.BoolVal(tv.Value), true
 }
 
 func unwrapParen(expr ast.Expr) ast.Expr {

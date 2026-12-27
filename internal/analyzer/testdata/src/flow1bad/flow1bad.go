@@ -3,6 +3,7 @@ package flow1bad
 import (
 	"errors"
 	"log"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -861,5 +862,110 @@ func boolAliasNotOkRevokesPolicyTrustedUnsafe() {
 	ok := res != nil
 	if !ok {
 		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+}
+
+// --- Assigned/returned nested FuncLit kills after invocation ---
+
+func assignedNestedClosureKillsAfterCleanup(p *S) {
+	if p == nil {
+		return
+	}
+	var cleanup func()
+	setup := func() {
+		cleanup = func() { p = nil }
+	}
+	setup()
+	_ = p.X
+	cleanup()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func returnedNestedClosureKillsAfterCall(p *S) {
+	if p == nil {
+		return
+	}
+	makeReset := func() func() {
+		return func() { p = nil }
+	}
+	fn := makeReset()
+	_ = p.X
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Enclosing sibling closure and address alias kills inside nested FuncLit ---
+
+func capturedSiblingClosureKillsNestedGuard(p *S) {
+	reset := func() { p = nil }
+	run := func() {
+		if p == nil {
+			return
+		}
+		reset()
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+	run()
+}
+
+func capturedAddrAliasKillsNestedGuard(p *S) {
+	pp := &p
+	func() {
+		if p == nil || pp == nil {
+			return
+		}
+		*pp = nil
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+}
+
+// --- Channel send & select receive closure/address-holder taint ---
+
+func channelSendClosureKillsOnRecv(p *S) {
+	if p == nil {
+		return
+	}
+	ch := make(chan func(), 1)
+	ch <- func() { p = nil }
+	p = &S{}
+	(<-ch)()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func selectRecvClosureKillsAfterCall(p *S) {
+	if p == nil {
+		return
+	}
+	ch := make(chan func(), 1)
+	ch <- func() { p = nil }
+	select {
+	case fn := <-ch:
+		fn()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func channelAddrHolderKillsOnMutateRecv(p *S) {
+	if p == nil {
+		return
+	}
+	ch := make(chan **S, 1)
+	ch <- &p
+	mutatePP(<-ch)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Build-dependent and named boolean constants must not prune branches ---
+
+func buildDependentGOOSBranchNotPruned(p *S) {
+	if runtime.GOOS == "nonexistent" {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func namedBoolConstBranchNotPruned(p *S) {
+	const disabled = false
+	if disabled {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 	}
 }

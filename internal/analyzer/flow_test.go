@@ -17,6 +17,83 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 )
 
+func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
+	return checkFuncWithCache(pass, body, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil).diags
+}
+
+func (s *flowState) addFalseOkLink(okObj types.Object, pid pathID) {
+	if s.falseOkLinks == nil {
+		s.falseOkLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.falseOkLinks[okObj]
+	bs.set(pid)
+	s.falseOkLinks[okObj] = bs
+}
+
+func (s *flowState) addProvenOkLink(okObj types.Object, pid pathID) {
+	if s.provenOkLinks == nil {
+		s.provenOkLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.provenOkLinks[okObj]
+	bs.set(pid)
+	s.provenOkLinks[okObj] = bs
+}
+
+func (s *flowState) addProvenFalseOkLink(okObj types.Object, pid pathID) {
+	if s.provenFalseOkLinks == nil {
+		s.provenFalseOkLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.provenFalseOkLinks[okObj]
+	bs.set(pid)
+	s.provenFalseOkLinks[okObj] = bs
+}
+
+func (s *flowState) addHolderMutates(key holderKey, mut bitSet) {
+	if key.isZero() {
+		return
+	}
+	addBitSetToMap(&s.holderMutates, capHolderKey(key), mut)
+}
+
+func (s *flowState) setHolderMutates(key holderKey, mut bitSet) {
+	if key.isZero() {
+		return
+	}
+	setBitSetInMap(&s.holderMutates, capHolderKey(key), mut)
+}
+
+func (s *flowState) setHolderTaint(key holderKey, taint holderTaint) {
+	if key.isZero() {
+		return
+	}
+	key = capHolderKey(key)
+	setBitSetInMap(&s.holderMutates, key, taint.mut)
+	setBitSetInMap(&s.holderNonNilWrites, key, taint.nonNilWrites)
+	setBitSetInMap(&s.holderRefs, key, taint.refs)
+	setBitSetInMap(&s.holderRetRefs, key, taint.retRefs)
+	setHolderWrites(&s.holderWrites, key, taint.writes)
+	if taint.returns == nil || taint.returns.isEmpty() {
+		delete(s.holderReturns, key)
+	} else {
+		addHolderReturns(&s.holderReturns, key, *taint.returns)
+	}
+}
+
+func setHolderWrites(m *map[holderKey]closureWriteMap, key holderKey, writes closureWriteMap) {
+	if key.isZero() {
+		return
+	}
+	cloned := cloneWriteMap(writes)
+	if len(cloned) == 0 {
+		delete(*m, key)
+		return
+	}
+	if *m == nil {
+		*m = make(map[holderKey]closureWriteMap)
+	}
+	(*m)[key] = cloned
+}
+
 func TestFlowStateLattice(t *testing.T) {
 	vErr := types.NewVar(token.NoPos, nil, "err", types.Universe.Lookup("error").Type())
 	vOk := types.NewVar(token.NoPos, nil, "ok", types.Typ[types.Bool])
@@ -336,6 +413,71 @@ func TestFlowStateLattice(t *testing.T) {
 	hw1.deleteHolderSubtree(kOk)
 	if len(hw1.holderMutates) != 0 {
 		t.Fatalf("deleteHolderSubtree(root) should clear all descendants: %+v", hw1.holderMutates)
+	}
+
+	// Verify holderReturns, holderRetRefs, depth capping, and write collapsing.
+	var mutC bitSet
+	mutC.set(2)
+	retA := holderTaint{mut: mutA}
+	retB := holderTaint{mut: mutB, refs: mutA}
+	hr1 := flowState{reachable: true}
+	hr1.addHolderTaint(kOkStore, holderTaint{retRefs: mutA, returns: &retA})
+	hr2 := flowState{reachable: true}
+	hr2.addHolderTaint(kOkStore, holderTaint{retRefs: mutB, returns: &retB})
+	hr2.addHolderTaint(kOkLog, holderTaint{returns: &holderTaint{mut: mutC}})
+	if hr1.equal(hr2) {
+		t.Fatal("distinct holderReturns/holderRetRefs states should not be equal")
+	}
+	hrMerged := meetFlowState(hr1, hr2)
+	if !hrMerged.holderRetRefs[kOkStore].has(0) || !hrMerged.holderRetRefs[kOkStore].has(1) {
+		t.Fatalf("meetFlowState failed to union holderRetRefs: %+v", hrMerged.holderRetRefs)
+	}
+	if !hrMerged.holderReturns[kOkStore].mut.has(0) || !hrMerged.holderReturns[kOkStore].mut.has(1) || !hrMerged.holderReturns[kOkLog].mut.has(2) {
+		t.Fatalf("meetFlowState failed to union holderReturns: %+v", hrMerged.holderReturns)
+	}
+	if !hrMerged.equal(hrMerged.clone()) {
+		t.Fatal("cloned state with holderReturns/holderRetRefs should equal original")
+	}
+	hrMerged.deleteHolderSubtree(kOkStore)
+	if _, ok := hrMerged.holderReturns[kOkStore]; ok || !hrMerged.holderReturns[kOkLog].mut.has(2) {
+		t.Fatalf("deleteHolderSubtree(store) should delete store returns only: %+v", hrMerged.holderReturns)
+	}
+	hrMerged.setHolderTaint(kOkLog, holderTaint{})
+	if len(hrMerged.holderReturns) != 0 {
+		t.Fatalf("setHolderTaint with empty returns should delete entry: %+v", hrMerged.holderReturns)
+	}
+
+	// Verify deep write/return chains collapse conservatively at depth cap.
+	deepLeaf := writeTaint{mut: mutC, returns: &holderTaint{mut: mutB, writes: closureWriteMap{kErr: {mut: mutA}}}}
+	deepNested := holderTaint{
+		writes: closureWriteMap{
+			kOk: {
+				writes: closureWriteMap{
+					kOkStore: {
+						writes: closureWriteMap{kOkLog: deepLeaf},
+					},
+				},
+			},
+		},
+		returns: &holderTaint{
+			returns: &holderTaint{
+				returns: &holderTaint{
+					mut:    mutC,
+					writes: closureWriteMap{kErr: {mut: mutA}},
+				},
+			},
+		},
+	}
+	capped := capHolderTaint(deepNested, maxReturnTaintDepth, maxWriteTaintDepth)
+	if !capped.writes[kOk].writes[kOkStore].mut.has(2) || !capped.writes[kOk].writes[kOkStore].mut.has(1) || !capped.writes[kOk].writes[kOkStore].mut.has(0) {
+		t.Fatalf("capHolderTaint failed to collapse deep writes: %+v", capped.writes)
+	}
+	if capped.returns == nil || capped.returns.returns == nil || !capped.returns.returns.mut.has(2) || capped.returns.returns.returns != nil {
+		t.Fatalf("capHolderTaint failed to collapse deep returns: %+v", capped.returns)
+	}
+	zeroCapped := capHolderTaint(holderTaint{returns: &holderTaint{writes: closureWriteMap{kErr: {mut: mutA}}}}, 0, 0)
+	if !zeroCapped.mut.has(0) || zeroCapped.returns != nil || len(zeroCapped.writes) != 0 {
+		t.Fatalf("capHolderTaint(0, 0) failed to collapse return writes: %+v", zeroCapped)
 	}
 }
 
@@ -4903,5 +5045,463 @@ func suppressedDerefDoesNotUpgradeInPluginMode() {
 	diags := results[0].Diagnostics
 	if len(diags) != 1 || diags[0].Category != CategoryIncompleteGuard {
 		t.Fatalf("got diagnostics %+v, want 1 NG004", diags)
+	}
+}
+
+func TestNestedClosurePrecisionEnclosingKillsChannelsAndBoolConsts(t *testing.T) {
+	files := map[string]string{
+		"flow1rev6/flow1rev6.go": `package flow1rev6
+
+import "runtime"
+
+type S struct{ X int }
+type FnHolder struct{ Fn func() }
+type FactoryHolder struct{ Make func() func() }
+
+type ResetServer struct {
+	fn func()
+}
+
+func (s *ResetServer) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *ResetServer) OnFactory(fn func() func()) {
+	if s != nil && fn != nil {
+		s.fn = fn()
+	}
+}
+
+func (s *ResetServer) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+func run(fn func())               { fn() }
+func runFactory(fn func() func()) { fn()() }
+func mutatePP(_ **S)              {}
+
+// --- Finding 1: nested FuncLit direct vs assigned/returned/sent precision ---
+
+func nestedFuncLitDirectInvocationsStillKill(p1, p2, p3, p4, p5 *S) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil {
+		return
+	}
+	f1 := func() { func() { p1 = nil }() }
+	f1()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	f2 := func() { run(func() { p2 = nil }) }
+	f2()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	f3 := func() { go func() { p3 = nil }() }
+	f3()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	f4 := func() { defer func() { p4 = nil }() }
+	f4()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	f5 := func() {
+		for range func(yield func() bool) {
+			p5 = nil
+			yield()
+		} {
+		}
+	}
+	f5()
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+}
+
+func nestedFuncLitSelfWriteInvokeAndReturn(p, q, r *S) {
+	if p == nil || q == nil || r == nil {
+		return
+	}
+	var cleanup func()
+	runBoth := func() {
+		cleanup = func() { p = nil }
+		cleanup()
+	}
+	runBoth()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	var cleanup2 func()
+	makeAndReturn := func() func() {
+		cleanup2 = func() { q = nil }
+		return cleanup2
+	}
+	fn := makeAndReturn()
+	_ = q.X
+	fn()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	var mk func() func()
+	runFactoryInside := func() {
+		mk = func() func() { return func() { r = nil } }
+		f := mk()
+		f()
+	}
+	runFactoryInside()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+}
+
+func nestedFuncLitFactoriesWrappersAndMethodFlatten(p, q, r, u, v, w *S) {
+	if p == nil || q == nil || r == nil || u == nil || v == nil || w == nil {
+		return
+	}
+	// Multi-level factory: safe until innermost closure runs.
+	makeFactory := func() func() func() {
+		return func() func() {
+			return func() { p = nil }
+		}
+	}
+	f := makeFactory()
+	_ = p.X
+	g := f()
+	_ = p.X
+	g()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Wrapper calling makeReset() without invoking returned closure is safe;
+	// wrapper invoking it or returning it propagates precisely.
+	makeReset := func() func() { return func() { q = nil } }
+	noopWrap := func() {
+		fn := makeReset()
+		_ = fn
+	}
+	noopWrap()
+	_ = q.X
+	passThrough := func() func() { return makeReset() }
+	got := passThrough()
+	_ = q.X
+	got()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Wrapper calling makeReset() and invoking returned closure kills immediately.
+	makeResetR := func() func() { return func() { r = nil } }
+	callWrap := func() {
+		fn := makeResetR()
+		fn()
+	}
+	callWrap()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Passing factory as call argument flattens returnTaint (direct & in closure).
+	makeResetU := func() func() { return func() { u = nil } }
+	runFactory(makeResetU)
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Passing factory to method receiver flattens when receiver method runs.
+	makeResetV := func() func() { return func() { v = nil } }
+	srv := &ResetServer{}
+	srv.OnFactory(makeResetV)
+	v = &S{}
+	srv.Reset()
+	_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
+
+	// Direct call-of-call makeReset()() kills immediately; struct field factory stays precise.
+	var fh FactoryHolder
+	fh.Make = func() func() { return func() { w = nil } }
+	wFn := fh.Make()
+	_ = w.X
+	wFn()
+	_ = w.X // want "pointer \"w\" has a nil check that may not cover this use"
+}
+
+func localFactoryAndNestedAssignmentsPrecision(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	// Outer closure with local factory returning local closure: unused stays safe, used kills.
+	safeLocal := func() {
+		localReset := func() { p = nil }
+		mk := func() func() { return localReset }
+		fn := mk()
+		_ = fn
+	}
+	safeLocal()
+	_ = p.X
+
+	callLocal := func() {
+		localReset := func() { p = nil }
+		mk := func() func() { return localReset }
+		fn := mk()
+		fn()
+	}
+	callLocal()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Doubly-nested assigned closures: safe after setup() and c1(), killed after c2().
+	var c1, c2 func()
+	setup := func() {
+		c1 = func() {
+			c2 = func() { q = nil }
+		}
+	}
+	setup()
+	_ = q.X
+	c1()
+	_ = q.X
+	c2()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Closure storing nested FuncLit in composite literal stays safe until field is called.
+	var h FnHolder
+	var r *S
+	r = &S{}
+	installHolder := func() {
+		h = FnHolder{Fn: func() { r = nil }}
+	}
+	installHolder()
+	_ = r.X
+	h.Fn()
+	_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+}
+
+// --- Finding 2: enclosing kills into nested and doubly-nested FuncLits ---
+
+func enclosingKillsDoublyNestedAndAliases(p, q, r *S) {
+	// Doubly-nested closure calling top-level reset, factory, and indirect *pp = nil.
+	reset := func() { p = nil }
+	makeResetQ := func() func() { return func() { q = nil } }
+	rp := &r
+	outer := func() {
+		inner := func() {
+			if p == nil || q == nil || r == nil || rp == nil {
+				return
+			}
+			reset()
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+			fn := makeResetQ()
+			_ = q.X
+			fn()
+			_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+			mutatePP(rp)
+			_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+		}
+		inner()
+	}
+	outer()
+}
+
+func enclosingKillsOrderIndependenceShadowingAndNoNonNilInheritance(p, q *S) {
+	// Sibling closure assigned AFTER run in source order still kills inside run.
+	var lateReset func()
+	runLate := func() {
+		if p == nil {
+			return
+		}
+		lateReset()
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+	lateReset = func() { p = nil }
+	runLate()
+
+	// Shadowed parameter p is NOT killed by outer lateReset, and outer reset on p
+	// does NOT kill unrelated q inside nested closure.
+	shadowAndUnrelated := func(p *S) {
+		if p == nil || q == nil {
+			return
+		}
+		lateReset()
+		_ = p.X
+		_ = q.X
+	}
+	shadowAndUnrelated(p)
+
+	// No non-nil inheritance: outer guard does NOT carry into nested FuncLit.
+	if p == nil {
+		return
+	}
+	func() {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}()
+}
+
+func enclosingKillsExactUnguardedPPAndValueSpecRangeSelect(p, q, r *S) {
+	// Exact unguarded-pp form reports NG001 on pp AND NG004 on p.
+	pp := &p
+	func() {
+		if p == nil {
+			return
+		}
+		*pp = nil // want "pointer \"pp\" is used in this function but never nil-checked"
+		_ = p.X   // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+
+	// ValueSpec + range + select in enclosing function propagate kills to nested closure.
+	var cbs = []func(){func() { q = nil }}
+	for _, cb := range cbs {
+		func() {
+			if q == nil {
+				return
+			}
+			cb()
+			_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+		}()
+	}
+
+	ch := make(chan func(), 1)
+	ch <- func() { r = nil }
+	select {
+	case fn := <-ch:
+		func() {
+			if r == nil {
+				return
+			}
+			fn()
+			_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+		}()
+	}
+}
+
+// --- Finding 3: channel send/select-receive edge cases & sends inside closures ---
+
+func channelAndSelectTaintVariants(p, q, r, u *S) {
+	if p == nil || q == nil || r == nil || u == nil {
+		return
+	}
+	// Select comma-ok receive closure.
+	ch1 := make(chan func(), 1)
+	ch1 <- func() { p = nil }
+	select {
+	case fn, ok := <-ch1:
+		if ok {
+			fn()
+		}
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Select comma-ok receive address-holder.
+	ch2 := make(chan **S, 1)
+	ch2 <- &q
+	select {
+	case qp, ok := <-ch2:
+		if ok {
+			mutatePP(qp)
+		}
+	}
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Select send propagates to channel for subsequent receive.
+	ch3 := make(chan func(), 1)
+	select {
+	case ch3 <- func() { r = nil }:
+	}
+	r = &S{}
+	(<-ch3)()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Send inside closure does NOT kill until received and invoked; same for &u.
+	ch4 := make(chan func(), 1)
+	sendFn := func() { ch4 <- func() { u = nil } }
+	sendFn()
+	_ = u.X
+	(<-ch4)()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	var v *S
+	v = &S{}
+	ch5 := make(chan **S, 1)
+	sendAddr := func() { ch5 <- &v }
+	sendAddr()
+	_ = v.X
+	mutatePP(<-ch5)
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+}
+
+// --- Finding 4: literal bool expressions vs shadowed/named/platform constants ---
+
+func boolConstLiteralVsNamedAndShadowed(p, q, r *S) {
+	// Literal boolean combinations still prune dead branches.
+	if false || !true {
+		_ = p.X
+	}
+	if true == false {
+		_ = p.X
+	}
+	if true != true {
+		_ = p.X
+	}
+	if true && !false {
+		p = &S{}
+	}
+	_ = p.X
+
+	// Short-circuit with platform constant does NOT prune RHS.
+	if runtime.GOOS == "nonexistent" && q.X > 0 { // want "pointer \"q\" is used in this function but never nil-checked"
+		return
+	}
+
+	// Shadowed const named "true" is NOT universe true and must NOT prune.
+	const true = false
+	if true {
+		_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+	}
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev6")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryIncompleteGuard,  // p1 IIFE
+				CategoryIncompleteGuard,  // p2 call arg
+				CategoryIncompleteGuard,  // p3 go
+				CategoryIncompleteGuard,  // p4 defer
+				CategoryIncompleteGuard,  // p5 range-over-func
+				CategoryIncompleteGuard,  // runBoth p
+				CategoryIncompleteGuard,  // makeAndReturn q
+				CategoryIncompleteGuard,  // runFactoryInside r
+				CategoryIncompleteGuard,  // makeFactory p
+				CategoryIncompleteGuard,  // passThrough q
+				CategoryIncompleteGuard,  // callWrap r
+				CategoryIncompleteGuard,  // runFactory u
+				CategoryIncompleteGuard,  // srv.OnFactory v
+				CategoryIncompleteGuard,  // fh.Make w
+				CategoryIncompleteGuard,  // callLocal p
+				CategoryIncompleteGuard,  // doubly-nested c2 q
+				CategoryUnguardedPointer, // installHolder r
+				CategoryIncompleteGuard,  // doubly-nested reset p
+				CategoryIncompleteGuard,  // doubly-nested makeResetQ q
+				CategoryIncompleteGuard,  // doubly-nested mutatePP r
+				CategoryIncompleteGuard,  // runLate p
+				CategoryUnguardedPointer, // no non-nil inheritance p
+				CategoryUnguardedPointer, // unguarded pp
+				CategoryIncompleteGuard,  // *pp = nil p
+				CategoryIncompleteGuard,  // range cb q
+				CategoryIncompleteGuard,  // select fn r
+				CategoryIncompleteGuard,  // select comma-ok p
+				CategoryIncompleteGuard,  // select comma-ok addr q
+				CategoryIncompleteGuard,  // select send r
+				CategoryIncompleteGuard,  // sendFn u
+				CategoryUnguardedPointer, // sendAddr v
+				CategoryUnguardedPointer, // runtime.GOOS && q.X
+				CategoryUnguardedPointer, // shadowed const true r
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
 	}
 }

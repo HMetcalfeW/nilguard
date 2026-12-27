@@ -146,6 +146,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		(*ast.FuncLit)(nil),
 	}
 
+	enclosingKills := make(map[*ast.FuncLit]*enclosingKillSummary)
 	var pending []pendingDiagnostic
 	ins.Nodes(nodeFilter, func(n ast.Node, push bool) bool {
 		if !push {
@@ -172,7 +173,17 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		if body == nil {
 			return false
 		}
-		pending = append(pending, checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, typeCaches)...)
+		var parentKills *enclosingKillSummary
+		if fl, ok := n.(*ast.FuncLit); ok {
+			parentKills = enclosingKills[fl]
+		}
+		res := checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills)
+		pending = append(pending, res.diags...)
+		if res.childKills != nil {
+			for _, child := range res.childLits {
+				enclosingKills[child] = res.childKills
+			}
+		}
 		return true
 	})
 
