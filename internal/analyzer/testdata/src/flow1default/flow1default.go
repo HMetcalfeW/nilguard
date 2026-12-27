@@ -84,3 +84,9 @@ func okShortCircuitAndRequireTrue(t *testing.T, m map[string]*S, k string) bool 
 	require.True(t, ok2)
 	return !ok || q.X == 0
 }
+
+func Get[M ~map[K]*V, K comparable, V any](m M, k K) {
+	if v, ok := m[k]; ok {
+		_ = *v
+	}
+}

@@ -2817,6 +2817,9 @@ func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block, entry flowState) 
 						}
 					} else {
 						preHeaderPriorCheck[target.Index].union(edgeState.priorNilCheck)
+						if target != succ {
+							preHeaderPriorCheck[succ.Index].union(edgeState.priorNilCheck)
+						}
 					}
 				}
 				merged := meetFlowState(inStates[target.Index], edgeState)
@@ -3175,6 +3178,10 @@ func (f *funcFlow) transferNode(n ast.Node, in flowState, emit bool) flowState {
 		out := in.clone()
 		for _, r := range s.Results {
 			f.evalExpr(r, &out, emit)
+			f.killExprSideEffects(r, &out, nil)
+			if !out.reachable {
+				return out
+			}
 		}
 		return out
 	case *ast.SendStmt:
@@ -3672,13 +3679,8 @@ func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsTaint holde
 		}
 		f.linkErrorReturn(lhs, r, out)
 
-	case *ast.TypeAssertExpr:
+	case *ast.TypeAssertExpr, *ast.IndexExpr:
 		if len(lhs) == 2 && !f.cfg.Strict {
-			f.linkOkTarget(lhs[0], lhs[1], out)
-		}
-
-	case *ast.IndexExpr:
-		if len(lhs) == 2 && !f.cfg.Strict && isMapType(f.info.TypeOf(r.X)) {
 			f.linkOkTarget(lhs[0], lhs[1], out)
 		}
 	}
@@ -3989,21 +3991,34 @@ func (f *funcFlow) applyDirectIIFE(call *ast.CallExpr, lit *ast.FuncLit, state *
 	f.bindIIFEParams(call, lit, *state, sub, &subEntry)
 
 	inStates := sub.solveFixpoint(entry.g, entry.rpo, subEntry)
+	hasRecoverDefer := false
+	for _, dc := range entry.defers {
+		if deferCallMayRecover(f.info, dc) {
+			hasRecoverDefer = true
+			break
+		}
+	}
 	var exit flowState
 	for _, blk := range entry.rpo {
 		if !inStates[blk.Index].reachable || len(blk.Succs) != 0 {
 			continue
 		}
-		if sub.isTerminatorBlock(blk) {
+		if blk.Return() != nil {
+			endState := sub.transferBlockEnd(blk, inStates[blk.Index])
+			if endState.reachable {
+				exit = meetFlowState(exit, endState)
+			}
 			continue
 		}
-		endState := sub.transferBlockEnd(blk, inStates[blk.Index])
-		if endState.reachable {
-			exit = meetFlowState(exit, endState)
+		if hasRecoverDefer && sub.isTerminatorBlock(blk) {
+			endState := sub.transferBlockEnd(blk, inStates[blk.Index])
+			if endState.reachable {
+				exit = meetFlowState(exit, endState)
+			}
 		}
 	}
 	if !exit.reachable {
-		if len(entry.defers) > 0 {
+		if hasRecoverDefer {
 			// A deferred recover() inside the IIFE could catch a panic; fall
 			// back to conservative side-effect killing.
 			return false
@@ -4023,6 +4038,41 @@ func (f *funcFlow) applyDirectIIFE(call *ast.CallExpr, lit *ast.FuncLit, state *
 	}
 	f.adoptIIFEExitState(exit, sub, entry.localDefs, lit, state, recorded)
 	return true
+}
+
+// deferCallMayRecover reports whether a deferred call inside an IIFE can
+// recover a panic thrown by the IIFE. Per the Go spec, a direct deferred call
+// to builtin recover() cannot recover, and a deferred FuncLit can recover only
+// if its own body (not nested FuncLits) invokes builtin recover(). Non-literal
+// deferred calls are treated conservatively as potentially recovering.
+func deferCallMayRecover(info *types.Info, call *ast.CallExpr) bool {
+	if call == nil || isBuiltinCall(info, call, "recover") {
+		return false
+	}
+	lit, ok := unwrapParen(call.Fun).(*ast.FuncLit)
+	if !ok {
+		return true
+	}
+	if lit.Body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if isBuiltinCall(info, x, "recover") {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func (f *funcFlow) isTerminatorBlock(blk *cfg.Block) bool {
@@ -6697,17 +6747,6 @@ func implementsError(t types.Type) bool {
 		return false
 	}
 	return types.Implements(t, errorInterface)
-}
-
-func isMapType(t types.Type) bool {
-	if t == nil {
-		return false
-	}
-	if _, isTP := t.(*types.TypeParam); isTP {
-		return false
-	}
-	_, ok := t.Underlying().(*types.Map)
-	return ok
 }
 
 func isBoolType(t types.Type) bool {

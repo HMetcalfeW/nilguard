@@ -1375,3 +1375,37 @@ func deferMutatingClosureDoesNotBreakSwitchTagSafe(p *S) {
 		_ = p.X
 	}
 }
+
+func noopCleanup() {}
+
+func directIIFENoPanicRecoverAndNonRecoveringDeferSafe(bad bool) {
+	var p *S
+	func() {
+		defer func() { _ = recover() }()
+		p = &S{}
+	}()
+	_ = p.X
+
+	var q *S
+	func() {
+		defer func() { noopCleanup() }()
+		if bad {
+			panic("x")
+		}
+		q = &S{}
+	}()
+	_ = q.X
+}
+
+func directIIFESelectWithoutDefaultSafe(ch1, ch2 <-chan int) {
+	var c *S
+	func() {
+		select {
+		case <-ch1:
+			c = &S{}
+		case <-ch2:
+			c = &S{}
+		}
+	}()
+	_ = c.X
+}

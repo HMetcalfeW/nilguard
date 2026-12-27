@@ -1073,3 +1073,53 @@ func ptrToStructHolderAliasKills(p *S) {
 	h.Fn()
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
+
+// --- ReturnStmt side effects in direct IIFEs ---
+
+func resetErr(_ **S) error         { return nil }
+func runErr(fn func() error) error { return fn() }
+
+func directIIFEReturnSideEffectsKill(p, q, r *S) {
+	if p == nil || q == nil || r == nil {
+		return
+	}
+	_ = func() error { return resetErr(&p) }()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	_ = func() error { return runErr(func() error { q = nil; return nil }) }()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	_ = func() error { return func() error { r = nil; return nil }() }()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+}
+
+// --- Partially recovered panic inside direct IIFE ---
+
+func directIIFEPartialRecoverPanicStillFlags(bad bool) {
+	var p *S
+	func() {
+		defer func() { _ = recover() }()
+		if bad {
+			panic("x")
+		}
+		p = &S{}
+	}()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+// --- Guaranteed-first-iter loop preserves pre-loop priorNilCheck (NG004) ---
+
+func guaranteedLoopPreservesPreLoopPriorNilCheck(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	for i := 0; i < 3; i++ {
+		p = getPtr()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	for range 3 {
+		q = getPtr()
+	}
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}

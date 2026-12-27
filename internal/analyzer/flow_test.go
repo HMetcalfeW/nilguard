@@ -758,7 +758,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isMapType(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) {
+	if implementsError(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || deferCallMayRecover(nil, nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -5940,6 +5940,43 @@ func enclosingStructAliasWithoutOuterClosures() {
 	}
 	_ = run
 }
+
+func catchPanicHelper() { _ = recover() }
+
+func directIIFEDeferRecoverVariants(bad bool) {
+	// Named helper defer could call recover(): conservatively joins panic path.
+	var p1 *S
+	func() {
+		defer catchPanicHelper()
+		if bad {
+			panic("x")
+		}
+		p1 = &S{}
+	}()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// Direct defer recover() cannot recover in Go; nested FuncLit recover() cannot recover either.
+	var p2, p3 *S
+	func() {
+		defer recover()
+		if bad {
+			panic("x")
+		}
+		p2 = &S{}
+	}()
+	_ = p2.X
+
+	func() {
+		defer func() {
+			func() { _ = recover() }()
+		}()
+		if bad {
+			panic("x")
+		}
+		p3 = &S{}
+	}()
+	_ = p3.X
+}
 `,
 	}
 	for _, strict := range []bool{false, true} {
@@ -5984,6 +6021,7 @@ func enclosingStructAliasWithoutOuterClosures() {
 				CategoryIncompleteGuard,  // adversarial p4 deferred closure var overwritten
 				CategoryUnguardedPointer, // adversarial p5 non-nil closure write in loop
 				CategoryIncompleteGuard,  // enclosingStructAliasWithoutOuterClosures local
+				CategoryUnguardedPointer, // directIIFEDeferRecoverVariants p1
 			}
 			diags := results[0].Diagnostics
 			if len(diags) != len(wantCats) {

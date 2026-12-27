@@ -86,3 +86,10 @@ func mapLookupEdgeReassignFlaggedInStrict(m map[string]*S, k string) {
 	}
 	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 }
+
+// Generic map comma-ok lookup is NOT trusted in -strict mode.
+func Get[M ~map[K]*V, K comparable, V any](m M, k K) {
+	if v, ok := m[k]; ok {
+		_ = *v // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}

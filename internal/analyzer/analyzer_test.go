@@ -63,8 +63,8 @@ func TestFlow1Strict(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
-	if got := len(results[0].Diagnostics); got != 5 {
-		t.Fatalf("got %d diagnostics in flow1strict, want 5", got)
+	if got := len(results[0].Diagnostics); got != 6 {
+		t.Fatalf("got %d diagnostics in flow1strict, want 6", got)
 	}
 	for _, d := range results[0].Diagnostics {
 		if d.Category != CategoryUnguardedPointer {
