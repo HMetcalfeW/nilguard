@@ -250,6 +250,14 @@ func walkTestFlowStmts(
 				checkTestFlowExpr(pass, tf, noLint, cfg, pt, r, checked, hadGuard)
 			}
 			exited = true
+
+		case *ast.SwitchStmt:
+			if s.Tag != nil {
+				checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.Tag, checked, hadGuard)
+			}
+			if switchBodyExitsEarlyMode(info, s.Body, true) {
+				exited = true
+			}
 		}
 	}
 	return exited
@@ -3796,6 +3804,28 @@ func StoredClosureReset(u *User) string {
 	}
 	return u.Name
 }
+
+func LinkedListTailGuard(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	for {
+		_ = n.Val
+		n = n.Next
+		if n == nil {
+			return 1
+		}
+	}
+}
+
+func GuardUseAfterEnclosingBlock(cond bool, u *User) string {
+	if cond {
+		if u == nil {
+			return ""
+		}
+	}
+	return u.Name
+}
 `)
 
 	type oracleRule struct {
@@ -3833,6 +3863,8 @@ func StoredClosureReset(u *User) string {
 		{guardLine: 117, diagLine: 121, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "u"`},
 		// StoredClosureReset: `reset := func() { u = nil }; u = &User{}; reset()` invalidates `&User{}` at invocation (line 128).
 		{guardLine: 128, diagLine: 131, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "u"`},
+		// LinkedListTailGuard: pre-loop guard (line 135) protects `_ = n.Val` (line 139 col 7); tail guard is loop-back-edge-use.
+		{guardLine: 135, diagLine: 139, diagCol: 7, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "n"`},
 	}
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
@@ -3879,14 +3911,19 @@ func StoredClosureReset(u *User) string {
 	// NilMapWrite(m), UnrelatedStarWriteKeepsPrefix(a, a.B, a.B.C),
 	// ClosureWriteNilReopensGuard(u), NonAliasingStructCopy(good.DB),
 	// AliasedGuaranteedNonNilWrite(a.User), CopyMediatedDeref(req, req.User),
-	// StoredClosureReset(u) = 14.
+	// StoredClosureReset(u), LinkedListTailGuard(n) = 15.
 	// Ineligible: LoopGuarded (independently guarded), LoopInvalidated (already reported in baseline) = 2.
-	if rep.TotalGuards != 14 || rep.Detected != 14 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-		t.Fatalf("oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v; ineligible=%+v",
-			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results, rep.IneligibleGuards)
+	// Unsupported: LinkedListTailGuard tail guard (loop-back-edge-use),
+	// GuardUseAfterEnclosingBlock (use-after-enclosing-block) = 2.
+	if rep.TotalGuards != 15 || rep.Detected != 15 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v; ineligible=%+v; unsupported=%v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 	}
 	if rep.Ineligible != 2 {
 		t.Fatalf("oracle Ineligible=%d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+	}
+	if rep.Unsupported != 3 || rep.UnsupportedByReason["compound-condition"] != 1 || rep.UnsupportedByReason["loop-back-edge-use"] != 1 || rep.UnsupportedByReason["use-after-enclosing-block"] != 1 {
+		t.Fatalf("oracle Unsupported=%d (%v), want 3 (compound-condition=1, loop-back-edge-use=1, use-after-enclosing-block=1)", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	gotIneligible := map[int]string{}
 	for _, ig := range rep.IneligibleGuards {
@@ -4990,20 +5027,19 @@ func BarePkgVarWithCall() string {
 		if byLine[28].allPostUsesInvalidated() {
 			t.Errorf("PkgFieldWithUnrelatedCall (line 28) invalidated=true, want false (unrelated call does not invalidate field facts)")
 		}
-		// BarePkgVarWithCall (line 36): bare pkgUser has invalidated=true!
-		if !byLine[36].allPostUsesInvalidated() {
-			t.Errorf("BarePkgVarWithCall (line 36) invalidated=false, want true")
+		// BarePkgVarWithCall (line 36): bare pkgUser ALSO has invalidated=false
+		// (Policy §4: arbitrary unrelated calls do not invalidate bare package vars).
+		if byLine[36].allPostUsesInvalidated() {
+			t.Errorf("BarePkgVarWithCall (line 36) invalidated=true, want false")
 		}
 
 		// Faulty analyzer reports BOTH branches of PartialBaselineBranchStaysEligible,
 		// PLUS PkgFieldWithUnrelatedCall, PLUS BarePkgVarWithCall in baseline:
-		// - PartialBaselineBranchStaysEligible -> BaselineConflict (u.Other has invalidated=false!)
-		// - PkgFieldWithUnrelatedCall -> BaselineConflict (unrelatedCall does not invalidate pkgCfg.DB!)
-		// - BarePkgVarWithCall -> Ineligible ("already reported in baseline")!
+		// ALL THREE MUST trigger BaselineConflicts (3) with Ineligible == 0!
 		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 			return &analysis.Analyzer{
 				Name: "faulty_peruse",
-				Doc:  "falsely reports clean branch and package-var field in baseline",
+				Doc:  "falsely reports clean branch and package-var uses in baseline",
 				Run: func(pass *analysis.Pass) (any, error) {
 					for _, f := range pass.Files {
 						tf := pass.Fset.File(f.Pos())
@@ -5028,7 +5064,7 @@ func BarePkgVarWithCall() string {
 						pass.Report(analysis.Diagnostic{
 							Pos:      tf.LineStart(40) + 8,
 							Category: nilguard.CategoryIncompleteGuard,
-							Message:  `pointer "pkgUser" invalidated by call`,
+							Message:  `pointer "pkgUser" falsely invalidated by unrelated call`,
 						})
 					}
 					return nil, nil
@@ -5040,12 +5076,9 @@ func BarePkgVarWithCall() string {
 		if err != nil {
 			t.Fatalf("runGuardDeletionPackages(peruseinv): %v", err)
 		}
-		if rep.TotalGuards != 2 || rep.BaselineConflicts != 2 || rep.Ineligible != 1 {
-			t.Fatalf("peruseinv report = Total:%d Conflicts:%d Ineligible:%d, want Total:2 Conflicts:2 Ineligible:1; results=%+v; ineligible=%+v",
+		if rep.TotalGuards != 3 || rep.BaselineConflicts != 3 || rep.Ineligible != 0 {
+			t.Fatalf("peruseinv report = Total:%d Conflicts:%d Ineligible:%d, want Total:3 Conflicts:3 Ineligible:0; results=%+v; ineligible=%+v",
 				rep.TotalGuards, rep.BaselineConflicts, rep.Ineligible, rep.Results, rep.IneligibleGuards)
-		}
-		if rep.IneligibleGuards[0].Site.Pointer != "pkgUser" || rep.IneligibleGuards[0].Reason != "already reported in baseline" {
-			t.Errorf("unexpected ineligible guard = %+v, want pkgUser already reported in baseline", rep.IneligibleGuards[0])
 		}
 		for _, res := range rep.Results {
 			if !res.BaselineConflict {
@@ -5915,6 +5948,1064 @@ func CopyBothGuarded(req *Req) int {
 		}
 		if ineligByLine[186] != "redundant before subsequent nil check" {
 			t.Errorf("CopyBothGuarded (line 186) reason = %q, want redundant before subsequent nil check", ineligByLine[186])
+		}
+	})
+}
+
+func TestTailGuardsCompoundExitsErrorsAsSubPathsSyncIIFEsAndOriginRules(t *testing.T) {
+	t.Run("Finding 1: loop tail guards, uses after enclosing blocks, and flow-sensitive back-edge invalidation", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/tailguards\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package tailguards
+
+import "errors"
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+type User struct{ X int }
+type Req struct{ User *User }
+type ErrInner struct{ Code int }
+type MyErr struct{ Inner *ErrInner }
+
+func (e *MyErr) Error() string { return "err" }
+
+func LinkedListIdiom(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	for {
+		_ = n.Val
+		n = n.Next
+		if n == nil {
+			return 1
+		}
+	}
+}
+
+func LinkedListContinueBeforeTailGuard(n *Node, skip bool) int {
+	if n == nil {
+		return 0
+	}
+	for {
+		_ = n.Val
+		n = n.Next
+		if skip {
+			continue
+		}
+		if n == nil {
+			return 1
+		}
+	}
+}
+
+func RangeLoopWithTailGuard(items []int, n *Node) int {
+	if n == nil {
+		return 0
+	}
+	for range items {
+		_ = n.Val
+		n = n.Next
+		if n == nil {
+			return 1
+		}
+	}
+	return 0
+}
+
+func LoopRestoredNonNilAndSwitchGuard(n *Node, kind int) int {
+	if n == nil {
+		return 0
+	}
+	for {
+		_ = n.Val
+		n = n.Next
+		switch {
+		case n == nil:
+			return 1
+		default:
+			if kind == 0 {
+				n = &Node{Val: 2}
+			}
+		}
+	}
+}
+
+func LabeledContinueInvalidatesBackEdge(n *Node, skip bool) int {
+	if n == nil {
+		return 0
+	}
+outer:
+	for {
+		_ = n.Val
+		n = n.Next
+		for i := 0; i < 1; i++ {
+			if skip {
+				continue outer
+			}
+		}
+		if n == nil {
+			return 1
+		}
+	}
+}
+
+func UseAfterEnclosingBlock(cond bool, u *User) int {
+	if cond {
+		if u == nil {
+			return 0
+		}
+	}
+	return u.X
+}
+
+func FallthroughUseAfterBlock(kind int, u *User) int {
+	switch kind {
+	case 1:
+		if u == nil {
+			return 0
+		}
+		fallthrough
+	case 2:
+		return u.X
+	}
+	return 0
+}
+
+func UnreachableOuterUseNotUnsupported(a, b bool, u *User) int {
+	if a {
+		if b {
+			if u == nil {
+				return 0
+			}
+		}
+		return 0
+	}
+	return u.X
+}
+
+func LoopPrefixErrorsAsAndSwitchVariants(req *Req, t *MyErr, err error, v any, kind int, flag bool) int {
+	if req == nil {
+		return 0
+	}
+	if req.User == nil {
+		return 0
+	}
+	for ; flag; req = (&Req{User: &User{X: 1}}) {
+		_ = req.User.X
+		req = nil
+		if req == nil {
+			break
+		}
+		{
+			switch kind {
+			case 1, 2:
+				fallthrough
+			case 3:
+				break
+			}
+		}
+		switch v.(type) {
+		case int:
+			if req.User == nil {
+				return 1
+			}
+		default:
+			return 2
+		}
+	}
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	for i := 0; i < 2; i++ {
+		_ = t.Inner.Code
+		if errors.As(err, &t) {
+			_ = 1
+		}
+	}
+	return 0
+}
+
+func LoopWithGotoConservative(n *Node, items []int) int {
+	if false {
+		goto end
+	}
+	if n == nil {
+		return 0
+	}
+	for {
+		_ = n.Val
+		n = n.Next
+		if n == nil {
+			return 1
+		}
+	}
+end:
+	for range items {
+		_ = items
+	}
+	return 0
+}
+
+func InLoopInnerIfUseAndTailCond(n *Node, cond bool) int {
+	for n.Val > 0 {
+		if cond {
+			if n == nil {
+				return 0
+			}
+		}
+		n = n.Next
+		if n == nil {
+			return 1
+		}
+	}
+	return 0
+}
+`)
+		targets, _, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(tailguards): %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		// Pre-loop guards:
+		// - LinkedListIdiom (line 18): invalidated=false (tail guard exits before back-edge!)
+		// - LinkedListContinueBeforeTailGuard (line 31): invalidated=true (continue skips tail guard!)
+		// - RangeLoopWithTailGuard (line 47): invalidated=false
+		// - LoopRestoredNonNilAndSwitchGuard (line 61): invalidated=false (tagless switch case n==nil returns!)
+		// - LabeledContinueInvalidatesBackEdge (line 79): invalidated=true (labeled continue skips tail guard!)
+		// - LoopPrefixErrorsAsAndSwitchVariants t.Inner (line 164): invalidated=true (errors.As in loop body!)
+		// - LoopWithGotoConservative (line 180): invalidated=true (goto fallback!)
+		if byLine[18].allPostUsesInvalidated() {
+			t.Errorf("LinkedListIdiom (line 18) invalidated=true, want false")
+		}
+		if !byLine[31].allPostUsesInvalidated() {
+			t.Errorf("LinkedListContinueBeforeTailGuard (line 31) invalidated=false, want true")
+		}
+		if byLine[47].allPostUsesInvalidated() {
+			t.Errorf("RangeLoopWithTailGuard (line 47) invalidated=true, want false")
+		}
+		if byLine[61].allPostUsesInvalidated() {
+			t.Errorf("LoopRestoredNonNilAndSwitchGuard (line 61) invalidated=true, want false")
+		}
+		if !byLine[79].allPostUsesInvalidated() {
+			t.Errorf("LabeledContinueInvalidatesBackEdge (line 79) invalidated=false, want true")
+		}
+		if !byLine[164].allPostUsesInvalidated() {
+			t.Errorf("LoopPrefixErrorsAsAndSwitchVariants t.Inner (line 164) invalidated=false, want true")
+		}
+		if !byLine[180].allPostUsesInvalidated() {
+			t.Errorf("LoopWithGotoConservative (line 180) invalidated=false, want true")
+		}
+		// Unsupported:
+		// - loop-back-edge-use: lines 24, 40, 53, 91, 153, 186, 204 = 7
+		// - use-after-enclosing-block: lines 99, 109, 199 = 3
+		// - UnreachableOuterUseNotUnsupported (line 122) MUST NOT be counted!
+		if unsupported["loop-back-edge-use"] != 7 {
+			t.Errorf("unsupported[loop-back-edge-use] = %d, want 7 (all=%v)", unsupported["loop-back-edge-use"], unsupported)
+		}
+		if unsupported["use-after-enclosing-block"] != 3 {
+			t.Errorf("unsupported[use-after-enclosing-block] = %d, want 3 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
+		}
+
+		// Faulty baseline reporting `_ = n.Val` in LinkedListIdiom (line 22) MUST trigger BaselineConflict == 1!
+		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "faulty_tailguard",
+				Doc:  "falsely reports clean linked-list deref in baseline",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						// Line 22: `\t\t_ = n.Val` -> offset 6
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(22) + 6,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "n" falsely invalidated in linked list`,
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, faultyFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(tailguards): %v", err)
+		}
+		if rep.BaselineConflicts != 1 {
+			t.Fatalf("tailguards BaselineConflicts = %d, want 1; results=%+v; ineligible=%+v",
+				rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 2: unified recursive blockExitsEarly handles compound guard bodies and exiting branches", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/compoundexit\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package compoundexit
+
+type User struct {
+	A    string
+	B    string
+	Name string
+}
+
+func CompoundIfElseGuardBody(v bool, u *User) int {
+	if u == nil {
+		if v {
+			return 1
+		} else {
+			return 2
+		}
+	}
+	return len(u.Name)
+}
+
+func CompoundNestedBlockAndSwitchGuardBody(kind int, u *User) int {
+	if u == nil {
+		switch kind {
+		case 1:
+			return 1
+		case 2:
+			fallthrough
+		default:
+			panic("nil")
+		}
+	}
+	return len(u.Name)
+}
+
+func CompoundTypeSwitchAndBlockGuardBody(v any, u *User) int {
+	if u == nil {
+		{
+			switch v.(type) {
+			case int:
+				return 1
+			default:
+				return 2
+			}
+		}
+	}
+	return len(u.Name)
+}
+
+func CompoundMixedContinueIsNonReturnExit(v bool, users []*User) int {
+	total := 0
+	for _, u := range users {
+		if u == nil {
+			if v {
+				return total
+			} else {
+				continue
+			}
+		}
+		total += len(u.Name)
+	}
+	return total
+}
+
+func CompoundExitingBranchKeepsCleanAfter(c, x bool, u, alt *User) string {
+	if u == nil {
+		return ""
+	}
+	if c {
+		u = alt
+		if x {
+			return u.A
+		} else {
+			return u.B
+		}
+	}
+	return u.Name
+}
+
+func CompoundExitingSwitchBranchKeepsCleanAfter(c bool, kind int, u, alt *User) string {
+	if u == nil {
+		return ""
+	}
+	if c {
+		u = alt
+		switch kind {
+		case 1:
+			return u.A
+		default:
+			return u.B
+		}
+	}
+	return u.Name
+}
+`)
+		targets, _, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(compoundexit): %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		// Compound guard bodies at lines 10, 21, 35 MUST all be admitted as eligible!
+		for _, line := range []int{10, 21, 35} {
+			if _, ok := byLine[line]; !ok {
+				t.Errorf("expected compound guard at line %d to be eligible; targets=%+v; unsupported=%v", line, targets, unsupported)
+			}
+		}
+		// Mixed return/continue guard at line 51 -> non-return-exit!
+		if unsupported["non-return-exit"] != 1 {
+			t.Errorf("unsupported[non-return-exit] = %d, want 1 (all=%v)", unsupported["non-return-exit"], unsupported)
+		}
+		// CompoundExitingBranchKeepsCleanAfter (line 64) and CompoundExitingSwitchBranchKeepsCleanAfter (line 79):
+		// `u.Name` after the exiting `if c` branch MUST have invalidated=false!
+		if byLine[64].allPostUsesInvalidated() {
+			t.Errorf("CompoundExitingBranchKeepsCleanAfter (line 64) invalidated=true, want false")
+		}
+		if byLine[79].allPostUsesInvalidated() {
+			t.Errorf("CompoundExitingSwitchBranchKeepsCleanAfter (line 79) invalidated=true, want false")
+		}
+
+		// End-to-end recall with test flow analyzer: all 5 eligible guards detected!
+		flowRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(compoundexit, flow): %v", err)
+		}
+		if flowRep.TotalGuards != 5 || flowRep.Detected != 5 || flowRep.Missed != 0 || flowRep.Errors != 0 {
+			t.Fatalf("compoundexit flow report = Total:%d Detected:%d Missed:%d Errors:%d; results=%+v",
+				flowRep.TotalGuards, flowRep.Detected, flowRep.Missed, flowRep.Errors, flowRep.Results)
+		}
+
+		// Faulty baseline reporting `u.Name` after the compound-exiting `if c` branches
+		// (lines 75 and 91) MUST produce BaselineConflicts == 2!
+		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "faulty_compoundexit",
+				Doc:  "falsely reports clean derefs after compound-exiting branches",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						// Line 75: `\treturn u.Name` -> offset 8
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(75) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "u" falsely invalidated after if/else exit`,
+						})
+						// Line 91: `\treturn u.Name` -> offset 8
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(91) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "u" falsely invalidated after switch exit`,
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		conflictRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, faultyFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(compoundexit, faulty): %v", err)
+		}
+		if conflictRep.BaselineConflicts != 2 {
+			t.Fatalf("compoundexit BaselineConflicts = %d, want 2; results=%+v; ineligible=%+v",
+				conflictRep.BaselineConflicts, conflictRep.Results, conflictRep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 3: errors.As(err, &t) kills strict sub-paths t.* on true branch and unchecked calls, preserves on false", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/errorsassub\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package errorsassub
+
+import "errors"
+
+type I struct{ X int }
+type E struct {
+	Msg   string
+	Inner *I
+}
+
+func (e *E) Error() string { return e.Msg }
+
+func PostGuardErrorsAsTrueInvalidatesSubPath(err error, t *E) int {
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	if errors.As(err, &t) {
+		return t.Inner.X
+	}
+	return 0
+}
+
+func PostGuardErrorsAsFalsePreservesSubPath(err error, t *E) int {
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	if !errors.As(err, &t) {
+		return t.Inner.X
+	}
+	return 0
+}
+
+func ForwardErrorsAsTrueKillsSubPathOrigin(err error) int {
+	t := &E{Inner: &I{X: 1}}
+	if errors.As(err, &t) {
+		if t.Inner == nil {
+			return 0
+		}
+		return t.Inner.X
+	}
+	return 0
+}
+
+func ForwardErrorsAsFalsePreservesSubPathOrigin(err error) int {
+	t := &E{Inner: &I{X: 1}}
+	if !errors.As(err, &t) {
+		if t.Inner == nil {
+			return 0
+		}
+		return t.Inner.X
+	}
+	return 0
+}
+
+func UncheckedErrorsAsKillsSubPathKeepsBare(err error) int {
+	t := &E{Inner: &I{X: 1}}
+	_ = errors.As(err, &t)
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	return t.Inner.X
+}
+
+func ShortCircuitAndSwitchErrorsAs(err error, t *E, flag bool) int {
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	if flag && errors.As(err, &t) == true {
+		return t.Inner.X
+	}
+	switch {
+	case !errors.As(err, &t):
+		return t.Inner.X
+	}
+	return 0
+}
+
+func ShortCircuitFallthroughInvalidates(err error, t *E, flag bool) int {
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	if flag && errors.As(err, &t) && t.Inner.X > 0 {
+		return 1
+	}
+	return t.Inner.X
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(errorsassub): %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		// (a) PostGuardErrorsAsTrueInvalidatesSubPath (line 17): t.Inner invalidated=true!
+		if !byLine[17].allPostUsesInvalidated() {
+			t.Errorf("PostGuardErrorsAsTrueInvalidatesSubPath (line 17) invalidated=false, want true")
+		}
+		// (a-false) PostGuardErrorsAsFalsePreservesSubPath (line 30): t.Inner invalidated=false!
+		if byLine[30].allPostUsesInvalidated() {
+			t.Errorf("PostGuardErrorsAsFalsePreservesSubPath (line 30) invalidated=true, want false")
+		}
+		// (b) ForwardErrorsAsTrueKillsSubPathOrigin (line 42): t.Inner is ELIGIBLE!
+		if _, ok := byLine[42]; !ok {
+			t.Errorf("ForwardErrorsAsTrueKillsSubPathOrigin (line 42) expected eligible; targets=%+v; ineligible=%+v", targets, ineligible)
+		}
+		// (c) ForwardErrorsAsFalsePreservesSubPathOrigin (line 53): t.Inner is INELIGIBLE (non-nil origin)!
+		if !strings.Contains(ineligByLine[53], "non-nil origin") {
+			t.Errorf("ForwardErrorsAsFalsePreservesSubPathOrigin (line 53) reason = %q, want non-nil origin", ineligByLine[53])
+		}
+		// (d) UncheckedErrorsAsKillsSubPathKeepsBare: bare t (line 64) INELIGIBLE, t.Inner (line 67) ELIGIBLE!
+		if !strings.Contains(ineligByLine[64], "non-nil origin") {
+			t.Errorf("UncheckedErrorsAsKillsSubPathKeepsBare bare t (line 64) reason = %q, want non-nil origin", ineligByLine[64])
+		}
+		if _, ok := byLine[67]; !ok {
+			t.Errorf("UncheckedErrorsAsKillsSubPathKeepsBare t.Inner (line 67) expected eligible; targets=%+v; ineligible=%+v", targets, ineligible)
+		}
+		// (e) ShortCircuitAndSwitchErrorsAs (line 77): first use (line 81, true branch of flag && errors.As==true)
+		// invalidated=true; fallthrough preserves t.Inner so second use (line 85, on !errors.As case) invalidated=false!
+		sc := byLine[77]
+		if len(sc.postUses) != 2 || !sc.postUses[0].invalidated || sc.postUses[1].invalidated {
+			t.Errorf("ShortCircuitAndSwitchErrorsAs (line 77) postUses = %+v, want [invalidated=true, invalidated=false]", sc.postUses)
+		}
+		// (f) ShortCircuitFallthroughInvalidates (line 94): `errors.As && t.Inner.X > 0` may have matched errors.As
+		// before `t.Inner.X > 0` returned false, so BOTH line 97 and fallthrough line 100 are invalidated=true!
+		sf := byLine[94]
+		if len(sf.postUses) != 2 || !sf.postUses[0].invalidated || !sf.postUses[1].invalidated {
+			t.Errorf("ShortCircuitFallthroughInvalidates (line 94) postUses = %+v, want [invalidated=true, invalidated=true]", sf.postUses)
+		}
+
+		// End-to-end: baseline reporting both line 21 (true branch, invalidated=true) AND line 34 (false branch, invalidated=false):
+		// - line 17 -> Ineligible ("already reported in baseline")
+		// - line 30 -> BaselineConflict == 1!
+		// - line 42 & line 67 -> Detected when mutated!
+		baselineFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "errorsas_subpath_checker",
+				Doc:  "reports baseline on true and false branches + detects deleted guards at lines 42 and 67",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						// Line 21: `\t\treturn t.Inner.X` -> offset 9
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(21) + 9,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer path "t.Inner" invalidated by errors.As`,
+						})
+						// Line 34: `\t\treturn t.Inner.X` -> offset 9
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(34) + 9,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer path "t.Inner" falsely reported on !errors.As branch`,
+						})
+						ast.Inspect(f, func(n ast.Node) bool {
+							ifStmt, ok := n.(*ast.IfStmt)
+							if !ok {
+								return true
+							}
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								switch tf.Line(ifStmt.Pos()) {
+								case 42:
+									pass.Report(analysis.Diagnostic{
+										Pos:      tf.LineStart(45) + 9,
+										Category: nilguard.CategoryUnguardedPath,
+										Message:  `unguarded deref of "t.Inner"`,
+									})
+								case 67:
+									pass.Report(analysis.Diagnostic{
+										Pos:      tf.LineStart(70) + 8,
+										Category: nilguard.CategoryUnguardedPath,
+										Message:  `unguarded deref of "t.Inner"`,
+									})
+								}
+							}
+							return true
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, baselineFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(errorsassub): %v", err)
+		}
+		if rep.BaselineConflicts != 1 {
+			t.Errorf("errorsassub BaselineConflicts = %d, want 1; results=%+v; ineligible=%+v",
+				rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
+		}
+		foundLine17Baseline := false
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Site.Line == 17 && ig.Reason == "already reported in baseline" {
+				foundLine17Baseline = true
+			}
+		}
+		if !foundLine17Baseline {
+			t.Errorf("expected line 17 to be Ineligible (already reported in baseline); ineligible=%+v", rep.IneligibleGuards)
+		}
+		detectedLines := map[int]bool{}
+		for _, res := range rep.Results {
+			if res.Detected {
+				detectedLines[res.Site.Line] = true
+			}
+		}
+		if !detectedLines[42] || !detectedLines[67] {
+			t.Errorf("expected lines 42 and 67 to be detected; detected=%v; results=%+v", detectedLines, rep.Results)
+		}
+	})
+
+	t.Run("Finding 4: direct synchronous IIFEs adopt joined exit state while stored and go closures keep may-write summaries", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/synciife\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package synciife
+
+type User struct{ Name string }
+
+func IneligibleSyncIIFESetsNonNil() string {
+	var u *User
+	func() {
+		u = &User{Name: "ok"}
+	}()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func IneligibleSyncIIFENilThenNonNil() string {
+	var u *User
+	func() {
+		u = nil
+		u = &User{Name: "ok"}
+	}()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleSyncIIFEConditionalAssign(c bool) string {
+	var u *User
+	func() {
+		if c {
+			u = &User{Name: "maybe"}
+		}
+	}()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleSyncIIFEEarlyReturn(c bool) string {
+	var u *User
+	func() {
+		if c {
+			return
+		}
+		u = &User{Name: "late"}
+	}()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleSyncIIFEDeferClears() string {
+	var u *User
+	func() {
+		defer func() { u = nil }()
+		u = &User{Name: "cleared"}
+	}()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleGoClosureKeepsMayWriteSummary() string {
+	var u *User
+	go func() {
+		u = &User{Name: "async"}
+	}()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+
+func EligibleStoredClosureKeepsMayWriteSummary() string {
+	var u *User
+	init := func() {
+		u = &User{Name: "stored"}
+	}
+	init()
+	if u == nil {
+		return ""
+	}
+	return u.Name
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(synciife): %v", err)
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, line := range []int{10, 22} {
+			if !strings.Contains(ineligByLine[line], "non-nil origin") {
+				t.Errorf("expected sync IIFE guard at line %d to be ineligible (non-nil origin), got %q; targets=%+v",
+					line, ineligByLine[line], targets)
+			}
+		}
+		eligLines := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			eligLines[gt.site.Line] = true
+		}
+		for _, line := range []int{35, 49, 61, 72, 84} {
+			if !eligLines[line] {
+				t.Errorf("expected guard at line %d to remain eligible; targets=%+v; ineligible=%+v", line, targets, ineligible)
+			}
+		}
+		if len(targets) != 5 || len(ineligible) != 2 {
+			t.Fatalf("synciife counts = eligible:%d ineligible:%d, want 5 and 2; targets=%+v; ineligible=%+v",
+				len(targets), len(ineligible), targets, ineligible)
+		}
+	})
+
+	t.Run("Finding 5: map-lookup copies reset to (default-trusted, 0) and receivers are not seeded exported", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/maprecv\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package maprecv
+
+type Leaf struct{ X int }
+type D struct{ Leaf *Leaf }
+type C struct{ D *D }
+type B struct {
+	C *C
+	M map[string]*C
+}
+type A struct{ B *B }
+type Srv struct {
+	A *A
+	M map[string]*B
+}
+
+func lookupB() *B { return &B{} }
+
+func ExportedMapLookupResetsDepth(s *Srv, k string) int {
+	if s == nil {
+		return 0
+	}
+	n := s.M[k]
+	if n == nil {
+		return 0
+	}
+	if n.C == nil {
+		return 0
+	}
+	if n.C.D == nil {
+		return 0
+	}
+	return n.C.D.Leaf.X
+}
+
+func ExportedDeepMapLookupResetsDepth(s *Srv, k string) int {
+	if s == nil || s.A == nil || s.A.B == nil {
+		return 0
+	}
+	c := s.A.B.M[k]
+	if c == nil {
+		return 0
+	}
+	if c.D == nil {
+		return 0
+	}
+	if c.D.Leaf == nil {
+		return 0
+	}
+	return c.D.Leaf.X
+}
+
+func (s *Srv) ExportedMethodRecvNotExported(c bool) int {
+	if s == nil || s.A == nil {
+		return 0
+	}
+	p := s.A.B
+	if c {
+		p = lookupB()
+	}
+	if p == nil {
+		return 0
+	}
+	if p.C == nil {
+		return 0
+	}
+	if p.C.D == nil {
+		return 0
+	}
+	return p.C.D.Leaf.X
+}
+
+func ExportedParamStillKeepsExportedDepth(c bool, s *Srv) int {
+	if s == nil || s.A == nil {
+		return 0
+	}
+	p := s.A.B
+	if c {
+		p = lookupB()
+	}
+	if p == nil {
+		return 0
+	}
+	if p.C == nil {
+		return 0
+	}
+	if p.C.D == nil {
+		return 0
+	}
+	return p.C.D.Leaf.X
+}
+`)
+		targets, _, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(maprecv): %v", err)
+		}
+		eligByLine := make(map[int]string, len(targets))
+		for _, gt := range targets {
+			eligByLine[gt.site.Line] = gt.site.Pointer
+		}
+		// ExportedMapLookupResetsDepth: n.C.D (line 29) stays eligible (depth 0+2=2)!
+		if eligByLine[29] != "n.C.D" {
+			t.Errorf("expected ExportedMapLookupResetsDepth n.C.D (line 29) eligible; targets=%+v; unsupported=%v", targets, unsupported)
+		}
+		// ExportedDeepMapLookupResetsDepth: c.D.Leaf (line 46) stays eligible (depth 0+2=2)!
+		if eligByLine[46] != "c.D.Leaf" {
+			t.Errorf("expected ExportedDeepMapLookupResetsDepth c.D.Leaf (line 46) eligible; targets=%+v; unsupported=%v", targets, unsupported)
+		}
+		// ExportedMethodRecvNotExported: receiver s is default-trusted -> min(2, 0)=0 -> p.C.D (line 66) stays eligible!
+		if eligByLine[66] != "p.C.D" {
+			t.Errorf("expected ExportedMethodRecvNotExported p.C.D (line 66) eligible; targets=%+v; unsupported=%v", targets, unsupported)
+		}
+		// ExportedParamStillKeepsExportedDepth: param s IS exported -> keeps depth 2 -> p.C.D (line 86) is path-too-deep!
+		if _, hasTooDeep := eligByLine[86]; hasTooDeep {
+			t.Errorf("expected ExportedParamStillKeepsExportedDepth p.C.D (line 86) to be path-too-deep, got eligible")
+		}
+		if unsupported["path-too-deep"] != 1 {
+			t.Errorf("unsupported[path-too-deep] = %d, want 1 (all=%v)", unsupported["path-too-deep"], unsupported)
+		}
+	})
+
+	t.Run("Finding 6: forward facts and postUseCollector agree bare package vars are not invalidated by unrelated calls", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/pkgvarcall\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package pkgvarcall
+
+type User struct{ X int }
+
+var pkgU *User
+
+func f()            {}
+func mut(p **User)  { *p = nil }
+
+func BarePkgVarUnrelatedCall() int {
+	if pkgU == nil {
+		return 0
+	}
+	f()
+	return pkgU.X
+}
+
+func BarePkgVarDominatedAfterUnrelatedCall() int {
+	if pkgU == nil {
+		return 0
+	}
+	f()
+	if pkgU == nil {
+		return 0
+	}
+	return pkgU.X
+}
+
+func BarePkgVarAddrTakenInvalidated() int {
+	if pkgU == nil {
+		return 0
+	}
+	mut(&pkgU)
+	return pkgU.X
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(pkgvarcall): %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		if byLine[11].allPostUsesInvalidated() {
+			t.Errorf("BarePkgVarUnrelatedCall (line 11) invalidated=true, want false")
+		}
+		if !byLine[30].allPostUsesInvalidated() {
+			t.Errorf("BarePkgVarAddrTakenInvalidated (line 30) invalidated=false, want true")
+		}
+		foundSecondDominated := false
+		for _, ig := range ineligible {
+			if ig.Site.Line == 23 && ig.Reason == "already guarded by dominating nil check" {
+				foundSecondDominated = true
+			}
+		}
+		if !foundSecondDominated {
+			t.Errorf("expected second pkgU guard (line 23) after unrelated call to be dominated; ineligible=%+v", ineligible)
+		}
+
+		// Faulty baseline reporting both line 15 (unrelated call -> conflict!) and line 34 (&pkgU -> legitimate baseline!):
+		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "faulty_pkgvar",
+				Doc:  "reports baseline on bare pkgU after unrelated call and after &pkgU",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						// Line 15: `\treturn pkgU.X` -> offset 8
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(15) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "pkgU" falsely invalidated by f()`,
+						})
+						// Line 34: `\treturn pkgU.X` -> offset 8
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(34) + 8,
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  `pointer "pkgU" invalidated by mut(&pkgU)`,
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, faultyFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(pkgvarcall): %v", err)
+		}
+		if rep.BaselineConflicts != 1 {
+			t.Fatalf("pkgvarcall BaselineConflicts = %d, want 1; results=%+v; ineligible=%+v",
+				rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
+		}
+		foundAddrBaseline := false
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Site.Line == 30 && ig.Reason == "already reported in baseline" {
+				foundAddrBaseline = true
+			}
+		}
+		if !foundAddrBaseline {
+			t.Errorf("expected line 30 (&pkgU) to be Ineligible (already reported in baseline); ineligible=%+v", rep.IneligibleGuards)
 		}
 	})
 }

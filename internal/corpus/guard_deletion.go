@@ -129,6 +129,11 @@ type breakTarget struct {
 	collector *loopBreakCollector
 }
 
+type enclosingLoopEntry struct {
+	loop      ast.Node
+	contDepth int
+}
+
 type fileGuardCtx struct {
 	pkg                 *packages.Package
 	file                *ast.File
@@ -146,6 +151,12 @@ type fileGuardCtx struct {
 	deferEnclosingScope *funcScopeInfo
 	activeLoops         map[ast.Node]bool
 	breakStack          []breakTarget
+	enclosingLoops      []enclosingLoopEntry
+	continuationStack   [][]ast.Stmt
+	factsOnly           bool
+	returnExitFacts     *[]map[pathID]ptrFacts
+	iifeDeferCalls      *[]*ast.CallExpr
+	activeSyncIIFEs     map[*ast.FuncLit]bool
 	funcSuppressed      bool
 	funcEndLine         int
 	nestedLitSpans      []posSpan
@@ -507,6 +518,7 @@ func scanFileGuards(
 		noLint:              buildFileNoLintTracker(tf, f),
 		paths:               newPathTable(),
 		activeLoops:         make(map[ast.Node]bool),
+		activeSyncIIFEs:     make(map[*ast.FuncLit]bool),
 		unsupportedByReason: make(map[string]int),
 	}
 
@@ -542,6 +554,8 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, fn.Body)
 	clear(ctx.activeLoops)
 	ctx.breakStack = nil
+	ctx.enclosingLoops = nil
+	ctx.continuationStack = nil
 
 	initFacts := make(map[pathID]ptrFacts)
 	seedExportedParamOrigins(ctx, fn, initFacts)
@@ -549,10 +563,12 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	scanStmtListGuards(ctx, fn.Body.List, initFacts)
 	ctx.funcScope = nil
 	ctx.breakStack = nil
+	ctx.enclosingLoops = nil
+	ctx.continuationStack = nil
 }
 
 func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathID]ptrFacts) {
-	if node == nil {
+	if node == nil || ctx.factsOnly {
 		return
 	}
 	ast.Inspect(node, func(n ast.Node) bool {
@@ -566,7 +582,7 @@ func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathI
 }
 
 func scanDeferCallFuncLits(ctx *fileGuardCtx, call *ast.CallExpr, enclosingFacts map[pathID]ptrFacts) {
-	if call == nil {
+	if call == nil || ctx.factsOnly {
 		return
 	}
 	if lit, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
@@ -592,6 +608,8 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	savedSpans := ctx.nestedLitSpans
 	savedLoops := ctx.activeLoops
 	savedBreaks := ctx.breakStack
+	savedEncLoops := ctx.enclosingLoops
+	savedCont := ctx.continuationStack
 
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit.Type, lit.Body, savedScope)
 	if isDefer {
@@ -604,6 +622,8 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, lit.Body)
 	ctx.activeLoops = make(map[ast.Node]bool)
 	ctx.breakStack = nil
+	ctx.enclosingLoops = nil
+	ctx.continuationStack = nil
 
 	scanStmtListGuards(ctx, lit.Body.List, childFacts)
 
@@ -614,6 +634,8 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	ctx.nestedLitSpans = savedSpans
 	ctx.activeLoops = savedLoops
 	ctx.breakStack = savedBreaks
+	ctx.enclosingLoops = savedEncLoops
+	ctx.continuationStack = savedCont
 }
 
 func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan {
@@ -644,17 +666,18 @@ func scanStmtListGuards(
 	cur := facts
 	exited := false
 	for i, stmt := range stmts {
+		trailing := stmts[i+1:]
 		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
 			if ctx.funcScope == nil || ctx.funcScope.hasGoto {
 				exited = false
 			}
 		}
-		if ifStmt, ok := stmt.(*ast.IfStmt); ok {
-			if inspectGuardIf(ctx, ifStmt, stmts[i+1:], cur) {
+		if ifStmt, ok := stmt.(*ast.IfStmt); ok && !ctx.factsOnly {
+			if inspectGuardIf(ctx, ifStmt, trailing, cur) {
 				// Condition executes unconditionally before entering body or falling through.
 				recordUnconditionalDerefs(ctx, cur, ifStmt.Cond)
+				applyClosureCallsInExpr(ctx, cur, ifStmt.Cond, callSiteNormal)
 				invalidateAddrTakenVars(ctx, cur, ifStmt.Cond, false)
-				applyClosureCallsInExpr(ctx, cur, ifStmt.Cond, false)
 
 				// Scan nested guards and closures inside the guard body with branch-true facts.
 				if ifStmt.Body != nil {
@@ -666,11 +689,18 @@ func scanStmtListGuards(
 				applyCondFalseFacts(ctx, cur, ifStmt.Cond)
 				continue
 			}
-			if reason := classifyUnsupportedGuard(ctx, ifStmt, stmts[i+1:], cur); reason != "" {
+			if reason := classifyUnsupportedGuard(ctx, ifStmt, trailing, cur); reason != "" {
 				ctx.recordUnsupported(reason)
 			}
 		}
+		pushedCont := !ctx.factsOnly && len(trailing) > 0
+		if pushedCont {
+			ctx.continuationStack = append(ctx.continuationStack, trailing)
+		}
 		nextFacts, stmtExits := scanNestedStmtGuardsWithLabel(ctx, stmt, cur, "", exited)
+		if pushedCont {
+			ctx.continuationStack = ctx.continuationStack[:len(ctx.continuationStack)-1]
+		}
 		cur = nextFacts
 		if stmtExits {
 			exited = true
@@ -760,8 +790,10 @@ func scanNestedStmtGuardsWithLabel(
 		if ctx.funcScope == nil || ctx.funcScope.hasGoto {
 			clear(facts)
 		}
-		if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
-			ctx.recordUnsupported("labeled-guard")
+		if !ctx.factsOnly {
+			if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
+				ctx.recordUnsupported("labeled-guard")
+			}
 		}
 		lbl := ""
 		if s.Label != nil {
@@ -771,7 +803,17 @@ func scanNestedStmtGuardsWithLabel(
 
 	case *ast.ReturnStmt:
 		updateFactsForSimpleStmt(ctx, facts, s)
+		if ctx.returnExitFacts != nil && !unreachable {
+			*ctx.returnExitFacts = append(*ctx.returnExitFacts, maps.Clone(facts))
+		}
 		return facts, true
+
+	case *ast.DeferStmt:
+		updateFactsForSimpleStmt(ctx, facts, s)
+		if ctx.iifeDeferCalls != nil && !unreachable && s.Call != nil {
+			*ctx.iifeDeferCalls = append(*ctx.iifeDeferCalls, s.Call)
+		}
+		return facts, false
 
 	case *ast.BranchStmt:
 		if s.Tok == token.BREAK && !unreachable {
@@ -802,8 +844,9 @@ func scanIfStmtGuards(
 	}
 	scanExprFuncLits(ctx, s.Cond, initFacts)
 	recordUnconditionalDerefs(ctx, initFacts, s.Cond)
-	invalidateAddrTakenVars(ctx, initFacts, s.Cond, false)
-	applyClosureCallsInExpr(ctx, initFacts, s.Cond, false)
+	applyClosureCallsInExpr(ctx, initFacts, s.Cond, callSiteNormal)
+	branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
+	invalidateAddrTakenVarsWithSkip(ctx, initFacts, s.Cond, false, branchErrorsAs)
 
 	thenFacts := maps.Clone(initFacts)
 	applyCondTrueFacts(ctx, thenFacts, s.Cond)
@@ -821,7 +864,7 @@ func scanIfStmtGuards(
 		case *ast.BlockStmt:
 			elseExit, elseExits = scanStmtListGuards(ctx, e.List, elseFacts)
 		case *ast.IfStmt:
-			if condHasNilEql(info, e.Cond) && blockExitsEarly(info, e.Body) {
+			if !ctx.factsOnly && condHasNilEql(info, e.Cond) && blockExitsEarly(info, e.Body) {
 				ctx.recordUnsupported("else-if")
 			}
 			elseExit, elseExits = scanNestedStmtGuards(ctx, e, elseFacts)
@@ -851,8 +894,8 @@ func scanSwitchStmtGuards(
 	}
 	scanExprFuncLits(ctx, s.Tag, swFacts)
 	recordUnconditionalDerefs(ctx, swFacts, s.Tag)
+	applyClosureCallsInExpr(ctx, swFacts, s.Tag, callSiteNormal)
 	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
-	applyClosureCallsInExpr(ctx, swFacts, s.Tag, false)
 
 	if s.Body != nil {
 		canRefine := !hasSwitchBreak(s.Body)
@@ -866,8 +909,8 @@ func scanSwitchStmtGuards(
 		invalidateMutatedVars(ctx, facts, s.Init)
 	}
 	recordUnconditionalDerefs(ctx, facts, s.Tag)
+	applyClosureCallsInExpr(ctx, facts, s.Tag, callSiteNormal)
 	invalidateAddrTakenVars(ctx, facts, s.Tag, false)
-	applyClosureCallsInExpr(ctx, facts, s.Tag, false)
 	invalidateMutatedVars(ctx, facts, s.Body)
 	return facts, false
 }
@@ -1006,8 +1049,9 @@ func scanForStmtGuards(
 	// s.Cond executes unconditionally at the loop head before entering s.Body
 	// or exiting via the condition's false edge.
 	recordUnconditionalDerefs(ctx, loopHeadFacts, s.Cond)
-	invalidateAddrTakenVars(ctx, loopHeadFacts, s.Cond, false)
-	applyClosureCallsInExpr(ctx, loopHeadFacts, s.Cond, false)
+	applyClosureCallsInExpr(ctx, loopHeadFacts, s.Cond, callSiteNormal)
+	branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
+	invalidateAddrTakenVarsWithSkip(ctx, loopHeadFacts, s.Cond, false, branchErrorsAs)
 
 	bodyFacts := maps.Clone(loopHeadFacts)
 	applyCondTrueFacts(ctx, bodyFacts, s.Cond)
@@ -1015,12 +1059,21 @@ func scanForStmtGuards(
 	col := &loopBreakCollector{}
 	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
 	ctx.activeLoops[s] = true
+	if !ctx.factsOnly {
+		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
+			loop:      s,
+			contDepth: len(ctx.continuationStack),
+		})
+	}
 	scanExprFuncLits(ctx, s.Cond, bodyFacts)
 	if s.Body != nil {
 		scanStmtListGuards(ctx, s.Body.List, bodyFacts)
 	}
 	if s.Post != nil {
 		scanExprFuncLits(ctx, s.Post, bodyFacts)
+	}
+	if !ctx.factsOnly {
+		ctx.enclosingLoops = ctx.enclosingLoops[:len(ctx.enclosingLoops)-1]
 	}
 	delete(ctx.activeLoops, s)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
@@ -1030,8 +1083,8 @@ func scanForStmtGuards(
 			invalidateMutatedVars(ctx, facts, s.Init)
 		}
 		recordUnconditionalDerefs(ctx, facts, s.Cond)
+		applyClosureCallsInExpr(ctx, facts, s.Cond, callSiteNormal)
 		invalidateAddrTakenVars(ctx, facts, s.Cond, false)
-		applyClosureCallsInExpr(ctx, facts, s.Cond, false)
 		invalidateMutatedVars(ctx, facts, s.Cond)
 		invalidateMutatedVars(ctx, facts, s.Post)
 		invalidateMutatedVars(ctx, facts, s.Body)
@@ -1062,8 +1115,8 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 	scanExprFuncLits(ctx, s.X, facts)
 	if !isUnevaluatedRangeExpr(info, s) {
 		recordUnconditionalDerefs(ctx, facts, s.X)
+		applyClosureCallsInExpr(ctx, facts, s.X, callSiteNormal)
 		invalidateAddrTakenVars(ctx, facts, s.X, false)
-		applyClosureCallsInExpr(ctx, facts, s.X, false)
 		if gp, st := resolveGuardPath(info, s.X); st == pathOK && !gp.isMap && isPanickingArrayRange(info, s, gp) {
 			if !ctx.isPosNoLintSuppressed(s.Pos()) && !ctx.isPosNoLintSuppressed(s.X.Pos()) {
 				markPathDereferenced(ctx, facts, gp, s.Pos())
@@ -1074,8 +1127,17 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 	loopFacts := maps.Clone(facts)
 	invalidateMutatedVars(ctx, loopFacts, s)
 	ctx.activeLoops[s] = true
+	if !ctx.factsOnly {
+		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
+			loop:      s,
+			contDepth: len(ctx.continuationStack),
+		})
+	}
 	if s.Body != nil {
 		scanStmtListGuards(ctx, s.Body.List, loopFacts)
+	}
+	if !ctx.factsOnly {
+		ctx.enclosingLoops = ctx.enclosingLoops[:len(ctx.enclosingLoops)-1]
 	}
 	delete(ctx.activeLoops, s)
 	invalidateMutatedVars(ctx, facts, s)
@@ -1085,13 +1147,13 @@ func recordTypeSwitchAssignDerefs(ctx *fileGuardCtx, facts map[pathID]ptrFacts, 
 	switch a := assign.(type) {
 	case *ast.ExprStmt:
 		recordUnconditionalDerefs(ctx, facts, a.X)
+		applyClosureCallsInExpr(ctx, facts, a.X, callSiteNormal)
 		invalidateAddrTakenVars(ctx, facts, a.X, false)
-		applyClosureCallsInExpr(ctx, facts, a.X, false)
 	case *ast.AssignStmt:
 		for _, rhs := range a.Rhs {
 			recordUnconditionalDerefs(ctx, facts, rhs)
+			applyClosureCallsInExpr(ctx, facts, rhs, callSiteNormal)
 			invalidateAddrTakenVars(ctx, facts, rhs, false)
-			applyClosureCallsInExpr(ctx, facts, rhs, false)
 		}
 	}
 }
@@ -1103,6 +1165,7 @@ func scanCaseClauses(
 	tag ast.Expr,
 	refineConds bool,
 ) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
 	var nonExiting []map[pathID]ptrFacts
 	hasDefault := false
 
@@ -1116,8 +1179,12 @@ func scanCaseClauses(
 				continue
 			}
 			for _, expr := range cc.List {
-				invalidateAddrTakenVars(ctx, allNonDefaultRemaining, expr, false)
-				applyClosureCallsInExpr(ctx, allNonDefaultRemaining, expr, false)
+				var skipErrorsAs map[*ast.CallExpr]bool
+				if tag == nil {
+					skipErrorsAs = collectBranchControlledErrorsAsCalls(info, expr)
+				}
+				applyClosureCallsInExpr(ctx, allNonDefaultRemaining, expr, callSiteNormal)
+				invalidateAddrTakenVarsWithSkip(ctx, allNonDefaultRemaining, expr, false, skipErrorsAs)
 				applyCondFalseFacts(ctx, allNonDefaultRemaining, switchCaseCondExpr(tag, expr))
 			}
 		}
@@ -1126,7 +1193,7 @@ func scanCaseClauses(
 	remaining := maps.Clone(baseFacts)
 	var prevFallthrough map[pathID]ptrFacts
 
-	for _, stmt := range stmts {
+	for idx, stmt := range stmts {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
 			continue
@@ -1147,12 +1214,16 @@ func scanCaseClauses(
 				entryFacts = maps.Clone(baseFacts)
 			}
 			for _, expr := range cc.List {
+				var skipErrorsAs map[*ast.CallExpr]bool
+				if refineConds && tag == nil {
+					skipErrorsAs = collectBranchControlledErrorsAsCalls(info, expr)
+				}
 				scanExprFuncLits(ctx, expr, entryFacts)
-				invalidateAddrTakenVars(ctx, entryFacts, expr, false)
-				applyClosureCallsInExpr(ctx, entryFacts, expr, false)
+				applyClosureCallsInExpr(ctx, entryFacts, expr, callSiteNormal)
+				invalidateAddrTakenVarsWithSkip(ctx, entryFacts, expr, false, skipErrorsAs)
 				if refineConds {
-					invalidateAddrTakenVars(ctx, remaining, expr, false)
-					applyClosureCallsInExpr(ctx, remaining, expr, false)
+					applyClosureCallsInExpr(ctx, remaining, expr, callSiteNormal)
+					invalidateAddrTakenVarsWithSkip(ctx, remaining, expr, false, skipErrorsAs)
 				}
 			}
 			if refineConds {
@@ -1173,7 +1244,17 @@ func scanCaseClauses(
 			caseFacts = joinFacts(entryFacts, prevFallthrough)
 		}
 
+		pushedFallthrough := false
+		if !ctx.factsOnly && caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(stmts) {
+			if nextCC, ok := stmts[idx+1].(*ast.CaseClause); ok && len(nextCC.Body) > 0 {
+				ctx.continuationStack = append(ctx.continuationStack, nextCC.Body)
+				pushedFallthrough = true
+			}
+		}
 		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, caseFacts)
+		if pushedFallthrough {
+			ctx.continuationStack = ctx.continuationStack[:len(ctx.continuationStack)-1]
+		}
 		if !exited && caseClauseEndsWithFallthrough(cc.Body) {
 			prevFallthrough = exitFacts
 			continue
@@ -1298,18 +1379,97 @@ func matchGuardIf(info *types.Info, stmt *ast.IfStmt) (guardPath, string, bool) 
 }
 
 func guardExitKind(info *types.Info, body *ast.BlockStmt) string {
-	if body == nil || len(body.List) == 0 {
+	if body == nil {
 		return ""
 	}
-	switch last := body.List[len(body.List)-1].(type) {
+	return stmtListGuardExitKind(info, body.List)
+}
+
+func stmtListGuardExitKind(info *types.Info, stmts []ast.Stmt) string {
+	kind := ""
+	for _, stmt := range stmts {
+		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
+			kind = ""
+		}
+		if k := stmtGuardExitKind(info, stmt); k != "" {
+			kind = k
+		}
+	}
+	return kind
+}
+
+func mergeGuardExitKinds(a, b string) string {
+	if a == "" || b == "" {
+		return ""
+	}
+	if a == b {
+		return a
+	}
+	return "return"
+}
+
+func stmtGuardExitKind(info *types.Info, stmt ast.Stmt) string {
+	if stmt == nil {
+		return ""
+	}
+	switch s := stmt.(type) {
+	case *ast.BlockStmt:
+		return stmtListGuardExitKind(info, s.List)
 	case *ast.ReturnStmt:
 		return "return"
 	case *ast.ExprStmt:
-		if isPanicCall(info, last.X) {
+		if isPanicCall(info, s.X) {
 			return "panic"
 		}
+	case *ast.IfStmt:
+		if s.Else == nil {
+			return ""
+		}
+		return mergeGuardExitKinds(guardExitKind(info, s.Body), stmtGuardExitKind(info, s.Else))
+	case *ast.SwitchStmt:
+		return switchBodyGuardExitKind(info, s.Body)
+	case *ast.TypeSwitchStmt:
+		return switchBodyGuardExitKind(info, s.Body)
+	case *ast.LabeledStmt:
+		return stmtGuardExitKind(info, s.Stmt)
 	}
 	return ""
+}
+
+func switchBodyGuardExitKind(info *types.Info, body *ast.BlockStmt) string {
+	if body == nil || len(body.List) == 0 || hasSwitchBreak(body) {
+		return ""
+	}
+	hasDefault := false
+	lastFellThrough := false
+	kind := ""
+	for _, item := range body.List {
+		cc, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if len(cc.List) == 0 {
+			hasDefault = true
+		}
+		if k := stmtListGuardExitKind(info, cc.Body); k != "" {
+			lastFellThrough = false
+			if kind == "" {
+				kind = k
+			} else {
+				kind = mergeGuardExitKinds(kind, k)
+			}
+			continue
+		}
+		if caseClauseEndsWithFallthrough(cc.Body) {
+			lastFellThrough = true
+			continue
+		}
+		return ""
+	}
+	if !hasDefault || lastFellThrough {
+		return ""
+	}
+	return kind
 }
 
 func isPanicCall(info *types.Info, e ast.Expr) bool {
@@ -1326,13 +1486,39 @@ func isPanicCall(info *types.Info, e ast.Expr) bool {
 }
 
 func hasSubsequentUse(info *types.Info, trailing []ast.Stmt, target guardPath) bool {
-	return stmtListHasUseAliases(info, trailing, []guardPath{target})
+	return stmtListHasUseAliases(info, trailing, []guardPath{target}, nil)
 }
 
-func stmtListHasUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPath) bool {
+func loopHasBackEdgeUse(info *types.Info, loop ast.Node, guardStmt ast.Stmt, target guardPath) bool {
+	aliases := []guardPath{target}
+	switch s := loop.(type) {
+	case *ast.ForStmt:
+		if nodeHasUseAliases(info, s.Cond, aliases, guardStmt) || nodeHasUseAliases(info, s.Post, aliases, guardStmt) {
+			return true
+		}
+		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, aliases, guardStmt)
+	case *ast.RangeStmt:
+		if !isUnevaluatedRangeExpr(info, s) && nodeHasUseAliases(info, s.X, aliases, guardStmt) {
+			return true
+		}
+		if !target.isMap && isPanickingArrayRange(info, s, target) {
+			return true
+		}
+		if nodeHasUseAliases(info, s.Key, aliases, guardStmt) {
+			return true
+		}
+		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, aliases, guardStmt)
+	}
+	return false
+}
+
+func stmtListHasUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPath, exclude ast.Stmt) bool {
 	cur := slices.Clone(aliases)
 	for _, stmt := range stmts {
-		if stmtHasUseAliases(info, stmt, cur) {
+		if stmt == exclude {
+			continue
+		}
+		if stmtHasUseAliases(info, stmt, cur, exclude) {
 			return true
 		}
 		switch s := stmt.(type) {
@@ -1347,36 +1533,36 @@ func stmtListHasUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPa
 	return false
 }
 
-func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath) bool {
-	if stmt == nil {
+func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exclude ast.Stmt) bool {
+	if stmt == nil || stmt == exclude {
 		return false
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return stmtListHasUseAliases(info, s.List, aliases)
+		return stmtListHasUseAliases(info, s.List, aliases, exclude)
 	case *ast.IfStmt:
-		if nodeHasUseAliases(info, s.Init, aliases) || nodeHasUseAliases(info, s.Cond, aliases) {
+		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Cond, aliases, exclude) {
 			return true
 		}
 		branchAliases := slices.Clone(aliases)
 		if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && len(assign.Lhs) == len(assign.Rhs) {
 			branchAliases = appendUniquePaths(branchAliases, deriveCopyAliasesForAssign(info, assign.Lhs, assign.Rhs, branchAliases))
 		}
-		if s.Body != nil && stmtListHasUseAliases(info, s.Body.List, branchAliases) {
+		if s.Body != nil && stmtListHasUseAliases(info, s.Body.List, branchAliases, exclude) {
 			return true
 		}
-		return stmtHasUseAliases(info, s.Else, branchAliases)
+		return stmtHasUseAliases(info, s.Else, branchAliases, exclude)
 	case *ast.ForStmt:
-		if nodeHasUseAliases(info, s.Init, aliases) || nodeHasUseAliases(info, s.Cond, aliases) || nodeHasUseAliases(info, s.Post, aliases) {
+		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Cond, aliases, exclude) || nodeHasUseAliases(info, s.Post, aliases, exclude) {
 			return true
 		}
 		bodyAliases := slices.Clone(aliases)
 		if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && len(assign.Lhs) == len(assign.Rhs) {
 			bodyAliases = appendUniquePaths(bodyAliases, deriveCopyAliasesForAssign(info, assign.Lhs, assign.Rhs, bodyAliases))
 		}
-		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, bodyAliases)
+		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, bodyAliases, exclude)
 	case *ast.RangeStmt:
-		if !isUnevaluatedRangeExpr(info, s) && nodeHasUseAliases(info, s.X, aliases) {
+		if !isUnevaluatedRangeExpr(info, s) && nodeHasUseAliases(info, s.X, aliases, exclude) {
 			return true
 		}
 		for _, p := range aliases {
@@ -1384,23 +1570,23 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath) boo
 				return true
 			}
 		}
-		if nodeHasUseAliases(info, s.Key, aliases) {
+		if nodeHasUseAliases(info, s.Key, aliases, exclude) {
 			return true
 		}
-		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, aliases)
+		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, aliases, exclude)
 	case *ast.SwitchStmt:
-		if nodeHasUseAliases(info, s.Init, aliases) || nodeHasUseAliases(info, s.Tag, aliases) {
+		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Tag, aliases, exclude) {
 			return true
 		}
 		if s.Body != nil {
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CaseClause); ok {
 					for _, expr := range cc.List {
-						if nodeHasUseAliases(info, expr, aliases) {
+						if nodeHasUseAliases(info, expr, aliases, exclude) {
 							return true
 						}
 					}
-					if stmtListHasUseAliases(info, cc.Body, aliases) {
+					if stmtListHasUseAliases(info, cc.Body, aliases, exclude) {
 						return true
 					}
 				}
@@ -1408,12 +1594,12 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath) boo
 		}
 		return false
 	case *ast.TypeSwitchStmt:
-		if nodeHasUseAliases(info, s.Init, aliases) || nodeHasUseAliases(info, s.Assign, aliases) {
+		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Assign, aliases, exclude) {
 			return true
 		}
 		if s.Body != nil {
 			for _, item := range s.Body.List {
-				if cc, ok := item.(*ast.CaseClause); ok && stmtListHasUseAliases(info, cc.Body, aliases) {
+				if cc, ok := item.(*ast.CaseClause); ok && stmtListHasUseAliases(info, cc.Body, aliases, exclude) {
 					return true
 				}
 			}
@@ -1423,7 +1609,7 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath) boo
 		if s.Body != nil {
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CommClause); ok {
-					if stmtHasUseAliases(info, cc.Comm, aliases) || stmtListHasUseAliases(info, cc.Body, aliases) {
+					if stmtHasUseAliases(info, cc.Comm, aliases, exclude) || stmtListHasUseAliases(info, cc.Body, aliases, exclude) {
 						return true
 					}
 				}
@@ -1431,20 +1617,20 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath) boo
 		}
 		return false
 	case *ast.LabeledStmt:
-		return stmtHasUseAliases(info, s.Stmt, aliases)
+		return stmtHasUseAliases(info, s.Stmt, aliases, exclude)
 	default:
-		return nodeHasUseAliases(info, stmt, aliases)
+		return nodeHasUseAliases(info, stmt, aliases, exclude)
 	}
 }
 
-func nodeHasUseAliases(info *types.Info, node ast.Node, aliases []guardPath) bool {
+func nodeHasUseAliases(info *types.Info, node ast.Node, aliases []guardPath, exclude ast.Stmt) bool {
 	if node == nil || len(aliases) == 0 {
 		return false
 	}
 	found := false
 	calledSels := make(map[*ast.SelectorExpr]bool)
 	ast.Inspect(node, func(n ast.Node) bool {
-		if n == nil || found {
+		if n == nil || found || (exclude != nil && n == exclude) {
 			return false
 		}
 		switch x := n.(type) {
@@ -1459,7 +1645,7 @@ func nodeHasUseAliases(info *types.Info, node ast.Node, aliases []guardPath) boo
 			}
 		case *ast.RangeStmt:
 			if isUnevaluatedRangeExpr(info, x) {
-				if nodeHasUseAliases(info, x.Key, aliases) || (x.Body != nil && stmtListHasUseAliases(info, x.Body.List, aliases)) {
+				if nodeHasUseAliases(info, x.Key, aliases, exclude) || (x.Body != nil && stmtListHasUseAliases(info, x.Body.List, aliases, exclude)) {
 					found = true
 				}
 				return false
