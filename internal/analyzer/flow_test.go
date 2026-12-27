@@ -758,7 +758,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || deferCallMayRecover(nil, nil) {
+	if implementsError(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -6022,6 +6022,407 @@ func directIIFEDeferRecoverVariants(bad bool) {
 				CategoryUnguardedPointer, // adversarial p5 non-nil closure write in loop
 				CategoryIncompleteGuard,  // enclosingStructAliasWithoutOuterClosures local
 				CategoryUnguardedPointer, // directIIFEDeferRecoverVariants p1
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestRev8RecoverLoopExitInterleaveAliasAndPerf(t *testing.T) {
+	files := map[string]string{
+		"flow1rev8/flow1rev8.go": `package flow1rev8
+
+import (
+	"log"
+	"os"
+	"runtime"
+	"sync"
+	"testing"
+)
+
+type S struct {
+	X    int
+	Next *S
+}
+
+type ResetServer struct {
+	fn func()
+}
+
+func (s *ResetServer) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *ResetServer) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+type AppValue struct {
+	srv ResetServer
+}
+
+type AppPtr struct {
+	srv *ResetServer
+}
+
+func next() *S               { return nil }
+func risky()                 {}
+func riskyMsg() string       { return "err" }
+func resetInt(_ **S) int     { return 0 }
+func useTwo(_, _ int)        {}
+func usePtrVal(_ **S, _ int) {}
+func catchPanic()            { _ = recover() }
+
+// 1. Recoverable vs unrecoverable terminators inside IIFEs.
+func iifeTerminatorPrecision(t *testing.T, p1, p2, p3, p4 *S, bad bool) {
+	var mu sync.Mutex
+	// Unrecoverable terminators with explicit recover defer stay unreachable.
+	if p1 == nil {
+		func() {
+			defer func() { _ = recover() }()
+			os.Exit(1)
+		}()
+	}
+	_ = p1.X
+
+	if p2 == nil {
+		func() {
+			defer func() { _ = recover() }()
+			log.Fatal("nil")
+		}()
+	}
+	_ = p2.X
+
+	if p3 == nil {
+		func() {
+			defer func() { _ = recover() }()
+			runtime.Goexit()
+		}()
+	}
+	_ = p3.X
+
+	// Method defer (mu.Unlock) cannot recover explicit panic.
+	var ok1 *S
+	func() {
+		defer mu.Unlock()
+		if bad {
+			panic("x")
+		}
+		ok1 = &S{}
+	}()
+	_ = ok1.X
+
+	// log.Panic and (*log.Logger).Panic ARE recoverable when a recover defer is active.
+	var r1, r2, r3 *S
+	logger := log.Default()
+	func() {
+		defer func() { _ = recover() }()
+		if bad {
+			log.Panic("boom")
+		}
+		r1 = &S{}
+	}()
+	_ = r1.X // want "pointer \"r1\" is used in this function but never nil-checked"
+
+	func() {
+		defer catchPanic()
+		if bad && logger != nil {
+			logger.Panic("boom")
+		}
+		r2 = &S{}
+	}()
+	_ = r2.X // want "pointer \"r2\" is used in this function but never nil-checked"
+
+	// Argument to t.Fatal that calls a panicking helper CAN panic before t.Fatal runs.
+	func() {
+		defer func() { _ = recover() }()
+		if bad {
+			t.Fatal(riskyMsg())
+		}
+		r3 = &S{}
+	}()
+	_ = r3.X // want "pointer \"r3\" is used in this function but never nil-checked"
+
+	// Recover defer registered AFTER a risky call does not catch earlier panics.
+	var ok2 *S
+	func() {
+		risky()
+		defer func() { _ = recover() }()
+		ok2 = &S{}
+	}()
+	_ = ok2.X
+
+	// Short-circuit guarded deref and non-panicking builtins after recover defer stay clean.
+	var ok3 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = len("abc")
+		if p4 != nil && p4.X > 0 {
+			ok3 = &S{}
+			return
+		}
+		ok3 = &S{}
+	}()
+	_ = ok3.X
+
+	// Panicking call mutating a non-nil pointer before panicking invalidates non-nil.
+	live := &S{}
+	func() {
+		defer func() { _ = recover() }()
+		_ = resetInt(&live)
+		live = &S{}
+	}()
+	_ = live.X // want "pointer \"live\" is used in this function but never nil-checked"
+
+	// Panicking inner IIFE mutating a non-nil pointer before panicking invalidates non-nil.
+	live2 := &S{}
+	func() {
+		defer func() { _ = recover() }()
+		func() {
+			live2 = nil
+			panic("inner")
+		}()
+		live2 = &S{}
+	}()
+	_ = live2.X // want "pointer \"live2\" is used in this function but never nil-checked"
+}
+
+// 2. Loop-exit restores masked priorNilCheck (NG004) even for parameter roots & for/nested loops.
+func loopExitPriorNilCheckVariants(p1, p2, p3 *S, items []*S, n int) {
+	for _, it := range items {
+		p1 = it
+		if p1 == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	for i := 0; i < n; i++ {
+		p2 = next()
+		if p2 == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Nested loop: inner loop exit gets NG004, while outer back-edge still masks top-of-loop deref (NG001).
+	for range items {
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+		for _, it := range items {
+			p3 = it
+			if p3 == nil {
+				log.Print("nil")
+			}
+		}
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	}
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+}
+
+// 3. Interleaved side effects across ValueSpec, binary ops, LHS/RHS, defer args, and no double-execution.
+func interleavedSideEffectVariants(p1, p2, p3, p4, p5, p6, p7 *S, arr []int) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil || p7 == nil {
+		return
+	}
+	var _, v1 = resetInt(&p1), p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = v1
+
+	_ = resetInt(&p2) + p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	if resetInt(&p3) == p3.X { // want "pointer \"p3\" has a nil check that may not cover this use"
+		_ = 1
+	}
+
+	if len(arr) > 0 {
+		arr[resetInt(&p4)] = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	}
+
+	p5.X = resetInt(&p5) // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	defer useTwo(resetInt(&p6), p6.X) // want "pointer \"p6\" has a nil check that may not cover this use"
+
+	// Direct &p7 in defer does not run until return, so p7.X is clean.
+	defer usePtrVal(&p7, p7.X)
+
+	// Swapping IIFE inside call arg must NOT double-execute (running once makes
+	// swapB non-nil; running twice would swap it back to nil).
+	swapA := &S{}
+	var swapB *S
+	useTwo(func() int {
+		swapA, swapB = swapB, swapA
+		return 0
+	}(), p7.X)
+	_ = swapB.X
+}
+
+// 4. Reference-container holder aliases (pointer, map, slice, chan, IIFE param, enclosing closure).
+func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetServer) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil || p7 == nil {
+		return
+	}
+	// Map alias.
+	m := make(map[string]func())
+	mAlias := m
+	mAlias["k"] = func() { p1 = nil }
+	p1 = &S{}
+	m["k"]()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Slice alias.
+	sl := make([]func(), 1)
+	slAlias := sl
+	slAlias[0] = func() { p2 = nil }
+	p2 = &S{}
+	sl[0]()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Channel alias.
+	ch := make(chan func(), 1)
+	chAlias := ch
+	chAlias <- func() { p3 = nil }
+	p3 = &S{}
+	(<-ch)()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Direct IIFE parameter alias.
+	srv4 := &ResetServer{}
+	func(a *ResetServer) {
+		if a != nil {
+			a.OnReset(func() { p4 = nil })
+		}
+	}(srv4)
+	p4 = &S{}
+	srv4.Reset()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// Pointer field alias.
+	app := AppPtr{srv: &ResetServer{}}
+	fAlias := app.srv
+	if fAlias != nil {
+		fAlias.OnReset(func() { p5 = nil })
+	}
+	p5 = &S{}
+	app.srv.Reset()
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Reverse direction: register on srv, invoke via alias.
+	srv7 := &ResetServer{}
+	alias7 := srv7
+	srv7.OnReset(func() { p7 = nil })
+	p7 = &S{}
+	alias7.Reset()
+	_ = p7.X // want "pointer \"p7\" has a nil check that may not cover this use"
+
+	// Plain struct value copy does NOT alias.
+	var v1 AppValue
+	v2 := v1
+	v2.srv.OnReset(func() { p6 = nil })
+	p6 = &S{}
+	v1.srv.Reset()
+	_ = p6.X
+
+	// Enclosing ref-holder copy without outer closures propagates into nested FuncLit.
+	outerAlias := outerSrv
+	runNested := func(local *S) {
+		if local == nil || outerAlias == nil || outerSrv == nil {
+			return
+		}
+		outerAlias.OnReset(func() { local = nil })
+		outerSrv.Reset()
+		_ = local.X // want "pointer \"local\" has a nil check that may not cover this use"
+	}
+	_ = runNested
+}
+
+// 5. Large switch-in-loop function exercises precomputed blockWrittenVars fast path.
+func largeSwitchInLoop(items []int, p1, p2, p3, p4 *S) {
+	for _, x := range items {
+		switch x {
+		case 0:
+			p1 = next()
+			if p1 == nil {
+				continue
+			}
+		case 1:
+			p2 = next()
+			continue
+		case 2:
+			p3 = next()
+			continue
+		case 3:
+			p4 = next()
+			continue
+		case 4:
+			continue
+		case 5:
+			continue
+		case 6:
+			continue
+		case 7:
+			continue
+		case 8:
+			continue
+		case 9:
+			continue
+		}
+		if p1 != nil {
+			_ = p1.X
+		}
+	}
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev8")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryUnguardedPointer, // iifeTerminatorPrecision r1
+				CategoryUnguardedPointer, // iifeTerminatorPrecision r2
+				CategoryUnguardedPointer, // iifeTerminatorPrecision r3
+				CategoryUnguardedPointer, // iifeTerminatorPrecision live
+				CategoryUnguardedPointer, // iifeTerminatorPrecision live2
+				CategoryIncompleteGuard,  // loopExitPriorNilCheckVariants p1
+				CategoryIncompleteGuard,  // loopExitPriorNilCheckVariants p2
+				CategoryUnguardedPointer, // loopExitPriorNilCheckVariants p3 top of outer loop
+				CategoryIncompleteGuard,  // loopExitPriorNilCheckVariants p3 after inner loop
+				CategoryIncompleteGuard,  // loopExitPriorNilCheckVariants p3 after outer loop
+				CategoryIncompleteGuard,  // interleavedSideEffectVariants p1
+				CategoryIncompleteGuard,  // interleavedSideEffectVariants p2
+				CategoryIncompleteGuard,  // interleavedSideEffectVariants p3
+				CategoryIncompleteGuard,  // interleavedSideEffectVariants p4
+				CategoryIncompleteGuard,  // interleavedSideEffectVariants p5
+				CategoryIncompleteGuard,  // interleavedSideEffectVariants p6
+				CategoryIncompleteGuard,  // refContainerAliasVariants p1 map
+				CategoryIncompleteGuard,  // refContainerAliasVariants p2 slice
+				CategoryIncompleteGuard,  // refContainerAliasVariants p3 chan
+				CategoryIncompleteGuard,  // refContainerAliasVariants p4 IIFE param
+				CategoryIncompleteGuard,  // refContainerAliasVariants p5 pointer field
+				CategoryIncompleteGuard,  // refContainerAliasVariants p7 reverse direction
+				CategoryIncompleteGuard,  // refContainerAliasVariants local enclosing alias
+				CategoryIncompleteGuard,  // largeSwitchInLoop p1
+				CategoryUnguardedPointer, // largeSwitchInLoop p2
 			}
 			diags := results[0].Diagnostics
 			if len(diags) != len(wantCats) {

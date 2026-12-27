@@ -77,8 +77,8 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool) (flowS
 		}
 		base := in.clone()
 		f.evalExpr(e.X, &base, emit)
-		f.evalExpr(e.Y, &base, emit)
 		f.killExprSideEffects(e.X, &base, nil)
+		f.evalExpr(e.Y, &base, emit)
 		f.killExprSideEffects(e.Y, &base, nil)
 		return f.condEq(e.X, e.Y, e.Op, base)
 
@@ -290,8 +290,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 			state.mergeEvaluatedNonNil(merged)
 			return
 		}
-		f.evalExpr(e.X, state, emit)
-		f.evalExpr(e.Y, state, emit)
+		f.evalExprSeq([]ast.Expr{e.X, e.Y}, state, emit)
 		if e.Op == token.EQL || e.Op == token.NEQ {
 			f.recordPriorNilCompare(e.X, e.Y, state)
 		}
@@ -313,16 +312,35 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 		if isUnsafeNoEvalCall(f.info, e) {
 			return
 		}
+		cur := state
 		if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
 			// Direct pointer-receiver method calls do not panic at the call
 			// site on a nil receiver, so check the receiver without
 			// propagating post-report nonNil to subsequent dereferences.
-			f.evalDeref(selExpr.X, selExpr.Pos(), state, emit, false)
+			f.evalDeref(selExpr.X, selExpr.Pos(), cur, emit, false)
 		} else {
-			f.evalExpr(e.Fun, state, emit)
+			f.evalExpr(e.Fun, cur, emit)
 		}
-		for _, arg := range e.Args {
-			f.evalExpr(arg, state, emit)
+		if hasNonTrivialExpr(e.Args) && f.exprHasRealCall(e.Fun) {
+			cloned := state.clone()
+			cur = &cloned
+			f.killExprSideEffects(e.Fun, cur, nil)
+		}
+		for i, arg := range e.Args {
+			if !cur.reachable {
+				break
+			}
+			f.evalExpr(arg, cur, emit)
+			if hasNonTrivialExpr(e.Args[i+1:]) && f.exprHasRealCall(arg) {
+				if cur == state {
+					cloned := state.clone()
+					cur = &cloned
+				}
+				f.killExprSideEffects(arg, cur, nil)
+			}
+		}
+		if cur != state {
+			state.priorNilCheck.union(cur.priorNilCheck)
 		}
 
 	default:
@@ -385,33 +403,116 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool) {
 		f.evalExpr(e.X, state, emit)
 
 	case *ast.IndexExpr:
-		f.evalExpr(e.X, state, emit)
-		f.evalExpr(e.Index, state, emit)
+		f.evalExprSeq([]ast.Expr{e.X, e.Index}, state, emit)
 
 	case *ast.IndexListExpr:
-		f.evalExpr(e.X, state, emit)
-		for _, idx := range e.Indices {
-			f.evalExpr(idx, state, emit)
-		}
+		exprs := make([]ast.Expr, 0, 1+len(e.Indices))
+		exprs = append(exprs, e.X)
+		exprs = append(exprs, e.Indices...)
+		f.evalExprSeq(exprs, state, emit)
 
 	case *ast.SliceExpr:
-		f.evalExpr(e.X, state, emit)
-		f.evalExpr(e.Low, state, emit)
-		f.evalExpr(e.High, state, emit)
-		f.evalExpr(e.Max, state, emit)
+		f.evalExprSeq([]ast.Expr{e.X, e.Low, e.High, e.Max}, state, emit)
 
 	case *ast.TypeAssertExpr:
 		f.evalExpr(e.X, state, emit)
 
 	case *ast.CompositeLit:
-		for _, elt := range e.Elts {
-			f.evalExpr(elt, state, emit)
-		}
+		f.evalExprSeq(e.Elts, state, emit)
 
 	case *ast.KeyValueExpr:
-		f.evalExpr(e.Key, state, emit)
-		f.evalExpr(e.Value, state, emit)
+		f.evalExprSeq([]ast.Expr{e.Key, e.Value}, state, emit)
 	}
+}
+
+// evalExprSeq evaluates exprs left-to-right, applying call side effects onto a
+// lazy local copy whenever an expression contains a real call followed by a
+// non-trivial expression so later operands observe kills from earlier calls
+// without double-executing side effects on the caller's state.
+func (f *funcFlow) evalExprSeq(exprs []ast.Expr, state *flowState, emit bool) {
+	f.evalExprSeqTwo(exprs, nil, state, emit)
+}
+
+func (f *funcFlow) evalExprSeqTwo(first, second []ast.Expr, state *flowState, emit bool) {
+	cur := state
+	secondNonTrivial := hasNonTrivialExpr(second)
+	step := func(expr ast.Expr, moreNonTrivial bool) {
+		if expr == nil || !cur.reachable {
+			return
+		}
+		f.evalExpr(expr, cur, emit)
+		if moreNonTrivial && f.exprHasRealCall(expr) {
+			if cur == state {
+				cloned := state.clone()
+				cur = &cloned
+			}
+			f.killExprSideEffects(expr, cur, nil)
+		}
+	}
+	for i, expr := range first {
+		if !cur.reachable {
+			break
+		}
+		step(expr, secondNonTrivial || hasNonTrivialExpr(first[i+1:]))
+	}
+	for i, expr := range second {
+		if !cur.reachable {
+			break
+		}
+		step(expr, hasNonTrivialExpr(second[i+1:]))
+	}
+	if cur != state {
+		state.priorNilCheck.union(cur.priorNilCheck)
+	}
+}
+
+func hasNonTrivialExpr(exprs []ast.Expr) bool {
+	for _, expr := range exprs {
+		if expr == nil {
+			continue
+		}
+		switch unwrapParen(expr).(type) {
+		case *ast.Ident, *ast.BasicLit:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) anyExprHasRealCall(exprs []ast.Expr) bool {
+	for _, expr := range exprs {
+		if f.exprHasRealCall(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) exprHasRealCall(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return f.inCgoFile && isCgoSynthesizedFuncLit(x)
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) {
+				return false
+			}
+			if isRealCall(f.info, x) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // boolConstVal reports whether expr is a boolean literal expression composed

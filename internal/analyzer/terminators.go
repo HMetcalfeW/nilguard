@@ -92,6 +92,48 @@ func isLogTerminatorName(name string) bool {
 	}
 }
 
+// isRecoverablePanicCall reports whether call terminates via a Go panic that
+// can be caught by a deferred recover(): builtin panic, log.Panic*, or
+// (*log.Logger).Panic*. Process- or goroutine-terminating calls (os.Exit,
+// log.Fatal*, runtime.Goexit, testing.TB.Fatal*/FailNow/Skip*) return false.
+func isRecoverablePanicCall(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil {
+		return false
+	}
+	if isBuiltinCall(info, call, "panic") {
+		return true
+	}
+	fn, _ := calleeFunc(info, call)
+	if fn == nil || fn.Pkg() == nil || stripVendor(fn.Pkg().Path()) != "log" {
+		return false
+	}
+	switch fn.Name() {
+	case "Panic", "Panicf", "Panicln":
+	default:
+		return false
+	}
+	sig, _ := fn.Type().(*types.Signature)
+	if sig == nil || sig.Recv() == nil {
+		return true
+	}
+	return hasNamedType(sig.Recv().Type(), "log", "Logger")
+}
+
+// isUnrecoverableTerminatorCall reports whether call terminates the process or
+// goroutine without a recoverable Go panic (os.Exit, log.Fatal*,
+// (*log.Logger).Fatal*, runtime.Goexit, testing.TB.Fatal*/FailNow/Skip*, or
+// testify require.* assertions which call t.FailNow).
+func isUnrecoverableTerminatorCall(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil {
+		return false
+	}
+	if !mayReturn(info, call) {
+		return !isRecoverablePanicCall(info, call)
+	}
+	kind, _ := classifyTestifyCall(info, call)
+	return kind >= testifyRequireNotNil && kind <= testifyRequireFalse
+}
+
 func isTestingTerminatorName(name string) bool {
 	switch name {
 	case "Fatal", "Fatalf", "FailNow", "Skip", "Skipf", "SkipNow":

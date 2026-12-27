@@ -1123,3 +1123,66 @@ func guaranteedLoopPreservesPreLoopPriorNilCheck(p, q *S) {
 	}
 	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
 }
+
+// --- Explicit recover defer meets pre-call / pre-deref panic states ---
+
+func risky() {}
+
+func directIIFEExplicitRecoverPanickingCallAndDeref() {
+	var p *S
+	func() {
+		defer func() { _ = recover() }()
+		risky()
+		p = &S{}
+	}()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	var q *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	}()
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+// --- Loop exit restores masked priorNilCheck (NG004) ---
+
+func loopExitRestoresPriorNilCheck(items []*S) {
+	var p *S
+	for _, it := range items {
+		p = it
+		if p == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Left-to-right interleaved call side effects in args and multi-RHS assigns ---
+
+func resetInt(_ **S) int { return 0 }
+func useTwo(_, _ int)    {}
+
+func interleavedCallArgAndMultiRHSSideEffects(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	useTwo(resetInt(&p), p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+
+	_, x := resetInt(&q), q.X // want "pointer \"q\" has a nil check that may not cover this use"
+	_ = x
+}
+
+// --- Bidirectional may-alias on reference-container holder copy ---
+
+func refHolderCopyBidirectionalAliasKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &ResetServer{}
+	alias := srv
+	alias.OnReset(func() { p = nil })
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}

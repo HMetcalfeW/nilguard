@@ -1409,3 +1409,69 @@ func directIIFESelectWithoutDefaultSafe(ch1, ch2 <-chan int) {
 	}()
 	_ = c.X
 }
+
+// --- Direct IIFE unrecoverable terminators & non-recovering defers ---
+
+func openFile() (*os.File, error) { return nil, nil }
+func resetInt(_ **S) int          { return 0 }
+func useTwo(_, _ int)             {}
+
+func directIIFEUnrecoverableTerminatorsSafe(t *testing.T, p, q, r *S, err error) {
+	var mu sync.Mutex
+
+	var cfg *Config
+	func() {
+		f, openErr := openFile()
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		defer f.Close()
+		cfg = &Config{}
+	}()
+	_ = cfg.Name
+
+	if p == nil {
+		func() {
+			defer mu.Unlock()
+			log.Fatal("nil")
+		}()
+	}
+	_ = p.X
+
+	if q == nil {
+		func() {
+			defer mu.Unlock()
+			os.Exit(1)
+		}()
+	}
+	_ = q.X
+
+	if r == nil {
+		func() {
+			defer mu.Unlock()
+			runtime.Goexit()
+		}()
+	}
+	_ = r.X
+
+	var cfg2 *Config
+	func() {
+		defer func() { _ = recover() }()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg2 = &Config{}
+	}()
+	_ = cfg2.Name
+}
+
+func leftToRightEvalBeforeSideEffectSafe(p *S) {
+	if p == nil {
+		return
+	}
+	useTwo(p.X, resetInt(&p))
+
+	p = &S{}
+	x, _ := p.X, resetInt(&p)
+	_ = x
+}
