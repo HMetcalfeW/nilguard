@@ -700,6 +700,7 @@ type guardUseLoc struct {
 	panicking     bool
 	unconditional bool
 	masked        bool
+	invalidated   bool
 }
 
 type noLintLineKey struct {

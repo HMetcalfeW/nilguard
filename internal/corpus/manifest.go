@@ -234,7 +234,15 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 		}
 	}
 
-	statusOut, err := runGitCommand(resolvedDir, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored")
+	stageOut, err := runGitCommand(resolvedDir, "ls-files", "-s", "-z")
+	if err != nil {
+		return fmt.Errorf("verify pin for %s in %s: check index entries: %w", spec.Name, repoDir, err)
+	}
+	if err := checkNoGitlinks(repoDir, spec.Name, stageOut); err != nil {
+		return err
+	}
+
+	statusOut, err := runGitCommand(resolvedDir, "status", "--porcelain", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=all")
 	if err != nil {
 		return fmt.Errorf("verify pin for %s in %s: check worktree status: %w", spec.Name, repoDir, err)
 	}
@@ -282,12 +290,29 @@ func isDangerousLocalGitConfigKey(rawKey string) bool {
 		"credential.",
 		"include.",
 		"includeif.",
+		"submodule.",
 	} {
 		if strings.HasPrefix(key, prefix) {
 			return true
 		}
 	}
 	return strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".promisor")
+}
+
+func checkNoGitlinks(repoDir, specName, stageOut string) error {
+	for _, entry := range strings.Split(stageOut, "\x00") {
+		if entry == "" {
+			continue
+		}
+		if strings.HasPrefix(entry, "160000 ") {
+			relPath := entry
+			if _, path, ok := strings.Cut(entry, "\t"); ok {
+				relPath = path
+			}
+			return fmt.Errorf("verify pin for %s in %s: disallowed gitlink/submodule entry %q", specName, repoDir, relPath)
+		}
+	}
+	return nil
 }
 
 func checkCleanGitIndexFlags(repoDir, specName, lsOut string) error {

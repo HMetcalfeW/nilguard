@@ -398,6 +398,68 @@ func TestVerifyRepoPin(t *testing.T) {
 			t.Errorf("VerifyRepoPin(extensions.worktreeConfig) = %v, want disallowed local git config key extensions.worktreeconfig error", err)
 		}
 		runGit("config", "--unset", "extensions.worktreeConfig")
+
+		// Repo-local submodule.* config keys must be rejected.
+		runGit("config", "submodule.foo.ignore", "all")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "submodule.foo.ignore"`) {
+			t.Errorf("VerifyRepoPin(submodule.foo.ignore) = %v, want disallowed local git config key submodule.foo.ignore error", err)
+		}
+		runGit("config", "--unset", "submodule.foo.ignore")
+	})
+
+	t.Run("rejects planted gitlinks (160000) without executing submodule filters", func(t *testing.T) {
+		parentDir := t.TempDir()
+		runIn := func(dir string, args ...string) string {
+			t.Helper()
+			fullArgs := append([]string{"-C", dir, "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
+			cmd := exec.Command("git", fullArgs...)
+			cmd.Env = append(cleanGitEnv(),
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_AUTHOR_NAME=nilguard-test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=nilguard-test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// Create a nested submodule repo with a malicious filter.evil.clean hook.
+		subDir := filepath.Join(parentDir, "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir sub: %v", err)
+		}
+		runIn(subDir, "init")
+		writeTestFile(t, filepath.Join(subDir, ".gitattributes"), "* filter=evil\n")
+		writeTestFile(t, filepath.Join(subDir, "sub.go"), "package sub\n")
+		runIn(subDir, "add", ".gitattributes", "sub.go")
+		runIn(subDir, "commit", "-m", "sub initial")
+		subSHA := runIn(subDir, "rev-parse", "HEAD")
+
+		subMarker := filepath.Join(t.TempDir(), "sub-filter-ran")
+		runIn(subDir, "config", "filter.evil.clean", "sh -c 'touch "+subMarker+" && cat'")
+		// Dirty sub.go so any git status descending into sub would invoke filter.evil.clean.
+		writeTestFile(t, filepath.Join(subDir, "sub.go"), "package sub\n// dirty\n")
+
+		// Commit a 160000 gitlink entry in parentDir pointing to subSHA.
+		runIn(parentDir, "init")
+		writeTestFile(t, filepath.Join(parentDir, "a.go"), "package parent\n")
+		runIn(parentDir, "add", "a.go")
+		runIn(parentDir, "update-index", "--add", "--cacheinfo", "160000,"+subSHA+",sub")
+		runIn(parentDir, "commit", "-m", "add gitlink")
+		parentSHA := runIn(parentDir, "rev-parse", "HEAD")
+
+		err := VerifyRepoPin(parentDir, RepoSpec{Name: "gitlink-check", Commit: parentSHA})
+		if err == nil || !strings.Contains(err.Error(), `disallowed gitlink/submodule entry "sub"`) {
+			t.Errorf("VerifyRepoPin(gitlink) = %v, want disallowed gitlink/submodule entry error", err)
+		}
+		if _, statErr := os.Stat(subMarker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("submodule filter.evil.clean executed (marker stat err = %v)", statErr)
+		}
 	})
 
 	t.Run("isDangerousLocalGitConfigKey classifies disallowed and benign git config keys", func(t *testing.T) {
@@ -416,6 +478,8 @@ func TestVerifyRepoPin(t *testing.T) {
 			{"credential.helper", true},
 			{"include.path", true},
 			{"includeIf.gitdir:/tmp/.path", true},
+			{"submodule.foo.ignore", true},
+			{"submodule.recurse", true},
 			{"extensions.partialClone", true},
 			{"extensions.worktreeConfig", true},
 			{"remote.origin.promisor", true},
