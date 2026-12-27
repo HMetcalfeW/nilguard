@@ -289,6 +289,15 @@ var overriddenGoEnvVars = map[string]bool{
 	"GOARCH":           true,
 	"CGO_ENABLED":      true,
 	"GOEXPERIMENT":     true,
+	"GOAMD64":          true,
+	"GOARM":            true,
+	"GOARM64":          true,
+	"GO386":            true,
+	"GOMIPS":           true,
+	"GOMIPS64":         true,
+	"GOPPC64":          true,
+	"GORISCV64":        true,
+	"GOWASM":           true,
 }
 
 func packagesEnv(hasMod bool) []string {
@@ -296,7 +305,7 @@ func packagesEnv(hasMod bool) []string {
 }
 
 func buildPackagesEnv(base []string, hasMod bool) []string {
-	out := make([]string, 0, len(base)+15)
+	out := make([]string, 0, len(base)+24)
 	for _, kv := range base {
 		key, _, found := strings.Cut(kv, "=")
 		if found && overriddenGoEnvVars[key] {
@@ -319,6 +328,15 @@ func buildPackagesEnv(base []string, hasMod bool) []string {
 		"GOARCH="+runtime.GOARCH,
 		"CGO_ENABLED=0",
 		"GOEXPERIMENT=",
+		"GOAMD64=",
+		"GOARM=",
+		"GOARM64=",
+		"GO386=",
+		"GOMIPS=",
+		"GOMIPS64=",
+		"GOPPC64=",
+		"GORISCV64=",
+		"GOWASM=",
 	)
 	if !hasMod {
 		out = append(out, "GO111MODULE=off")

@@ -19,7 +19,18 @@ func UnsupportedNonStablePath(users []*User, i int) string {
 	return users[i+1].Name
 }
 
-func UnsupportedClosureOnlyDeref(u *User) func() string {
+func UnsupportedNonInheritableClosureOnlyDeref(u *User) func() string {
+	if u == nil {
+		return nil
+	}
+	fn := func() string {
+		return u.Name
+	}
+	u = nil
+	return fn
+}
+
+func EligibleClosureCaptureDeref(u *User) func() string {
 	if u == nil {
 		return nil
 	}

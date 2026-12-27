@@ -83,19 +83,27 @@ func (s posSpan) contains(line, col int) bool {
 	return true
 }
 
+func (s posSpan) strictlyInside(outer posSpan) bool {
+	if s == outer {
+		return false
+	}
+	return outer.contains(s.startLine, s.startCol) && outer.contains(s.endLine, s.endCol)
+}
+
 type guardTarget struct {
-	site           GuardSite
-	matchTargets   []string
-	prefixTargets  []string
-	postUses       []guardUseLoc
-	basePkg        *packages.Package
-	absFile        string
-	baseFile       string
-	pkgDir         string
-	funcEndLine    int
-	nestedLitSpans []posSpan
-	condStart      int
-	condEnd        int
+	site            GuardSite
+	matchTargets    []string
+	prefixTargets   []string
+	postUses        []guardUseLoc
+	basePkg         *packages.Package
+	absFile         string
+	baseFile        string
+	pkgDir          string
+	funcEndLine     int
+	nestedLitSpans  []posSpan
+	allowedLitSpans []posSpan
+	condStart       int
+	condEnd         int
 }
 
 func (t guardTarget) allPostUsesInvalidated() bool {
@@ -576,7 +584,8 @@ func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathI
 		if !ok {
 			return true
 		}
-		scanFuncLitWithDefer(ctx, lit, enclosingFacts, false)
+		isDefer := ctx.funcScope != nil && ctx.funcScope.deferStoredLits[lit]
+		scanFuncLitWithDefer(ctx, lit, enclosingFacts, isDefer)
 		return false
 	})
 }
@@ -617,7 +626,7 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	} else {
 		ctx.deferEnclosingScope = nil
 	}
-	ctx.funcSuppressed = ctx.noLint.hasFunc(lit)
+	ctx.funcSuppressed = savedSuppressed || ctx.noLint.hasFunc(lit)
 	ctx.funcEndLine = ctx.tf.Line(lit.Body.Rbrace)
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, lit.Body)
 	ctx.activeLoops = make(map[ast.Node]bool)
@@ -638,6 +647,17 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	ctx.continuationStack = savedCont
 }
 
+func nodePosSpan(tf *token.File, n ast.Node) posSpan {
+	start := tf.Position(n.Pos())
+	end := tf.Position(n.End())
+	return posSpan{
+		startLine: start.Line,
+		startCol:  start.Column,
+		endLine:   end.Line,
+		endCol:    end.Column,
+	}
+}
+
 func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan {
 	var spans []posSpan
 	ast.Inspect(fnBody, func(n ast.Node) bool {
@@ -645,15 +665,8 @@ func collectNestedFuncLitSpans(tf *token.File, fnBody *ast.BlockStmt) []posSpan 
 		if !ok {
 			return true
 		}
-		start := tf.Position(lit.Pos())
-		end := tf.Position(lit.End())
-		spans = append(spans, posSpan{
-			startLine: start.Line,
-			startCol:  start.Column,
-			endLine:   end.Line,
-			endCol:    end.Column,
-		})
-		return false
+		spans = append(spans, nodePosSpan(tf, lit))
+		return true
 	})
 	return spans
 }
@@ -898,9 +911,8 @@ func scanSwitchStmtGuards(
 	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
 
 	if s.Body != nil {
-		canRefine := !hasSwitchBreak(s.Body)
-		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, canRefine)
-		if canRefine {
+		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true)
+		if !hasSwitchBreak(s.Body) {
 			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
 		}
 	}
@@ -971,11 +983,16 @@ func hasSwitchBreak(body *ast.BlockStmt) bool {
 	}
 	found := false
 	for _, item := range body.List {
-		cc, ok := item.(*ast.CaseClause)
-		if !ok {
+		var clauseBody []ast.Stmt
+		switch cc := item.(type) {
+		case *ast.CaseClause:
+			clauseBody = cc.Body
+		case *ast.CommClause:
+			clauseBody = cc.Body
+		default:
 			continue
 		}
-		for _, stmt := range cc.Body {
+		for _, stmt := range clauseBody {
 			ast.Inspect(stmt, func(n ast.Node) bool {
 				if n == nil || found {
 					return false
@@ -1169,28 +1186,45 @@ func scanCaseClauses(
 	var nonExiting []map[pathID]ptrFacts
 	hasDefault := false
 
-	// Precompute facts after all non-default case expressions fail so a default
-	// clause placed anywhere in the switch sees every negated non-default case.
-	allNonDefaultRemaining := maps.Clone(baseFacts)
+	// Pass 1: evaluate non-default case expressions strictly top-to-bottom and
+	// left-to-right (Go spec), threading unconditional dereferences, calls, and
+	// negated conditions into remaining so later cases and default (regardless
+	// of source placement) observe prior case evaluations.
+	remaining := maps.Clone(baseFacts)
+	caseEntries := make(map[int]map[pathID]ptrFacts, len(stmts))
 	if refineConds {
-		for _, stmt := range stmts {
+		for idx, stmt := range stmts {
 			cc, ok := stmt.(*ast.CaseClause)
 			if !ok || len(cc.List) == 0 {
 				continue
 			}
+			var matchEdges []map[pathID]ptrFacts
 			for _, expr := range cc.List {
 				var skipErrorsAs map[*ast.CallExpr]bool
 				if tag == nil {
 					skipErrorsAs = collectBranchControlledErrorsAsCalls(info, expr)
 				}
-				applyClosureCallsInExpr(ctx, allNonDefaultRemaining, expr, callSiteNormal)
-				invalidateAddrTakenVarsWithSkip(ctx, allNonDefaultRemaining, expr, false, skipErrorsAs)
-				applyCondFalseFacts(ctx, allNonDefaultRemaining, switchCaseCondExpr(tag, expr))
+				scanExprFuncLits(ctx, expr, remaining)
+				recordUnconditionalDerefs(ctx, remaining, expr)
+				applyClosureCallsInExpr(ctx, remaining, expr, callSiteNormal)
+				invalidateAddrTakenVarsWithSkip(ctx, remaining, expr, false, skipErrorsAs)
+
+				matchFacts := maps.Clone(remaining)
+				cond := switchCaseCondExpr(tag, expr)
+				applyCondTrueFacts(ctx, matchFacts, cond)
+				matchEdges = append(matchEdges, matchFacts)
+				applyCondFalseFacts(ctx, remaining, cond)
+			}
+			if len(matchEdges) > 0 {
+				joined := matchEdges[0]
+				for _, next := range matchEdges[1:] {
+					joined = joinFacts(joined, next)
+				}
+				caseEntries[idx] = joined
 			}
 		}
 	}
 
-	remaining := maps.Clone(baseFacts)
 	var prevFallthrough map[pathID]ptrFacts
 
 	for idx, stmt := range stmts {
@@ -1203,39 +1237,21 @@ func scanCaseClauses(
 		if len(cc.List) == 0 {
 			hasDefault = true
 			if refineConds {
-				entryFacts = maps.Clone(allNonDefaultRemaining)
-			} else {
-				entryFacts = maps.Clone(baseFacts)
-			}
-		} else {
-			if refineConds {
 				entryFacts = maps.Clone(remaining)
 			} else {
 				entryFacts = maps.Clone(baseFacts)
 			}
+		} else if refineConds {
+			entryFacts = caseEntries[idx]
+			if entryFacts == nil {
+				entryFacts = maps.Clone(baseFacts)
+			}
+		} else {
+			entryFacts = maps.Clone(baseFacts)
 			for _, expr := range cc.List {
-				var skipErrorsAs map[*ast.CallExpr]bool
-				if refineConds && tag == nil {
-					skipErrorsAs = collectBranchControlledErrorsAsCalls(info, expr)
-				}
 				scanExprFuncLits(ctx, expr, entryFacts)
 				applyClosureCallsInExpr(ctx, entryFacts, expr, callSiteNormal)
-				invalidateAddrTakenVarsWithSkip(ctx, entryFacts, expr, false, skipErrorsAs)
-				if refineConds {
-					applyClosureCallsInExpr(ctx, remaining, expr, callSiteNormal)
-					invalidateAddrTakenVarsWithSkip(ctx, remaining, expr, false, skipErrorsAs)
-				}
-			}
-			if refineConds {
-				if len(cc.List) == 1 {
-					cond := switchCaseCondExpr(tag, cc.List[0])
-					applyCondTrueFacts(ctx, entryFacts, cond)
-					applyCondFalseFacts(ctx, remaining, cond)
-				} else {
-					for _, expr := range cc.List {
-						applyCondFalseFacts(ctx, remaining, switchCaseCondExpr(tag, expr))
-					}
-				}
+				invalidateAddrTakenVars(ctx, entryFacts, expr, false)
 			}
 		}
 
@@ -1306,16 +1322,14 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		Kind:    kind,
 	}
 
-	if !hasSubsequentUse(info, trailing, targetPath) {
+	hasDirect := hasSubsequentUse(info, trailing, targetPath)
+	hasClosure := !hasDirect && hasClosureOnlyUse(info, trailing, targetPath)
+	if !hasDirect && !hasClosure {
 		if hasNonPanickingUse(info, trailing, targetPath) {
 			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 				Site:   site,
 				Reason: "only used in non-panicking operation",
 			})
-			return true
-		}
-		if hasClosureOnlyUse(info, trailing, targetPath) {
-			ctx.recordUnsupported("closure-only-deref")
 			return true
 		}
 		return false
@@ -1326,28 +1340,34 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		return true
 	}
 
-	postUses, matchTargets, prefixTargets := collectPostGuardUses(ctx, trailing, targetPath, facts)
-	if reason := classifyGuardIneligibility(ctx, targetPath, facts, trailing, postUses); reason != "" {
-		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
-			Site:   site,
-			Reason: reason,
-		})
+	postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
+	if reason := classifyGuardIneligibility(ctx, targetPath, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
+		switch reason {
+		case unsupportedUntrackedControlFlow, unsupportedNonInheritableClosureOnlyDeref:
+			ctx.recordUnsupported(reason)
+		default:
+			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+				Site:   site,
+				Reason: reason,
+			})
+		}
 		return true
 	}
 
 	ctx.targets = append(ctx.targets, guardTarget{
-		site:           site,
-		matchTargets:   matchTargets,
-		prefixTargets:  prefixTargets,
-		postUses:       postUses,
-		basePkg:        ctx.pkg,
-		absFile:        ctx.absFile,
-		baseFile:       ctx.baseFile,
-		pkgDir:         ctx.pkgDir,
-		funcEndLine:    ctx.funcEndLine,
-		nestedLitSpans: slices.Clone(ctx.nestedLitSpans),
-		condStart:      ctx.tf.Offset(stmt.Cond.Pos()),
-		condEnd:        ctx.tf.Offset(stmt.Cond.End()),
+		site:            site,
+		matchTargets:    postRes.matchTargets,
+		prefixTargets:   postRes.prefixTargets,
+		postUses:        postRes.postUses,
+		basePkg:         ctx.pkg,
+		absFile:         ctx.absFile,
+		baseFile:        ctx.baseFile,
+		pkgDir:          ctx.pkgDir,
+		funcEndLine:     ctx.funcEndLine,
+		nestedLitSpans:  slices.Clone(ctx.nestedLitSpans),
+		allowedLitSpans: postRes.allowedLitSpans,
+		condStart:       ctx.tf.Offset(stmt.Cond.Pos()),
+		condEnd:         ctx.tf.Offset(stmt.Cond.End()),
 	})
 	return true
 }
@@ -2036,7 +2056,7 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		if f.Line <= target.site.Line || f.Line > target.funcEndLine {
 			continue
 		}
-		if inAnySpan(target.nestedLitSpans, f.Line, f.Col) {
+		if inExcludedNestedLitSpan(target.nestedLitSpans, target.allowedLitSpans, f.Line, f.Col) {
 			continue
 		}
 		if !matchesGuardTarget(f.Message, diagTarget, target) {
@@ -2173,13 +2193,22 @@ func normalizeTargetFile(file string, target guardTarget) (string, bool) {
 	return "", false
 }
 
-func inAnySpan(spans []posSpan, line, col int) bool {
-	for _, s := range spans {
-		if s.contains(line, col) {
-			return true
+func inExcludedNestedLitSpan(nestedLitSpans, allowedLitSpans []posSpan, line, col int) bool {
+	var innermost posSpan
+	found := false
+	for _, s := range nestedLitSpans {
+		if !s.contains(line, col) {
+			continue
+		}
+		if !found || s.strictlyInside(innermost) {
+			innermost = s
+			found = true
 		}
 	}
-	return false
+	if !found {
+		return false
+	}
+	return !slices.Contains(allowedLitSpans, innermost)
 }
 
 func sortGuardTargets(targets []guardTarget) {

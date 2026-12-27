@@ -693,14 +693,15 @@ func isPackageScopeVar(v *types.Var) bool {
 // guardUseLoc records the source location of an unprotected post-guard
 // dereference or nil-map write for baseline-diagnostic and nolint filtering.
 type guardUseLoc struct {
-	pos           token.Pos
-	line          int
-	col           int
-	altCol        int // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
-	panicking     bool
-	unconditional bool
-	masked        bool
-	invalidated   bool
+	pos            token.Pos
+	line           int
+	col            int
+	altCol         int // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
+	panicking      bool
+	unconditional  bool
+	masked         bool
+	invalidated    bool
+	funcSuppressed bool
 }
 
 type noLintLineKey struct {

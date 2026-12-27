@@ -1,6 +1,7 @@
 package corpus
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -280,7 +281,9 @@ func isDangerousLocalGitConfigKey(rawKey string) bool {
 		return false
 	}
 	switch key {
-	case "core.worktree", "core.fsmonitor", "core.sshcommand", "core.pager", "extensions.partialclone", "extensions.worktreeconfig":
+	case "core.worktree", "core.fsmonitor", "core.sshcommand", "core.pager",
+		"core.trustctime", "core.checkstat",
+		"extensions.partialclone", "extensions.worktreeconfig":
 		return true
 	}
 	for _, prefix := range []string{
@@ -400,13 +403,18 @@ func runGitCommand(repoDir string, args ...string) (string, error) {
 	}, args...)
 	cmd := exec.Command("git", fullArgs...)
 	cmd.Env = cleanGitEnv()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
 		if msg != "" {
 			return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, msg)
 		}
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
-	return string(out), nil
+	return stdout.String(), nil
 }

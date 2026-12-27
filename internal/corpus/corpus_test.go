@@ -405,6 +405,43 @@ func TestVerifyRepoPin(t *testing.T) {
 			t.Errorf("VerifyRepoPin(submodule.foo.ignore) = %v, want disallowed local git config key submodule.foo.ignore error", err)
 		}
 		runGit("config", "--unset", "submodule.foo.ignore")
+
+		// Repo-local core.trustctime and core.checkstat can mask working-tree edits from git status.
+		runGit("config", "core.trustctime", "false")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "core.trustctime"`) {
+			t.Errorf("VerifyRepoPin(core.trustctime) = %v, want disallowed local git config key core.trustctime error", err)
+		}
+		runGit("config", "--unset", "core.trustctime")
+
+		runGit("config", "core.checkstat", "minimal")
+		if err := VerifyRepoPin(repoDir, spec); err == nil || !strings.Contains(err.Error(), `disallowed local git config key "core.checkstat"`) {
+			t.Errorf("VerifyRepoPin(core.checkstat) = %v, want disallowed local git config key core.checkstat error", err)
+		}
+		runGit("config", "--unset", "core.checkstat")
+	})
+
+	t.Run("runGitCommand keeps stdout separate from stderr warnings and reports stderr on error", func(t *testing.T) {
+		out, err := runGitCommand(repoDir,
+			"-c", `alias.noisy=!sh -c 'printf "H a.go\0"; printf "warning: noisy stderr\n" >&2'`,
+			"noisy",
+		)
+		if err != nil {
+			t.Fatalf("runGitCommand(noisy) unexpected error: %v", err)
+		}
+		if out != "H a.go\x00" {
+			t.Errorf("runGitCommand(noisy) stdout = %q, want %q (stderr must not pollute stdout)", out, "H a.go\x00")
+		}
+
+		_, err = runGitCommand(repoDir,
+			"-c", `alias.failmsg=!sh -c 'printf "stdout noise\n"; printf "fatal stderr detail\n" >&2; exit 1'`,
+			"failmsg",
+		)
+		if err == nil {
+			t.Fatalf("runGitCommand(failmsg) = nil error, want error")
+		}
+		if !strings.HasSuffix(err.Error(), "(fatal stderr detail)") {
+			t.Errorf("runGitCommand(failmsg) error = %q, want suffix %q", err.Error(), "(fatal stderr detail)")
+		}
 	})
 
 	t.Run("rejects planted gitlinks (160000) without executing submodule filters", func(t *testing.T) {
@@ -473,6 +510,8 @@ func TestVerifyRepoPin(t *testing.T) {
 			{"core.fsmonitor", true},
 			{"core.sshCommand", true},
 			{"core.pager", true},
+			{"core.trustctime", true},
+			{"core.checkstat", true},
 			{"diff.custom.textconv", true},
 			{"merge.custom.driver", true},
 			{"credential.helper", true},
@@ -1114,8 +1153,8 @@ func TestFindGuards(t *testing.T) {
 			{File: "ineligible.go", Line: 541, Pointer: "s", Kind: "return"},
 			{File: "ineligible.go", Line: 550, Pointer: "u", Kind: "return"},
 			{File: "ineligible.go", Line: 565, Pointer: "u", Kind: "return"},
-			{File: "ineligible.go", Line: 578, Pointer: "u", Kind: "return"},
 			{File: "only_err.go", Line: 6, Pointer: "u", Kind: "return"},
+			{File: "unsupported.go", Line: 34, Pointer: "u", Kind: "return"},
 		}
 		if !slices.Equal(sites, want) {
 			t.Fatalf("FindGuards(guards) mismatch:\ngot:  %+v\nwant: %+v", sites, want)
@@ -1176,10 +1215,10 @@ func TestRunGuardDeletion(t *testing.T) {
 		if rep.Errors != 0 {
 			t.Fatalf("Errors = %d, want 0; results=%+v", rep.Errors, rep.Results)
 		}
-		// On v0.1.0 flow-insensitive analyzer (feat/public-api),
-		// EligiblePtrMethodCallBeforeGuard (`s.Handle(); if s == nil; return s.Name`)
-		// reports only firstPos on pre-guard `s.Handle()`; end-to-end flow-aware
-		// detection for that fixture is verified in TestRunGuardDeletionFlowAndGate4.
+		// On v0.1.0 flow-insensitive analyzer (feat/public-api):
+		// - EligiblePtrMethodCallBeforeGuard (ineligible.go:541) reports only firstPos on pre-guard `s.Handle()`;
+		// - EligibleClosureCaptureDeref (unsupported.go:34) relies on v0.2.0 closure inheritance.
+		// End-to-end flow-aware detection for both patterns is verified in corpus_recall_test.go.
 		var unexpectedMissed []GuardSite
 		for _, res := range rep.Results {
 			if res.Detected {
@@ -1188,7 +1227,8 @@ func TestRunGuardDeletion(t *testing.T) {
 				}
 				continue
 			}
-			if res.Site.File == "ineligible.go" && res.Site.Line == 541 && res.Site.Pointer == "s" {
+			if (res.Site.File == "ineligible.go" && res.Site.Line == 541 && res.Site.Pointer == "s") ||
+				(res.Site.File == "unsupported.go" && res.Site.Line == 34 && res.Site.Pointer == "u") {
 				continue
 			}
 			unexpectedMissed = append(unexpectedMissed, res.Site)
@@ -1196,8 +1236,8 @@ func TestRunGuardDeletion(t *testing.T) {
 		if len(unexpectedMissed) != 0 {
 			t.Fatalf("unexpected missed guards: %+v", unexpectedMissed)
 		}
-		if rep.Missed > 1 || rep.Detected+rep.Missed != rep.TotalGuards {
-			t.Errorf("Detected=%d Missed=%d Total=%d, want at most 1 allowlisted v0.1.0 miss", rep.Detected, rep.Missed, rep.TotalGuards)
+		if rep.Missed > 2 || rep.Detected+rep.Missed != rep.TotalGuards {
+			t.Errorf("Detected=%d Missed=%d Total=%d, want at most 2 allowlisted v0.1.0 misses", rep.Detected, rep.Missed, rep.TotalGuards)
 		}
 		if rep.Ineligible != 40 || len(rep.IneligibleGuards) != 40 {
 			t.Fatalf("Ineligible=%d len=%d, want 40; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
@@ -1233,18 +1273,19 @@ func TestRunGuardDeletion(t *testing.T) {
 		}
 
 		wantUnsupported := map[string]int{
-			"compound-condition": 1,
-			"path-too-deep":      1,
-			"non-stable-path":    1,
-			"closure-only-deref": 1,
-			"if-else":            1,
-			"else-if":            1,
-			"init-statement":     1,
-			"non-return-exit":    1,
-			"labeled-guard":      1,
+			"compound-condition":                 1,
+			"path-too-deep":                      1,
+			"non-stable-path":                    1,
+			"non-inheritable-closure-only-deref": 1,
+			"defer-named-result":                 1,
+			"if-else":                            1,
+			"else-if":                            1,
+			"init-statement":                     1,
+			"non-return-exit":                    1,
+			"labeled-guard":                      1,
 		}
-		if rep.Unsupported != 9 {
-			t.Fatalf("Unsupported = %d, want 9; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+		if rep.Unsupported != 10 {
+			t.Fatalf("Unsupported = %d, want 10; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 		}
 		for reason, wantCount := range wantUnsupported {
 			if got := rep.UnsupportedByReason[reason]; got != wantCount {
@@ -2067,10 +2108,10 @@ func OuterWithNestedLit(u *User) string {
 	if u == nil {
 		return ""
 	}
-	fn := func() {
+	fn := func(u *User) {
 		_ = u.Name
 	}
-	fn()
+	fn(nil)
 	return u.Name //nolint:nilguard // keep outer post-guard deref suppressed when DisableNoLint is false
 }
 `)
@@ -2101,6 +2142,11 @@ func OuterWithNestedLit(u *User) string {
 			funcEndLine: 25,
 			nestedLitSpans: []posSpan{
 				{startLine: 14, startCol: 10, endLine: 16, endCol: 2},
+				{startLine: 17, startCol: 5, endLine: 22, endCol: 2},
+				{startLine: 19, startCol: 6, endLine: 21, endCol: 3},
+			},
+			allowedLitSpans: []posSpan{
+				{startLine: 17, startCol: 5, endLine: 22, endCol: 2},
 			},
 		}
 
@@ -2120,8 +2166,18 @@ func OuterWithNestedLit(u *User) string {
 				want:    false,
 			},
 			{
-				name:    "inside nested FuncLit body rejected",
+				name:    "inside non-allowed nested FuncLit body rejected",
 				finding: Finding{File: "a.go", Line: 15, Col: 3, Message: `pointer "u" unguarded`},
+				want:    false,
+			},
+			{
+				name:    "inside allowed nested FuncLit body accepted",
+				finding: Finding{File: "a.go", Line: 18, Col: 3, Message: `pointer "u" unguarded`},
+				want:    true,
+			},
+			{
+				name:    "inside non-allowed inner FuncLit nested within allowed FuncLit rejected",
+				finding: Finding{File: "a.go", Line: 20, Col: 4, Message: `pointer "u" unguarded`},
 				want:    false,
 			},
 			{
@@ -2141,7 +2197,7 @@ func OuterWithNestedLit(u *User) string {
 			},
 			{
 				name:    "post-guard outer deref accepted",
-				finding: Finding{File: "a.go", Line: 20, Col: 9, Message: `pointer "u" unguarded`},
+				finding: Finding{File: "a.go", Line: 23, Col: 9, Message: `pointer "u" unguarded`},
 				want:    true,
 			},
 			{
@@ -2151,12 +2207,12 @@ func OuterWithNestedLit(u *User) string {
 			},
 			{
 				name:    "different file rejected",
-				finding: Finding{File: "b.go", Line: 20, Col: 9, Message: `pointer "u" unguarded`},
+				finding: Finding{File: "b.go", Line: 23, Col: 9, Message: `pointer "u" unguarded`},
 				want:    false,
 			},
 			{
 				name:    "different pointer rejected",
-				finding: Finding{File: "a.go", Line: 20, Col: 9, Message: `pointer "v" unguarded`},
+				finding: Finding{File: "a.go", Line: 23, Col: 9, Message: `pointer "v" unguarded`},
 				want:    false,
 			},
 		}
