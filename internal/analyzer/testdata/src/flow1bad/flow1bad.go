@@ -969,3 +969,107 @@ func namedBoolConstBranchNotPruned(p *S) {
 		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 	}
 }
+
+// --- F1-15: loop-carried priorNilCheck cleared after in-loop reassignment ---
+
+func LoopReassignBeforeNilCheckExported(n *S) {
+	for {
+		useInt(n.X) // want "pointer \"n\" is used in this function but never nil-checked"
+		n = n.Next
+		if n == nil {
+			return
+		}
+	}
+}
+
+func loopReassignBeforeNilCheck(n *S) {
+	for {
+		useInt(n.X) // want "pointer \"n\" is used in this function but never nil-checked"
+		n = n.Next
+		if n == nil {
+			return
+		}
+	}
+}
+
+// --- F1-18: direct IIFE negative cases (kill & partial branch init) ---
+
+func directIIFEKillStillFlags(p *S) {
+	if p == nil {
+		return
+	}
+	func() {
+		p = nil
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directIIFEPartialInitStillFlags(c *S, cond bool) {
+	if c == nil {
+		func() {
+			if cond {
+				c = &S{}
+			}
+		}()
+	}
+	_ = c.X // want "pointer \"c\" has a nil check that may not cover this use"
+}
+
+// --- Type-switch non-nil error case does not unlock errLink ---
+
+func typeSwitchErrCaseDoesNotUnlockErrLink() {
+	res, err := open()
+	switch e := err.(type) {
+	case *MyErr:
+		_ = e
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	}
+}
+
+// --- Defer closure does not mask same-value post-use nil check ---
+
+func deferClosureDoesNotMaskPostUseNilCheck(p *S) {
+	defer func() { p = nil }()
+	log.Print(p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+	if p == nil {
+		return
+	}
+}
+
+// --- Type-switch binding taint & pointer-to-struct holder alias ---
+
+func typeSwitchClosureBindingKills(p *S) {
+	if p == nil {
+		return
+	}
+	var x any = func() { p = nil }
+	switch fn := x.(type) {
+	case func():
+		fn()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func typeSwitchAddrBindingKills(p *S) {
+	if p == nil {
+		return
+	}
+	var x any = &p
+	switch pp := x.(type) {
+	case **S:
+		mutatePP(pp)
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func ptrToStructHolderAliasKills(p *S) {
+	if p == nil {
+		return
+	}
+	var h FnHolder
+	hp := &h
+	hp.Fn = func() { p = nil }
+	p = &S{}
+	h.Fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}

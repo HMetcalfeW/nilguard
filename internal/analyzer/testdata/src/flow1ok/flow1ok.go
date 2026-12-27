@@ -1324,3 +1324,54 @@ func unrelatedOuterClosureDoesNotKillNestedGuardSafe(p *S) {
 	}
 	run()
 }
+
+// --- Direct IIFE exit adoption, type-switch case nil errLinks, and defer vs switch tag ---
+
+func directIIFEInitializesNilPointerSafe(c *S) {
+	if c == nil {
+		func() {
+			c = &S{}
+		}()
+	}
+	_ = c.X
+}
+
+func directIIFEBranchNonNilKeepsGuardSafe(p *S, cond bool) {
+	if p == nil {
+		return
+	}
+	func() {
+		if cond {
+			p = &S{}
+		}
+	}()
+	_ = p.X
+}
+
+func typeSwitchCaseNilUnlocksErrLinkSafe() {
+	res, err := open()
+	switch e := err.(type) {
+	case nil:
+		_ = res.X
+	case *MyErr:
+		_ = e
+	}
+
+	res2, err2 := open()
+	switch err2.(type) {
+	case nil:
+		_ = res2.X
+	}
+}
+
+func deferMutatingClosureDoesNotBreakSwitchTagSafe(p *S) {
+	defer func() { p = nil }()
+	switch p {
+	case getPtr():
+		return
+	case nil:
+		return
+	default:
+		_ = p.X
+	}
+}

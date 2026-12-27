@@ -479,6 +479,26 @@ func TestFlowStateLattice(t *testing.T) {
 	if !zeroCapped.mut.has(0) || zeroCapped.returns != nil || len(zeroCapped.writes) != 0 {
 		t.Fatalf("capHolderTaint(0, 0) failed to collapse return writes: %+v", zeroCapped)
 	}
+
+	// Verify holderAliases in clone/equal/meet/delete.
+	ha1 := flowState{reachable: true}
+	ha1.addHolderAliases(kOkStore, mutA)
+	ha2 := flowState{reachable: true}
+	ha2.addHolderAliases(kOkStore, mutB)
+	if ha1.equal(ha2) {
+		t.Fatal("distinct holderAliases states should not be equal")
+	}
+	haMerged := meetFlowState(ha1, ha2)
+	if !haMerged.holderAliases[kOkStore].has(0) || !haMerged.holderAliases[kOkStore].has(1) {
+		t.Fatalf("meetFlowState failed to union holderAliases: %+v", haMerged.holderAliases)
+	}
+	if !haMerged.equal(haMerged.clone()) {
+		t.Fatal("cloned state with holderAliases should equal original")
+	}
+	haMerged.deleteHolderAliasSubtree(kOkStore)
+	if len(haMerged.holderAliases) != 0 {
+		t.Fatalf("deleteHolderAliasSubtree failed: %+v", haMerged.holderAliases)
+	}
 }
 
 func TestErrorsAsTypeSimulated(t *testing.T) {
@@ -5492,6 +5512,478 @@ func boolConstLiteralVsNamedAndShadowed(p, q, r *S) {
 				CategoryUnguardedPointer, // sendAddr v
 				CategoryUnguardedPointer, // runtime.GOOS && q.X
 				CategoryUnguardedPointer, // shadowed const true r
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestLoopPriorNilCheckIIFETypeSwitchDeferAndStructAliases(t *testing.T) {
+	files := map[string]string{
+		"flow1rev7/flow1rev7.go": `package flow1rev7
+
+import "log"
+
+type S struct {
+	X    int
+	Next *S
+}
+
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type FnHolder struct{ Fn func() }
+
+type ResetServer struct {
+	fn func()
+}
+
+func (s *ResetServer) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *ResetServer) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+type InfoLogger struct{}
+
+func (l *InfoLogger) Info(_ string) {}
+
+type AppService struct {
+	store ResetServer
+	log   InfoLogger
+}
+
+func open() (*S, error) { return &S{}, nil }
+func next() *S          { return nil }
+func lookup() *S        { return nil }
+func useInt(_ int)      {}
+func mutatePP(_ **S)    {}
+
+// --- Finding 1: All 5+ loop priorNilCheck variants ---
+
+func loopVariants(p1 *S) {
+	// 1) Reassign before nil check in infinite loop -> NG001.
+	for {
+		useInt(p1.X) // want "pointer \"p1\" is used in this function but never nil-checked"
+		p1 = p1.Next
+		if p1 == nil {
+			return
+		}
+	}
+}
+
+func loopNoReassignStillNG004(p *S) {
+	// 2) No reassignment -> NG004.
+	for {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		if p == nil {
+			return
+		}
+	}
+}
+
+func loopCheckBeforeLoopStillNG004(p *S) {
+	// 3) Check before loop -> NG004.
+	if p == nil {
+		log.Print("nil")
+	}
+	for {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		p = next()
+	}
+}
+
+func loopCheckBeforeUseSameIterStillNG004(p *S) {
+	// 4) Check before use in same iteration -> NG004.
+	for {
+		if p == nil {
+			log.Print("nil")
+		}
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		p = next()
+	}
+}
+
+func loopCheckBeforeWriteSameIterStillNG004(n *S) {
+	// 5) Check before write in same iteration -> NG004.
+	for {
+		if n == nil {
+			return
+		}
+		n = nil
+		_ = n.X // want "pointer \"n\" has a nil check that may not cover this use"
+	}
+}
+
+func loopCountedAndContinueReassignNG001(a, b *S, flag bool) {
+	for i := 0; i < 3; i++ {
+		useInt(a.X) // want "pointer \"a\" is used in this function but never nil-checked"
+		a = a.Next
+		if a == nil {
+			return
+		}
+	}
+	for {
+		useInt(b.X) // want "pointer \"b\" is used in this function but never nil-checked"
+		b = b.Next
+		if flag {
+			_ = 1
+		}
+		if flag {
+			continue
+		}
+		if b == nil {
+			return
+		}
+	}
+}
+
+// --- Finding 2: Direct IIFE edge cases ---
+
+func iifeEdgeCases(p1, p2, p3, p4, p5, p6, p7 *S) {
+	// Defer inside IIFE runs before IIFE returns -> kills p1.
+	if p1 == nil {
+		return
+	}
+	func() {
+		defer func() { p1 = nil }()
+		p1 = &S{}
+	}()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Shadowed param inside IIFE does NOT initialize outer p2.
+	if p2 == nil {
+		func(p2 *S) {
+			p2 = &S{}
+			_ = p2
+		}(p2)
+	}
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Param passing &p3 and closure into IIFE kills p3 and p4.
+	if p3 == nil || p4 == nil {
+		return
+	}
+	func(pp **S) {
+		if pp != nil {
+			*pp = nil
+		}
+	}(&p3)
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	reset4 := func() { p4 = nil }
+	func(fn func()) {
+		fn()
+	}(reset4)
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// Variadic closure arg into IIFE kills p5.
+	if p5 == nil {
+		return
+	}
+	reset5 := func() { p5 = nil }
+	func(fns ...func()) {
+		if len(fns) > 0 {
+			fns[0]()
+		}
+	}(reset5)
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// go / defer IIFE must NOT adopt non-nil exit state.
+	if p6 == nil {
+		go func() { p6 = &S{} }()
+	}
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+
+	if p7 == nil {
+		defer func() { p7 = &S{} }()
+	}
+	_ = p7.X // want "pointer \"p7\" has a nil check that may not cover this use"
+}
+
+func iifeSafeCases(c1, c2, c3, c4 *S, cond bool) {
+	// Param passing guaranteed non-nil into IIFE initializes outer c1.
+	if c1 == nil {
+		func(x *S) {
+			c1 = x
+		}(&S{})
+	}
+	_ = c1.X
+
+	// IIFE opening (res, err) adopts errLinks back to caller.
+	var res *S
+	var err error
+	func() {
+		res, err = open()
+	}()
+	if err != nil {
+		return
+	}
+	_ = res.X
+
+	// Unconditionally panicking IIFE without defer makes branch unreachable.
+	if c2 == nil {
+		func() {
+			panic("nil c2")
+		}()
+	}
+	_ = c2.X
+
+	// IIFE with panic on one branch and init on other joins normal exits only.
+	if c3 == nil {
+		func() {
+			if cond {
+				panic("bad")
+			}
+			c3 = &S{}
+		}()
+	}
+	_ = c3.X
+
+	// IIFE with deferred recover() falls back conservatively and keeps continuation reachable.
+	if c4 == nil {
+		func() {
+			defer func() { _ = recover() }()
+			panic("recovered")
+		}()
+		_ = c4.X // want "pointer \"c4\" has a nil check that may not cover this use"
+	}
+
+	// Parallel assignment with killing IIFE records kill and does not copy stale nonNil.
+	live := &S{}
+	_, alias := func() int { live = nil; return 0 }(), live
+	_ = alias.X // want "pointer \"alias\" is used in this function but never nil-checked"
+}
+
+// --- Finding 3: Type-switch case nil variants ---
+
+func typeSwitchErrLinkVariants() {
+	// Default returns, case nil falls through -> res unlocked after switch.
+	res1, err1 := open()
+	switch err1.(type) {
+	default:
+		return
+	case nil:
+	}
+	_ = res1.X
+
+	// Multi-type case with nil and *MyErr does NOT unlock res2.
+	res2, err2 := open()
+	switch e := err2.(type) {
+	case nil, *MyErr:
+		_ = e
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+}
+
+// --- Finding 4: Uninvoked stored closure & call-specific mutation checks ---
+
+func uninvokedAndDeferClosurePrecision(p, q, r *S) {
+	// Uninvoked stored closure does NOT mask post-use nil check or break switch tag.
+	unused := func() { p = nil }
+	_ = unused
+	log.Print(p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+	if p == nil {
+		return
+	}
+
+	unusedQ := func() { q = nil }
+	_ = unusedQ
+	switch q {
+	case lookup():
+		return
+	case nil:
+		return
+	default:
+		_ = q.X
+	}
+
+	// Active closure reset() between use and nil check DOES separate them (NG001),
+	// while unrelated log.Print before nil check does NOT.
+	reset := func() { r = nil }
+	log.Print(r.X) // want "pointer \"r\" is used in this function but never nil-checked"
+	reset()
+	if r == nil {
+		return
+	}
+}
+
+// --- Finding 5: Type-switch in closures & pointer-to-struct holder aliases ---
+
+func structAliasAndTypeSwitchClosureVariants(p1, p2, p3, p4, p5 *S) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil {
+		return
+	}
+
+	// Reverse direction: write via h.Fn, call via hp.Fn.
+	var h1 FnHolder
+	hp1 := &h1
+	h1.Fn = func() { p1 = nil }
+	p1 = &S{}
+	hp1.Fn()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Method registration via pointer alias & field isolation on sibling log.
+	var app AppService
+	appPtr := &app
+	appPtr.store.OnReset(func() { p2 = nil })
+	p2 = &S{}
+	app.log.Info("ok")
+	_ = p2.X
+	app.store.Reset()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Type-switch binding inside a closure propagates taint.
+	var x any = func() { p3 = nil }
+	runTS := func() {
+		switch fn := x.(type) {
+		case func():
+			fn()
+		}
+	}
+	runTS()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Type-switch in outer function propagates into nested FuncLit.
+	var x4 any = func() { p4 = nil }
+	switch fn := x4.(type) {
+	case func():
+		nested := func() {
+			if p4 == nil {
+				return
+			}
+			fn()
+			_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+		}
+		nested()
+	}
+
+	// Local pointer-to-struct alias inside a closure propagates kills.
+	runLocalAlias := func() {
+		var h5 FnHolder
+		hp5 := &h5
+		hp5.Fn = func() { p5 = nil }
+		h5.Fn()
+	}
+	runLocalAlias()
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+}
+
+func adversarialIIFEOrderShortCircuitDeferAndAliases(p1, p2, p3, p4, p5 *S, cond bool) {
+	// 1. Left-to-right IIFE evaluation order: first sets non-nil, second sets nil -> must flag NG004.
+	if p1 == nil {
+		return
+	}
+	_ = func() int { p1 = &S{}; return 1 }() + func() int { p1 = nil; return 2 }()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// 2. Short-circuiting RHS IIFE does NOT prove non-nil unconditionally.
+	_ = cond && func() bool { p2 = &S{}; return true }()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// 3. Short-circuiting panicking IIFE does NOT make continuation unreachable.
+	_ = cond && func() bool { panic("boom") }()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	// 4. Deferred closure var overwritten after defer inside IIFE still kills on exit.
+	if p4 == nil {
+		func() {
+			p4 = &S{}
+			reset := func() { p4 = nil }
+			defer reset()
+			reset = func() {}
+		}()
+	}
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// 5. Non-nil closure write between deref and nil check in loop still separates them (NG001).
+	initP5 := func() { p5 = &S{} }
+	for {
+		useInt(p5.X) // want "pointer \"p5\" is used in this function but never nil-checked"
+		initP5()
+		if p5 == nil {
+			return
+		}
+	}
+}
+
+func enclosingStructAliasWithoutOuterClosures() {
+	var h FnHolder
+	hp := &h
+	run := func(local *S) {
+		if local == nil || hp == nil {
+			return
+		}
+		hp.Fn = func() { local = nil }
+		h.Fn()
+		_ = local.X // want "pointer \"local\" has a nil check that may not cover this use"
+	}
+	_ = run
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev7")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryUnguardedPointer, // loopVariants p1
+				CategoryIncompleteGuard,  // loopNoReassignStillNG004 p
+				CategoryIncompleteGuard,  // loopCheckBeforeLoopStillNG004 p
+				CategoryIncompleteGuard,  // loopCheckBeforeUseSameIterStillNG004 p
+				CategoryIncompleteGuard,  // loopCheckBeforeWriteSameIterStillNG004 n
+				CategoryUnguardedPointer, // loopCountedAndContinueReassignNG001 a
+				CategoryUnguardedPointer, // loopCountedAndContinueReassignNG001 b
+				CategoryIncompleteGuard,  // iifeEdgeCases p1 defer
+				CategoryIncompleteGuard,  // iifeEdgeCases p2 shadow
+				CategoryIncompleteGuard,  // iifeEdgeCases p3 &p3 param
+				CategoryIncompleteGuard,  // iifeEdgeCases p4 closure param
+				CategoryIncompleteGuard,  // iifeEdgeCases p5 variadic param
+				CategoryIncompleteGuard,  // iifeEdgeCases p6 go
+				CategoryIncompleteGuard,  // iifeEdgeCases p7 defer
+				CategoryIncompleteGuard,  // iifeSafeCases c4 deferred recover
+				CategoryUnguardedPointer, // iifeSafeCases parallel assign alias
+				CategoryUnguardedPointer, // typeSwitchErrLinkVariants res2
+				CategoryIncompleteGuard,  // uninvokedAndDeferClosurePrecision p
+				CategoryUnguardedPointer, // uninvokedAndDeferClosurePrecision r
+				CategoryIncompleteGuard,  // structAliasAndTypeSwitchClosureVariants p1
+				CategoryIncompleteGuard,  // structAliasAndTypeSwitchClosureVariants p2
+				CategoryIncompleteGuard,  // structAliasAndTypeSwitchClosureVariants p3
+				CategoryIncompleteGuard,  // structAliasAndTypeSwitchClosureVariants p4
+				CategoryIncompleteGuard,  // structAliasAndTypeSwitchClosureVariants p5
+				CategoryIncompleteGuard,  // adversarial p1 left-to-right IIFE eval order
+				CategoryUnguardedPointer, // adversarial p2 short-circuit RHS IIFE
+				CategoryUnguardedPointer, // adversarial p3 short-circuit panicking IIFE
+				CategoryIncompleteGuard,  // adversarial p4 deferred closure var overwritten
+				CategoryUnguardedPointer, // adversarial p5 non-nil closure write in loop
+				CategoryIncompleteGuard,  // enclosingStructAliasWithoutOuterClosures local
 			}
 			diags := results[0].Diagnostics
 			if len(diags) != len(wantCats) {
