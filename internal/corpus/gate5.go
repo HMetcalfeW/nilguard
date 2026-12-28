@@ -1,0 +1,280 @@
+package corpus
+
+import (
+	"cmp"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+)
+
+const (
+	// DefaultGate5Seed is the fixed PRNG seed defined by docs/policy.md §7 Gate 5
+	// for deterministic Fisher-Yates sampling of default-mode corpus findings.
+	DefaultGate5Seed uint64 = 20260200
+
+	// DefaultGate5SampleSize is the default Gate 5 audit sample size specified
+	// in docs/policy.md §7 Gate 5.
+	DefaultGate5SampleSize = 100
+
+	// Gate5MinAcceptanceRate is the minimum required acceptance rate (70%) for
+	// Gate 5 (docs/policy.md §7).
+	Gate5MinAcceptanceRate = 0.70
+
+	// Gate5MaxSuppressionsPerKLOC is the maximum allowed estimated suppression
+	// density (2.0 per KLOC) for Gate 5 (docs/policy.md §7).
+	Gate5MaxSuppressionsPerKLOC = 2.0
+)
+
+// AuditLabel classifies a sampled Gate 5 finding into one of the four mutually
+// exclusive, mathematically exhaustive audit labels defined in docs/policy.md
+// §2 & §7: accepted vs. requires-suppression (policy-noise, known-limitation,
+// factually-wrong).
+type AuditLabel string
+
+const (
+	AuditAccepted        AuditLabel = "accepted"
+	AuditPolicyNoise     AuditLabel = "policy-noise"
+	AuditKnownLimitation AuditLabel = "known-limitation"
+	AuditFactuallyWrong  AuditLabel = "factually-wrong"
+)
+
+var orderedAuditLabels = []AuditLabel{
+	AuditAccepted,
+	AuditPolicyNoise,
+	AuditKnownLimitation,
+	AuditFactuallyWrong,
+}
+
+// Validate reports whether l is one of the four policy-defined Gate 5 audit
+// labels.
+func (l AuditLabel) Validate() error {
+	switch l {
+	case AuditAccepted, AuditPolicyNoise, AuditKnownLimitation, AuditFactuallyWrong:
+		return nil
+	default:
+		return fmt.Errorf("invalid Gate 5 audit label %q", string(l))
+	}
+}
+
+// RequiresSuppression reports whether l belongs to the requires-suppression
+// partition (policy-noise, known-limitation, or factually-wrong).
+func (l AuditLabel) RequiresSuppression() bool {
+	switch l {
+	case AuditPolicyNoise, AuditKnownLimitation, AuditFactuallyWrong:
+		return true
+	default:
+		return false
+	}
+}
+
+// SampledFinding pairs a diagnostic Finding with the repository/target name of
+// the Report it came from.
+type SampledFinding struct {
+	Repo    string
+	Finding Finding
+}
+
+// SampleFindings draws a deterministic seeded random sample of up to sampleSize
+// findings across reports without mutating any input Report or its Findings.
+//
+// Determinism & PRNG algorithm (docs/policy.md §7 Gate 5):
+//  1. Collect all findings across reports as SampledFinding{Repo: rep.Target, Finding: f}.
+//  2. Sort canonically by (Repo, File, Line, Col, Category, Message).
+//  3. Run a descending Fisher-Yates shuffle using math/rand/v2 PCG-XSL-RR
+//     (rand.New(rand.NewPCG(seed, 0))), swapping items[i] with
+//     items[rng.IntN(i+1)] for i = len(items)-1 down to 1.
+//  4. Return the first min(sampleSize, len(items)) elements.
+func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFinding, error) {
+	if sampleSize < 0 {
+		return nil, fmt.Errorf("sample size must be >= 0, got %d", sampleSize)
+	}
+	total := 0
+	for i, rep := range reports {
+		if rep == nil {
+			return nil, fmt.Errorf("reports[%d] must not be nil", i)
+		}
+		total += len(rep.Findings)
+	}
+	if total == 0 || sampleSize == 0 {
+		return nil, nil
+	}
+
+	all := make([]SampledFinding, 0, total)
+	for _, rep := range reports {
+		for _, f := range rep.Findings {
+			all = append(all, SampledFinding{
+				Repo:    rep.Target,
+				Finding: f,
+			})
+		}
+	}
+
+	sortSampledFindings(all)
+
+	rng := rand.New(rand.NewPCG(seed, 0))
+	for i := len(all) - 1; i > 0; i-- {
+		j := rng.IntN(i + 1)
+		all[i], all[j] = all[j], all[i]
+	}
+
+	n := min(sampleSize, len(all))
+	return slices.Clip(all[:n]), nil
+}
+
+// SampleReportFindings draws a deterministic seeded random sample of up to
+// sampleSize findings from a single Report without mutating report.
+// See SampleFindings for the exact sort order and PRNG specification.
+func SampleReportFindings(report *Report, seed uint64, sampleSize int) ([]SampledFinding, error) {
+	if report == nil {
+		return nil, fmt.Errorf("report must not be nil")
+	}
+	return SampleFindings([]*Report{report}, seed, sampleSize)
+}
+
+func sortSampledFindings(items []SampledFinding) {
+	slices.SortFunc(items, func(a, b SampledFinding) int {
+		if c := cmp.Compare(a.Repo, b.Repo); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Finding.File, b.Finding.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Finding.Line, b.Finding.Line); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Finding.Col, b.Finding.Col); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Finding.Category, b.Finding.Category); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Finding.Message, b.Finding.Message)
+	})
+}
+
+// Gate5Summary summarizes the audited label distribution, acceptance rate,
+// estimated suppression density per KLOC, and Gate 1 / Gate 5 verdicts defined
+// by docs/policy.md §7.
+type Gate5Summary struct {
+	TotalFindings                int
+	SampleSize                   int
+	NonEmptyLOC                  int
+	Counts                       map[AuditLabel]int
+	FactuallyWrong               int
+	AcceptanceRate               float64
+	EstimatedSuppressionsPerKLOC float64
+	Gate1Pass                    bool
+	Gate5Pass                    bool
+}
+
+// ComputeGate5Summary validates labels and computes Gate 1 and Gate 5 metrics
+// over totalFindings default-mode findings and nonEmptyLOC lines of code from
+// the exact same corpus file set (docs/policy.md §7 Gate 5):
+//
+//   - AcceptanceRate = accepted / sampleSize
+//   - EstimatedSuppressionsPerKLOC =
+//     (totalFindings * (policyNoise + knownLimitation + factuallyWrong) / sampleSize) / (nonEmptyLOC / 1000)
+//     (exact requiresSuppression / (nonEmptyLOC / 1000) when sampleSize == totalFindings)
+//   - Gate1Pass: FactuallyWrong == 0
+//   - Gate5Pass: AcceptanceRate >= 0.70 && EstimatedSuppressionsPerKLOC <= 2.0
+//
+// When totalFindings == 0 and len(labels) == 0 (zero default-mode findings),
+// AcceptanceRate is 1.0, EstimatedSuppressionsPerKLOC is 0.0, and both gates pass.
+func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel) (Gate5Summary, error) {
+	if totalFindings < 0 {
+		return Gate5Summary{}, fmt.Errorf("totalFindings must be >= 0, got %d", totalFindings)
+	}
+	if nonEmptyLOC <= 0 {
+		return Gate5Summary{}, fmt.Errorf("nonEmptyLOC must be > 0, got %d", nonEmptyLOC)
+	}
+	if len(labels) > totalFindings {
+		return Gate5Summary{}, fmt.Errorf("label count (%d) exceeds totalFindings (%d)", len(labels), totalFindings)
+	}
+	if totalFindings > 0 && len(labels) == 0 {
+		return Gate5Summary{}, fmt.Errorf("labels must not be empty when totalFindings (%d) > 0", totalFindings)
+	}
+
+	counts := make(map[AuditLabel]int, len(orderedAuditLabels))
+	for _, lbl := range orderedAuditLabels {
+		counts[lbl] = 0
+	}
+	for i, lbl := range labels {
+		if err := lbl.Validate(); err != nil {
+			return Gate5Summary{}, fmt.Errorf("labels[%d]: %w", i, err)
+		}
+		counts[lbl]++
+	}
+
+	if totalFindings == 0 {
+		return Gate5Summary{
+			TotalFindings:                0,
+			SampleSize:                   0,
+			NonEmptyLOC:                  nonEmptyLOC,
+			Counts:                       counts,
+			FactuallyWrong:               0,
+			AcceptanceRate:               1.0,
+			EstimatedSuppressionsPerKLOC: 0.0,
+			Gate1Pass:                    true,
+			Gate5Pass:                    true,
+		}, nil
+	}
+
+	sampleSize := len(labels)
+	accepted := counts[AuditAccepted]
+	factuallyWrong := counts[AuditFactuallyWrong]
+	requiresSuppression := counts[AuditPolicyNoise] + counts[AuditKnownLimitation] + factuallyWrong
+
+	acceptanceRate := float64(accepted) / float64(sampleSize)
+	var estSuppressionsPerKLOC float64
+	if sampleSize == totalFindings {
+		estSuppressionsPerKLOC = float64(requiresSuppression) * 1000.0 / float64(nonEmptyLOC)
+	} else {
+		estSuppressionsPerKLOC = (float64(totalFindings) * float64(requiresSuppression) * 1000.0) /
+			(float64(sampleSize) * float64(nonEmptyLOC))
+	}
+
+	// Exact rational >= 7/10 check avoids binary floating-point rounding drift
+	// on exact 70% ratios such as 203/290.
+	acceptancePass := int64(accepted)*10 >= int64(sampleSize)*7
+	gate1Pass := factuallyWrong == 0
+	gate5Pass := acceptancePass && estSuppressionsPerKLOC <= Gate5MaxSuppressionsPerKLOC
+
+	return Gate5Summary{
+		TotalFindings:                totalFindings,
+		SampleSize:                   sampleSize,
+		NonEmptyLOC:                  nonEmptyLOC,
+		Counts:                       counts,
+		FactuallyWrong:               factuallyWrong,
+		AcceptanceRate:               acceptanceRate,
+		EstimatedSuppressionsPerKLOC: estSuppressionsPerKLOC,
+		Gate1Pass:                    gate1Pass,
+		Gate5Pass:                    gate5Pass,
+	}, nil
+}
+
+// FormatGate5Summary renders a concise, deterministic text summary of s.
+func FormatGate5Summary(s Gate5Summary) string {
+	passFail := func(ok bool) string {
+		if ok {
+			return "PASS"
+		}
+		return "FAIL"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Gate 5 Audit Summary: sampled=%d / total=%d findings | Non-empty LOC=%d (%.2f KLOC)\n",
+		s.SampleSize, s.TotalFindings, s.NonEmptyLOC, float64(s.NonEmptyLOC)/1000.0)
+	fmt.Fprintf(&b, "Labels: accepted=%d, policy-noise=%d, known-limitation=%d, factually-wrong=%d\n",
+		s.Counts[AuditAccepted],
+		s.Counts[AuditPolicyNoise],
+		s.Counts[AuditKnownLimitation],
+		s.Counts[AuditFactuallyWrong])
+	fmt.Fprintf(&b, "Acceptance rate: %.2f%% (threshold >= %.2f%%)\n",
+		s.AcceptanceRate*100.0, Gate5MinAcceptanceRate*100.0)
+	fmt.Fprintf(&b, "Estimated suppressions/KLOC: %.2f (threshold <= %.2f)\n",
+		s.EstimatedSuppressionsPerKLOC, Gate5MaxSuppressionsPerKLOC)
+	fmt.Fprintf(&b, "Gate 1 (factually-wrong == 0): %s | Gate 5 (acceptance & suppressions/KLOC): %s\n",
+		passFail(s.Gate1Pass), passFail(s.Gate5Pass))
+	return b.String()
+}

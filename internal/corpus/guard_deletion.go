@@ -137,9 +137,12 @@ type loopBreakCollector struct {
 type breakTarget struct {
 	label     string
 	collector *loopBreakCollector
+	contDepth int
+	loopDepth int
 }
 
 type enclosingLoopEntry struct {
+	label     string
 	loop      ast.Node
 	contDepth int
 }
@@ -782,8 +785,12 @@ func scanNestedStmtGuardsWithLabel(
 		return scanForStmtGuards(ctx, s, facts, label)
 
 	case *ast.RangeStmt:
-		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
-		scanRangeStmtGuards(ctx, s, facts)
+		ctx.breakStack = append(ctx.breakStack, breakTarget{
+			label:     label,
+			contDepth: len(ctx.continuationStack),
+			loopDepth: len(ctx.enclosingLoops),
+		})
+		scanRangeStmtGuards(ctx, s, facts, label)
 		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 		return facts, false
 
@@ -916,7 +923,12 @@ func scanSwitchStmtGuards(
 	}
 
 	col := &loopBreakCollector{}
-	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	ctx.breakStack = append(ctx.breakStack, breakTarget{
+		label:     label,
+		collector: col,
+		contDepth: len(ctx.continuationStack),
+		loopDepth: len(ctx.enclosingLoops),
+	})
 	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
@@ -954,7 +966,12 @@ func scanTypeSwitchStmtGuards(
 	}
 
 	col := &loopBreakCollector{}
-	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	ctx.breakStack = append(ctx.breakStack, breakTarget{
+		label:     label,
+		collector: col,
+		contDepth: len(ctx.continuationStack),
+		loopDepth: len(ctx.enclosingLoops),
+	})
 	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
@@ -989,7 +1006,12 @@ func scanSelectStmtGuards(
 	}
 
 	col := &loopBreakCollector{}
-	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	ctx.breakStack = append(ctx.breakStack, breakTarget{
+		label:     label,
+		collector: col,
+		contDepth: len(ctx.continuationStack),
+		loopDepth: len(ctx.enclosingLoops),
+	})
 	exits := scanCommClauses(ctx, s.Body.List, facts)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
@@ -1125,10 +1147,16 @@ func scanForStmtGuards(
 	applyCondTrueFacts(ctx, bodyFacts, s.Cond)
 
 	col := &loopBreakCollector{}
-	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	ctx.breakStack = append(ctx.breakStack, breakTarget{
+		label:     label,
+		collector: col,
+		contDepth: len(ctx.continuationStack),
+		loopDepth: len(ctx.enclosingLoops),
+	})
 	ctx.activeLoops[s] = true
 	if !ctx.factsOnly {
 		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
+			label:     label,
 			loop:      s,
 			contDepth: len(ctx.continuationStack),
 		})
@@ -1178,7 +1206,7 @@ func scanForStmtGuards(
 	return merged, false
 }
 
-func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]ptrFacts) {
+func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]ptrFacts, label string) {
 	info := ctx.pkg.TypesInfo
 	scanExprFuncLits(ctx, s.X, facts)
 	if !isUnevaluatedRangeExpr(info, s) {
@@ -1220,6 +1248,7 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 	ctx.activeLoops[s] = true
 	if !ctx.factsOnly {
 		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
+			label:     label,
 			loop:      s,
 			contDepth: len(ctx.continuationStack),
 		})
@@ -1408,6 +1437,20 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	hasClosure := !hasDirect && stmtListHasClosureOnlyUseAliases(info, trailing, initialAliases)
 	if !hasDirect && !hasClosure {
 		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
+			if len(ctx.continuationStack) > 0 || len(ctx.enclosingLoops) > 0 {
+				if reason := classifyPreGuardIneligibility(ctx, targetPath, facts); reason != "" {
+					ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+						Site:   site,
+						Reason: reason,
+					})
+					return true
+				}
+				postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
+				if enclosingReason := classifyPostResEnclosingUse(ctx, stmt, postRes); enclosingReason != "" {
+					ctx.recordUnsupported(enclosingReason)
+					return true
+				}
+			}
 			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 				Site:   site,
 				Reason: "only used in non-panicking operation",
@@ -1423,7 +1466,20 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
-	if reason := classifyGuardIneligibility(ctx, targetPath, initialAliases, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
+	if reason := classifyPreGuardIneligibility(ctx, targetPath, facts); reason != "" {
+		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+			Site:   site,
+			Reason: reason,
+		})
+		return true
+	}
+	if reason := classifyPostGuardIneligibility(ctx, targetPath, initialAliases, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
+		if len(postRes.postUses) == 0 && reason != unsupportedUntrackedControlFlow {
+			if enclosingReason := classifyPostResEnclosingUse(ctx, stmt, postRes); enclosingReason != "" {
+				ctx.recordUnsupported(enclosingReason)
+				return true
+			}
+		}
 		switch reason {
 		case unsupportedUntrackedControlFlow, unsupportedNonInheritableClosureOnlyDeref, unsupportedUnclassifiedUse:
 			ctx.recordUnsupported(reason)

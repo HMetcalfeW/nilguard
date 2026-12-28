@@ -26,6 +26,11 @@ type Finding struct {
 }
 
 // Report summarizes an analysis run over a directory.
+//
+// Suppressions and SuppressionsPerKLOC measure existing `//nolint:nilguard`
+// directives present in the analyzed source files; they are distinct from
+// Gate5Summary.EstimatedSuppressionsPerKLOC, which extrapolates audited Gate 5
+// requires-suppression findings across the corpus.
 type Report struct {
 	Target              string
 	Strict              bool

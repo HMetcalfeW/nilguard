@@ -2546,6 +2546,20 @@ func TestOptInLocalCorpus(t *testing.T) {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d untracked-control-flow unsupported guard(s), want 0 (all=%v)",
 					spec.Name, n, recallRep.UnsupportedByReason)
 			}
+			minTotalGuardsByRepo := map[string]int{
+				"chi":                3,
+				"pgx":                7,
+				"connect-go":         4,
+				"controller-runtime": 18,
+				"cobra":              8,
+			}
+			maxIneligibleByRepo := map[string]int{
+				"chi":                0,
+				"pgx":                2,
+				"connect-go":         3,
+				"controller-runtime": 6,
+				"cobra":              0,
+			}
 			maxUnsupportedByRepo := map[string]int{
 				"chi":                3,
 				"pgx":                3,
@@ -2553,9 +2567,27 @@ func TestOptInLocalCorpus(t *testing.T) {
 				"controller-runtime": 18,
 				"cobra":              5,
 			}
-			if maxAllowed, ok := maxUnsupportedByRepo[spec.Name]; ok && recallRep.Unsupported > maxAllowed {
+			if maxAllowed, ok := maxUnsupportedByRepo[spec.Name]; !ok {
+				t.Errorf("RunGuardDeletionPackages(%s) missing maxUnsupportedByRepo pin", spec.Name)
+			} else if recallRep.Unsupported > maxAllowed {
 				t.Errorf("RunGuardDeletionPackages(%s) unsupported=%d exceeds upper bound %d (%v)",
 					spec.Name, recallRep.Unsupported, maxAllowed, recallRep.UnsupportedByReason)
+			}
+			if maxInelig, ok := maxIneligibleByRepo[spec.Name]; !ok {
+				t.Errorf("RunGuardDeletionPackages(%s) missing maxIneligibleByRepo pin", spec.Name)
+			} else if recallRep.Ineligible > maxInelig {
+				ineligByReason := make(map[string]int)
+				for _, ig := range recallRep.IneligibleGuards {
+					ineligByReason[ig.Reason]++
+				}
+				t.Errorf("RunGuardDeletionPackages(%s) ineligible=%d exceeds upper bound %d (%v)",
+					spec.Name, recallRep.Ineligible, maxInelig, ineligByReason)
+			}
+			if minTotal, ok := minTotalGuardsByRepo[spec.Name]; !ok {
+				t.Errorf("RunGuardDeletionPackages(%s) missing minTotalGuardsByRepo pin", spec.Name)
+			} else if recallRep.TotalGuards < minTotal {
+				t.Errorf("RunGuardDeletionPackages(%s) total=%d is below lower bound %d (ineligible=%d, unsupported=%d)",
+					spec.Name, recallRep.TotalGuards, minTotal, recallRep.Ineligible, recallRep.Unsupported)
 			}
 			if recallRep.TotalGuards == 0 {
 				t.Errorf("RunGuardDeletionPackages(%s) found 0 eligible guards (ineligible=%d, unsupported=%d)",

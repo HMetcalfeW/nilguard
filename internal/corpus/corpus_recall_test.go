@@ -12782,6 +12782,7 @@ func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
 
 	gpRInnerP := bareVarPath(vR).appendField(fldInner).appendField(fldP)
 	gpC1InnerP := bareVarPath(vC1).appendField(fldInner).appendField(fldP)
+	gpC1Ptr := bareVarPath(vC1).appendField(fldPtr)
 	gpC1PtrP := bareVarPath(vC1).appendField(fldPtr).appendField(fldP)
 	if !suffixCrossesPtrOrMap(gpRInnerP, 0) {
 		t.Fatal("r.Inner.P crosses pointer root r")
@@ -12793,7 +12794,7 @@ func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
 		t.Fatal("c1.Ptr.P crosses pointer field Ptr")
 	}
 
-	var eq map[pathID][]pathID
+	var eq eqPartition
 	linkEqPartitionGroup(&eq, []pathID{idR, idReq})
 	linkEqPartitionGroup(&eq, []pathID{idC1, idC2})
 
@@ -12809,15 +12810,35 @@ func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
 	if expanded := expandEqPathsWithPrefixes(pt, eq, pt.intern(gpC1InnerP)); len(expanded) != 2 {
 		t.Fatalf("expandEqPathsWithPrefixes(c1.Inner.P) len = %d, want 2 (unmodified struct read alias)", len(expanded))
 	}
-	unlinkValueStructPrefixesInPartition(pt, eq, gpC1InnerP)
-	if len(eq[idC1]) != 0 || len(eq[idC2]) != 0 {
-		t.Fatalf("unlinkValueStructPrefixesInPartition should unlink c1 == c2, got %v", eq)
+	recordValueStructDivergenceInPartition(pt, &eq, gpC1InnerP)
+	if expanded := expandEqPathsWithPrefixes(pt, eq, pt.intern(gpC1InnerP)); len(expanded) != 1 {
+		t.Fatalf("expandEqPathsWithPrefixes(c1.Inner.P) after divergence = %v, want only c1.Inner.P", expanded)
 	}
+	if expanded := expandEqPathsWithPrefixes(pt, eq, idC1); len(expanded) != 1 {
+		t.Fatalf("expandEqPathsWithPrefixes(c1) after divergence = %v, want only c1 (whole struct diverged)", expanded)
+	}
+	if expanded := expandEqPathsWithPrefixes(pt, eq, pt.intern(gpC1Ptr)); len(expanded) != 2 {
+		t.Fatalf("expandEqPathsWithPrefixes(c1.Ptr) after c1.Inner.P divergence = %v, want 2 (sibling preserved)", expanded)
+	}
+	if targets := expandStorageWriteTargets(pt, eq, gpC1PtrP); len(targets) != 2 {
+		t.Fatalf("expandStorageWriteTargets(c1.Ptr.P) after c1.Inner.P divergence len = %d, want 2 (sibling Ptr preserved)", len(targets))
+	}
+	recordValueStructDivergenceInPartition(pt, &eq, gpC1Ptr)
+	if targets := expandStorageWriteTargets(pt, eq, gpC1PtrP); len(targets) != 1 {
+		t.Fatalf("expandStorageWriteTargets(c1.Ptr.P) after c1.Ptr divergence len = %d, want 1", len(targets))
+	}
+
 	facts := make(map[pathID]ptrFacts)
 	linkEqGroup(facts, []pathID{idC1, idC2})
-	unlinkValueStructPrefixesInFacts(pt, facts, gpC1InnerP)
-	if len(facts[idC1].eqAliases) != 0 || len(facts[idC2].eqAliases) != 0 {
-		t.Fatalf("unlinkValueStructPrefixesInFacts should unlink c1 == c2, got %v", facts)
+	recordValueStructDivergenceInFacts(pt, facts, gpC1InnerP)
+	if expanded := expandFactsEqPathsWithPrefixes(pt, facts, pt.intern(gpC1InnerP)); len(expanded) != 1 {
+		t.Fatalf("expandFactsEqPathsWithPrefixes(c1.Inner.P) after divergence = %v, want 1", expanded)
+	}
+	if expanded := expandFactsEqPathsWithPrefixes(pt, facts, idC1); len(expanded) != 1 {
+		t.Fatalf("expandFactsEqPathsWithPrefixes(c1) after divergence = %v, want 1", expanded)
+	}
+	if expanded := expandFactsEqPathsWithPrefixes(pt, facts, pt.intern(gpC1Ptr)); len(expanded) != 2 {
+		t.Fatalf("expandFactsEqPathsWithPrefixes(c1.Ptr) after c1.Inner.P divergence = %v, want 2 (sibling preserved)", expanded)
 	}
 
 	// pathInvalidatedByIndexedContainerAliases & expandContainerAliases.
@@ -12835,7 +12856,7 @@ func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
 		depth:    1,
 		display:  `m1["a"]`,
 	}
-	var mapEq map[pathID][]pathID
+	var mapEq eqPartition
 	linkEqPartitionGroup(&mapEq, []pathID{pt.bareVar(vM1), pt.bareVar(vM2)})
 	containers := expandContainerAliases(pt, mapEq, gpM2)
 	if len(containers) != 2 {
@@ -12860,7 +12881,7 @@ func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
 	vC := types.NewVar(token.NoPos, pkg, "c", ptrIntT)
 	gpA, gpB, gpC := bareVarPath(vA), bareVarPath(vB), bareVarPath(vC)
 	nnMap := map[pathID]bool{pt.bareVar(vA): true}
-	added := propagateEqualPairsIntoMap(pt, [][2]guardPath{{gpA, gpB}, {gpC, gpB}}, nnMap, nil, nil)
+	added := propagateEqualPairsIntoMap(pt, [][2]guardPath{{gpA, gpB}, {gpC, gpB}}, nnMap, nil, eqPartition{})
 	if len(added) != 2 || !nnMap[pt.bareVar(vB)] || !nnMap[pt.bareVar(vC)] {
 		t.Fatalf("propagateEqualPairsIntoMap = %v, map=%v", added, nnMap)
 	}
@@ -13275,5 +13296,629 @@ func TestOpusRound2DeepFlowAndLoopCoverage(t *testing.T) {
 		if !eligLines[ln] {
 			t.Errorf("line %d (%s) expected Eligible; ineligReason=%q", ln, marker, ineligByLine[ln])
 		}
+	}
+}
+
+// TestIndependentHandWrittenOracleOpusRound3 is an independent hand-written
+// oracle test (sharing zero helpers with guard_deletion.go, guard_eligibility.go,
+// or guard_paths.go) covering Opus 5.6 round-3 findings #1 (enclosing-block and
+// loop-back-edge uses before trailing-only Ineligible) and #4 (per-suffix
+// divergence tracking on struct-value copies).
+func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround3\n\ngo 1.24\n")
+
+	src := strings.Join([]string{
+		`package opusround3`,                       // 1
+		``,                                         // 2
+		`type S struct{ Name string }`,             // 3
+		`func (s *S) Handle() {}`,                  // 4
+		``,                                         // 5
+		`type DB struct{ Host string }`,            // 6
+		`type Logger struct{ Name string }`,        // 7
+		`type Cache struct{ Key string }`,          // 8
+		`type Profile struct{ Bio string }`,        // 9
+		`type User struct{ Profile *Profile }`,     // 10
+		`type Inner struct{ DB *DB; Log *Logger }`, // 11
+		`type Config struct {`,                     // 12
+		`	DB    *DB`,                               // 13
+		`	Log   *Logger`,                           // 14
+		`	Cache *Cache`,                            // 15
+		`	User  *User`,                             // 16
+		`	Inner Inner`,                             // 17
+		`}`,                                        // 18
+		``,                                         // 19
+		`func register(func()) {}`,                 // 20
+		`func loadDB() *DB     { return nil }`,     // 21
+		``,                                         // 22
+		// --- Finding 1: Enclosing-block & loop-back-edge uses before trailing-only Ineligible ---
+		`func F1SwitchNonPanickingThenUse(k int, s *S) string {`, // 23
+		`	switch k {`,          // 24
+		`	case 1:`,             // 25
+		`		if s == nil {`,      // 26: Unsupported[use-after-enclosing-block]
+		`			return ""`,         // 27
+		`		}`,                  // 28
+		`		register(s.Handle)`, // 29
+		`	default:`,            // 30
+		`		return ""`,          // 31
+		`	}`,                   // 32
+		`	return s.Name`,       // 33
+		`}`,                    // 34
+		``,                     // 35
+		`func F1BareBlockNonPanickingThenUse(s *S) string {`, // 36
+		`	{`,                   // 37
+		`		if s == nil {`,      // 38: Unsupported[use-after-enclosing-block]
+		`			return ""`,         // 39
+		`		}`,                  // 40
+		`		register(s.Handle)`, // 41
+		`	}`,                   // 42
+		`	return s.Name`,       // 43
+		`}`,                    // 44
+		``,                     // 45
+		`func F1LoopTailNonPanickingPtr(n *S, count int) {`, // 46
+		`	for i := 0; i < count; i++ {`,                     // 47
+		`		if i > 0 {`,                                      // 48
+		`			_ = n.Name`,                                     // 49
+		`		}`,                                               // 50
+		`		if n == nil {`,                                   // 51: Unsupported[loop-back-edge-use]
+		`			return`,                                         // 52
+		`		}`,                                               // 53
+		`		register(n.Handle)`,                              // 54
+		`	}`,                                                // 55
+		`}`,                                                 // 56
+		``,                                                  // 57
+		`func F1LoopTailNonPanickingMap(m map[string]int, count int) {`, // 58
+		`	for i := 0; i < count; i++ {`,                                 // 59
+		`		if i > 0 {`,                                                  // 60
+		`			m["k"] = 1`,                                                 // 61
+		`		}`,                                                           // 62
+		`		if m == nil {`,                                               // 63: Unsupported[loop-back-edge-use]
+		`			return`,                                                     // 64
+		`		}`,                                                           // 65
+		`		_ = len(m)`,                                                  // 66
+		`	}`,                                                            // 67
+		`}`,                                                             // 68
+		``,                                                              // 69
+		`func F1SwitchUncondReassignNeg(k int, s *S) string {`, // 70
+		`	switch k {`,               // 71
+		`	case 1:`,                  // 72
+		`		if s == nil {`,           // 73: Ineligible (only used in non-panicking operation)
+		`			return ""`,              // 74
+		`		}`,                       // 75
+		`		register(s.Handle)`,      // 76
+		`		s = &S{Name: "default"}`, // 77
+		`	default:`,                 // 78
+		`		return ""`,               // 79
+		`	}`,                        // 80
+		`	return s.Name`,            // 81
+		`}`,                         // 82
+		``,                          // 83
+		`func F1SwitchCondReguardThenUse(k int, flag bool, s *S) string {`, // 84
+		`	switch k {`,      // 85
+		`	case 1:`,         // 86
+		`		if s == nil {`,  // 87: Unsupported[use-after-enclosing-block]
+		`			return ""`,     // 88
+		`		}`,              // 89
+		`		if flag {`,      // 90
+		`			if s != nil {`, // 91
+		`				_ = s.Name`,   // 92
+		`			}`,             // 93
+		`		}`,              // 94
+		`	default:`,        // 95
+		`		return ""`,      // 96
+		`	}`,               // 97
+		`	return s.Name`,   // 98
+		`}`,                // 99
+		``,                 // 100
+		// --- Finding 4: Per-suffix invalidation on struct-value copy links ---
+		`func F4StructCopySiblingGuardEligible(cfg Config) string {`, // 101
+		`	c2 := cfg`,           // 102
+		`	c2.DB = &DB{}`,       // 103
+		`	if c2.Log == nil {`,  // 104: Eligible & Detected (line 107 col 9: cfg.Log.Name)
+		`		return ""`,          // 105
+		`	}`,                   // 106
+		`	return cfg.Log.Name`, // 107
+		`}`,                    // 108
+		``,                     // 109
+		`func F4StructCopySiblingRedundant(cfg Config) string {`, // 110
+		`	c2 := cfg`,           // 111
+		`	c2.DB = &DB{}`,       // 112
+		`	if c2.Log == nil {`,  // 113: Ineligible (subsequent dereference independently nil-guarded)
+		`		return ""`,          // 114
+		`	}`,                   // 115
+		`	if cfg.Log == nil {`, // 116: Ineligible (already guarded by dominating nil check)
+		`		return ""`,          // 117
+		`	}`,                   // 118
+		`	return cfg.Log.Name`, // 119
+		`}`,                    // 120
+		``,                     // 121
+		`func F4StructCopyDivergedFieldNeg(cfg Config) string {`, // 122
+		`	c2 := cfg`,          // 123
+		`	c2.DB = &DB{}`,      // 124
+		`	if c2.DB == nil {`,  // 125: NOT linked to cfg.DB (no use of c2.DB -> neither Eligible nor Ineligible)
+		`		return ""`,         // 126
+		`	}`,                  // 127
+		`	return cfg.DB.Host`, // 128
+		`}`,                   // 129
+		``,                    // 130
+		`func F4StructCopyDivergedFieldBothEligible(cfg Config) string {`, // 131
+		`	c2 := cfg`,          // 132
+		`	c2.DB = loadDB()`,   // 133
+		`	if c2.DB == nil {`,  // 134: Eligible & Detected (line 137 col 6: c2.DB.Host)
+		`		return ""`,         // 135
+		`	}`,                  // 136
+		`	_ = c2.DB.Host`,     // 137
+		`	if cfg.DB == nil {`, // 138: Eligible & Detected (line 141 col 9: cfg.DB.Host)
+		`		return ""`,         // 139
+		`	}`,                  // 140
+		`	return cfg.DB.Host`, // 141
+		`}`,                   // 142
+		``,                    // 143
+		`func F4StructCopyNestedAndJoin(cfg Config, flag bool) string {`, // 144
+		`	o2 := cfg`,                // 145
+		`	o2.Inner.DB = &DB{}`,      // 146
+		`	if o2.Inner.Log == nil {`, // 147: Eligible & Detected (line 150 col 6: cfg.Inner.Log.Name)
+		`		return ""`,               // 148
+		`	}`,                        // 149
+		`	_ = cfg.Inner.Log.Name`,   // 150
+		`	c2 := cfg`,                // 151
+		`	if flag {`,                // 152
+		`		c2.DB = &DB{}`,           // 153
+		`	} else {`,                 // 154
+		`		c2.Log = &Logger{}`,      // 155
+		`	}`,                        // 156
+		`	if c2.Cache == nil {`,     // 157: Eligible & Detected (line 160 col 9: cfg.Cache.Key)
+		`		return ""`,               // 158
+		`	}`,                        // 159
+		`	return cfg.Cache.Key`,     // 160
+		`}`,                         // 161
+	}, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "opusround3.go"), src)
+
+	type oracleRule struct {
+		guardLine int
+		diagLine  int
+		diagCol   int
+		category  string
+		message   string
+	}
+	rules := []oracleRule{
+		{guardLine: 104, diagLine: 107, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "cfg.Log"`},
+		{guardLine: 134, diagLine: 137, diagCol: 6, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "c2.DB"`},
+		{guardLine: 138, diagLine: 141, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "cfg.DB"`},
+		{guardLine: 147, diagLine: 150, diagCol: 6, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "cfg.Inner.Log"`},
+		{guardLine: 157, diagLine: 160, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "cfg.Cache"`},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "opus_round3_handwritten_oracle",
+			Doc:  "independent hand-written oracle for Opus round-3 findings #1 and #4",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						ifStmt, ok := n.(*ast.IfStmt)
+						if !ok {
+							return true
+						}
+						if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+							mutatedLines[tf.Line(ifStmt.Pos())] = true
+						}
+						return true
+					})
+					for _, r := range rules {
+						if mutatedLines[r.guardLine] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(r.diagLine) + token.Pos(r.diagCol-1),
+								Category: r.category,
+								Message:  r.message,
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(opusround3): %v", err)
+	}
+
+	wantEligibleLines := []int{104, 134, 138, 147, 157}
+	gotEligibleLines := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
+	}
+	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
+		t.Fatalf("opusround3 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+			gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
+		rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("opusround3 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		73:  "only used in non-panicking operation",
+		113: "subsequent dereference independently nil-guarded",
+		116: "already guarded by dominating nil check",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("opusround3 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("opusround3 Ineligible line %d reason = %q, want %q", line, got, wantReason)
+		}
+	}
+
+	wantUnsupported := map[string]int{
+		"use-after-enclosing-block": 3, // lines 26, 38, 87
+		"loop-back-edge-use":        2, // lines 51, 63
+	}
+	if rep.Unsupported != 5 {
+		t.Fatalf("opusround3 Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+	}
+	for reason, wantCount := range wantUnsupported {
+		if got := rep.UnsupportedByReason[reason]; got != wantCount {
+			t.Errorf("opusround3 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+		}
+	}
+}
+
+func TestOpusRound3EdgeCasesAndDivergenceAlgebra(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround3edges\n\ngo 1.24\n")
+
+	src := strings.Join([]string{
+		`package opusround3edges`,
+		``,
+		`type S struct{ Name string }`,
+		`func (s *S) Handle() {}`,
+		`type DB struct{ Host string }`,
+		`type Logger struct{ Name string }`,
+		`type Profile struct{ Bio string }`,
+		`type User struct{ Profile *Profile }`,
+		`type Config struct {`,
+		`	DB   *DB`,
+		`	Log  *Logger`,
+		`	User *User`,
+		`	Arr  [2]*DB`,
+		`}`,
+		``,
+		`func register(func()) {}`,
+		`func loadDB() *DB     { return nil }`,
+		`func nextIdx() int    { return 0 }`,
+		``,
+		// 1. Escaping break (unlabeled & labeled) and continue (unlabeled & labeled) after non-panicking use
+		`func EscapingSwitchBreak(k int, flag bool, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // M:switch-break-unsup`,
+		`			return ""`,
+		`		}`,
+		`		if flag {`,
+		`			register(s.Handle)`,
+		`			break`,
+		`		}`,
+		`		return ""`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name`,
+		`}`,
+		``,
+		`func EscapingLabeledSwitchBreak(k int, s *S) string {`,
+		`outerSwitch:`,
+		`	switch k {`,
+		`	case 1:`,
+		`		for i := 0; i < 1; i++ {`,
+		`			if s == nil { // M:labeled-break-unsup`,
+		`				return ""`,
+		`			}`,
+		`			register(s.Handle)`,
+		`			break outerSwitch`,
+		`		}`,
+		`		return ""`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name`,
+		`}`,
+		``,
+		`func EscapingContinueAndLabeledContinue(flag bool, n1, n2 *S, count int) string {`,
+		`	for i := 0; i < count; i++ {`,
+		`		if i > 0 {`,
+		`			_ = n1.Name`,
+		`		}`,
+		`		if flag {`,
+		`			if n1 == nil { // M:continue-unsup`,
+		`				return ""`,
+		`			}`,
+		`			register(n1.Handle)`,
+		`			continue`,
+		`		}`,
+		`		return ""`,
+		`	}`,
+		`outerLoop:`,
+		`	for i := 0; i < count; i++ {`,
+		`		if i > 0 {`,
+		`			_ = n2.Name`,
+		`		}`,
+		`		for j := 0; j < 1; j++ {`,
+		`			if n2 == nil { // M:labeled-continue-unsup`,
+		`				return ""`,
+		`			}`,
+		`			register(n2.Handle)`,
+		`			continue outerLoop`,
+		`		}`,
+		`		return ""`,
+		`	}`,
+		`	return ""`,
+		`}`,
+		``,
+		// 2. Conditional reassign vs branch-wise unconditional reassign, unconditional return, and pre-guard non-nil
+		`func CondReassignThenEnclosingUse(k int, flag bool, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // M:cond-reassign-unsup`,
+		`			return ""`,
+		`		}`,
+		`		if flag {`,
+		`			s = &S{Name: "a"}`,
+		`			_ = s.Name`,
+		`		}`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name`,
+		`}`,
+		``,
+		`func BranchUncondReassignNeg(k int, flag bool, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // M:branch-uncond-reassign-inelig`,
+		`			return ""`,
+		`		}`,
+		`		if flag {`,
+		`			s = &S{Name: "a"}`,
+		`		} else {`,
+		`			s = &S{Name: "b"}`,
+		`		}`,
+		`		register(s.Handle)`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name`,
+		`}`,
+		``,
+		`func UncondReturnNeg(k int, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // M:uncond-return-inelig`,
+		`			return ""`,
+		`		}`,
+		`		register(s.Handle)`,
+		`		return ""`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name`,
+		`}`,
+		``,
+		`func PreGuardNonNilNeg() string {`,
+		`	known := &S{Name: "ok"}`,
+		`	{`,
+		`		if known == nil { // M:preguard-nonnil-inelig`,
+		`			return ""`,
+		`		}`,
+		`		register(known.Handle)`,
+		`	}`,
+		`	return known.Name`,
+		`}`,
+		``,
+		// 3. Copy chains (c3 := c2), diverged pointer-field write isolation, closure & sync IIFE & array field divergence
+		`func StructCopyChainDivergence(cfg Config) string {`,
+		`	c2 := cfg`,
+		`	c2.DB = loadDB()`,
+		`	c3 := c2`,
+		`	if c3.Log == nil { // M:chain-sibling-elig`,
+		`		return ""`,
+		`	}`,
+		`	_ = cfg.Log.Name`,
+		`	if c3.DB == nil { // M:chain-c3-db-elig`,
+		`		return ""`,
+		`	}`,
+		`	_ = c2.DB.Host`,
+		`	if cfg.DB == nil { // M:chain-cfg-db-elig`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		`func StructCopyDivergedPtrWriteIsolated(cfg Config) string {`,
+		`	if cfg.User == nil {`,
+		`		return ""`,
+		`	}`,
+		`	c4 := cfg`,
+		`	c4.User = &User{}`,
+		`	c4.User.Profile = &Profile{}`,
+		`	if cfg.User.Profile == nil { // M:diverged-ptr-write-elig`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.User.Profile.Bio`,
+		`}`,
+		``,
+		`func StructCopyClosureIIFEAndArrayDivergence(cfg1, cfg2, cfg3 Config) string {`,
+		`	c5 := cfg1`,
+		`	mut := func() { c5.DB = &DB{} }`,
+		`	mut()`,
+		`	if c5.Log == nil { // M:closure-sibling-elig`,
+		`		return ""`,
+		`	}`,
+		`	_ = cfg1.Log.Name`,
+		``,
+		`	c6 := cfg2`,
+		`	func() { c6.DB = &DB{} }()`,
+		`	if c6.Log == nil { // M:iife-sibling-elig`,
+		`		return ""`,
+		`	}`,
+		`	_ = cfg2.Log.Name`,
+		``,
+		`	c7 := cfg3`,
+		`	c7.Arr[nextIdx()] = &DB{}`,
+		`	if c7.Log == nil { // M:arr-sibling-elig`,
+		`		return ""`,
+		`	}`,
+		`	return cfg3.Log.Name`,
+		`}`,
+	}, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "edges3.go"), src)
+
+	targets, inelig, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(edges3): %v", err)
+	}
+	eligLines := make(map[int]bool, len(targets))
+	for _, tg := range targets {
+		eligLines[tg.site.Line] = true
+	}
+	ineligByLine := make(map[int]string, len(inelig))
+	for _, ig := range inelig {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	lines := strings.Split(src, "\n")
+	lineOf := func(substr string) int {
+		for i, l := range lines {
+			if strings.Contains(l, substr) {
+				return i + 1
+			}
+		}
+		t.Fatalf("line containing %q not found", substr)
+		return 0
+	}
+
+	for _, marker := range []string{
+		"M:switch-break-unsup",
+		"M:labeled-break-unsup",
+		"M:continue-unsup",
+		"M:labeled-continue-unsup",
+		"M:cond-reassign-unsup",
+	} {
+		ln := lineOf(marker)
+		if eligLines[ln] || ineligByLine[ln] != "" {
+			t.Errorf("line %d (%s) expected Unsupported; elig=%v inelig=%q", ln, marker, eligLines[ln], ineligByLine[ln])
+		}
+	}
+	if unsupported["use-after-enclosing-block"] != 3 || unsupported["loop-back-edge-use"] != 2 {
+		t.Errorf("edges3 unsupported = %v, want use-after-enclosing-block=3 loop-back-edge-use=2", unsupported)
+	}
+
+	for _, tc := range []struct {
+		marker string
+		want   string
+	}{
+		{"M:branch-uncond-reassign-inelig", "only used in non-panicking operation"},
+		{"M:uncond-return-inelig", "only used in non-panicking operation"},
+		{"M:preguard-nonnil-inelig", "non-nil origin: address-of expression (&...)"},
+	} {
+		ln := lineOf(tc.marker)
+		if got := ineligByLine[ln]; got != tc.want {
+			t.Errorf("line %d (%s) Ineligible reason = %q, want %q", ln, tc.marker, got, tc.want)
+		}
+	}
+
+	for _, marker := range []string{
+		"M:chain-sibling-elig",
+		"M:chain-c3-db-elig",
+		"M:chain-cfg-db-elig",
+		"M:diverged-ptr-write-elig",
+		"M:closure-sibling-elig",
+		"M:iife-sibling-elig",
+		"M:arr-sibling-elig",
+	} {
+		ln := lineOf(marker)
+		if !eligLines[ln] {
+			t.Errorf("line %d (%s) expected Eligible; inelig=%q", ln, marker, ineligByLine[ln])
+		}
+	}
+
+	// Direct algebra unit tests for diverged suffix normalization, joins, and bridged merges.
+	pkg := types.NewPackage("example.com/divalg", "divalg")
+	intT := types.Typ[types.Int]
+	ptrIntT := types.NewPointer(intT)
+	innerSt := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, pkg, "DB", ptrIntT, false),
+		types.NewField(token.NoPos, pkg, "Log", ptrIntT, false),
+	}, nil)
+	outerSt := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, pkg, "Inner", innerSt, false),
+		types.NewField(token.NoPos, pkg, "Cache", ptrIntT, false),
+	}, nil)
+	segInner := pathSeg{kind: segField, field: outerSt.Field(0)}
+	segCache := pathSeg{kind: segField, field: outerSt.Field(1)}
+	segDB := pathSeg{kind: segField, field: innerSt.Field(0)}
+	segLog := pathSeg{kind: segField, field: innerSt.Field(1)}
+
+	// Prefix subsumption & deduplication in addDivergedSuffix.
+	d := addDivergedSuffix(nil, []pathSeg{segInner, segDB})
+	d = addDivergedSuffix(d, []pathSeg{segInner, segDB})
+	if len(d) != 1 {
+		t.Fatalf("duplicate suffix len = %d, want 1", len(d))
+	}
+	d = addDivergedSuffix(d, []pathSeg{segInner})
+	if len(d) != 1 || len(d[0]) != 1 || !d[0][0].equal(segInner) {
+		t.Fatalf("shorter prefix should subsume longer suffix, got %+v", d)
+	}
+	d = addDivergedSuffix(d, []pathSeg{segInner, segLog})
+	if len(d) != 1 {
+		t.Fatalf("already-covered longer suffix should be skipped, got %+v", d)
+	}
+	d = unionDivergedSuffixes(d, [][]pathSeg{{segCache}})
+	if len(d) != 2 {
+		t.Fatalf("unionDivergedSuffixes len = %d, want 2", len(d))
+	}
+
+	// intersectEqPartitions unions diverged suffixes on surviving pairs.
+	pt := newPathTable()
+	v1 := types.NewVar(token.NoPos, pkg, "c1", outerSt)
+	v2 := types.NewVar(token.NoPos, pkg, "c2", outerSt)
+	v3 := types.NewVar(token.NoPos, pkg, "c3", outerSt)
+	id1, id2, id3 := pt.bareVar(v1), pt.bareVar(v2), pt.bareVar(v3)
+	var eqA, eqB eqPartition
+	linkEqPartitionGroup(&eqA, []pathID{id1, id2})
+	eqA.divergeSuffix(id1, []pathSeg{segInner, segDB})
+	linkEqPartitionGroup(&eqB, []pathID{id1, id2})
+	eqB.divergeSuffix(id2, []pathSeg{segInner, segLog})
+	joined := intersectEqPartitions(eqA, eqB)
+	if !suffixOverlapsDiverged(joined.divergedSuffixes(id1, id2), []pathSeg{segInner, segDB}) ||
+		!suffixOverlapsDiverged(joined.divergedSuffixes(id1, id2), []pathSeg{segInner, segLog}) ||
+		suffixOverlapsDiverged(joined.divergedSuffixes(id1, id2), []pathSeg{segCache}) {
+		t.Fatalf("intersectEqPartitions unexpected diverged suffixes: %+v", joined.divergedSuffixes(id1, id2))
+	}
+
+	// mergeEqPartitionIntoFacts bridges existing facts class {id2, id3} with saved {id1, id2} carrying divergence.
+	facts := make(map[pathID]ptrFacts)
+	linkEqGroup(facts, []pathID{id2, id3})
+	mergeEqPartitionIntoFacts(facts, eqA)
+	gp1DB := bareVarPath(v1).appendField(outerSt.Field(0)).appendField(innerSt.Field(0))
+	gp1Cache := bareVarPath(v1).appendField(outerSt.Field(1))
+	if exp := expandFactsEqPathsWithPrefixes(pt, facts, pt.intern(gp1DB)); len(exp) != 1 {
+		t.Fatalf("bridged merge diverged c1.Inner.DB expanded to %v, want len 1", exp)
+	}
+	if exp := expandFactsEqPathsWithPrefixes(pt, facts, pt.intern(gp1Cache)); len(exp) != 3 {
+		t.Fatalf("bridged merge sibling c1.Cache expanded to %v, want len 3", exp)
 	}
 }
