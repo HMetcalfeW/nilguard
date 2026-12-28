@@ -399,18 +399,18 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if math.Abs(s.EstimatedSuppressionsPerKLOC-2.0) > 1e-12 {
 			t.Errorf("EstimatedSuppressionsPerKLOC = %.15f, want 2.0", s.EstimatedSuppressionsPerKLOC)
 		}
-		if !s.Gate1Pass || !s.Gate5Pass {
-			t.Errorf("Gate1Pass=%v Gate5Pass=%v, want true/true", s.Gate1Pass, s.Gate5Pass)
+		if !s.FactuallyWrongZero || !s.Gate5Pass {
+			t.Errorf("FactuallyWrongZero=%v Gate5Pass=%v, want true/true", s.FactuallyWrongZero, s.Gate5Pass)
 		}
 
 		formatted := FormatGate5Summary(s)
 		for _, want := range []string{
-			"sampled=100 / total=200 findings",
+			"Gate 5a Audit Summary: sampled=100 / total=200 findings",
 			"Non-empty LOC=30000 (30.00 KLOC)",
 			"accepted=70, policy-noise=20, known-limitation=10, factually-wrong=0",
 			"Acceptance rate: 70.00% (threshold >= 70.00%)",
 			"Estimated suppressions/KLOC: 2.00 (threshold <= 2.00)",
-			"Gate 1 (factually-wrong == 0): PASS | Gate 5 (acceptance & suppressions/KLOC): PASS",
+			"Gate 5a factually-wrong == 0: PASS | Gate 5a (acceptance & suppressions/KLOC): PASS",
 		} {
 			if !strings.Contains(formatted, want) {
 				t.Errorf("FormatGate5Summary missing %q:\n%s", want, formatted)
@@ -431,8 +431,8 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if math.Abs(s.EstimatedSuppressionsPerKLOC-1.8) > 1e-12 {
 			t.Errorf("EstimatedSuppressionsPerKLOC = %f, want 1.80", s.EstimatedSuppressionsPerKLOC)
 		}
-		if !s.Gate1Pass || !s.Gate5Pass {
-			t.Errorf("Gate1Pass=%v Gate5Pass=%v, want true/true", s.Gate1Pass, s.Gate5Pass)
+		if !s.FactuallyWrongZero || !s.Gate5Pass {
+			t.Errorf("FactuallyWrongZero=%v Gate5Pass=%v, want true/true", s.FactuallyWrongZero, s.Gate5Pass)
 		}
 	})
 
@@ -447,23 +447,23 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		}
 	})
 
-	t.Run("factually-wrong fails Gate 1 and contributes to requires-suppression in Gate 5", func(t *testing.T) {
-		// 95 accepted, 5 factually-wrong => Gate1Pass=false, Gate5Pass=true (95% >= 70%, 0.5/KLOC <= 2.0)
+	t.Run("factually-wrong fails Gate 5a zero-check and contributes to requires-suppression in Gate 5a", func(t *testing.T) {
+		// 95 accepted, 5 factually-wrong => FactuallyWrongZero=false, Gate5Pass=true (95% >= 70%, 0.5/KLOC <= 2.0)
 		labels := makeLabels(95, 0, 0, 5)
 		s, err := ComputeGate5Summary(100, 10000, labels)
 		if err != nil {
 			t.Fatalf("ComputeGate5Summary(wrong): %v", err)
 		}
-		if s.FactuallyWrong != 5 || s.Gate1Pass || !s.Gate5Pass {
-			t.Errorf("FactuallyWrong=%d Gate1Pass=%v Gate5Pass=%v, want 5/false/true",
-				s.FactuallyWrong, s.Gate1Pass, s.Gate5Pass)
+		if s.FactuallyWrong != 5 || s.FactuallyWrongZero || !s.Gate5Pass {
+			t.Errorf("FactuallyWrong=%d FactuallyWrongZero=%v Gate5Pass=%v, want 5/false/true",
+				s.FactuallyWrong, s.FactuallyWrongZero, s.Gate5Pass)
 		}
 		if math.Abs(s.EstimatedSuppressionsPerKLOC-0.5) > 1e-12 {
 			t.Errorf("EstimatedSuppressionsPerKLOC = %f, want 0.50 (factually-wrong counted in requires-suppression)",
 				s.EstimatedSuppressionsPerKLOC)
 		}
 		formatted := FormatGate5Summary(s)
-		if !strings.Contains(formatted, "Gate 1 (factually-wrong == 0): FAIL | Gate 5 (acceptance & suppressions/KLOC): PASS") {
+		if !strings.Contains(formatted, "Gate 5a factually-wrong == 0: FAIL | Gate 5a (acceptance & suppressions/KLOC): PASS") {
 			t.Errorf("FormatGate5Summary unexpected verdicts:\n%s", formatted)
 		}
 	})
@@ -474,8 +474,8 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeGate5Summary(lowAcc): %v", err)
 		}
-		if !lowAcc.Gate1Pass || lowAcc.Gate5Pass {
-			t.Errorf("lowAcc Gate1Pass=%v Gate5Pass=%v, want true/false", lowAcc.Gate1Pass, lowAcc.Gate5Pass)
+		if !lowAcc.FactuallyWrongZero || lowAcc.Gate5Pass {
+			t.Errorf("lowAcc FactuallyWrongZero=%v Gate5Pass=%v, want true/false", lowAcc.FactuallyWrongZero, lowAcc.Gate5Pass)
 		}
 
 		// 80% acceptance but 2.01 suppressions/KLOC -> Gate5Pass=false
@@ -484,22 +484,22 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeGate5Summary(highSupp): %v", err)
 		}
-		if !highSupp.Gate1Pass || highSupp.Gate5Pass {
-			t.Errorf("highSupp Gate1Pass=%v Gate5Pass=%v (est=%.4f), want true/false",
-				highSupp.Gate1Pass, highSupp.Gate5Pass, highSupp.EstimatedSuppressionsPerKLOC)
+		if !highSupp.FactuallyWrongZero || highSupp.Gate5Pass {
+			t.Errorf("highSupp FactuallyWrongZero=%v Gate5Pass=%v (est=%.4f), want true/false",
+				highSupp.FactuallyWrongZero, highSupp.Gate5Pass, highSupp.EstimatedSuppressionsPerKLOC)
 		}
-		if !strings.Contains(FormatGate5Summary(highSupp), "Gate 5 (acceptance & suppressions/KLOC): FAIL") {
-			t.Errorf("FormatGate5Summary(highSupp) missing Gate 5 FAIL")
+		if !strings.Contains(FormatGate5Summary(highSupp), "Gate 5a (acceptance & suppressions/KLOC): FAIL") {
+			t.Errorf("FormatGate5Summary(highSupp) missing Gate 5a FAIL")
 		}
 	})
 
-	t.Run("zero total findings passes both gates cleanly without NaN", func(t *testing.T) {
+	t.Run("zero total findings passes both checks cleanly without NaN", func(t *testing.T) {
 		s, err := ComputeGate5Summary(0, 12000, nil)
 		if err != nil {
 			t.Fatalf("ComputeGate5Summary(0): %v", err)
 		}
-		if s.AcceptanceRate != 1.0 || s.EstimatedSuppressionsPerKLOC != 0.0 || !s.Gate1Pass || !s.Gate5Pass {
-			t.Errorf("zero findings summary = %+v, want Acceptance=1.0 Est=0.0 Gate1=true Gate5=true", s)
+		if s.AcceptanceRate != 1.0 || s.EstimatedSuppressionsPerKLOC != 0.0 || !s.FactuallyWrongZero || !s.Gate5Pass {
+			t.Errorf("zero findings summary = %+v, want Acceptance=1.0 Est=0.0 FactuallyWrongZero=true Gate5=true", s)
 		}
 	})
 
@@ -515,11 +515,11 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"zero nonEmptyLOC", 10, 0, makeLabels(10, 0, 0, 0), "nonEmptyLOC"},
 			{"negative nonEmptyLOC", 10, -5, makeLabels(10, 0, 0, 0), "nonEmptyLOC"},
 			{"more labels than findings", 5, 1000, makeLabels(6, 0, 0, 0), "exceeds totalFindings"},
-			{"empty labels with positive findings", 5, 1000, nil, "must equal Gate 5 sample size"},
-			{"undersized 1-label sample for 5000 findings", 5000, 1000000, []AuditLabel{AuditAccepted}, "must equal Gate 5 sample size"},
-			{"undersized 99-label sample for 5000 findings", 5000, 1000000, makeLabels(99, 0, 0, 0), "must equal Gate 5 sample size"},
-			{"intermediate 101-label sample for 200 findings", 200, 30000, makeLabels(101, 0, 0, 0), "must equal Gate 5 sample size (100) or full population (200)"},
-			{"undersized 29-label sample for 30 findings", 30, 5000, makeLabels(29, 0, 0, 0), "must equal Gate 5 sample size"},
+			{"empty labels with positive findings", 5, 1000, nil, "must equal Gate 5a sample size"},
+			{"undersized 1-label sample for 5000 findings", 5000, 1000000, []AuditLabel{AuditAccepted}, "must equal Gate 5a sample size"},
+			{"undersized 99-label sample for 5000 findings", 5000, 1000000, makeLabels(99, 0, 0, 0), "must equal Gate 5a sample size"},
+			{"intermediate 101-label sample for 200 findings", 200, 30000, makeLabels(101, 0, 0, 0), "must equal Gate 5a sample size (100) or full population (200)"},
+			{"undersized 29-label sample for 30 findings", 30, 5000, makeLabels(29, 0, 0, 0), "must equal Gate 5a sample size"},
 			{"invalid label value", 2, 1000, []AuditLabel{AuditAccepted, AuditLabel("bogus")}, "invalid Gate 5 audit label"},
 		}
 		for _, tc := range errCases {
@@ -605,7 +605,7 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports: %v", err)
 		}
-		if s.TotalFindings != 200 || s.NonEmptyLOC != 30000 || s.SampleSize != 100 || !s.Gate1Pass || !s.Gate5Pass {
+		if s.TotalFindings != 200 || s.NonEmptyLOC != 30000 || s.SampleSize != 100 || !s.FactuallyWrongZero || !s.Gate5Pass {
 			t.Fatalf("ComputeGate5SummaryFromReports summary = %+v, want 200 findings / 30000 LOC / PASS", s)
 		}
 		if s.Seed != DefaultGate5Seed || s.GOOS != "linux" || s.GOARCH != "amd64" || s.GoVersion != "go1.25.0" {
@@ -634,7 +634,7 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports(full 200): %v", err)
 		}
-		if fullSummary.SampleSize != 200 || fullSummary.TotalFindings != 200 || !fullSummary.Gate1Pass || !fullSummary.Gate5Pass ||
+		if fullSummary.SampleSize != 200 || fullSummary.TotalFindings != 200 || !fullSummary.FactuallyWrongZero || !fullSummary.Gate5Pass ||
 			fullSummary.Seed != DefaultGate5Seed || fullSummary.GOOS != "linux" || fullSummary.GOARCH != "amd64" || fullSummary.GoVersion != "go1.25.0" {
 			t.Errorf("fullSummary = %+v, want 200/200 PASS with seed & platform", fullSummary)
 		}
@@ -651,7 +651,7 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports(zero): %v", err)
 		}
-		if !zeroSummary.Gate1Pass || !zeroSummary.Gate5Pass || zeroSummary.NonEmptyLOC != 5000 ||
+		if !zeroSummary.FactuallyWrongZero || !zeroSummary.Gate5Pass || zeroSummary.NonEmptyLOC != 5000 ||
 			zeroSummary.Seed != DefaultGate5Seed || zeroSummary.GOOS != "linux" || zeroSummary.GOARCH != "amd64" || zeroSummary.GoVersion != "go1.25.0" {
 			t.Errorf("zeroSummary = %+v, want PASS with 5000 LOC and seed/platform", zeroSummary)
 		}
@@ -795,9 +795,9 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"zero summed NonEmptyLOC rejected", zeroLOCReports, DefaultGate5Seed, nil, "nonEmptyLOC"},
 			{"audited entries supplied for zero findings rejected", zeroReports, DefaultGate5Seed, audited[:1], "exceeds totalFindings (0)"},
 			{"audited entries exceeding totalFindings rejected", smallReports, DefaultGate5Seed, tooManySmall, "exceeds totalFindings"},
-			{"undersized 99-item sample rejected", reports, DefaultGate5Seed, audited[:99], "must equal Gate 5 sample size (100) or full population (200)"},
-			{"intermediate 101-item sample rejected", reports, DefaultGate5Seed, fullAudited[:101], "must equal Gate 5 sample size (100) or full population (200)"},
-			{"intermediate 199-item sample rejected", reports, DefaultGate5Seed, fullAudited[:199], "must equal Gate 5 sample size (100) or full population (200)"},
+			{"undersized 99-item sample rejected", reports, DefaultGate5Seed, audited[:99], "must equal Gate 5a sample size (100) or full population (200)"},
+			{"intermediate 101-item sample rejected", reports, DefaultGate5Seed, fullAudited[:101], "must equal Gate 5a sample size (100) or full population (200)"},
+			{"intermediate 199-item sample rejected", reports, DefaultGate5Seed, fullAudited[:199], "must equal Gate 5a sample size (100) or full population (200)"},
 			{"reordered sample rejected", reports, DefaultGate5Seed, reordered, "finding mismatch"},
 			{"mismatched Index rejected", reports, DefaultGate5Seed, badIndex, "has Index=99, want 3"},
 			{"duplicate sample entry rejected", reports, DefaultGate5Seed, duplicated, "finding mismatch"},
@@ -810,6 +810,286 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 				_, err := ComputeGate5SummaryFromReports(tc.reports, tc.seed, tc.audited)
 				if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
 					t.Errorf("ComputeGate5SummaryFromReports() err = %v, want substring %q", err, tc.wantSubstr)
+				}
+			})
+		}
+	})
+}
+
+func TestGate5bStrictSamplingAndSummary(t *testing.T) {
+	makeLabels := func(accepted, noise, lim, wrong int) []AuditLabel {
+		out := make([]AuditLabel, 0, accepted+noise+lim+wrong)
+		for range accepted {
+			out = append(out, AuditAccepted)
+		}
+		for range noise {
+			out = append(out, AuditPolicyNoise)
+		}
+		for range lim {
+			out = append(out, AuditKnownLimitation)
+		}
+		for range wrong {
+			out = append(out, AuditFactuallyWrong)
+		}
+		return out
+	}
+
+	makeStrictFindings := func(file string, n int) []Finding {
+		out := make([]Finding, n)
+		for i := range n {
+			out[i] = Finding{
+				File:     file,
+				Line:     i + 1,
+				Col:      7,
+				Category: "NG001",
+				Message:  fmt.Sprintf("strict-%03d", i),
+			}
+		}
+		return out
+	}
+
+	makeStrictManifestReports := func(counts map[string]int, locPerRepo int) []*Report {
+		manifest := DefaultManifest()
+		out := make([]*Report, 0, len(manifest))
+		for _, spec := range manifest {
+			out = append(out, &Report{
+				Repo:         spec.Name,
+				Commit:       spec.Commit,
+				Packages:     slices.Clone(spec.Packages),
+				Strict:       true,
+				ExcludeTests: true,
+				GOOS:         "linux",
+				GOARCH:       "amd64",
+				GoVersion:    "go1.25.0",
+				NonEmptyLOC:  locPerRepo,
+				Findings:     makeStrictFindings(spec.Name+".go", counts[spec.Name]),
+			})
+		}
+		return out
+	}
+
+	t.Run("SampleStrictFindings and SampleStrictReportFindings validate strict mode and match PCG seed 20260201", func(t *testing.T) {
+		if Gate5bSampleSeed != 20260201 || Gate5bSampleSize != 50 {
+			t.Fatalf("Gate 5b constants = (seed=%d, size=%d), want (20260201, 50)", Gate5bSampleSeed, Gate5bSampleSize)
+		}
+		reports := makeStrictManifestReports(map[string]int{
+			"chi":                20,
+			"pgx":                20,
+			"connect-go":         20,
+			"controller-runtime": 20,
+			"cobra":              20,
+		}, 4000)
+
+		s1, err := SampleStrictFindings(reports, Gate5bSampleSeed, Gate5bSampleSize)
+		if err != nil {
+			t.Fatalf("SampleStrictFindings: %v", err)
+		}
+		if len(s1) != Gate5bSampleSize || cap(s1) != Gate5bSampleSize {
+			t.Fatalf("len=%d cap=%d, want 50/50", len(s1), cap(s1))
+		}
+		revReports := slices.Clone(reports)
+		slices.Reverse(revReports)
+		s2, err := SampleStrictFindings(revReports, Gate5bSampleSeed, Gate5bSampleSize)
+		if err != nil {
+			t.Fatalf("SampleStrictFindings(reversed): %v", err)
+		}
+		if !slices.Equal(s1, s2) {
+			t.Fatalf("SampleStrictFindings not invariant to input report order")
+		}
+
+		// Independent golden check against PCG(20260201, 0) Fisher-Yates.
+		var all []SampledFinding
+		for _, rep := range reports {
+			for _, f := range rep.Findings {
+				all = append(all, SampledFinding{Repo: rep.Repo, Finding: f})
+			}
+		}
+		sortSampledFindings(all)
+		rng := rand.New(rand.NewPCG(Gate5bSampleSeed, 0))
+		for i := len(all) - 1; i > 0; i-- {
+			j := rng.IntN(i + 1)
+			all[i], all[j] = all[j], all[i]
+		}
+		if !slices.Equal(s1, all[:Gate5bSampleSize]) {
+			t.Fatalf("SampleStrictFindings golden mismatch")
+		}
+
+		singleSample, err := SampleStrictReportFindings(reports[0], Gate5bSampleSeed, 10)
+		if err != nil {
+			t.Fatalf("SampleStrictReportFindings: %v", err)
+		}
+		if len(singleSample) != 10 {
+			t.Fatalf("SampleStrictReportFindings len = %d, want 10", len(singleSample))
+		}
+		if _, err := SampleStrictReportFindings(nil, Gate5bSampleSeed, 10); err == nil {
+			t.Fatalf("SampleStrictReportFindings(nil) = nil, want error")
+		}
+
+		// Default-mode report must be rejected by strict sampler.
+		defaultRep := &Report{
+			Repo:         "chi",
+			Strict:       false,
+			ExcludeTests: true,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
+			Findings:     makeStrictFindings("chi.go", 5),
+		}
+		if _, err := SampleStrictReportFindings(defaultRep, Gate5bSampleSeed, 5); err == nil || !strings.Contains(err.Error(), "default-mode") {
+			t.Fatalf("SampleStrictReportFindings(default) err = %v, want default-mode error", err)
+		}
+	})
+
+	t.Run("ComputeGate5bSummary enforces only factually-wrong == 0", func(t *testing.T) {
+		// Low acceptance (10%) and very high policy-noise/known-limitation still PASS Gate 5b when factually-wrong == 0.
+		s, err := ComputeGate5bSummary(500, 1000, makeLabels(5, 35, 10, 0))
+		if err != nil {
+			t.Fatalf("ComputeGate5bSummary(pass): %v", err)
+		}
+		if s.TotalFindings != 500 || s.SampleSize != 50 || s.NonEmptyLOC != 1000 || s.FactuallyWrong != 0 || !s.FactuallyWrongZero || !s.Gate5bPass {
+			t.Fatalf("Gate5bSummary(pass) = %+v", s)
+		}
+		formatted := FormatGate5bSummary(s)
+		for _, want := range []string{
+			"Gate 5b (-strict) Audit Summary: sampled=50 / total=500 findings | Non-empty LOC=1000 (1.00 KLOC)",
+			"Labels: accepted=5, policy-noise=35, known-limitation=10, factually-wrong=0",
+			"Gate 5b factually-wrong == 0: PASS",
+		} {
+			if !strings.Contains(formatted, want) {
+				t.Errorf("FormatGate5bSummary missing %q:\n%s", want, formatted)
+			}
+		}
+
+		// Single factually-wrong finding fails Gate 5b even at 98% acceptance.
+		failSum, err := ComputeGate5bSummary(50, 50000, makeLabels(49, 0, 0, 1))
+		if err != nil {
+			t.Fatalf("ComputeGate5bSummary(fail): %v", err)
+		}
+		if failSum.FactuallyWrong != 1 || failSum.FactuallyWrongZero || failSum.Gate5bPass {
+			t.Fatalf("Gate5bSummary(fail) = %+v, want FactuallyWrong=1/false/false", failSum)
+		}
+		if !strings.Contains(FormatGate5bSummary(failSum), "Gate 5b factually-wrong == 0: FAIL") {
+			t.Errorf("FormatGate5bSummary(fail) missing FAIL:\n%s", FormatGate5bSummary(failSum))
+		}
+
+		// Zero strict findings passes cleanly.
+		zeroSum, err := ComputeGate5bSummary(0, 5000, nil)
+		if err != nil {
+			t.Fatalf("ComputeGate5bSummary(zero): %v", err)
+		}
+		if zeroSum.SampleSize != 0 || !zeroSum.FactuallyWrongZero || !zeroSum.Gate5bPass {
+			t.Fatalf("Gate5bSummary(zero) = %+v, want PASS", zeroSum)
+		}
+
+		// Invalid sample size (49 for 100 findings) or invalid label rejected.
+		if _, err := ComputeGate5bSummary(100, 5000, makeLabels(49, 0, 0, 0)); err == nil || !strings.Contains(err.Error(), "Gate 5b sample size (50)") {
+			t.Errorf("ComputeGate5bSummary(49/100) err = %v, want Gate 5b sample size error", err)
+		}
+		if _, err := ComputeGate5bSummary(1, 5000, []AuditLabel{"invalid"}); err == nil || !strings.Contains(err.Error(), "invalid Gate 5 audit label") {
+			t.Errorf("ComputeGate5bSummary(invalid label) err = %v", err)
+		}
+	})
+
+	t.Run("ComputeGate5bSummaryFromReports validates strict manifest reports and seed 20260201", func(t *testing.T) {
+		reports := makeStrictManifestReports(map[string]int{
+			"chi":                20,
+			"pgx":                20,
+			"connect-go":         20,
+			"controller-runtime": 20,
+			"cobra":              20,
+		}, 5000)
+		sample, err := SampleStrictFindings(reports, Gate5bSampleSeed, Gate5bSampleSize)
+		if err != nil {
+			t.Fatalf("SampleStrictFindings: %v", err)
+		}
+		labels := makeLabels(20, 20, 10, 0)
+		audited := make([]AuditedFinding, len(sample))
+		for i, sf := range sample {
+			audited[i] = AuditedFinding{Index: i, Finding: sf, Label: labels[i]}
+		}
+		s, err := ComputeGate5bSummaryFromReports(reports, Gate5bSampleSeed, audited)
+		if err != nil {
+			t.Fatalf("ComputeGate5bSummaryFromReports: %v", err)
+		}
+		if s.TotalFindings != 100 || s.SampleSize != 50 || s.NonEmptyLOC != 25000 || !s.FactuallyWrongZero || !s.Gate5bPass ||
+			s.Seed != Gate5bSampleSeed || s.GOOS != "linux" || s.GOARCH != "amd64" || s.GoVersion != "go1.25.0" {
+			t.Fatalf("ComputeGate5bSummaryFromReports = %+v", s)
+		}
+		formatted := FormatGate5bSummary(s)
+		if want := fmt.Sprintf("Audit inputs: seed=%d | platform=linux/amd64 (go1.25.0)", Gate5bSampleSeed); !strings.Contains(formatted, want) {
+			t.Errorf("FormatGate5bSummary missing %q:\n%s", want, formatted)
+		}
+
+		// Wrong seed (DefaultGate5Seed instead of Gate5bSampleSeed) rejected.
+		if _, err := ComputeGate5bSummaryFromReports(reports, DefaultGate5Seed, audited); err == nil || !strings.Contains(err.Error(), "must equal Gate5bSampleSeed") {
+			t.Errorf("ComputeGate5bSummaryFromReports(wrong seed) err = %v", err)
+		}
+		// Default-mode report rejected.
+		badReports := makeStrictManifestReports(nil, 1000)
+		badReports[0].Strict = false
+		if _, err := ComputeGate5bSummaryFromReports(badReports, Gate5bSampleSeed, nil); err == nil || !strings.Contains(err.Error(), "default-mode") {
+			t.Errorf("ComputeGate5bSummaryFromReports(default report) err = %v", err)
+		}
+		// Zero LOC rejected inside ComputeGate5bSummary delegation.
+		zeroLOC := makeStrictManifestReports(nil, 0)
+		if _, err := ComputeGate5bSummaryFromReports(zeroLOC, Gate5bSampleSeed, nil); err == nil || !strings.Contains(err.Error(), "nonEmptyLOC") {
+			t.Errorf("ComputeGate5bSummaryFromReports(zero LOC) err = %v", err)
+		}
+		// Zero findings passes cleanly.
+		zeroReports := makeStrictManifestReports(nil, 1000)
+		zs, err := ComputeGate5bSummaryFromReports(zeroReports, Gate5bSampleSeed, nil)
+		if err != nil || !zs.Gate5bPass || zs.NonEmptyLOC != 5000 {
+			t.Fatalf("ComputeGate5bSummaryFromReports(zero) = (%+v, %v)", zs, err)
+		}
+	})
+
+	t.Run("ComputeGate1Verdict requires all three surfaces (fixtures + Gate 5a + Gate 5b)", func(t *testing.T) {
+		pass5a, err := ComputeGate5Summary(100, 10000, makeLabels(80, 20, 0, 0))
+		if err != nil {
+			t.Fatalf("pass5a: %v", err)
+		}
+		fail5a, err := ComputeGate5Summary(100, 10000, makeLabels(99, 0, 0, 1))
+		if err != nil {
+			t.Fatalf("fail5a: %v", err)
+		}
+		pass5b, err := ComputeGate5bSummary(50, 10000, makeLabels(20, 20, 10, 0))
+		if err != nil {
+			t.Fatalf("pass5b: %v", err)
+		}
+		fail5b, err := ComputeGate5bSummary(50, 10000, makeLabels(49, 0, 0, 1))
+		if err != nil {
+			t.Fatalf("fail5b: %v", err)
+		}
+
+		allPass := ComputeGate1Verdict(true, pass5a, pass5b)
+		if !allPass.Pass || !allPass.FixturesPass || !allPass.Gate5aPass || !allPass.Gate5bPass {
+			t.Fatalf("allPass = %+v, want all true", allPass)
+		}
+		if got := FormatGate1Verdict(allPass); got != "Gate 1 (factually-wrong == 0 across fixtures, Gate 5a, Gate 5b): PASS (fixtures=PASS, gate5a=PASS, gate5b=PASS)\n" {
+			t.Errorf("FormatGate1Verdict(allPass) = %q", got)
+		}
+
+		// Failing any single surface fails Gate 1.
+		for _, tc := range []struct {
+			name     string
+			fixtures bool
+			g5a      Gate5Summary
+			g5b      Gate5bSummary
+			wantStr  string
+		}{
+			{"fixtures fail", false, pass5a, pass5b, "FAIL (fixtures=FAIL, gate5a=PASS, gate5b=PASS)"},
+			{"gate5a fail", true, fail5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"gate5b fail", true, pass5a, fail5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"uninitialized gate5a rejected", true, Gate5Summary{FactuallyWrongZero: true}, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"uninitialized gate5b rejected", true, pass5a, Gate5bSummary{FactuallyWrongZero: true}, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				v := ComputeGate1Verdict(tc.fixtures, tc.g5a, tc.g5b)
+				if v.Pass {
+					t.Errorf("ComputeGate1Verdict(%s).Pass = true, want false (%+v)", tc.name, v)
+				}
+				if got := FormatGate1Verdict(v); !strings.Contains(got, tc.wantStr) {
+					t.Errorf("FormatGate1Verdict(%s) = %q, want substring %q", tc.name, got, tc.wantStr)
 				}
 			})
 		}

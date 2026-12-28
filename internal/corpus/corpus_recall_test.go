@@ -1289,6 +1289,8 @@ func TestPackagesEnvOverridesPollutedGoVars(t *testing.T) {
 			"GOPPC64=power10",
 			"GORISCV64=rva22u64",
 			"GOWASM=satconv",
+			"GOCACHEPROG=/tmp/evil-cacheprog",
+			"GOFIPS140=v1.0.0",
 		}
 
 		withMod := buildPackagesEnv(base, true)
@@ -1318,6 +1320,8 @@ func TestPackagesEnvOverridesPollutedGoVars(t *testing.T) {
 			"GOPPC64=",
 			"GORISCV64=",
 			"GOWASM=",
+			"GOCACHEPROG=",
+			"GOFIPS140=",
 		}
 		if !slices.Equal(withMod, wantWithMod) {
 			t.Errorf("buildPackagesEnv(hasMod=true) = %v, want %v", withMod, wantWithMod)
@@ -1354,6 +1358,8 @@ func TestPackagesEnvOverridesPollutedGoVars(t *testing.T) {
 		t.Setenv("GOPPC64", "power10")
 		t.Setenv("GORISCV64", "rva22u64")
 		t.Setenv("GOWASM", "satconv")
+		t.Setenv("GOCACHEPROG", "/nonexistent/cacheprog")
+		t.Setenv("GOFIPS140", "v1.0.0")
 
 		env := packagesEnv(true)
 		wantVals := map[string]string{
@@ -1380,6 +1386,8 @@ func TestPackagesEnvOverridesPollutedGoVars(t *testing.T) {
 			"GOPPC64":          "",
 			"GORISCV64":        "",
 			"GOWASM":           "",
+			"GOCACHEPROG":      "",
+			"GOFIPS140":        "",
 		}
 		gotVals := make(map[string][]string)
 		for _, kv := range env {
@@ -2831,26 +2839,34 @@ func BranchMinDepthStaysInScope(flag bool, req *Req, fresh *Profile) string {
 		if err != nil {
 			t.Fatalf("findGuardTargets(accumdepth): %v", err)
 		}
-		// CopyExceedsDepth3: u.Addr.Owner has accumulated depth 2+2=4 -> path-too-deep (1).
-		// SequentialNextChainExceedsDepth3: bare local `n` stays eligible, while compound path
-		// `n.Next` after 3 hops has accumulated depth 3+1=4 -> path-too-deep (1).
-		// BareLocalFromDeepPathStaysEligible: bare local `owner` copied from depth-4 path stays eligible!
-		// BranchMinDepthStaysInScope: min(2, 0)=0, so u.Addr.Owner has depth 2 <= 3 -> eligible!
-		if unsupported["path-too-deep"] != 2 {
-			t.Fatalf("accumdepth unsupported = %v, want path-too-deep=2", unsupported)
+		// Per [R-PATH], copying into a bare local resets path depth to 0 (provenance
+		// exportedDepth is separate from path depth and Gate 4 runs in -strict mode):
+		// - CopyExceedsDepth3: u.Addr.Owner has path depth 2 <= 3 -> eligible.
+		// - SequentialNextChainExceedsDepth3: n.Next has path depth 1 <= 3 -> eligible.
+		// - BareLocalFromDeepPathStaysEligible: bare local `owner` has path depth 0 -> eligible.
+		// - BranchMinDepthStaysInScope: u.Addr.Owner has path depth 2 <= 3 -> eligible.
+		if unsupported["path-too-deep"] != 0 {
+			t.Fatalf("accumdepth unsupported = %v, want path-too-deep=0", unsupported)
 		}
-		foundBranchOwner := false
+		foundOwnerCount := 0
 		foundBareOwner := false
+		foundNext := false
 		for _, gt := range targets {
 			if gt.site.Pointer == "u.Addr.Owner" {
-				foundBranchOwner = true
+				foundOwnerCount++
 			}
 			if gt.site.Pointer == "owner" {
 				foundBareOwner = true
 			}
+			if gt.site.Pointer == "n.Next" {
+				foundNext = true
+			}
 		}
-		if !foundBranchOwner {
-			t.Errorf("expected BranchMinDepthStaysInScope u.Addr.Owner to stay eligible via min-depth join; targets=%+v", targets)
+		if foundOwnerCount != 2 {
+			t.Errorf("expected both u.Addr.Owner guards eligible (path depth 2 <= 3), got %d; targets=%+v", foundOwnerCount, targets)
+		}
+		if !foundNext {
+			t.Errorf("expected SequentialNextChainExceedsDepth3 n.Next (path depth 1 <= 3) eligible; targets=%+v", targets)
 		}
 		if !foundBareOwner {
 			t.Errorf("expected BareLocalFromDeepPathStaysEligible bare local `owner` to remain eligible; targets=%+v", targets)
@@ -4289,7 +4305,7 @@ func GuardUseAfterEnclosingBlock(cond bool, u *User) string {
 	// StoredClosureReset(u), LinkedListTailGuard(pre-loop n, tail n) = 16.
 	// Ineligible: LoopGuarded (independently guarded), LoopInvalidated (already reported in baseline),
 	// GuardUseAfterEnclosingBlock (non-dominating branch guard: sibling path reaches use unguarded) = 3.
-	// Unsupported: compound-condition = 1 (0 loop-back-edge-use, 0 use-after-enclosing-block).
+	// Unsupported: compound-condition = 1.
 	if rep.TotalGuards != 16 || rep.Detected != 16 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
 		t.Fatalf("oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v; ineligible=%+v; unsupported=%v",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
@@ -4297,7 +4313,7 @@ func GuardUseAfterEnclosingBlock(cond bool, u *User) string {
 	if rep.Ineligible != 3 {
 		t.Fatalf("oracle Ineligible=%d, want 3; got=%+v", rep.Ineligible, rep.IneligibleGuards)
 	}
-	if rep.Unsupported != 1 || rep.UnsupportedByReason["compound-condition"] != 1 || rep.UnsupportedByReason["loop-back-edge-use"] != 0 || rep.UnsupportedByReason["use-after-enclosing-block"] != 0 {
+	if rep.Unsupported != 1 || rep.UnsupportedByReason["compound-condition"] != 1 {
 		t.Fatalf("oracle Unsupported=%d (%v), want 1 (compound-condition=1)", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	gotIneligible := map[int]string{}
@@ -5005,12 +5021,11 @@ func ExportedBothExportedTakesMinDepth(c bool, req *Req, fresh *Profile) string 
 		if err != nil {
 			t.Fatalf("findGuardTargets(originjoin): %v", err)
 		}
-		// ExportedMixedJoinKeepsExportedDepth: p joins (exported, 2) with (default-trusted, 0) -> keeps (exported, 2)!
-		// So p.Addr (2+1=3) stays eligible, and p.Addr.Owner (2+2=4 > 3) is unsupported path-too-deep (1)!
-		// ExportedBothExportedTakesMinDepth: p joins (exported, 2) with (exported, 0) -> min(2,0)=0!
-		// So p.Addr.Owner (0+2=2 <= 3) stays eligible!
-		if unsupported["path-too-deep"] != 1 {
-			t.Fatalf("originjoin unsupported = %v, want path-too-deep=1", unsupported)
+		// Per [R-PATH], copying into bare local `p` resets path depth to 0 in -strict mode,
+		// so p.Addr (depth 1) and p.Addr.Owner (depth 2) both remain eligible regardless of
+		// provenance exportedDepth joins.
+		if unsupported["path-too-deep"] != 0 {
+			t.Fatalf("originjoin unsupported = %v, want path-too-deep=0", unsupported)
 		}
 		eligibleLines := make(map[int]string)
 		for _, gt := range targets {
@@ -5019,8 +5034,8 @@ func ExportedBothExportedTakesMinDepth(c bool, req *Req, fresh *Profile) string 
 		if eligibleLines[22] != "p.Addr" {
 			t.Errorf("expected ExportedMixedJoinKeepsExportedDepth p.Addr (line 22) eligible; targets=%+v", targets)
 		}
-		if _, hasTooDeep := eligibleLines[25]; hasTooDeep {
-			t.Errorf("expected ExportedMixedJoinKeepsExportedDepth p.Addr.Owner (line 25) to be path-too-deep, got eligible")
+		if eligibleLines[25] != "p.Addr.Owner" {
+			t.Errorf("expected ExportedMixedJoinKeepsExportedDepth p.Addr.Owner (line 25) eligible; targets=%+v", targets)
 		}
 		if eligibleLines[45] != "p.Addr.Owner" {
 			t.Errorf("expected ExportedBothExportedTakesMinDepth p.Addr.Owner (line 45) eligible; targets=%+v", targets)
@@ -5339,13 +5354,16 @@ func DirectCopy(req *Req) string {
 		if ineligByLine[110] != "only used in non-panicking operation" {
 			t.Errorf("IneligibleCopyNonPanickingMethodVal req.User (line 110) reason = %q, want non-panicking operation", ineligByLine[110])
 		}
+		if ineligByLine[151] != "pass-only" {
+			t.Errorf("UnsupportedPassOnly u (line 151) reason = %q, want pass-only", ineligByLine[151])
+		}
 
 		// Catch-all invariant: none of the unsupported patterns were silently dropped.
 		if unsupported["non-inheritable-closure-only-deref"] != 1 {
 			t.Errorf("unsupported[non-inheritable-closure-only-deref] = %d, want 1 (all=%v)", unsupported["non-inheritable-closure-only-deref"], unsupported)
 		}
-		if unsupported["untracked-subsequent-use"] != 2 {
-			t.Errorf("unsupported[untracked-subsequent-use] = %d, want 2 (all=%v)", unsupported["untracked-subsequent-use"], unsupported)
+		if unsupported["untracked-subsequent-use"] != 1 {
+			t.Errorf("unsupported[untracked-subsequent-use] = %d, want 1 (all=%v)", unsupported["untracked-subsequent-use"], unsupported)
 		}
 		if unsupported["complex-condition"] != 1 {
 			t.Errorf("unsupported[complex-condition] = %d, want 1 (all=%v)", unsupported["complex-condition"], unsupported)
@@ -6558,7 +6576,7 @@ func InLoopInnerIfUseAndTailCond(n *Node, cond bool) int {
 	return 0
 }
 `)
-		targets, _, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		targets, _, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
 		if err != nil {
 			t.Fatalf("findGuardTargets(tailguards): %v", err)
 		}
@@ -6599,12 +6617,6 @@ func InLoopInnerIfUseAndTailCond(n *Node, cond bool) int {
 		// - Eligible tail guards: lines 24 (LinkedListIdiom), 53 (RangeLoopWithTailGuard), 186 (LoopWithGotoConservative)
 		// - Ineligible non-dominating/reassigned/pre-deref: lines 40, 91, 99, 109, 154, 200, 205
 		// - UnreachableOuterUseNotUnsupported (line 122) MUST NOT be counted!
-		if unsupported["loop-back-edge-use"] != 0 {
-			t.Errorf("unsupported[loop-back-edge-use] = %d, want 0 (all=%v)", unsupported["loop-back-edge-use"], unsupported)
-		}
-		if unsupported["use-after-enclosing-block"] != 0 {
-			t.Errorf("unsupported[use-after-enclosing-block] = %d, want 0 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
-		}
 		for _, tailLine := range []int{24, 53, 186} {
 			if _, ok := byLine[tailLine]; !ok {
 				t.Errorf("expected tail guard at line %d to be Eligible", tailLine)
@@ -7307,12 +7319,13 @@ func ExportedParamStillKeepsExportedDepth(c bool, s *Srv) int {
 		if eligByLine[66] != "p.C.D" {
 			t.Errorf("expected ExportedMethodRecvNotExported p.C.D (line 66) eligible; targets=%+v; unsupported=%v", targets, unsupported)
 		}
-		// ExportedParamStillKeepsExportedDepth: param s IS exported -> keeps depth 2 -> p.C.D (line 86) is path-too-deep!
-		if _, hasTooDeep := eligByLine[86]; hasTooDeep {
-			t.Errorf("expected ExportedParamStillKeepsExportedDepth p.C.D (line 86) to be path-too-deep, got eligible")
+		// ExportedParamStillKeepsExportedDepth: per [R-PATH], bare local copy `p` resets path depth
+		// to 0 in -strict mode, so p.C.D (path depth 2 <= 3) stays eligible!
+		if eligByLine[86] != "p.C.D" {
+			t.Errorf("expected ExportedParamStillKeepsExportedDepth p.C.D (line 86) eligible; targets=%+v; unsupported=%v", targets, unsupported)
 		}
-		if unsupported["path-too-deep"] != 1 {
-			t.Errorf("unsupported[path-too-deep] = %d, want 1 (all=%v)", unsupported["path-too-deep"], unsupported)
+		if unsupported["path-too-deep"] != 0 {
+			t.Errorf("unsupported[path-too-deep] = %d, want 0 (all=%v)", unsupported["path-too-deep"], unsupported)
 		}
 	})
 
@@ -8609,11 +8622,11 @@ func Depth3CopyStillAccumulates(root *Root) string {
 			t.Fatalf("findGuardTargets(deepfallback): %v", err)
 		}
 		// path-too-deep:
-		//   1. DeepCopySubExtensionsEligible: owner.Sub.Leaf.Extra.TooDeep (depth 4 from owner)
-		//   2. DeepCopyReassignVarAndParallel: shallow.C.D.Owner (1+3=4)
-		//   3. Depth3CopyStillAccumulates: d.Owner (3+1=4)
-		if unsupported["path-too-deep"] != 3 {
-			t.Fatalf("deepfallback unsupported = %v, want path-too-deep=3; targets=%+v; ineligible=%+v",
+		//   1. DeepCopySubExtensionsEligible: owner.Sub.Leaf.Extra.TooDeep (path depth 4 from owner)
+		// Per [R-PATH], copying into a bare local resets path depth to 0, so shallow.C.D.Owner
+		// (path depth 3) and d.Owner (path depth 1) stay eligible in -strict mode.
+		if unsupported["path-too-deep"] != 1 {
+			t.Fatalf("deepfallback unsupported = %v, want path-too-deep=1; targets=%+v; ineligible=%+v",
 				unsupported, targets, ineligible)
 		}
 
@@ -8631,8 +8644,10 @@ func Depth3CopyStillAccumulates(root *Root) string {
 			"shallow":              1,
 			"shallow.C":            1,
 			"shallow.C.D":          1,
+			"shallow.C.D.Owner":    1,
 			"val.Sub":              1,
 			"d":                    1,
+			"d.Owner":              1,
 		}
 		gotPointers := make(map[string]int)
 		for _, gt := range targets {
@@ -8643,8 +8658,8 @@ func Depth3CopyStillAccumulates(root *Root) string {
 				t.Errorf("deepfallback eligible count for %q = %d, want %d; all=%v", ptr, gotPointers[ptr], wantCount, gotPointers)
 			}
 		}
-		if len(targets) != 17 {
-			t.Fatalf("deepfallback targets len = %d, want 17; got=%+v", len(targets), targets)
+		if len(targets) != 19 {
+			t.Fatalf("deepfallback targets len = %d, want 19; got=%+v", len(targets), targets)
 		}
 
 		// End-to-end oracle verification with flow-aware strict analyzer.
@@ -8652,7 +8667,7 @@ func Depth3CopyStillAccumulates(root *Root) string {
 		if err != nil {
 			t.Fatalf("runGuardDeletionPackages(deepfallback): %v", err)
 		}
-		if rep.TotalGuards != 17 || rep.Detected != 17 || rep.Missed != 0 || rep.Errors != 0 || rep.BaselineConflicts != 0 || rep.RecallRate != 1.0 {
+		if rep.TotalGuards != 19 || rep.Detected != 19 || rep.Missed != 0 || rep.Errors != 0 || rep.BaselineConflicts != 0 || rep.RecallRate != 1.0 {
 			t.Fatalf("deepfallback oracle report = Total:%d Detected:%d Missed:%d Errors:%d Conflicts:%d Recall:%.2f; results=%+v",
 				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.BaselineConflicts, rep.RecallRate, rep.Results)
 		}
@@ -9639,9 +9654,9 @@ func TestIndependentOracleMapProofsClosureAndChainDedup(t *testing.T) {
 			`	}()`,            // 200
 			`}`,               // 201
 			``,                // 202
-			`func F2CopyAliasPassOnlyUnsupported(p *User) {`, // 203
+			`func F2CopyAliasPassOnlyIneligible(p *User) {`, // 203
 			`	q := p`,        // 204
-			`	if q == nil {`, // 205: Unsupported[untracked-subsequent-use]
+			`	if q == nil {`, // 205: Ineligible (pass-only)
 			`		return`,       // 206
 			`	}`,             // 207
 			`	sink(p)`,       // 208
@@ -9926,6 +9941,7 @@ func TestIndependentOracleMapProofsClosureAndChainDedup(t *testing.T) {
 			140: "already guarded by dominating nil check",
 			193: "subsequent dereference independently nil-guarded",
 			196: "already guarded by dominating nil check",
+			205: "pass-only",
 			214: "outer pointer prefix r.Cfg is unguarded",
 			231: "already dereferenced before guard",
 			255: "subsequent dereference independently nil-guarded",
@@ -9949,11 +9965,10 @@ func TestIndependentOracleMapProofsClosureAndChainDedup(t *testing.T) {
 
 		wantUnsupported := map[string]int{
 			"compound-condition":                 1, // line 162
-			"untracked-subsequent-use":           1, // line 205
 			"non-inheritable-closure-only-deref": 2, // lines 282, 296
 		}
-		if rep.Unsupported != 4 {
-			t.Fatalf("mapclosureoracle Unsupported = %d, want 4; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+		if rep.Unsupported != 3 {
+			t.Fatalf("mapclosureoracle Unsupported = %d, want 3; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 		}
 		for reason, wantCount := range wantUnsupported {
 			if got := rep.UnsupportedByReason[reason]; got != wantCount {
@@ -10250,7 +10265,7 @@ func TestMapProofsClosureAndEnclosingUseEdgeCases(t *testing.T) {
 		`func EnclosingBlockUseViaEqAlias(cond bool, p *User) int {`, // 193
 		`	q := p`,         // 194
 		`	if cond {`,      // 195
-		`		if q == nil {`, // 196: Unsupported[use-after-enclosing-block]
+		`		if q == nil {`, // 196: Ineligible (non-dominating branch guard)
 		`			return 0`,     // 197
 		`		}`,             // 198
 		`	}`,              // 199
@@ -10380,7 +10395,7 @@ func TestMapProofsClosureAndEnclosingUseEdgeCases(t *testing.T) {
 	}, "\n") + "\n"
 	writeTestFile(t, filepath.Join(tmp, "edges.go"), edgesSrc)
 
-	targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+	targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
 	if err != nil {
 		t.Fatalf("findGuardTargets(mapclosureedges): %v", err)
 	}
@@ -10470,9 +10485,6 @@ func TestMapProofsClosureAndEnclosingUseEdgeCases(t *testing.T) {
 	}
 
 	// EnclosingBlockUseViaEqAlias & NonPanickingUseViaEqAlias:
-	if unsupported["use-after-enclosing-block"] != 0 {
-		t.Errorf("mapclosureedges unsupported[use-after-enclosing-block] = %d, want 0 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
-	}
 	if ineligByLine[200] != "non-dominating branch guard: sibling path reaches use unguarded" {
 		t.Errorf("EnclosingBlockUseViaEqAlias q@200 reason = %q, want non-dominating branch guard", ineligByLine[200])
 	}
@@ -11419,10 +11431,6 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 		if ineligByLine[102] != "reassigned before dereference" {
 			t.Errorf("f4post line 102 reason = %q, want reassigned before dereference", ineligByLine[102])
 		}
-		if unsupported["loop-back-edge-use"] != 0 {
-			t.Errorf("f4post unsupported[loop-back-edge-use] = %d, want 0 (all=%v)",
-				unsupported["loop-back-edge-use"], unsupported)
-		}
 		if ineligByLine[44] != "already guarded by dominating nil check" {
 			t.Errorf("f4post line 44 reason = %q, want already guarded by dominating nil check", ineligByLine[44])
 		}
@@ -12243,17 +12251,17 @@ func TestIndependentOracleSubPathAliasAndSwitchJoins(t *testing.T) {
 		`	_ = m[k].Name`,    // 102
 		`}`,                 // 103
 		``,                  // 104
-		`func F1SubPathAliasUntracked(req *Req) {`, // 105
-		`	if req == nil {`,                         // 106: Eligible & Detected (line 110 col 5: r.User)
-		`		return`,                                 // 107
-		`	}`,                                       // 108
-		`	r := req`,                                // 109
-		`	if r.User == nil {`,                      // 110: Unsupported[untracked-subsequent-use]
-		`		return`,                                 // 111
-		`	}`,                                       // 112
-		`	sink(req.User)`,                          // 113
-		`}`,                                        // 114
-		``,                                         // 115
+		`func F1SubPathAliasPassOnly(req *Req) {`, // 105
+		`	if req == nil {`,                        // 106: Eligible & Detected (line 110 col 5: r.User)
+		`		return`,                                // 107
+		`	}`,                                      // 108
+		`	r := req`,                               // 109
+		`	if r.User == nil {`,                     // 110: Ineligible (pass-only)
+		`		return`,                                // 111
+		`	}`,                                      // 112
+		`	sink(req.User)`,                         // 113
+		`}`,                                       // 114
+		``,                                        // 115
 		// --- Finding 2: All 4 [R-JOIN] map-base proofs (m[key] != nil & non-zero len(m)) ---
 		`func F2MapLenZeroPost(m map[string]int, k string) {`, // 116
 		`	if m == nil {`,    // 117: Ineligible (subsequent deref independently nil-guarded)
@@ -12525,6 +12533,7 @@ func TestIndependentOracleSubPathAliasAndSwitchJoins(t *testing.T) {
 		195: "pointer from error-checked (T, error) call",
 		218: "pointer from error-checked (T, error) call",
 		241: "pointer from error-checked (T, error) call",
+		110: "pass-only",
 		253: "already guarded by dominating nil check",
 		263: "already guarded by dominating nil check",
 		270: "redundant before subsequent nil check",
@@ -12543,12 +12552,11 @@ func TestIndependentOracleSubPathAliasAndSwitchJoins(t *testing.T) {
 	}
 
 	wantUnsupported := map[string]int{
-		"untracked-subsequent-use": 1, // line 110
-		"non-stable-path":          2, // lines 166, 173
-		"compound-condition":       2, // lines 260, 273
+		"non-stable-path":    2, // lines 166, 173
+		"compound-condition": 2, // lines 260, 273
 	}
-	if rep.Unsupported != 5 {
-		t.Fatalf("subpathjoinoracle Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+	if rep.Unsupported != 4 {
+		t.Fatalf("subpathjoinoracle Unsupported = %d, want 4; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
@@ -12863,8 +12871,8 @@ func TestSubPathAliasAndSwitchJoinEdgeCases(t *testing.T) {
 		160: "already guarded by dominating nil check",
 		169: "already guarded by dominating nil check",
 		190: "pointer from error-checked (T, error) call",
-		205: "already guarded by dominating nil check",
-		210: "already guarded by dominating nil check",
+		205: "non-nil origin: address-of expression (&...)",
+		210: "non-nil origin: address-of expression (&...)",
 		237: "already guarded by dominating nil check",
 		242: "already guarded by dominating nil check",
 		247: "subsequent dereference independently nil-guarded",
@@ -13457,7 +13465,7 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		`func F1SwitchNonPanickingThenUse(k int, s *S) string {`, // 23
 		`	switch k {`,          // 24
 		`	case 1:`,             // 25
-		`		if s == nil {`,      // 26: Unsupported[use-after-enclosing-block]
+		`		if s == nil {`,      // 26: Eligible (enclosing continuation deref s.Name at line 33)
 		`			return ""`,         // 27
 		`		}`,                  // 28
 		`		register(s.Handle)`, // 29
@@ -13469,7 +13477,7 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		``,                     // 35
 		`func F1BareBlockNonPanickingThenUse(s *S) string {`, // 36
 		`	{`,                   // 37
-		`		if s == nil {`,      // 38: Unsupported[use-after-enclosing-block]
+		`		if s == nil {`,      // 38: Eligible (enclosing continuation deref s.Name at line 43)
 		`			return ""`,         // 39
 		`		}`,                  // 40
 		`		register(s.Handle)`, // 41
@@ -13482,7 +13490,7 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		`		if i > 0 {`,                                      // 48
 		`			_ = n.Name`,                                     // 49
 		`		}`,                                               // 50
-		`		if n == nil {`,                                   // 51: Unsupported[loop-back-edge-use]
+		`		if n == nil {`,                                   // 51: Ineligible (non-dominating branch guard via loop back-edge)
 		`			return`,                                         // 52
 		`		}`,                                               // 53
 		`		register(n.Handle)`,                              // 54
@@ -13494,7 +13502,7 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		`		if i > 0 {`,                                                  // 60
 		`			m["k"] = 1`,                                                 // 61
 		`		}`,                                                           // 62
-		`		if m == nil {`,                                               // 63: Unsupported[loop-back-edge-use]
+		`		if m == nil {`,                                               // 63: Ineligible (non-dominating branch guard via loop back-edge)
 		`			return`,                                                     // 64
 		`		}`,                                                           // 65
 		`		_ = len(m)`,                                                  // 66
@@ -13518,7 +13526,7 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		`func F1SwitchCondReguardThenUse(k int, flag bool, s *S) string {`, // 84
 		`	switch k {`,      // 85
 		`	case 1:`,         // 86
-		`		if s == nil {`,  // 87: Unsupported[use-after-enclosing-block]
+		`		if s == nil {`,  // 87: Eligible (enclosing continuation deref s.Name at line 98)
 		`			return ""`,     // 88
 		`		}`,              // 89
 		`		if flag {`,      // 90
@@ -22352,7 +22360,7 @@ func False(t TestingT, v bool, args ...any) {}
 			`type Wrap struct{ P *T }`,
 			`type I interface{ M() }`,
 			`func lookup() *T { return nil }`,
-			`func extCleanup() { _ = os.Stdout }`,
+			`var extCleanup = func() { _ = os.Stdout }`,
 			`func useInt(int) {}`,
 			`func noop() {}`,
 			``,
@@ -23886,6 +23894,724 @@ func TestIneligibleByReasonAndDeletionSiteBaselineConflict(t *testing.T) {
 		}, fallbackTarget)
 		if allRep || !anyUnexp {
 			t.Errorf("classifyBaselinePostUses(zero guardSpan line match) = (%v, %v), want (false, true)", allRep, anyUnexp)
+		}
+	})
+}
+
+func TestReviewFindingsPolicyAlignment(t *testing.T) {
+	t.Run("Finding 2: bare-local copy resets path depth to 0 in strict mode (u.Profile.Addr.Geo and n = n.Next chains)", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/rpathdepth\n\ngo 1.25\n")
+		lines := []string{
+			`package rpathdepth`,
+			``,
+			`type Leaf struct{ X int }`,
+			`type Geo struct{ X int; TooDeep *Leaf }`,
+			`type Addr struct{ Geo *Geo }`,
+			`type Profile struct{ Addr *Addr }`,
+			`type User struct{ Profile *Profile }`,
+			`type Req struct{ User *User }`,
+			`type Node struct{ Next *Node; Val int }`,
+			``,
+			`func CopyDepth3Eligible(req *Req) int {`,
+			`	if req == nil || req.User == nil {`,
+			`		return 0`,
+			`	}`,
+			`	u := req.User`,
+			`	if u == nil || u.Profile == nil || u.Profile.Addr == nil {`,
+			`		return 0`,
+			`	}`,
+			`	if u.Profile.Addr.Geo == nil { // G:depth3-copy`,
+			`		return 0`,
+			`	}`,
+			`	return u.Profile.Addr.Geo.X`,
+			`}`,
+			``,
+			`func CopyDepth4TooDeep(req *Req) int {`,
+			`	if req == nil || req.User == nil {`,
+			`		return 0`,
+			`	}`,
+			`	u := req.User`,
+			`	if u == nil || u.Profile == nil || u.Profile.Addr == nil || u.Profile.Addr.Geo == nil {`,
+			`		return 0`,
+			`	}`,
+			`	if u.Profile.Addr.Geo.TooDeep == nil { // U:depth4-copy`,
+			`		return 0`,
+			`	}`,
+			`	return u.Profile.Addr.Geo.TooDeep.X`,
+			`}`,
+			``,
+			`func RepeatedNextHopsEligible(n *Node) int {`,
+			`	if n == nil { // G:hop0`,
+			`		return 0`,
+			`	}`,
+			`	n = n.Next`,
+			`	if n == nil { // G:hop1`,
+			`		return 0`,
+			`	}`,
+			`	n = n.Next`,
+			`	if n == nil { // G:hop2`,
+			`		return 0`,
+			`	}`,
+			`	n = n.Next`,
+			`	if n == nil { // G:hop3`,
+			`		return 0`,
+			`	}`,
+			`	if n.Next == nil { // G:hop4-next`,
+			`		return 0`,
+			`	}`,
+			`	return n.Next.Val`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "sample.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, ineligible, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		eligByLine := make(map[int]string, len(targets))
+		for _, gt := range targets {
+			eligByLine[gt.site.Line] = gt.site.Pointer
+		}
+		for _, tc := range []struct {
+			marker string
+			ptr    string
+		}{
+			{"G:depth3-copy", "u.Profile.Addr.Geo"},
+			{"G:hop0", "n"},
+			{"G:hop1", "n"},
+			{"G:hop2", "n"},
+			{"G:hop3", "n"},
+			{"G:hop4-next", "n.Next"},
+		} {
+			ln := lineOf(tc.marker)
+			if eligByLine[ln] != tc.ptr {
+				t.Errorf("%s (line %d) eligible ptr = %q, want %q; ineligible=%+v unsupported=%v",
+					tc.marker, ln, eligByLine[ln], tc.ptr, ineligible, unsupported)
+			}
+		}
+		if unsupported["path-too-deep"] != 1 {
+			t.Errorf("unsupported[path-too-deep] = %d, want 1 (all=%v)", unsupported["path-too-deep"], unsupported)
+		}
+	})
+
+	t.Run("Finding 3: exported package vars are NOT guaranteed non-nil in strict mode, contrasting with unexported", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/expkgvar\n\ngo 1.25\n")
+		lines := []string{
+			`package expkgvar`,
+			``,
+			`type DB struct{ X int }`,
+			`type Config struct{ X int; DB *DB }`,
+			``,
+			`var Default = &Config{X: 1}`,
+			`var defaultCfg = &Config{X: 2}`,
+			``,
+			`func ExportedDirectGuard() int {`,
+			`	if Default == nil { // G:exp-direct`,
+			`		return 0`,
+			`	}`,
+			`	return Default.X`,
+			`}`,
+			``,
+			`func ExportedCopyGuard() int {`,
+			`	d := Default`,
+			`	if d == nil { // G:exp-copy`,
+			`		return 0`,
+			`	}`,
+			`	return d.X`,
+			`}`,
+			``,
+			`func ExportedPrefixGuards() int {`,
+			`	if Default == nil { // G:exp-prefix-base`,
+			`		return 0`,
+			`	}`,
+			`	if Default.DB == nil { // G:exp-prefix-db`,
+			`		return 0`,
+			`	}`,
+			`	return Default.DB.X`,
+			`}`,
+			``,
+			`func ExportedUnguardedPrefixMasksDB() int {`,
+			`	if Default.DB == nil { // I:exp-unguarded-prefix`,
+			`		return 0`,
+			`	}`,
+			`	return Default.DB.X`,
+			`}`,
+			``,
+			`func UnexportedDirectGuard() int {`,
+			`	if defaultCfg == nil { // I:unexp-direct`,
+			`		return 0`,
+			`	}`,
+			`	return defaultCfg.X`,
+			`}`,
+			``,
+			`func UnexportedCopyGuard() int {`,
+			`	d := defaultCfg`,
+			`	if d == nil { // I:unexp-copy`,
+			`		return 0`,
+			`	}`,
+			`	return d.X`,
+			`}`,
+			``,
+			`func UnexportedPrefixDBGuard() int {`,
+			`	if defaultCfg.DB == nil { // G:unexp-prefix-db`,
+			`		return 0`,
+			`	}`,
+			`	return defaultCfg.DB.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "sample.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, ineligible, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		eligByLine := make(map[int]string, len(targets))
+		for _, gt := range targets {
+			eligByLine[gt.site.Line] = gt.site.Pointer
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, tc := range []struct {
+			marker string
+			ptr    string
+		}{
+			{"G:exp-direct", "Default"},
+			{"G:exp-copy", "d"},
+			{"G:exp-prefix-base", "Default"},
+			{"G:exp-prefix-db", "Default.DB"},
+			{"G:unexp-prefix-db", "defaultCfg.DB"},
+		} {
+			ln := lineOf(tc.marker)
+			if eligByLine[ln] != tc.ptr {
+				t.Errorf("%s (line %d) eligible ptr = %q, want %q; inelig=%q unsupported=%v",
+					tc.marker, ln, eligByLine[ln], tc.ptr, ineligByLine[ln], unsupported)
+			}
+		}
+		for _, tc := range []struct {
+			marker string
+			substr string
+		}{
+			{"I:exp-unguarded-prefix", "outer pointer prefix Default is unguarded"},
+			{"I:unexp-direct", "non-nil package var initialized with address-of expression"},
+			{"I:unexp-copy", "non-nil origin: address-of expression"},
+		} {
+			ln := lineOf(tc.marker)
+			if !strings.Contains(ineligByLine[ln], tc.substr) {
+				t.Errorf("%s (line %d) ineligible reason = %q, want substring %q", tc.marker, ln, ineligByLine[ln], tc.substr)
+			}
+		}
+	})
+
+	t.Run("Finding 4: [R-COPY] must-equal producers 2-5 (comma-ok map, map/slice/ptr-array/value-array ranges) and back-edge suppression", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/copyprod\n\ngo 1.25\n")
+		lines := []string{
+			`package copyprod`,
+			``,
+			`type T struct{ X int }`,
+			`type Node struct{ ParentID string; Val int }`,
+			``,
+			// Producer 2: v, ok := m[k]
+			`func CommaOkMapGuardProtectsMapElem(m map[string]*T, k string) int {`,
+			`	v, ok := m[k]`,
+			`	if !ok {`,
+			`		return 0`,
+			`	}`,
+			`	if v == nil { // G:p2-direct`,
+			`		return 0`,
+			`	}`,
+			`	return m[k].X`,
+			`}`,
+			``,
+			`func CommaOkMapRedundantSecondGuard(m map[string]*T, k string) int {`,
+			`	v, ok := m[k]`,
+			`	if !ok {`,
+			`		return 0`,
+			`	}`,
+			`	if v == nil { // I:p2-first`,
+			`		return 0`,
+			`	}`,
+			`	if m[k] == nil { // I:p2-second`,
+			`		return 0`,
+			`	}`,
+			`	return m[k].X`,
+			`}`,
+			``,
+			`func CommaOkMapRedundantSecondGuardUncheckedOk(m map[string]*T, k string) int {`,
+			`	v, ok := m[k]`,
+			`	_ = ok`,
+			`	if v == nil { // I:p2-unck-first`,
+			`		return 0`,
+			`	}`,
+			`	if m[k] == nil { // I:p2-unck-second`,
+			`		return 0`,
+			`	}`,
+			`	return m[k].X`,
+			`}`,
+			``,
+			`func CommaOkMapGuardBeforeLookupProtectsV(m map[string]*T, k string) int {`,
+			`	if m[k] == nil { // G:p2-before-mk`,
+			`		return 0`,
+			`	}`,
+			`	v, ok := m[k]`,
+			`	_ = ok`,
+			`	return v.X`,
+			`}`,
+			``,
+			`func CommaOkMapKeyMutationBreaksLink(m map[string]*T, k, other string) int {`,
+			`	v, ok := m[k]`,
+			`	if !ok {`,
+			`		return 0`,
+			`	}`,
+			`	k = other`,
+			`	if v == nil { // G:p2-broken-v`,
+			`		return 0`,
+			`	}`,
+			`	if m[k] == nil { // G:p2-broken-mk`,
+			`		return 0`,
+			`	}`,
+			`	return v.X + m[k].X`,
+			`}`,
+			``,
+			`func CommaOkSelfKeyedSuppressesLink(nodes map[string]*Node, node *Node) int {`,
+			`	if nodes == nil || node == nil {`,
+			`		return 0`,
+			`	}`,
+			`	var ok bool`,
+			`	node, ok = nodes[node.ParentID]`,
+			`	if !ok {`,
+			`		return 0`,
+			`	}`,
+			`	if node == nil { // G:p2-self-v`,
+			`		return 0`,
+			`	}`,
+			`	if nodes[node.ParentID] == nil { // G:p2-self-mk`,
+			`		return 0`,
+			`	}`,
+			`	return node.Val + nodes[node.ParentID].Val`,
+			`}`,
+			``,
+			// Producer 3: for k, v := range m
+			`func MapRangeGuardProtectsMapElem(m map[string]*T) int {`,
+			`	sum := 0`,
+			`	for k, v := range m {`,
+			`		if v == nil { // G:p3-direct`,
+			`			return 0`,
+			`		}`,
+			`		sum += m[k].X`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func MapRangeBackEdgeReassignSuppressesLink(m, other map[string]*T) int {`,
+			`	sum := 0`,
+			`	for k, v := range m {`,
+			`		if v == nil { // G:p3-backedge-v`,
+			`			return 0`,
+			`		}`,
+			`		if m[k] == nil { // G:p3-backedge-mk`,
+			`			return 0`,
+			`		}`,
+			`		sum += v.X + m[k].X`,
+			`		m = other`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			// Producer 4: for i, v := range items (slice & *[N]*T)
+			`func SliceRangeGuardProtectsIndexElem(items []*T) int {`,
+			`	sum := 0`,
+			`	for i, v := range items {`,
+			`		if v == nil { // G:p4-slice`,
+			`			return 0`,
+			`		}`,
+			`		sum += items[i].X`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func PtrArrayRangeGuardProtectsIndexElem(p *[2]*T) int {`,
+			`	if p == nil { // G:p4-ptrarr-base`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for i, v := range p {`,
+			`		if v == nil { // G:p4-ptrarr-elem`,
+			`			return 0`,
+			`		}`,
+			`		sum += p[i].X`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func SliceRangeBackEdgeReassignSuppressesLink(items, other []*T) int {`,
+			`	sum := 0`,
+			`	for i, v := range items {`,
+			`		if v == nil { // G:p4-backedge-v`,
+			`			return 0`,
+			`		}`,
+			`		if items[i] == nil { // G:p4-backedge-idx`,
+			`			return 0`,
+			`		}`,
+			`		sum += v.X + items[i].X`,
+			`		items = other`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			// Producer 5: for i, v := range arr (value array [N]*T)
+			`func ValueArrayRangeGuardProtectsIndexElem(arr [2]*T) int {`,
+			`	sum := 0`,
+			`	for i, v := range arr {`,
+			`		if v == nil { // G:p5-readonly`,
+			`			return 0`,
+			`		}`,
+			`		sum += arr[i].X`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func ValueArrayRangeBackEdgeMutationSuppressesLink(arr [2]*T) int {`,
+			`	sum := 0`,
+			`	for i, v := range arr {`,
+			`		if v == nil { // G:p5-mut-v`,
+			`			return 0`,
+			`		}`,
+			`		if arr[i] == nil { // G:p5-mut-idx`,
+			`			return 0`,
+			`		}`,
+			`		sum += v.X + arr[i].X`,
+			`		arr[1] = nil`,
+			`	}`,
+			`	return sum`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "sample.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, ineligible, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		eligByLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			eligByLine[gt.site.Line] = gt
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, tc := range []struct {
+			marker    string
+			ptr       string
+			wantMatch string
+		}{
+			{"G:p2-direct", "v", "m[k]"},
+			{"G:p2-before-mk", "m[k]", "v"},
+			{"G:p2-broken-v", "v", "v"},
+			{"G:p2-broken-mk", "m[k]", "m[k]"},
+			{"G:p2-self-v", "node", "node"},
+			{"G:p2-self-mk", "nodes[node.ParentID]", "nodes[node.ParentID]"},
+			{"G:p3-direct", "v", "m[k]"},
+			{"G:p3-backedge-v", "v", "v"},
+			{"G:p3-backedge-mk", "m[k]", "m[k]"},
+			{"G:p4-slice", "v", "items[i]"},
+			{"G:p4-ptrarr-base", "p", "p"},
+			{"G:p4-ptrarr-elem", "v", "p[i]"},
+			{"G:p4-backedge-v", "v", "v"},
+			{"G:p4-backedge-idx", "items[i]", "items[i]"},
+			{"G:p5-readonly", "v", "arr[i]"},
+			{"G:p5-mut-v", "v", "v"},
+			{"G:p5-mut-idx", "arr[i]", "arr[i]"},
+		} {
+			ln := lineOf(tc.marker)
+			gt, ok := eligByLine[ln]
+			if !ok || gt.site.Pointer != tc.ptr {
+				t.Errorf("%s (line %d) eligible = %v (%q), want %q; inelig=%q unsupported=%v",
+					tc.marker, ln, ok, gt.site.Pointer, tc.ptr, ineligByLine[ln], unsupported)
+				continue
+			}
+			if !gt.matchesDiagTarget(tc.wantMatch) {
+				t.Errorf("%s (line %d) matchTargets=%v missing %q", tc.marker, ln, gt.matchTargets, tc.wantMatch)
+			}
+		}
+		if r := ineligByLine[lineOf("I:p2-first")]; r != "subsequent dereference independently nil-guarded" && r != "redundant before subsequent nil check" {
+			t.Errorf("I:p2-first reason = %q, want independently nil-guarded / redundant", r)
+		}
+		if r := ineligByLine[lineOf("I:p2-second")]; r != "already guarded by dominating nil check" {
+			t.Errorf("I:p2-second reason = %q, want already guarded by dominating nil check", r)
+		}
+		if r := ineligByLine[lineOf("I:p2-unck-first")]; r != "subsequent dereference independently nil-guarded" && r != "redundant before subsequent nil check" {
+			t.Errorf("I:p2-unck-first reason = %q, want independently nil-guarded / redundant", r)
+		}
+		if r := ineligByLine[lineOf("I:p2-unck-second")]; r != "already guarded by dominating nil check" {
+			t.Errorf("I:p2-unck-second reason = %q, want already guarded by dominating nil check", r)
+		}
+		if len(targets) != 17 || len(ineligible) != 4 {
+			t.Errorf("accounting mismatch: eligible=%d ineligible=%d unsupported=%v, want 17 eligible + 4 ineligible",
+				len(targets), len(ineligible), unsupported)
+		}
+	})
+
+	t.Run("Finding 5: infeasible edge pruning for hard-proven non-nil and knownNil (not policy-trusted/demoted)", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/infeasible\n\ngo 1.25\n")
+		lines := []string{
+			`package infeasible`,
+			``,
+			`type T struct{ X int }`,
+			`type Srv struct{ Conn *T }`,
+			`func (s *Srv) Reset() {}`,
+			`func load() *T         { return nil }`,
+			`func open() (*T, error) { return &T{}, nil }`,
+			``,
+			// Hard-proven non-nil: `if p == nil { p = load() }` is infeasible and pruned.
+			`func HardProvenPrunesContradictoryBranch() int {`,
+			`	p := &T{}`,
+			`	if p == nil {`,
+			`		p = load()`,
+			`	}`,
+			`	if p == nil { // I:hard-proven`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// knownNil: `if p != nil { p = load() }` is infeasible and pruned, so else `&T{}` dominates.
+			`func KnownNilPrunesElseAllocDominates() int {`,
+			`	var p *T`,
+			`	if p != nil {`,
+			`		p = load()`,
+			`	} else {`,
+			`		p = &T{}`,
+			`	}`,
+			`	if p == nil { // I:known-nil-else-alloc`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// knownNil: `if p != nil { p = &T{} }` is infeasible and pruned, so p stays knownNil (eligible guard).
+			`func KnownNilPrunesTrueAlloc() int {`,
+			`	var p *T`,
+			`	if p != nil {`,
+			`		p = &T{}`,
+			`	}`,
+			`	if p == nil { // G:known-nil-stays-eligible`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// Policy-trusted (val, err): NOT hard-proven, so `if res == nil { res = load() }` is NOT pruned!
+			`func PolicyTrustedErrGuardedNotPruned() int {`,
+			`	res, err := open()`,
+			`	if err != nil {`,
+			`		return 0`,
+			`	}`,
+			`	if res == nil {`,
+			`		res = load()`,
+			`	}`,
+			`	if res == nil { // G:err-guarded-not-pruned`,
+			`		return 0`,
+			`	}`,
+			`	return res.X`,
+			`}`,
+			``,
+			// Demoted softNonNil after s.Reset(): NOT hard-proven, so `if s.Conn == nil { s.Conn = load() }` is NOT pruned!
+			`func DemotedSoftNonNilNotPruned(s *Srv) int {`,
+			`	if s == nil || s.Conn == nil {`,
+			`		return 0`,
+			`	}`,
+			`	s.Reset()`,
+			`	if s.Conn == nil {`,
+			`		s.Conn = load()`,
+			`	}`,
+			`	if s.Conn == nil { // G:soft-non-nil-not-pruned`,
+			`		return 0`,
+			`	}`,
+			`	return s.Conn.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "sample.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, ineligible, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		eligByLine := make(map[int]string, len(targets))
+		for _, gt := range targets {
+			eligByLine[gt.site.Line] = gt.site.Pointer
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, tc := range []struct {
+			marker string
+			substr string
+		}{
+			{"I:hard-proven", "non-nil origin: address-of expression"},
+			{"I:known-nil-else-alloc", "non-nil origin: address-of expression"},
+		} {
+			ln := lineOf(tc.marker)
+			if !strings.Contains(ineligByLine[ln], tc.substr) {
+				t.Errorf("%s (line %d) ineligible = %q, want substring %q (elig=%q unsupported=%v)",
+					tc.marker, ln, ineligByLine[ln], tc.substr, eligByLine[ln], unsupported)
+			}
+		}
+		for _, tc := range []struct {
+			marker string
+			ptr    string
+		}{
+			{"G:known-nil-stays-eligible", "p"},
+			{"G:err-guarded-not-pruned", "res"},
+			{"G:soft-non-nil-not-pruned", "s.Conn"},
+		} {
+			ln := lineOf(tc.marker)
+			if eligByLine[ln] != tc.ptr {
+				t.Errorf("%s (line %d) eligible = %q, want %q (inelig=%q unsupported=%v)",
+					tc.marker, ln, eligByLine[ln], tc.ptr, ineligByLine[ln], unsupported)
+			}
+		}
+	})
+
+	t.Run("Finding 7: pass-only fn(p) is Ineligible (pass-only), distinct from Box{U: p} and unsafe.Pointer(p) Unsupported", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/passonly\n\ngo 1.25\n")
+		lines := []string{
+			`package passonly`,
+			``,
+			`import "unsafe"`,
+			``,
+			`type T struct{ X int }`,
+			`type Box struct{ U *T }`,
+			`func consume(p *T) {}`,
+			`func usePtr(p unsafe.Pointer) {}`,
+			``,
+			`func DirectPassOnly(p *T) {`,
+			`	if p == nil { // I:direct-pass-only`,
+			`		return`,
+			`	}`,
+			`	consume(p)`,
+			`}`,
+			``,
+			`func EnclosingPassOnly(c bool, p *T) {`,
+			`	if c {`,
+			`		if p == nil { // I:enclosing-pass-only`,
+			`			return`,
+			`		}`,
+			`	}`,
+			`	consume(p)`,
+			`}`,
+			``,
+			`func PreGuardBeatsPassOnly() {`,
+			`	p := &T{}`,
+			`	if p == nil { // I:pre-guard-beats-pass-only`,
+			`		return`,
+			`	}`,
+			`	consume(p)`,
+			`}`,
+			``,
+			`func CompositeLitStaysUnsupported(p *T) Box {`,
+			`	if p == nil { // U:box`,
+			`		return Box{}`,
+			`	}`,
+			`	return Box{U: p}`,
+			`}`,
+			``,
+			`func UnsafeConvStaysUnsupported(p *T) {`,
+			`	if p == nil { // U:unsafe`,
+			`		return`,
+			`	}`,
+			`	usePtr(unsafe.Pointer(p))`,
+			`}`,
+			``,
+			`func MixedPassAndBoxStaysUnsupported(p *T) Box {`,
+			`	if p == nil { // U:mixed`,
+			`		return Box{}`,
+			`	}`,
+			`	consume(p)`,
+			`	return Box{U: p}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "sample.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, ineligible, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		if len(targets) != 0 {
+			t.Fatalf("targets = %+v, want 0", targets)
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		if ineligByLine[lineOf("I:direct-pass-only")] != "pass-only" {
+			t.Errorf("I:direct-pass-only = %q, want pass-only", ineligByLine[lineOf("I:direct-pass-only")])
+		}
+		if ineligByLine[lineOf("I:enclosing-pass-only")] != "pass-only" {
+			t.Errorf("I:enclosing-pass-only = %q, want pass-only", ineligByLine[lineOf("I:enclosing-pass-only")])
+		}
+		if !strings.Contains(ineligByLine[lineOf("I:pre-guard-beats-pass-only")], "non-nil origin: address-of expression") {
+			t.Errorf("I:pre-guard-beats-pass-only = %q, want non-nil origin", ineligByLine[lineOf("I:pre-guard-beats-pass-only")])
+		}
+		if len(ineligible) != 3 {
+			t.Errorf("ineligible len = %d (%+v), want 3", len(ineligible), ineligible)
+		}
+		if unsupported["untracked-subsequent-use"] != 3 {
+			t.Errorf("unsupported[untracked-subsequent-use] = %d (all=%v), want 3", unsupported["untracked-subsequent-use"], unsupported)
 		}
 	})
 }

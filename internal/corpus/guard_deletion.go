@@ -707,7 +707,6 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 
 	initFacts := make(map[pathID]ptrFacts)
 	seedPkgNilEvidenceVars(ctx, initFacts)
-	seedExportedParamOrigins(ctx, fn, initFacts)
 	seedNamedResultNilEvidence(ctx, fn.Type, initFacts)
 	scanStmtListGuards(ctx, fn.Body.List, initFacts)
 }
@@ -868,14 +867,17 @@ func scanStmtListGuards(
 		if ifStmt, ok := stmt.(*ast.IfStmt); ok && !ctx.factsOnly {
 			if inspectGuardIf(ctx, ifStmt, trailing, cur) {
 				// Evaluate condition left-to-right to produce branch-true and fallthrough facts.
-				thenFacts, fallthroughFacts := evalCondFacts(ctx, cur, ifStmt.Cond)
+				thenFacts, thenReach, fallthroughFacts, fallthroughReach := evalCondFactsReachable(ctx, cur, ifStmt.Cond)
 
 				// Scan nested guards and closures inside the guard body with branch-true facts.
-				if ifStmt.Body != nil {
+				if thenReach && ifStmt.Body != nil {
 					scanStmtListGuards(ctx, ifStmt.Body.List, thenFacts)
 				}
 
 				cur = fallthroughFacts
+				if !fallthroughReach {
+					exited = true
+				}
 				continue
 			}
 			if reason := classifyUnsupportedGuard(ctx, ifStmt, trailing, cur); reason != "" {
@@ -1063,10 +1065,10 @@ func scanIfStmtGuards(
 		ctx.recordExplicitRecoverPrePanic(initFacts)
 	}
 	scanExprFuncLits(ctx, s.Cond, initFacts)
-	thenFacts, elseFacts := evalCondFacts(ctx, initFacts, s.Cond)
+	thenFacts, thenReach, elseFacts, elseReach := evalCondFactsReachable(ctx, initFacts, s.Cond)
 
-	thenExit, thenExits := thenFacts, false
-	if s.Body != nil {
+	thenExit, thenExits := thenFacts, !thenReach
+	if thenReach && s.Body != nil {
 		if !ctx.factsOnly {
 			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
 				kind:       frameIfBranch,
@@ -1082,8 +1084,8 @@ func scanIfStmtGuards(
 	}
 
 	// Never treat an `else if` as a standalone guard; only scan inside its branches.
-	elseExit, elseExits := elseFacts, false
-	if s.Else != nil {
+	elseExit, elseExits := elseFacts, !elseReach
+	if elseReach && s.Else != nil {
 		if !ctx.factsOnly {
 			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
 				kind:       frameIfBranch,
@@ -1149,7 +1151,7 @@ func scanSwitchStmtGuards(
 		label:     label,
 		collector: col,
 	})
-	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true, s, label)
+	exits, fallthroughFacts, fallthroughReach, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true, s, label)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
@@ -1164,7 +1166,7 @@ func scanSwitchStmtGuards(
 	}
 
 	exits = append(exits, col.breakFacts...)
-	return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
+	return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault || !fallthroughReach)
 }
 
 func scanTypeSwitchStmtGuards(
@@ -1197,7 +1199,7 @@ func scanTypeSwitchStmtGuards(
 		label:     label,
 		collector: col,
 	})
-	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false, s, label)
+	exits, fallthroughFacts, fallthroughReach, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false, s, label)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
@@ -1213,7 +1215,7 @@ func scanTypeSwitchStmtGuards(
 	}
 
 	exits = append(exits, col.breakFacts...)
-	return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
+	return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault || !fallthroughReach)
 }
 
 func scanSelectStmtGuards(
@@ -1421,16 +1423,14 @@ func applyRangeMapEntryNonNil(ctx *fileGuardCtx, s *ast.RangeStmt, out map[pathI
 	// (and any path currently must-equal to m) is proven non-nil in both modes
 	// until m itself is reassigned or invalidated (including on a back-edge).
 	if mapPath, st := resolveGuardPath(info, s.X); st == pathOK && mapPath.isMap {
-		if len(mapPath.segs) == 0 || effectivePathDepth(ctx, mapPath, out) <= maxTrackedPathDepth {
-			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, out, ctx.paths.intern(mapPath)) {
-				pf := out[memberID]
-				if !isProvenNonNil(pf) {
-					pf.nonNilOrigin = "map range body entry"
-				}
-				pf.knownNil = false
-				pf.localNilEvidence = false
-				out[memberID] = pf
+		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, out, ctx.paths.intern(mapPath)) {
+			pf := out[memberID]
+			if !isProvenNonNil(pf) {
+				pf.nonNilOrigin = "map range body entry"
 			}
+			pf.knownNil = false
+			pf.localNilEvidence = false
+			out[memberID] = pf
 		}
 	}
 }
@@ -1472,6 +1472,7 @@ func scanRangeStmtGuards(
 		applyRangeMapEntryNonNil(ctx, s, bodyHeadFacts)
 		invalidateMutatedVars(ctx, bodyHeadFacts, s)
 		applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, bodyHeadFacts)
+		applyRangeBodyEntryEqLink(ctx, s, bodyHeadFacts)
 
 		exitFacts = maps.Clone(preLoopFacts)
 		invalidateMutatedVars(ctx, exitFacts, s)
@@ -1528,7 +1529,7 @@ func scanCaseClauses(
 	refineConds bool,
 	switchNode ast.Node,
 	label string,
-) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
+) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool, bool) {
 	var nonExiting []map[pathID]ptrFacts
 	hasDefault := false
 
@@ -1537,23 +1538,35 @@ func scanCaseClauses(
 	// negated conditions into remaining so later cases and default (regardless
 	// of source placement) observe prior case evaluations.
 	remaining := maps.Clone(baseFacts)
+	remainingReach := true
 	caseEntries := make(map[int]map[pathID]ptrFacts, len(stmts))
+	caseReachable := make(map[int]bool, len(stmts))
 	if refineConds {
 		for idx, stmt := range stmts {
 			cc, ok := stmt.(*ast.CaseClause)
 			if !ok || len(cc.List) == 0 {
 				continue
 			}
+			if !remainingReach {
+				caseReachable[idx] = false
+				continue
+			}
 			var matchEdges []map[pathID]ptrFacts
 			for _, expr := range cc.List {
+				if !remainingReach {
+					break
+				}
 				if exprMayPanic(ctx.pkg.TypesInfo, expr) {
 					ctx.recordExplicitRecoverPrePanic(remaining)
 				}
 				scanExprFuncLits(ctx, expr, remaining)
 				if tag == nil {
-					matchFacts, nextRemaining := evalCondFacts(ctx, remaining, expr)
-					matchEdges = append(matchEdges, matchFacts)
+					matchFacts, matchReach, nextRemaining, nextRemReach := evalCondFactsReachable(ctx, remaining, expr)
+					if matchReach {
+						matchEdges = append(matchEdges, matchFacts)
+					}
 					remaining = nextRemaining
+					remainingReach = nextRemReach
 					continue
 				}
 				recordUnconditionalDerefs(ctx, remaining, expr)
@@ -1562,9 +1575,12 @@ func scanCaseClauses(
 
 				matchFacts := maps.Clone(remaining)
 				cond := switchCaseCondExpr(tag, expr)
-				applyPureCondFacts(ctx, matchFacts, cond, true)
-				matchEdges = append(matchEdges, matchFacts)
-				applyPureCondFacts(ctx, remaining, cond, false)
+				if applyPureCondFactsReachable(ctx, matchFacts, cond, true) {
+					matchEdges = append(matchEdges, matchFacts)
+				}
+				if !applyPureCondFactsReachable(ctx, remaining, cond, false) {
+					remainingReach = false
+				}
 			}
 			if len(matchEdges) > 0 {
 				joined := matchEdges[0]
@@ -1572,6 +1588,9 @@ func scanCaseClauses(
 					joined = joinFacts(ctx.paths, joined, next)
 				}
 				caseEntries[idx] = joined
+				caseReachable[idx] = true
+			} else {
+				caseReachable[idx] = false
 			}
 		}
 	}
@@ -1585,14 +1604,17 @@ func scanCaseClauses(
 		}
 
 		var entryFacts map[pathID]ptrFacts
+		entryReach := true
 		if len(cc.List) == 0 {
 			hasDefault = true
 			if refineConds {
 				entryFacts = maps.Clone(remaining)
+				entryReach = remainingReach
 			} else {
 				entryFacts = maps.Clone(baseFacts)
 			}
 		} else if refineConds {
+			entryReach = caseReachable[idx]
 			entryFacts = caseEntries[idx]
 			if entryFacts == nil {
 				entryFacts = maps.Clone(baseFacts)
@@ -1606,9 +1628,16 @@ func scanCaseClauses(
 			}
 		}
 
-		caseFacts := entryFacts
-		if prevFallthrough != nil {
+		var caseFacts map[pathID]ptrFacts
+		switch {
+		case !entryReach && prevFallthrough == nil:
+			continue
+		case !entryReach:
+			caseFacts = prevFallthrough
+		case prevFallthrough != nil:
 			caseFacts = joinFacts(ctx.paths, entryFacts, prevFallthrough)
+		default:
+			caseFacts = entryFacts
 		}
 
 		pushedSwitch := false
@@ -1659,7 +1688,7 @@ func scanCaseClauses(
 		}
 	}
 
-	return nonExiting, remaining, hasDefault
+	return nonExiting, remaining, remainingReach, hasDefault
 }
 
 func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
@@ -1715,11 +1744,6 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	if !ok {
 		return false
 	}
-	// Policy §4 & §7 Gate 4: depth cap (> 3) applies only to selector/index
-	// paths, never to bare local variables.
-	if len(targetPath.segs) > 0 && effectivePathDepth(ctx, targetPath, facts) > maxTrackedPathDepth {
-		return false
-	}
 
 	site := GuardSite{
 		File:    ctx.relFile,
@@ -1749,6 +1773,20 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 				Site:   site,
 				Reason: "only used in non-panicking operation",
+			})
+			return true
+		}
+		if classifyReachableUnsupportedUse(ctx, stmt, trailing, initialAliases) == ineligiblePassOnly {
+			if preReason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); preReason != "" {
+				ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+					Site:   site,
+					Reason: preReason,
+				})
+				return true
+			}
+			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+				Site:   site,
+				Reason: ineligiblePassOnly,
 			})
 			return true
 		}
@@ -2076,7 +2114,7 @@ func stmtListHasUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPa
 		}
 		switch s := stmt.(type) {
 		case *ast.AssignStmt:
-			if (s.Tok == token.ASSIGN || s.Tok == token.DEFINE) && len(s.Lhs) == len(s.Rhs) {
+			if (s.Tok == token.ASSIGN || s.Tok == token.DEFINE) && (len(s.Lhs) == len(s.Rhs) || (len(s.Lhs) == 2 && len(s.Rhs) == 1)) {
 				cur = appendUniquePaths(cur, deriveCopyAliasesForAssign(info, s.Lhs, s.Rhs, cur))
 			}
 		case *ast.DeclStmt:
@@ -2098,7 +2136,7 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exc
 			return true
 		}
 		branchAliases := slices.Clone(aliases)
-		if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && len(assign.Lhs) == len(assign.Rhs) {
+		if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && (len(assign.Lhs) == len(assign.Rhs) || (len(assign.Lhs) == 2 && len(assign.Rhs) == 1)) {
 			branchAliases = appendUniquePaths(branchAliases, deriveCopyAliasesForAssign(info, assign.Lhs, assign.Rhs, branchAliases))
 		}
 		if s.Body != nil && stmtListHasUseAliases(info, s.Body.List, branchAliases, exclude) {

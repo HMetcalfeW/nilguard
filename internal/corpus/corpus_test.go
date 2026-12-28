@@ -2896,6 +2896,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 
 	analyzed := 0
 	defaultReports := make([]*Report, 0, len(specs))
+	strictReports := make([]*Report, 0, len(specs))
 	allowedRepos := make(map[string]bool, len(specs))
 	for _, spec := range specs {
 		allowedRepos[spec.Name] = true
@@ -2907,18 +2908,17 @@ func TestOptInLocalCorpus(t *testing.T) {
 			"non-return-exit":    2,
 		},
 		"pgx": {
-			"compound-condition":       1,
-			"if-else":                  1,
-			"untracked-subsequent-use": 2,
+			"compound-condition": 1,
+			"if-else":            1,
 		},
 		"connect-go": {
 			"compound-condition":       4,
-			"untracked-subsequent-use": 9,
+			"untracked-subsequent-use": 5,
 		},
 		"controller-runtime": {
 			"compound-condition":       10,
 			"non-stable-path":          1,
-			"untracked-subsequent-use": 7,
+			"untracked-subsequent-use": 2,
 		},
 		"cobra": {
 			"compound-condition":       3,
@@ -2930,17 +2930,20 @@ func TestOptInLocalCorpus(t *testing.T) {
 		"chi": {},
 		"pgx": {
 			"only used in non-panicking operation":       1,
+			"pass-only":                                  2,
 			"pointer from error-checked (T, error) call": 1,
 		},
 		"connect-go": {
 			"non-dominating branch guard: sibling path reaches use unguarded": 1,
 			"only used in non-panicking operation":                            1,
 			"outer pointer prefix d is unguarded":                             1,
+			"pass-only":                                                       4,
 			"pointer from error-checked (T, error) call":                      1,
 		},
 		"controller-runtime": {
 			"outer pointer prefix c is unguarded":  2,
 			"outer pointer prefix te is unguarded": 1,
+			"pass-only":                            5,
 			"reassigned before dereference":        3,
 		},
 		"cobra": {},
@@ -2982,6 +2985,8 @@ func TestOptInLocalCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("AnalyzePackagesWithOptions(%s, strict, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
+			strictCopy := strictRep
+			strictReports = append(strictReports, &strictCopy)
 			t.Log("strict:\n" + FormatReport(strictRep))
 
 			recallCfg := nilguard.Config{ExcludeTests: true, Strict: true, DisableNoLint: true}
@@ -3002,14 +3007,6 @@ func TestOptInLocalCorpus(t *testing.T) {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d untracked-control-flow unsupported guard(s), want 0 (all=%v)",
 					spec.Name, n, recallRep.UnsupportedByReason)
 			}
-			if n := recallRep.UnsupportedByReason["use-after-enclosing-block"]; n != 0 {
-				t.Errorf("RunGuardDeletionPackages(%s) had %d use-after-enclosing-block unsupported guard(s), want 0 (all=%v)",
-					spec.Name, n, recallRep.UnsupportedByReason)
-			}
-			if n := recallRep.UnsupportedByReason["loop-back-edge-use"]; n != 0 {
-				t.Errorf("RunGuardDeletionPackages(%s) had %d loop-back-edge-use unsupported guard(s), want 0 (all=%v)",
-					spec.Name, n, recallRep.UnsupportedByReason)
-			}
 			minTotalGuardsByRepo := map[string]int{
 				"chi":                3,
 				"pgx":                7,
@@ -3019,9 +3016,9 @@ func TestOptInLocalCorpus(t *testing.T) {
 			}
 			maxIneligibleByRepo := map[string]int{
 				"chi":                0,
-				"pgx":                2,
-				"connect-go":         4,
-				"controller-runtime": 6,
+				"pgx":                4,
+				"connect-go":         8,
+				"controller-runtime": 11,
 				"cobra":              0,
 			}
 			allowedReasons, ok := maxUnsupportedByRepoReason[spec.Name]
@@ -3097,7 +3094,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 		t.Fatalf("NILGUARD_CORPUS_DIR=%q analyzed 0 repos", corpusRoot)
 	}
 
-	t.Run("gate5-sample", func(t *testing.T) {
+	t.Run("gate5a-sample", func(t *testing.T) {
 		if len(defaultReports) != len(specs) {
 			t.Fatalf("defaultReports len = %d, want %d (every manifest repo must contribute a report)", len(defaultReports), len(specs))
 		}
@@ -3118,7 +3115,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 		seenRepos := make(map[string]int, len(defaultReports))
 		var platform gate5Platform
 		for i, rep := range defaultReports {
-			if err := validateGate5Report(i, rep, seenRepos, &platform); err != nil {
+			if err := validateGate5Report(i, rep, false, seenRepos, &platform); err != nil {
 				t.Fatalf("validateGate5Report(%d, %s) unexpected error: %v", i, rep.Repo, err)
 			}
 		}
@@ -3135,8 +3132,50 @@ func TestOptInLocalCorpus(t *testing.T) {
 			worksheet.WriteString("\n  ")
 			worksheet.WriteString(FormatSampledFinding(i, sf))
 		}
-		t.Logf("Gate 5 sample (seed=%d): sampled=%d / total=%d default findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v%s",
+		t.Logf("Gate 5a sample (seed=%d): sampled=%d / total=%d default findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v%s",
 			DefaultGate5Seed, len(sample), totalFindings, len(defaultReports), totalLOC, float64(totalLOC)/1000.0, byRepo, worksheet.String())
+	})
+
+	t.Run("gate5b-sample", func(t *testing.T) {
+		if len(strictReports) != len(specs) {
+			t.Fatalf("strictReports len = %d, want %d (every manifest repo must contribute a report)", len(strictReports), len(specs))
+		}
+		totalFindings := 0
+		totalLOC := 0
+		for _, rep := range strictReports {
+			totalFindings += len(rep.Findings)
+			totalLOC += rep.NonEmptyLOC
+		}
+		sample, err := SampleStrictFindings(strictReports, Gate5bSampleSeed, Gate5bSampleSize)
+		if err != nil {
+			t.Fatalf("SampleStrictFindings(strictReports) unexpected error: %v", err)
+		}
+		wantLen := min(Gate5bSampleSize, totalFindings)
+		if len(sample) != wantLen {
+			t.Fatalf("SampleStrictFindings() len = %d, want %d (totalFindings=%d)", len(sample), wantLen, totalFindings)
+		}
+		seenRepos := make(map[string]int, len(strictReports))
+		var platform gate5Platform
+		for i, rep := range strictReports {
+			if err := validateGate5Report(i, rep, true, seenRepos, &platform); err != nil {
+				t.Fatalf("validateGate5Report(%d, %s, strict) unexpected error: %v", i, rep.Repo, err)
+			}
+		}
+		if err := validateGate5ManifestCoverage(strictReports, seenRepos); err != nil {
+			t.Fatalf("validateGate5ManifestCoverage(strictReports) unexpected error: %v", err)
+		}
+		byRepo := make(map[string]int, len(strictReports))
+		var worksheet strings.Builder
+		for i, sf := range sample {
+			if !allowedRepos[sf.Repo] {
+				t.Errorf("SampledFinding.Repo = %q, want one of manifest repo names %v", sf.Repo, allowedRepos)
+			}
+			byRepo[sf.Repo]++
+			worksheet.WriteString("\n  ")
+			worksheet.WriteString(FormatSampledFinding(i, sf))
+		}
+		t.Logf("Gate 5b (-strict) sample (seed=%d): sampled=%d / total=%d strict findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v%s",
+			Gate5bSampleSeed, len(sample), totalFindings, len(strictReports), totalLOC, float64(totalLOC)/1000.0, byRepo, worksheet.String())
 	})
 }
 

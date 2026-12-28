@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// maxTrackedPathDepth caps interned path depth (pointer/map/index extension
+// segments from a path's root binding; copying into a bare local resets path
+// depth to 0 per Policy [R-PATH], distinct from default-mode exportedDepth).
 const maxTrackedPathDepth = 3
 
 type pathSegKind uint8
@@ -453,6 +456,9 @@ func decomposePath(info *types.Info, expr ast.Expr) (guardPath, pathStatus) {
 			return guardPath{}, status
 		}
 		elemType := info.TypeOf(e)
+		if tup, isTuple := elemType.(*types.Tuple); isTuple && tup.Len() == 2 {
+			elemType = tup.At(0).Type()
+		}
 		if elemType == nil {
 			return guardPath{}, pathNonStable
 		}
