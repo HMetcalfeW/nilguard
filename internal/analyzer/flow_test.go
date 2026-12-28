@@ -406,6 +406,114 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatalf("revokeAndMarkKnownNil not monotone between Unknown and PolicyTrusted: %+v vs %+v", monoUnk, monoMerged)
 	}
 
+	// Verify PolicyTrusted vacuously satisfies errLinks/okLinks/falseOkLinks on
+	// meet while NEVER promoting provenOkLinks/provenFalseOkLinks, and verify
+	// idempotence, commutativity, and associativity across all single-bit link states.
+	ptOnly := flowState{reachable: true}
+	ptOnly.setPolicyTrustedNonNil(0)
+	linkOnly := flowState{reachable: true}
+	linkOnly.addErrLink(vErr, 0)
+	linkOnly.addOkLink(vOk, 0)
+	linkOnly.addFalseOkLink(vOk, 0)
+	linkOnly.addProvenOkLink(vOk, 0)
+	linkOnly.addProvenFalseOkLink(vOk, 0)
+	ptLinkMeet := meetFlowState(ptOnly, linkOnly)
+	if ptLinkMeet.nonNil.has(0) || ptLinkMeet.policyTrusted.has(0) {
+		t.Fatalf("meet(PolicyTrusted, linkOnly) should drop nonNil: %+v", ptLinkMeet)
+	}
+	if !ptLinkMeet.errLinks[vErr].has(0) || !ptLinkMeet.okLinks[vOk].has(0) || !ptLinkMeet.falseOkLinks[vOk].has(0) {
+		t.Fatalf("meet(PolicyTrusted, linkOnly) dropped policy links: %+v", ptLinkMeet)
+	}
+	if ptLinkMeet.provenOkLinks[vOk].has(0) || ptLinkMeet.provenFalseOkLinks[vOk].has(0) {
+		t.Fatalf("meet(PolicyTrusted, linkOnly) must not promote proven ok links: %+v", ptLinkMeet)
+	}
+	if !ptLinkMeet.equal(meetFlowState(linkOnly, ptOnly)) {
+		t.Fatalf("meet(PolicyTrusted, linkOnly) not commutative")
+	}
+
+	// Exhaustive semilattice laws (idempotence, commutativity, associativity)
+	// and promote monotonicity across all valid 1-bit (nonNil, policyTrusted, knownNil, errLink) states.
+	var states []flowState
+	for kind := range 3 { // 0=Unknown, 1=PolicyTrusted, 2=Proven
+		for kn := range 2 {
+			for hasErr := range 2 {
+				s := flowState{reachable: true}
+				switch kind {
+				case 1:
+					s.setPolicyTrustedNonNil(0)
+				case 2:
+					s.setProvenNonNil(0)
+				}
+				if kn == 1 {
+					if kind == 1 {
+						continue // PolicyTrusted + knownNil is not a reachable invariant pair
+					}
+					s.knownNil.set(0)
+				}
+				if hasErr == 1 {
+					s.addErrLink(vErr, 0)
+					s.addOkLink(vOk, 0)
+					if kind != 1 {
+						s.addProvenOkLink(vOk, 0)
+					}
+				}
+				states = append(states, s)
+			}
+		}
+	}
+	for i, a := range states {
+		if !meetFlowState(a, a).equal(a) {
+			t.Fatalf("meetFlowState not idempotent on state[%d]: %+v", i, a)
+		}
+		for j, b := range states {
+			ab := meetFlowState(a, b)
+			ba := meetFlowState(b, a)
+			if !ab.equal(ba) {
+				t.Fatalf("meetFlowState not commutative on (%d,%d): %+v vs %+v", i, j, ab, ba)
+			}
+			// Check non-nil / policy-trust monotonicity of promoteErrLink and
+			// promoteOkLink when a <= b (meet(a,b)==b) with identical knownNil.
+			if ab.equal(b) && a.knownNil.equal(b.knownNil) {
+				nonNilRank := func(s flowState) int {
+					if !s.nonNil.has(0) {
+						return 2 // Unknown
+					}
+					if s.policyTrusted.has(0) {
+						return 1 // PolicyTrusted
+					}
+					return 0 // Proven
+				}
+				pa, pb := a.clone(), b.clone()
+				pa.promoteErrLink(vErr)
+				pb.promoteErrLink(vErr)
+				if nonNilRank(pa) > nonNilRank(pb) {
+					t.Fatalf("promoteErrLink nonNil rank not monotone on (%d<=%d): pa=%+v pb=%+v", i, j, pa, pb)
+				}
+				qa, qb := a.clone(), b.clone()
+				qa.promoteOkLink(vOk)
+				qb.promoteOkLink(vOk)
+				if nonNilRank(qa) > nonNilRank(qb) {
+					t.Fatalf("promoteOkLink nonNil rank not monotone on (%d<=%d): qa=%+v qb=%+v", i, j, qa, qb)
+				}
+			}
+			for k, c := range states {
+				lhs := meetFlowState(ab, c)
+				rhs := meetFlowState(a, meetFlowState(b, c))
+				if !lhs.equal(rhs) {
+					t.Fatalf("meetFlowState not associative on (%d,%d,%d): %+v vs %+v", i, j, k, lhs, rhs)
+				}
+				// Verify semilattice meet monotonicity: a <= b => meet(a,c) <= meet(b,c).
+				if ab.equal(b) {
+					ac := meetFlowState(a, c)
+					bc := meetFlowState(b, c)
+					if !meetFlowState(ac, bc).equal(bc) {
+						t.Fatalf("meetFlowState not monotone on (%d<=%d, c=%d): ac=%+v bc=%+v", i, j, k, ac, bc)
+					}
+				}
+			}
+		}
+	}
+
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.
 	var wtA, wtB writeTaint
 	wtA.mut.set(0)
@@ -11144,4 +11252,581 @@ func finding5Monotonicity(cond bool) {
 			}
 		})
 	}
+}
+
+func TestOpus56Rev15FinalFixes(t *testing.T) {
+	files := map[string]string{
+		"rev15/rev15.go": `package rev15
+
+import (
+	"log"
+	"unsafe"
+)
+
+type S struct {
+	X int
+}
+
+type SPtr *S
+type SPtr2 *S
+type OtherS struct {
+	X int
+}
+
+func openA() (*S, error)         { return &S{}, nil }
+func openB() (*S, error)         { return &S{}, nil }
+func fetch(_ string) (*S, error) { return &S{}, nil }
+func keep(_ **S)                 {}
+func keepSPtr(_ *SPtr)           {}
+func getPP() **S                 { return nil }
+func mutateGlobal()              {}
+func risky()                     {}
+func resetPP(_ **S)              {}
+
+var globalPP **S
+
+// Finding 1 Repro 2: PolicyTrusted from one err-checked branch merged with err-linked branch -> 0 diags in BOTH modes.
+func finding1Repro2BothModes(c bool) error {
+	var res *S
+	var err error
+	if c {
+		r, e := openA()
+		if e != nil {
+			return e
+		}
+		res = r
+	} else {
+		res, err = openB()
+	}
+	if err != nil {
+		return err
+	}
+	_ = res.X
+	return nil
+}
+
+// Finding 1 rev14 monotonicity preserved alongside PolicyTrusted join.
+func finding1PairedMonotonicity(cond bool) {
+	res1, err1 := openA()
+	if res1 == nil {
+		log.Print("nil")
+	}
+	if err1 != nil {
+		return
+	}
+	_ = res1.X
+
+	res2, err2 := openA()
+	if err2 != nil {
+		return
+	}
+	if cond {
+		log.Print("merge")
+	}
+	if res2 == nil {
+		log.Print("nil")
+	}
+	if err2 != nil {
+		return
+	}
+	_ = res2.X
+}
+
+// Finding 2: Monotone empty addrHolders (no spurious fallback on bottom) + complete unknownAddrVar positive controls.
+func finding2MonotoneLoopAndControls(a, b *S, xs []int, ext []**S, paramPP **S, seq func(func(**S) bool), addr uintptr, c bool) {
+	// Exact repro: pp is only ever nil or &a -> 0 diags on b.X!
+	keep(&b)
+	if a == nil || b == nil {
+		return
+	}
+	var pp **S
+	for range xs {
+		if pp != nil {
+			*pp = nil
+		}
+		pp = &a
+	}
+	_ = b.X
+
+	// Local slice starting empty in loop only ever gets &a -> 0 diags on b.X!
+	var localXS []**S
+	for range xs {
+		if len(localXS) > 0 && localXS[0] != nil {
+			*localXS[0] = nil
+		}
+		localXS = append(localXS, &a)
+	}
+	_ = b.X
+
+	// Closure over loop-initialized pp starting at nil -> 0 diags on b.X!
+	var ppC **S
+	clearC := func() {
+		if ppC != nil {
+			*ppC = nil
+		}
+	}
+	for range xs {
+		clearC()
+		ppC = &a
+	}
+	_ = b.X
+
+	// Positive control 1: copy into empty local slice []**S -> NG004.
+	b1 := b
+	keep(&b1)
+	if b1 == nil {
+		return
+	}
+	xs1 := make([]**S, 1)
+	copy(xs1, ext)
+	if xs1[0] != nil {
+		*xs1[0] = nil
+	}
+	_ = b1.X // want "pointer \"b1\" has a nil check that may not cover this use"
+
+	// Positive control 2: copy into pre-populated local slice []**S{&a} -> NG004.
+	b2 := b
+	keep(&b2)
+	if b2 == nil {
+		return
+	}
+	xs2 := []**S{&a}
+	copy(xs2, ext)
+	if xs2[0] != nil {
+		*xs2[0] = nil
+	}
+	_ = b2.X // want "pointer \"b2\" has a nil check that may not cover this use"
+
+	// Positive control 3: parameter pp **S -> NG004.
+	b3 := b
+	keep(&b3)
+	if b3 == nil {
+		return
+	}
+	if paramPP != nil {
+		*paramPP = nil
+	}
+	_ = b3.X // want "pointer \"b3\" has a nil check that may not cover this use"
+
+	// Positive control 4: pp = getPP() -> NG004.
+	b4 := b
+	keep(&b4)
+	if b4 == nil {
+		return
+	}
+	pp4 := getPP()
+	if pp4 != nil {
+		*pp4 = nil
+	}
+	_ = b4.X // want "pointer \"b4\" has a nil check that may not cover this use"
+
+	// Positive control 5: pp = &a; if c { pp = getPP() } -> NG004.
+	b5 := b
+	keep(&b5)
+	if b5 == nil {
+		return
+	}
+	pp5 := &a
+	if c {
+		pp5 = getPP()
+	}
+	if pp5 != nil {
+		*pp5 = nil
+	}
+	_ = b5.X // want "pointer \"b5\" has a nil check that may not cover this use"
+
+	// Positive control 6: globalPP cleared to nil then mutated by call -> NG004.
+	b6 := b
+	keep(&b6)
+	if b6 == nil {
+		return
+	}
+	globalPP = nil
+	mutateGlobal()
+	if globalPP != nil {
+		*globalPP = nil
+	}
+	_ = b6.X // want "pointer \"b6\" has a nil check that may not cover this use"
+
+	// Positive control 7: IIFE returning captured paramPP -> NG004.
+	b7 := b
+	keep(&b7)
+	if b7 == nil {
+		return
+	}
+	pp7 := func() **S { return paramPP }()
+	if pp7 != nil {
+		*pp7 = nil
+	}
+	_ = b7.X // want "pointer \"b7\" has a nil check that may not cover this use"
+
+	// Positive control 8: &(*paramPP) -> NG004.
+	b8 := b
+	keep(&b8)
+	if b8 == nil {
+		return
+	}
+	if paramPP != nil {
+		pp8 := &(*paramPP)
+		*pp8 = nil
+	}
+	_ = b8.X // want "pointer \"b8\" has a nil check that may not cover this use"
+
+	// Positive control 9: range-over-func yielding **S -> NG004.
+	b9 := b
+	keep(&b9)
+	if b9 == nil {
+		return
+	}
+	for pp9 := range seq {
+		if pp9 != nil {
+			*pp9 = nil
+		}
+	}
+	_ = b9.X // want "pointer \"b9\" has a nil check that may not cover this use"
+
+	// Positive control 10: unsafe.Pointer(addr) converted to **S -> NG004.
+	b10 := b
+	keep(&b10)
+	if b10 == nil {
+		return
+	}
+	up10 := unsafe.Pointer(addr)
+	pp10 := (**S)(up10)
+	if pp10 != nil {
+		*pp10 = nil
+	}
+	_ = b10.X // want "pointer \"b10\" has a nil check that may not cover this use"
+
+	// Positive control 11: indirect ***S write through interface assertion -> NG004.
+	b11 := b
+	if b11 == nil {
+		return
+	}
+	pp11 := &a
+	ppp11 := &pp11
+	var anyPPP any = ppp11
+	*(anyPPP.(***S)) = &b11
+	*pp11 = nil
+	_ = b11.X // want "pointer \"b11\" has a nil check that may not cover this use"
+}
+
+// Finding 3: Underlying type comparison on *pp = nil (inline, direct conversion, closure, unknown fallback).
+func finding3UnderlyingTypeStarWrites(p1, p2, p3, p4, p5 SPtr, other *OtherS, extPP **S) {
+	// Inline named pointer converted via (**S)(&p1) -> NG004.
+	if p1 == nil {
+		return
+	}
+	pp1 := (**S)(&p1)
+	*pp1 = nil
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Direct conversion *(*(*S))(&p2) = nil -> NG004.
+	if p2 == nil {
+		return
+	}
+	*(**S)(&p2) = nil
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Closure with local pp := (**S)(&p3); *pp = nil -> NG004.
+	if p3 == nil {
+		return
+	}
+	reset3 := func() {
+		pp3 := (**S)(&p3)
+		*pp3 = nil
+	}
+	reset3()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Closure capturing outer pp := (**S)(&p4) -> NG004.
+	if p4 == nil {
+		return
+	}
+	pp4 := (**S)(&p4)
+	reset4 := func() {
+		if pp4 != nil {
+			*pp4 = nil
+		}
+	}
+	reset4()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// Named-to-named underlying match (SPtr vs SPtr2) + unknown **S fallback killing SPtr -> NG004.
+	keepSPtr(&p5)
+	if p5 == nil {
+		return
+	}
+	if extPP != nil {
+		*extPP = nil
+	}
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Distinct underlying type *OtherS must NOT kill unrelated *S.
+	sOk := &S{}
+	keep(&sOk)
+	if sOk == nil {
+		return
+	}
+	if other != nil {
+		po := &other
+		*po = nil
+	}
+	_ = sOk.X
+}
+
+// Finding 4: Direct IIFE unconditional inline defer LIFO exit-state transfer.
+func finding4IIFELIFODefers(cond, bad bool) {
+	// Positive: unconditional inline defer initializes p -> 0 diags.
+	var ok1 *S
+	func() {
+		defer func() { ok1 = &S{} }()
+	}()
+	_ = ok1.X
+
+	// Positive LIFO: p = nil runs first, p = &S{} runs second -> 0 diags.
+	var ok2 *S
+	func() {
+		defer func() { ok2 = &S{} }()
+		defer func() { ok2 = nil }()
+	}()
+	_ = ok2.X
+
+	// Positive: unconditional init defer registered before conditional killer runs LAST -> 0 diags.
+	var ok3 *S
+	func() {
+		defer func() { ok3 = &S{} }()
+		if cond {
+			defer func() { ok3 = nil }()
+		}
+	}()
+	_ = ok3.X
+
+	// Positive: nested defer inside defer -> 0 diags.
+	var ok4 *S
+	func() {
+		defer func() {
+			defer func() { ok4 = &S{} }()
+		}()
+	}()
+	_ = ok4.X
+
+	// Positive: defer argument evaluated at registration time (non-nil q captured before q = nil) -> 0 diags.
+	var ok5 *S
+	func() {
+		q := &S{}
+		defer func(x *S) { ok5 = x }(q)
+		q = nil
+	}()
+	_ = ok5.X
+
+	// Negative LIFO: p = &S{} runs first, p = nil runs second -> NG001.
+	var bad1 *S
+	func() {
+		defer func() { bad1 = nil }()
+		defer func() { bad1 = &S{} }()
+	}()
+	_ = bad1.X // want "pointer \"bad1\" is used in this function but never nil-checked"
+
+	// Negative: conditional defer -> NG001.
+	var bad2 *S
+	func() {
+		if cond {
+			defer func() { bad2 = &S{} }()
+		}
+	}()
+	_ = bad2.X // want "pointer \"bad2\" is used in this function but never nil-checked"
+
+	// Negative: early return before defer -> NG001.
+	var bad3 *S
+	func() {
+		if cond {
+			return
+		}
+		defer func() { bad3 = &S{} }()
+	}()
+	_ = bad3.X // want "pointer \"bad3\" is used in this function but never nil-checked"
+
+	// Negative: conditional killer registered before unconditional init runs LAST -> NG001.
+	var bad4 *S
+	func() {
+		if cond {
+			defer func() { bad4 = nil }()
+		}
+		defer func() { bad4 = &S{} }()
+	}()
+	_ = bad4.X // want "pointer \"bad4\" is used in this function but never nil-checked"
+
+	// Negative: defer argument evaluated at registration time (nil q captured before q = &S{}) -> NG001.
+	var bad5 *S
+	func() {
+		var q *S
+		defer func(x *S) { bad5 = x }(q)
+		q = &S{}
+	}()
+	_ = bad5.X // want "pointer \"bad5\" is used in this function but never nil-checked"
+
+	// Negative: recover defer active before risky() + later init defer -> NG001.
+	var bad6 *S
+	func() {
+		defer func() { _ = recover() }()
+		risky()
+		defer func() { bad6 = &S{} }()
+	}()
+	_ = bad6.X // want "pointer \"bad6\" is used in this function but never nil-checked"
+
+	// Negative: recover defer runs after panicking init defer -> NG001.
+	var bad7 *S
+	func() {
+		defer func() { _ = recover() }()
+		defer func() {
+			if bad {
+				panic("x")
+			}
+			bad7 = &S{}
+		}()
+	}()
+	_ = bad7.X // want "pointer \"bad7\" is used in this function but never nil-checked"
+
+	// Negative: goto reverses AST defer registration order so bad8 = nil runs LAST -> NG001.
+	var bad8 *S
+	func() {
+		goto first
+	second:
+		defer func() { bad8 = &S{} }()
+		return
+	first:
+		defer func() { bad8 = nil }()
+		goto second
+	}()
+	_ = bad8.X // want "pointer \"bad8\" is used in this function but never nil-checked"
+
+	// Depth cap termination: 6 nested defers must terminate cleanly and stay sound.
+	var deep *S
+	func() {
+		defer func() {
+			defer func() {
+				defer func() {
+					defer func() {
+						defer func() {
+							deep = &S{}
+						}()
+					}()
+				}()
+			}()
+		}()
+	}()
+	_ = deep
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "rev15")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				// finding2MonotoneLoopAndControls (b1..b11)
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				// finding3UnderlyingTypeStarWrites (p1..p5)
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				// finding4IIFELIFODefers (bad1..bad8)
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+
+	// Finding 1 Repro 1: default mode -> 0 diagnostics, strict mode -> NG001 on v.X.
+	repro1Default := map[string]string{
+		"repro1def/repro1def.go": `package repro1def
+
+type S struct{ X int }
+
+func fetch(_ string) (*S, error) { return &S{}, nil }
+
+func cacheOrFetch(cache map[string]*S, k string) error {
+	var err error
+	v, ok := cache[k]
+	if !ok {
+		v, err = fetch(k)
+	}
+	if err != nil {
+		return err
+	}
+	_ = v.X
+	return nil
+}
+`,
+	}
+	repro1Strict := map[string]string{
+		"repro1strict/repro1strict.go": `package repro1strict
+
+type S struct{ X int }
+
+func fetch(_ string) (*S, error) { return &S{}, nil }
+
+func cacheOrFetch(cache map[string]*S, k string) error {
+	var err error
+	v, ok := cache[k]
+	if !ok {
+		v, err = fetch(k)
+	}
+	if err != nil {
+		return err
+	}
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	return nil
+}
+`,
+	}
+	t.Run("repro1_default", func(t *testing.T) {
+		dir := writeTestFiles(t, repro1Default)
+		results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: false}), "repro1def")
+		if len(results) != 1 || len(results[0].Diagnostics) != 0 {
+			t.Fatalf("default mode got diagnostics: %+v", results)
+		}
+	})
+	t.Run("repro1_strict", func(t *testing.T) {
+		dir := writeTestFiles(t, repro1Strict)
+		results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), "repro1strict")
+		if len(results) != 1 || len(results[0].Diagnostics) != 1 || results[0].Diagnostics[0].Category != CategoryUnguardedPointer {
+			t.Fatalf("strict mode unexpected diagnostics: %+v", results)
+		}
+	})
 }

@@ -1668,3 +1668,63 @@ func errLinkNilCheckMonotonicitySafe(cond bool) {
 	}
 	_ = res2.X
 }
+
+func keepPtrAddr(_ **S) {}
+
+func policyTrustedErrBranchMergedWithErrLinkSafe(c bool) error {
+	var res *S
+	var err error
+	if c {
+		r, e := open()
+		if e != nil {
+			return e
+		}
+		res = r
+	} else {
+		res, err = open2()
+	}
+	if err != nil {
+		return err
+	}
+	_ = res.X
+	return nil
+}
+
+func loopNilToAddrIndirectWriteMonotoneSafe(a, b *S, xs []int) {
+	keepPtrAddr(&b)
+	if a == nil || b == nil {
+		return
+	}
+	var pp **S
+	for range xs {
+		if pp != nil {
+			*pp = nil
+		}
+		pp = &a
+	}
+	_ = b.X
+}
+
+func directIIFEUnconditionalDeferLIFOSafe(cond bool) {
+	var p1 *S
+	func() {
+		defer func() { p1 = &S{} }()
+	}()
+	_ = p1.X
+
+	var p2 *S
+	func() {
+		defer func() { p2 = &S{} }()
+		defer func() { p2 = nil }()
+	}()
+	_ = p2.X
+
+	var p3 *S
+	func() {
+		defer func() { p3 = &S{} }()
+		if cond {
+			defer func() { p3 = nil }()
+		}
+	}()
+	_ = p3.X
+}

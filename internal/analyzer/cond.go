@@ -647,6 +647,9 @@ func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, emit bool, 
 			}
 			f.evalSequencedOps(arg, state, emit, recorded)
 		}
+		if state.reachable {
+			f.propagateCopyTaint(e, state)
+		}
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
 			if f.exprHasSequencedOp(e) {
