@@ -450,11 +450,11 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool, reco
 // evalUnsequencedExprs evaluates a sibling list of operands that Go does not
 // sequence relative to each other: all calls, channel receives, and binary
 // logical &&/|| run left-to-right in Phase 1, then remaining unsequenced
-// dereferences are checked in Phase 2 against the post-call state. Any nonNil
-// fact newly proved by a Phase-2 dereference at an index less than or equal to
-// a Phase-1 kill of the same variable (covering both earlier slots and
-// same-slot unsequenced binary operands) is reverted so subsequent statements
-// still observe the kill.
+// dereferences are checked in Phase 2 with all Phase-1 initializations and
+// transient kills hidden regardless of lexical slot order. Any nonNil fact
+// newly proved by a Phase-2 dereference is reverted if Phase 1 ended with that
+// variable killed, while Phase-1 end-state nonNil facts are restored after
+// Phase 2 completes.
 func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	if !state.reachable || len(exprs) == 0 {
 		return
@@ -471,107 +471,96 @@ func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit
 	f.evalPhasedExprs(exprs, nil, state, emit, recorded)
 }
 
-func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
-	var lastKillIdx map[pathID]int
-	var firstInitIdx map[pathID]int
-	for i, expr := range exprs {
-		if !state.reachable {
-			return
-		}
-		if expr == nil {
-			continue
-		}
-		beforeP1 := state.nonNil.clone()
-		slotMut := make(map[types.Object]bool)
-		f.evalSequencedOps(expr, state, emit, slotMut)
-		for obj := range slotMut {
-			if recorded != nil {
-				recorded[obj] = true
-			}
-			pid, ok := f.paths.lookupVar(obj)
-			if !ok {
-				continue
-			}
-			if !state.nonNil.has(pid) {
-				if lastKillIdx == nil {
-					lastKillIdx = make(map[pathID]int)
-				}
-				lastKillIdx[pid] = i
-				delete(firstInitIdx, pid)
-			} else if !beforeP1.has(pid) {
-				if firstInitIdx == nil {
-					firstInitIdx = make(map[pathID]int)
-				}
-				if _, seen := firstInitIdx[pid]; !seen {
-					firstInitIdx[pid] = i
-				}
-			}
-		}
+// phasedEval coordinates Go-spec two-phase evaluation for an unsequenced
+// operand list (call arguments, binary/composite/index/slice/return/send
+// operands, and assignment LHS/RHS expressions):
+//   - Phase 1 executes sequenced operations left-to-right while tracking every
+//     transient pointer kill and direct Phase-1 dereference proof.
+//   - Phase 2 checks remaining unsequenced dereferences with only pointers
+//     that were already non-nil before Phase 1 (or unconditionally proved by a
+//     direct Phase-1 dereference), remained non-nil through Phase 1, and were
+//     never killed at any point during Phase 1 — hiding all Phase-1 inits and
+//     transient kills uniformly across all slots.
+//   - Finalization reverts Phase-2 post-report proofs for pointers that Phase 1
+//     ended with killed, and restores pointers that Phase 1 ended with non-nil
+//     for subsequent statements.
+type phasedEval struct {
+	preNonNil   bitSet
+	killed      bitSet
+	derefed     bitSet
+	prevKilled  *bitSet
+	prevDerefed *bitSet
+	phase1EndNN bitSet
+	hiddenNN    bitSet
+	hiddenPT    bitSet
+	phase2PreNN bitSet
+}
+
+func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) {
+	pe := phasedEval{
+		preNonNil:   state.nonNil.clone(),
+		prevKilled:  f.phase1Killed,
+		prevDerefed: f.phase1Derefed,
+	}
+	f.phase1Killed = &pe.killed
+	f.phase1Derefed = &pe.derefed
+	defer func() {
+		f.phase1Killed = pe.prevKilled
+		f.phase1Derefed = pe.prevDerefed
+	}()
+
+	phase1()
+	if pe.prevKilled != nil {
+		pe.prevKilled.union(pe.killed)
 	}
 	if !state.reachable {
 		return
 	}
 
-	postPhase1NonNil := state.nonNil.clone()
-	var provedAtIdx map[pathID]int
-	for i, expr := range exprs {
-		if !state.reachable {
-			return
-		}
-		if expr == nil {
-			continue
-		}
-		hiddenNN, hiddenPT := hideLaterPhase1Inits(state, firstInitIdx, i)
-		beforeNonNil := state.nonNil.clone()
-		if callCallee != nil && i == 0 {
-			f.evalCallCalleeRemaining(callCallee, state, emit, recorded)
-		} else {
-			f.evalRemainingOps(expr, state, emit, recorded)
-		}
-		if len(lastKillIdx) > 0 && state.reachable {
-			added := state.nonNil.clone()
-			added.andNot(beforeNonNil)
-			added.andNot(hiddenNN)
-			if !added.isEmpty() {
-				if provedAtIdx == nil {
-					provedAtIdx = make(map[pathID]int)
-				}
-				added.forEach(func(pid pathID) {
-					provedAtIdx[pid] = i
-				})
-			}
-		}
-		restoreHiddenPhase1Inits(state, hiddenNN, hiddenPT)
-	}
-	revertKilledPhase2NonNil(state, postPhase1NonNil, lastKillIdx, provedAtIdx)
-}
+	pe.phase1EndNN = state.nonNil.clone()
+	available := pe.preNonNil.clone()
+	available.union(pe.derefed)
+	available.intersect(pe.phase1EndNN)
+	available.andNot(pe.killed)
 
-func hideLaterPhase1Inits(state *flowState, firstInitIdx map[pathID]int, slotIdx int) (hiddenNN, hiddenPT bitSet) {
-	if !state.reachable || len(firstInitIdx) == 0 {
+	pe.hiddenNN = pe.phase1EndNN.clone()
+	pe.hiddenNN.andNot(available)
+	pe.hiddenPT = state.policyTrusted.clone()
+	pe.hiddenPT.intersect(pe.hiddenNN)
+
+	state.nonNil.andNot(pe.hiddenNN)
+	state.policyTrusted.andNot(pe.hiddenNN)
+	pe.phase2PreNN = state.nonNil.clone()
+
+	// Suspend enclosing Phase-1 trackers during Phase 2 so dereferences checked
+	// under hidden bits do not leak directly into an enclosing Phase 1; net
+	// unhidden proofs are propagated back after Phase 2 finishes.
+	f.phase1Killed = nil
+	f.phase1Derefed = nil
+	phase2()
+	if !state.reachable {
 		return
 	}
-	for pid, initIdx := range firstInitIdx {
-		// Every deref reached in Phase 2 lies outside all calls, channel
-		// receives, and &&/||, so a Phase-1 init in the same or a later slot
-		// is unsequenced with it and must stay hidden.
-		if initIdx >= slotIdx && state.nonNil.has(pid) {
-			hiddenNN.set(pid)
-			if state.policyTrusted.has(pid) {
-				hiddenPT.set(pid)
-			}
-			state.nonNil.clear(pid)
-			state.policyTrusted.clear(pid)
-		}
-	}
-	return hiddenNN, hiddenPT
-}
 
-func restoreHiddenPhase1Inits(state *flowState, hiddenNN, hiddenPT bitSet) {
-	if !state.reachable || hiddenNN.isEmpty() {
-		return
+	if pe.prevDerefed != nil {
+		netDerefed := pe.derefed.clone()
+		netDerefed.intersect(pe.phase1EndNN)
+		netDerefed.andNot(pe.killed)
+		p2Added := state.nonNil.clone()
+		p2Added.andNot(pe.phase2PreNN)
+		p2Added.andNot(pe.hiddenNN)
+		p2Added.andNot(pe.killed)
+		netDerefed.union(p2Added)
+		pe.prevDerefed.union(netDerefed)
 	}
-	hiddenNN.forEach(func(pid pathID) {
-		if hiddenPT.has(pid) {
+
+	endKilled := pe.killed.clone()
+	endKilled.andNot(pe.phase1EndNN)
+	state.nonNil.andNot(endKilled)
+	state.policyTrusted.andNot(endKilled)
+
+	pe.hiddenNN.forEach(func(pid pathID) {
+		if pe.hiddenPT.has(pid) {
 			state.setPolicyTrustedNonNil(pid)
 		} else {
 			state.setProvenNonNil(pid)
@@ -579,19 +568,32 @@ func restoreHiddenPhase1Inits(state *flowState, hiddenNN, hiddenPT bitSet) {
 	})
 }
 
-func revertKilledPhase2NonNil(state *flowState, postPhase1NonNil bitSet, lastKillIdx, provedAtIdx map[pathID]int) {
-	if !state.reachable || len(lastKillIdx) == 0 || len(provedAtIdx) == 0 {
-		return
-	}
-	for pid, killIdx := range lastKillIdx {
-		if postPhase1NonNil.has(pid) || !state.nonNil.has(pid) {
-			continue
+func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	f.runPhasedEval(state, func() {
+		for _, expr := range exprs {
+			if !state.reachable {
+				return
+			}
+			if expr == nil {
+				continue
+			}
+			f.evalSequencedOps(expr, state, emit, recorded)
 		}
-		if provedIdx, ok := provedAtIdx[pid]; ok && provedIdx <= killIdx {
-			state.nonNil.clear(pid)
-			state.policyTrusted.clear(pid)
+	}, func() {
+		for i, expr := range exprs {
+			if !state.reachable {
+				return
+			}
+			if expr == nil {
+				continue
+			}
+			if callCallee != nil && i == 0 {
+				f.evalCallCalleeRemaining(callCallee, state, emit, recorded)
+			} else {
+				f.evalRemainingOps(expr, state, emit, recorded)
+			}
 		}
-	}
+	})
 }
 
 func evalExprChildren(expr ast.Expr, state *flowState, visit func(ast.Expr)) {

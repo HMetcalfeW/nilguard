@@ -92,6 +92,8 @@ type funcFlow struct {
 	sawUnguardedDeref     bool
 	suppressPriorNilCheck bool
 	recordedMut           map[types.Object]bool
+	phase1Killed          *bitSet
+	phase1Derefed         *bitSet
 	curBlock              *cfg.Block
 	curNodeIdx            int
 	recordPhaseADiags     bool
@@ -2044,101 +2046,42 @@ func (f *funcFlow) evalAssignOperandsPhased(
 		}
 	}
 
-	var lastKillIdx map[pathID]int
-	var firstInitIdx map[pathID]int
-	recordPhase1 := func(beforeNonNil bitSet, slotMut map[types.Object]bool, idx int) {
-		for obj := range slotMut {
-			pid, ok := f.paths.lookupVar(obj)
-			if !ok {
+	f.runPhasedEval(out, func() {
+		// Phase 1: run sequenced ops across LHS then RHS in left-to-right order.
+		for _, l := range lhs {
+			if !out.reachable {
+				return
+			}
+			f.evalSequencedOps(l, out, emit, lhsEffects)
+		}
+		for i, r := range rhs {
+			if !out.reachable {
+				return
+			}
+			slot := make(map[types.Object]bool)
+			rhsEffects[i] = slot
+			if boolInPhase1[i] {
+				preSlot := out.clone()
+				tState, fState := f.cond(r, *out, emit, slot)
+				boolOutcomes[i] = diffBoolOutcomeFacts(preSlot, tState, fState)
+				boolPreSlots[i] = preSlot
+				hasBoolOutcome[i] = true
+				*out = meetFlowState(tState, fState)
+				f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
+			} else {
+				f.evalSequencedOps(r, out, emit, slot)
+			}
+		}
+	}, func() {
+		// Phase 2: check remaining unsequenced dereferences across RHS then LHS.
+		for i, r := range rhs {
+			if !out.reachable {
+				return
+			}
+			if boolInPhase1[i] {
 				continue
 			}
-			if !out.nonNil.has(pid) {
-				if lastKillIdx == nil {
-					lastKillIdx = make(map[pathID]int)
-				}
-				lastKillIdx[pid] = idx
-				delete(firstInitIdx, pid)
-			} else if !beforeNonNil.has(pid) {
-				if firstInitIdx == nil {
-					firstInitIdx = make(map[pathID]int)
-				}
-				if _, seen := firstInitIdx[pid]; !seen {
-					firstInitIdx[pid] = idx
-				}
-			}
-		}
-	}
-
-	// Phase 1: run sequenced ops across LHS then RHS in left-to-right order.
-	for i, l := range lhs {
-		if !out.reachable {
-			return
-		}
-		beforeP1 := out.nonNil.clone()
-		slotMut := make(map[types.Object]bool)
-		f.evalSequencedOps(l, out, emit, slotMut)
-		for obj := range slotMut {
-			lhsEffects[obj] = true
-		}
-		recordPhase1(beforeP1, slotMut, i)
-	}
-	for i, r := range rhs {
-		if !out.reachable {
-			return
-		}
-		beforeP1 := out.nonNil.clone()
-		slot := make(map[types.Object]bool)
-		rhsEffects[i] = slot
-		if boolInPhase1[i] {
-			preSlot := out.clone()
-			tState, fState := f.cond(r, *out, emit, slot)
-			boolOutcomes[i] = diffBoolOutcomeFacts(preSlot, tState, fState)
-			boolPreSlots[i] = preSlot
-			hasBoolOutcome[i] = true
-			*out = meetFlowState(tState, fState)
-			f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
-		} else {
-			f.evalSequencedOps(r, out, emit, slot)
-		}
-		recordPhase1(beforeP1, slot, len(lhs)+i)
-	}
-	if !out.reachable {
-		return
-	}
-
-	// Phase 2: check remaining unsequenced dereferences across RHS then LHS.
-	postPhase1NonNil := out.nonNil.clone()
-	var provedAtIdx map[pathID]int
-	runPhase2Slot := func(initHideIdx, proveIdx int, run func()) {
-		hiddenNN, hiddenPT := hideLaterPhase1Inits(out, firstInitIdx, initHideIdx)
-		beforeNonNil := out.nonNil.clone()
-		run()
-		if len(lastKillIdx) > 0 && out.reachable {
-			added := out.nonNil.clone()
-			added.andNot(beforeNonNil)
-			added.andNot(hiddenNN)
-			if !added.isEmpty() {
-				if provedAtIdx == nil {
-					provedAtIdx = make(map[pathID]int)
-				}
-				added.forEach(func(pid pathID) {
-					provedAtIdx[pid] = proveIdx
-				})
-			}
-		}
-		restoreHiddenPhase1Inits(out, hiddenNN, hiddenPT)
-	}
-
-	for i, r := range rhs {
-		if !out.reachable {
-			return
-		}
-		if boolInPhase1[i] {
-			continue
-		}
-		slot := rhsEffects[i]
-		rhsIdx := len(lhs) + i
-		runPhase2Slot(rhsIdx, rhsIdx, func() {
+			slot := rhsEffects[i]
 			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
 				if !f.exprHasSequencedOp(r) {
 					preSlot := out.clone()
@@ -2163,21 +2106,14 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			} else {
 				f.evalRemainingOps(r, out, emit, slot)
 			}
-		})
-	}
-	for i, l := range lhs {
-		if !out.reachable {
-			return
 		}
-		// Use the source LHS slot index i when hiding Phase-1 inits (reading
-		// an LHS base pointer is unsequenced with LHS/RHS calls), while
-		// keeping len(lhs)+len(rhs)+i for provedAtIdx so post-store dedup is
-		// preserved.
-		runPhase2Slot(i, len(lhs)+len(rhs)+i, func() {
+		for _, l := range lhs {
+			if !out.reachable {
+				return
+			}
 			f.evalRemainingOps(l, out, emit, lhsEffects)
-		})
-	}
-	revertKilledPhase2NonNil(out, postPhase1NonNil, lastKillIdx, provedAtIdx)
+		}
+	})
 }
 
 func (f *funcFlow) applySingleAssign(
@@ -2487,6 +2423,9 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object) {
 		f.recordedMut[obj] = true
 	}
 	if pid, ok := f.paths.lookupVar(obj); ok {
+		if f.phase1Killed != nil {
+			f.phase1Killed.set(pid)
+		}
 		state.nonNil.clear(pid)
 		state.policyTrusted.clear(pid)
 		state.knownNil.clear(pid)
@@ -2599,6 +2538,11 @@ func (f *funcFlow) evalCgoFuncLit(fl *ast.FuncLit, state *flowState, emit bool, 
 	for _, stmt := range fl.Body.List {
 		cur = f.evalCgoStmt(stmt, cur, emit)
 	}
+	if f.phase1Killed != nil {
+		dropped := state.nonNil.clone()
+		dropped.andNot(cur.nonNil)
+		f.phase1Killed.union(dropped)
+	}
 	if recorded != nil {
 		for id, obj := range f.paths.objs {
 			pid := pathID(id)
@@ -2681,6 +2625,9 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	// not panic at the call site) or on nolint-covered lines.
 	if propagate && !suppressProp {
 		state.setProvenNonNil(pid)
+		if f.phase1Derefed != nil {
+			f.phase1Derefed.set(pid)
+		}
 	}
 	if !emit {
 		if f.recordPhaseADiags {

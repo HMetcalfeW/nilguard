@@ -1493,3 +1493,37 @@ func compoundBoolGuardOverwrittenByCall(p *S) {
 	}
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
+
+// --- F1-24 unbranched comparison & F1-17 merge fixtures ---
+
+type User struct {
+	Name string
+}
+
+func getUser() *User { return &User{} }
+
+func unbranchedNilCompare(p *S) {
+	valid := p != nil
+	_ = valid
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func partialInitMerge(cond bool) {
+	var u *User
+	if cond {
+		u = getUser()
+	}
+	_ = u.Name // want "pointer \"u\" is used in this function but never nil-checked"
+}
+
+func correlatedBranchNotTracked(p *S, c bool) {
+	if p == nil {
+		return
+	}
+	if c {
+		p = nil
+	}
+	if !c {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}

@@ -1251,17 +1251,25 @@ func descendantAliasReadsAndCompositeLiterals(p1, p2, p3, p4, p5, p6, p7 *S, srv
 
 // --- walkExprDirectAddrs stops at nested calls whose result cannot hold addresses ---
 
-func nestedCallDirectAddrNoDuplicate(p, q *S) {
-	if p == nil || q == nil {
+func idInt(v int) int { return v }
+
+func nestedCallDirectAddrNoDuplicate(p, q, r *S) {
+	if p == nil || q == nil || r == nil {
 		return
 	}
-	// resetInt returns int (cannot hold addr) -> reports ONCE (F1-19), NOT twice!
-	useTwo(resetInt(&p), p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+	// resetInt returns int (cannot hold addr) and idInt(p.X) is sequenced after
+	// resetInt(&p) -> reports ONCE (F1-19), NOT twice!
+	useTwo(resetInt(&p), idInt(p.X)) // want "pointer \"p\" has a nil check that may not cover this use"
 	_ = p.X
 
 	// Positive control: passthrough returns **S -> outer call still kills q!
-	usePtrInt(passthrough(&q), q.X) // want "pointer \"q\" has a nil check that may not cover this use"
-	_ = q.X                         // want "pointer \"q\" has a nil check that may not cover this use"
+	usePtrInt(passthrough(&q), idInt(q.X)) // want "pointer \"q\" has a nil check that may not cover this use"
+	_ = q.X                                // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Unsequenced plain deref r.X can run before resetInt(&r), so r.X cannot
+	// resurrect r for the follow-up statement.
+	useTwo(resetInt(&r), r.X) // want "pointer \"r\" has a nil check that may not cover this use"
+	_ = r.X                   // want "pointer \"r\" has a nil check that may not cover this use"
 }
 
 // --- bare statement-level assert.* excluded from qualifying nil checks (NG001) ---

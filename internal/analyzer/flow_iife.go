@@ -270,7 +270,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		return false
 	}
 	sub := entry.sub
-	if recorded != nil {
+	if recorded != nil || f.phase1Killed != nil {
 		sub.recordedMut = make(map[types.Object]bool)
 		defer func() {
 			sub.recordedMut = nil
@@ -1372,6 +1372,15 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 	}
 }
 
+// remapStateToSub projects the enclosing function's flowState into sub's
+// interned path/holder tables for direct-IIFE exit-state computation.
+//
+// priorNilCheck is intentionally omitted: sub runs with emit=false solely to
+// compute the IIFE's post-call effects, and adoptIIFEExitState monotonically
+// unions exit.priorNilCheck back into the enclosing state. Starting sub with
+// an empty priorNilCheck records only nil checks performed inside the IIFE
+// itself and prevents outer pre-IIFE nil checks from polluting sub's internal
+// loop-header masking.
 func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 	out := flowState{
 		reachable:          outer.reachable,
@@ -1420,6 +1429,28 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, lit *ast.FuncLit, state *flowState, recorded map[types.Object]bool) {
 	newNonNil := remapPathSet(exit.nonNil, sub.paths, f.paths, false)
 	newKnownNil := remapPathSet(exit.knownNil, sub.paths, f.paths, false)
+	if f.phase1Killed != nil {
+		// Record every outer pointer killed by this IIFE: either it was non-nil
+		// on entry and is no longer non-nil at exit, or the IIFE mutated it and
+		// did not leave it non-nil at exit.
+		dropped := state.nonNil.clone()
+		dropped.andNot(newNonNil)
+		f.phase1Killed.union(dropped)
+		markKilled := func(obj types.Object) {
+			if obj == nil || localDefs[obj] {
+				return
+			}
+			if pid, ok := f.paths.lookupVar(obj); ok && !newNonNil.has(pid) {
+				f.phase1Killed.set(pid)
+			}
+		}
+		f.closureMutates[lit].forEach(func(id pathID) {
+			markKilled(f.mutVars.objOf(id))
+		})
+		for obj := range sub.recordedMut {
+			markKilled(obj)
+		}
+	}
 	if recorded != nil {
 		recordMutSet := func(bs bitSet) {
 			bs.forEach(func(id pathID) {

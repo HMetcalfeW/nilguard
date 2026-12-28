@@ -118,12 +118,15 @@ func singleCommitDedupAndUpgrade(p1, p2, p3, p4, p5 *S) {
 		_ = res3.X // want "pointer \"res3\" is used in this function but never nil-checked"
 	}
 
-	// Guarded pointer still caught if call kills it before LHS store, then deduped after store.
+	// Guarded pointer killed by unsequenced RHS call: both p5.A and p5.B can
+	// panic (Go allows evaluating &p5.A before resetInt(&p5), leaving p5 == nil
+	// for p5.B), while non-killing p5.B deduplicates p5.C.
 	if p5 == nil {
 		return
 	}
 	p5.A = resetInt(&p5) // want "pointer \"p5\" has a nil check that may not cover this use"
-	p5.B = nextInt()
+	p5.B = nextInt()     // want "pointer \"p5\" has a nil check that may not cover this use"
+	p5.C = nextInt()
 }
 
 // 2. M2: No double-execution of IIFEs under && / ||, require.True, switch tag, or bare exprs.
@@ -1400,6 +1403,7 @@ func resetInt(_ **S) int         { return 0 }
 func pureFunc() int              { return 1 }
 func idInt(v int) int            { return v }
 func useInt(_ int)               {}
+func useTwo(_, _ int)            {}
 func useThree(_, _, _ int)       {}
 func useFive(_, _, _, _, _ int)  {}
 
@@ -1539,6 +1543,86 @@ func lhsUnsequencedInitAndKillThenReinit(q1, q2, q3, q4 *S) {
 		useFive(resetInt(&q4), func() int { q4 = &S{}; return 0 }(), resetInt(&q4), q4.X, func() int { q4 = &S{}; return 0 }()) // want "pointer \"q4\" has a nil check that may not cover this use"
 		_ = q4.Y
 	}
+}
+
+func sameSlotTransientKillAndSlotOrderIndependentHiding(q1, q2, q3, q4, q5, q6 *S) {
+	// Same-slot kill-then-reinit on already-guarded pointer: transient kill
+	// hides q1 from q1.X (NG004), while Phase-1 end state keeps q1.Y clean.
+	if q1 != nil {
+		x := resetInt(&q1) + q1.X + func() int { q1 = &S{}; return 0 }() // want "pointer \"q1\" has a nil check that may not cover this use"
+		_ = x
+		_ = q1.Y
+	}
+
+	// Same-slot IIFE-kill then IIFE-reinit on already-guarded pointer.
+	if q2 != nil {
+		x := func() int { q2 = nil; return 0 }() + q2.X + func() int { q2 = &S{}; return 0 }() // want "pointer \"q2\" has a nil check that may not cover this use"
+		_ = x
+		_ = q2.Y
+	}
+
+	// Nested call transient kill propagates into enclosing Phase 1.
+	if q3 != nil {
+		x := idInt(resetInt(&q3)) + q3.X + func() int { q3 = &S{}; return 0 }() // want "pointer \"q3\" has a nil check that may not cover this use"
+		_ = x
+		_ = q3.Y
+	}
+
+	// Clean control: single atomic IIFE doing kill-then-reinit cannot expose
+	// nil to sibling derefs (q4 is non-nil both before and after the IIFE).
+	if q4 != nil {
+		x := q4.X + func() int { q4 = nil; q4 = &S{}; return 0 }()
+		_ = x
+		_ = q4.Y
+	}
+
+	// Both orders of kill + deref on guarded pointers flag both deref and follow-up.
+	if q5 != nil {
+		x := q5.X + resetInt(&q5) // want "pointer \"q5\" has a nil check that may not cover this use"
+		_ = x
+		_ = q5.Y // want "pointer \"q5\" has a nil check that may not cover this use"
+	}
+	if q6 != nil {
+		x := resetInt(&q6) + q6.X // want "pointer \"q6\" has a nil check that may not cover this use"
+		_ = x
+		_ = q6.Y // want "pointer \"q6\" has a nil check that may not cover this use"
+	}
+
+	// Slot-order-independent hiding of Phase-1 inits across call args and multi-RHS assigns.
+	var p1 *S
+	useTwo(func() int { p1 = &S{}; return 0 }(), p1.X) // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.Y
+
+	var p2 *S
+	useTwo(p2.X, func() int { p2 = &S{}; return 0 }()) // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.Y
+
+	var p3 *S
+	_, _ = func() int { p3 = &S{}; return 0 }(), p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	_ = p3.Y
+
+	// Unguarded pointer killed by sibling call/IIFE is never resurrected by Phase-2 deref.
+	var p4 *S
+	useTwo(p4.X, resetInt(&p4)) // want "pointer \"p4\" is used in this function but never nil-checked"
+	_ = p4.Y                    // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	var p5 *S
+	useTwo(resetInt(&p5), p5.X) // want "pointer \"p5\" is used in this function but never nil-checked"
+	_ = p5.Y                    // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	var p6 *S
+	x6 := p6.X + func() int { p6 = nil; return 0 }() // want "pointer \"p6\" is used in this function but never nil-checked"
+	_ = x6
+	_ = p6.Y // want "pointer \"p6\" is used in this function but never nil-checked"
+
+	// Nested phased-eval direct deref deduplicates, while hidden init does not suppress outer deref.
+	var p7 *S
+	useTwo(idInt(p7.X+pureFunc()), p7.Y) // want "pointer \"p7\" is used in this function but never nil-checked"
+	_ = p7.Y
+
+	var p8 *S
+	useTwo(idInt(p8.X+func() int { p8 = &S{}; return 0 }()), p8.Y) // want "pointer \"p8\" is used in this function but never nil-checked" "pointer \"p8\" is used in this function but never nil-checked"
+	_ = p8.Y
 }
 `,
 	}
