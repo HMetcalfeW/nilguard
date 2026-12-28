@@ -118,6 +118,40 @@ func validateGate5Report(i int, rep *Report, seenRepos map[string]int) error {
 	if rep.IncludeGenerated {
 		return fmt.Errorf("reports[%d] (%q) included generated files; Gate 5 requires IncludeGenerated=false", i, name)
 	}
+	if rep.DisableNoLint {
+		return fmt.Errorf("reports[%d] (%q) disabled nolint directives; Gate 5 requires DisableNoLint=false", i, name)
+	}
+	if len(rep.TrustedTypes) > 0 {
+		return fmt.Errorf("reports[%d] (%q) configured custom TrustedTypes (%v); Gate 5 requires default TrustedTypes", i, name, rep.TrustedTypes)
+	}
+	return nil
+}
+
+func validateGate5ManifestCoverage(seenRepos map[string]int) error {
+	manifest := DefaultManifest()
+	expected := make(map[string]struct{}, len(manifest))
+	var missing []string
+	for _, spec := range manifest {
+		name := strings.TrimSpace(spec.Name)
+		expected[name] = struct{}{}
+		if _, ok := seenRepos[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	var extra []string
+	for name := range seenRepos {
+		if _, ok := expected[name]; !ok {
+			extra = append(extra, name)
+		}
+	}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return fmt.Errorf("reports missing required corpus manifest repo(s): %s", strings.Join(missing, ", "))
+	}
+	if len(extra) > 0 {
+		slices.Sort(extra)
+		return fmt.Errorf("reports contain unknown non-manifest repo(s): %s", strings.Join(extra, ", "))
+	}
 	return nil
 }
 
@@ -126,7 +160,8 @@ func validateGate5Report(i int, rep *Report, seenRepos map[string]int) error {
 //
 // Determinism & PRNG algorithm (docs/policy.md §7 Gate 5):
 //  1. Validate every report is Gate-5-conforming (default mode, ExcludeTests=true,
-//     IncludeGenerated=false) and has a unique non-empty repository identity.
+//     IncludeGenerated=false, DisableNoLint=false, empty TrustedTypes) and has a
+//     unique non-empty repository identity.
 //  2. Collect all findings across reports as SampledFinding{Repo: repo, Finding: f},
 //     using rep.Repo when non-empty and falling back to rep.Target.
 //  3. Sort canonically by (Repo, File, Line, Col, Category, Message).
@@ -312,11 +347,13 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 }
 
 // ComputeGate5SummaryFromReports validates that every report in reports is a
-// Gate-5-conforming default-mode, non-test, non-generated Report with a unique
-// repository identity, draws the deterministic seeded sample for seed, verifies
-// that audited matches the expected sample 1-to-1 in exact seeded order
-// (Index, Repo, File, Line, Col, Category, Message), and delegates to
-// ComputeGate5Summary using the totals summed directly from reports.
+// Gate-5-conforming default-mode, non-test, non-generated Report (with default
+// DisableNoLint=false and empty TrustedTypes), that the report set covers every
+// repository in DefaultManifest() exactly (no missing or unknown repos), draws
+// the deterministic seeded sample for seed, verifies that audited matches the
+// expected sample 1-to-1 in exact seeded order (Index, Repo, File, Line, Col,
+// Category, Message), and delegates to ComputeGate5Summary using the totals
+// summed directly from reports.
 func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []AuditedFinding) (Gate5Summary, error) {
 	if len(reports) == 0 {
 		return Gate5Summary{}, fmt.Errorf("reports must not be empty")
@@ -333,6 +370,9 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 		}
 		totalFindings += len(rep.Findings)
 		totalLOC += rep.NonEmptyLOC
+	}
+	if err := validateGate5ManifestCoverage(seenRepos); err != nil {
+		return Gate5Summary{}, err
 	}
 	if totalFindings == 0 {
 		if len(audited) > 0 {

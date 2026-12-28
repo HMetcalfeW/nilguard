@@ -524,6 +524,7 @@ func TestVerifyRepoPin(t *testing.T) {
 			{"remote.origin.promisor", true},
 			{"core.repositoryformatversion", false},
 			{"core.filemode", false},
+			{"core.ignorecase", false},
 			{"core.bare", false},
 			{"remote.origin.url", false},
 			{"branch.main.remote", false},
@@ -556,6 +557,96 @@ func TestVerifyRepoPin(t *testing.T) {
 			t.Fatalf("remove untracked: %v", err)
 		}
 		runGit("config", "--unset", "status.showUntrackedFiles")
+	})
+
+	t.Run("overrides repo-local core.ignorecase=true cleanly on case-sensitive and case-insensitive filesystems", func(t *testing.T) {
+		icDir := t.TempDir()
+		runIC := func(args ...string) string {
+			t.Helper()
+			fullArgs := append([]string{"-C", icDir, "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)
+			cmd := exec.Command("git", fullArgs...)
+			cmd.Env = append(cleanGitEnv(),
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_AUTHOR_NAME=nilguard-test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=nilguard-test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git -C %s %v failed: %v\n%s", icDir, args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		runIC("init")
+		lowerPath := filepath.Join(icDir, "mux.go")
+		writeTestFile(t, lowerPath, "package sample\n")
+		runIC("add", "mux.go")
+		runIC("commit", "-m", "add mux.go")
+		icSHA := runIC("rev-parse", "HEAD")
+
+		// Enable repo-local core.ignorecase=true (standard on macOS clones).
+		runIC("config", "core.ignorecase", "true")
+
+		// Verify runGitCommand overrides core.ignorecase=false despite repo-local true.
+		gotIC, err := runGitCommand(icDir, "config", "--get", "--bool", "core.ignorecase")
+		if err != nil {
+			t.Fatalf("runGitCommand(config core.ignorecase): %v", err)
+		}
+		if strings.TrimSpace(gotIC) != "false" {
+			t.Errorf("runGitCommand core.ignorecase = %q, want %q", strings.TrimSpace(gotIC), "false")
+		}
+
+		// Clean clone with core.ignorecase=true must still pass VerifyRepoPin (including on macOS).
+		icSpec := RepoSpec{Name: "ignorecase-check", Commit: icSHA}
+		if err := VerifyRepoPin(icDir, icSpec); err != nil {
+			t.Fatalf("VerifyRepoPin(clean with core.ignorecase=true) unexpected error: %v", err)
+		}
+
+		// Probe filesystem case-sensitivity without clobbering mux.go.
+		upperPath := filepath.Join(icDir, "Mux.go")
+		f, createErr := os.OpenFile(upperPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		caseSensitive := false
+		if createErr == nil {
+			if _, writeErr := f.WriteString("package sample\n"); writeErr != nil {
+				_ = f.Close()
+				t.Fatalf("write Mux.go: %v", writeErr)
+			}
+			if closeErr := f.Close(); closeErr != nil {
+				t.Fatalf("close Mux.go: %v", closeErr)
+			}
+			fiLower, errLower := os.Stat(lowerPath)
+			fiUpper, errUpper := os.Stat(upperPath)
+			if errLower == nil && errUpper == nil && !os.SameFile(fiLower, fiUpper) {
+				caseSensitive = true
+			}
+		}
+
+		if caseSensitive {
+			// On a case-sensitive filesystem, git -c core.ignorecase=false must detect
+			// untracked Mux.go alongside tracked mux.go even though local config sets core.ignorecase=true.
+			if err := VerifyRepoPin(icDir, icSpec); err == nil || !strings.Contains(err.Error(), "working tree is dirty") {
+				t.Errorf("VerifyRepoPin(case-sensitive untracked Mux.go with core.ignorecase=true) = %v, want dirty worktree error", err)
+			}
+			if err := os.Remove(upperPath); err != nil {
+				t.Fatalf("remove Mux.go: %v", err)
+			}
+		} else {
+			// On a case-insensitive filesystem (such as macOS APFS), renaming mux.go -> Mux.go
+			// changes the directory entry case; with -c core.ignorecase=false, git status reports
+			// Mux.go as untracked rather than hiding it under core.ignorecase=true.
+			if err := os.Rename(lowerPath, upperPath); err != nil {
+				t.Fatalf("rename mux.go -> Mux.go: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = os.Rename(upperPath, lowerPath)
+			})
+			if err := VerifyRepoPin(icDir, icSpec); err == nil || !strings.Contains(err.Error(), "working tree is dirty") {
+				t.Errorf("VerifyRepoPin(case-renamed Mux.go with core.ignorecase=true) = %v, want dirty worktree error", err)
+			}
+		}
 	})
 
 	// Add a .gitignore in commit 2 to verify ignored Go files vs harmless ignored artifacts.
@@ -741,19 +832,25 @@ func TestAnalyzeDir(t *testing.T) {
 		}
 	})
 
-	t.Run("include generated, tests, and disable nolint reports all findings", func(t *testing.T) {
+	t.Run("include generated, tests, disable nolint, and trusted types record full config and clone TrustedTypes", func(t *testing.T) {
+		trustedIn := []string{" *example.com/pkg.Custom "}
 		cfg := nilguard.Config{
 			IncludeGenerated: true,
 			DisableNoLint:    true,
 			Strict:           true,
+			TrustedTypes:     trustedIn,
 		}
 		rep, err := AnalyzeDir(filepath.Join("testdata", "findings"), cfg)
 		if err != nil {
 			t.Fatalf("AnalyzeDir(findings all) unexpected error: %v", err)
 		}
-		if !rep.Strict || rep.ExcludeTests || !rep.IncludeGenerated {
-			t.Errorf("Report flags = (Strict=%t ExcludeTests=%t IncludeGenerated=%t), want (true, false, true)",
-				rep.Strict, rep.ExcludeTests, rep.IncludeGenerated)
+		trustedIn[0] = "*mutated.Other"
+		if !rep.Strict || rep.ExcludeTests || !rep.IncludeGenerated || !rep.DisableNoLint {
+			t.Errorf("Report flags = (Strict=%t ExcludeTests=%t IncludeGenerated=%t DisableNoLint=%t), want (true, false, true, true)",
+				rep.Strict, rep.ExcludeTests, rep.IncludeGenerated, rep.DisableNoLint)
+		}
+		if !slices.Equal(rep.TrustedTypes, []string{"*example.com/pkg.Custom"}) {
+			t.Errorf("Report.TrustedTypes = %v, want [*example.com/pkg.Custom]", rep.TrustedTypes)
 		}
 		// findings.go + gen.go + findings_test.go (no duplicate counting).
 		if rep.Files != 3 {
@@ -2786,9 +2883,8 @@ func TestOptInLocalCorpus(t *testing.T) {
 			"untracked-subsequent-use": 2,
 		},
 		"connect-go": {
-			"compound-condition":        4,
-			"untracked-subsequent-use":  9,
-			"use-after-enclosing-block": 1,
+			"compound-condition":       4,
+			"untracked-subsequent-use": 9,
 		},
 		"controller-runtime": {
 			"compound-condition":       10,
@@ -2856,6 +2952,14 @@ func TestOptInLocalCorpus(t *testing.T) {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d untracked-control-flow unsupported guard(s), want 0 (all=%v)",
 					spec.Name, n, recallRep.UnsupportedByReason)
 			}
+			if n := recallRep.UnsupportedByReason["use-after-enclosing-block"]; n != 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d use-after-enclosing-block unsupported guard(s), want 0 (all=%v)",
+					spec.Name, n, recallRep.UnsupportedByReason)
+			}
+			if n := recallRep.UnsupportedByReason["loop-back-edge-use"]; n != 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d loop-back-edge-use unsupported guard(s), want 0 (all=%v)",
+					spec.Name, n, recallRep.UnsupportedByReason)
+			}
 			minTotalGuardsByRepo := map[string]int{
 				"chi":                3,
 				"pgx":                7,
@@ -2866,7 +2970,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 			maxIneligibleByRepo := map[string]int{
 				"chi":                0,
 				"pgx":                2,
-				"connect-go":         3,
+				"connect-go":         4,
 				"controller-runtime": 6,
 				"cobra":              0,
 			}

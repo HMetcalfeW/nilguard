@@ -4170,8 +4170,9 @@ func GuardUseAfterEnclosingBlock(cond bool, u *User) string {
 		{guardLine: 117, diagLine: 121, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "u"`},
 		// StoredClosureReset: `reset := func() { u = nil }; u = &User{}; reset()` invalidates `&User{}` at invocation (line 128).
 		{guardLine: 128, diagLine: 131, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "u"`},
-		// LinkedListTailGuard: pre-loop guard (line 135) protects `_ = n.Val` (line 139 col 7); tail guard is loop-back-edge-use.
+		// LinkedListTailGuard: pre-loop guard (line 135) and tail guard (line 141) both protect `_ = n.Val` (line 139 col 7).
 		{guardLine: 135, diagLine: 139, diagCol: 7, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "n"`},
+		{guardLine: 141, diagLine: 139, diagCol: 7, category: nilguard.CategoryUnguardedPointer, message: `unguarded deref of "n"`},
 	}
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
@@ -4218,19 +4219,19 @@ func GuardUseAfterEnclosingBlock(cond bool, u *User) string {
 	// NilMapWrite(m), UnrelatedStarWriteKeepsPrefix(a, a.B, a.B.C),
 	// ClosureWriteNilReopensGuard(u), NonAliasingStructCopy(good.DB),
 	// AliasedGuaranteedNonNilWrite(a.User), CopyMediatedDeref(req, req.User),
-	// StoredClosureReset(u), LinkedListTailGuard(n) = 15.
-	// Ineligible: LoopGuarded (independently guarded), LoopInvalidated (already reported in baseline) = 2.
-	// Unsupported: LinkedListTailGuard tail guard (loop-back-edge-use),
-	// GuardUseAfterEnclosingBlock (use-after-enclosing-block) = 2.
-	if rep.TotalGuards != 15 || rep.Detected != 15 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+	// StoredClosureReset(u), LinkedListTailGuard(pre-loop n, tail n) = 16.
+	// Ineligible: LoopGuarded (independently guarded), LoopInvalidated (already reported in baseline),
+	// GuardUseAfterEnclosingBlock (non-dominating branch guard: sibling path reaches use unguarded) = 3.
+	// Unsupported: compound-condition = 1 (0 loop-back-edge-use, 0 use-after-enclosing-block).
+	if rep.TotalGuards != 16 || rep.Detected != 16 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
 		t.Fatalf("oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v; ineligible=%+v; unsupported=%v",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 	}
-	if rep.Ineligible != 2 {
-		t.Fatalf("oracle Ineligible=%d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+	if rep.Ineligible != 3 {
+		t.Fatalf("oracle Ineligible=%d, want 3; got=%+v", rep.Ineligible, rep.IneligibleGuards)
 	}
-	if rep.Unsupported != 3 || rep.UnsupportedByReason["compound-condition"] != 1 || rep.UnsupportedByReason["loop-back-edge-use"] != 1 || rep.UnsupportedByReason["use-after-enclosing-block"] != 1 {
-		t.Fatalf("oracle Unsupported=%d (%v), want 3 (compound-condition=1, loop-back-edge-use=1, use-after-enclosing-block=1)", rep.Unsupported, rep.UnsupportedByReason)
+	if rep.Unsupported != 1 || rep.UnsupportedByReason["compound-condition"] != 1 || rep.UnsupportedByReason["loop-back-edge-use"] != 0 || rep.UnsupportedByReason["use-after-enclosing-block"] != 0 {
+		t.Fatalf("oracle Unsupported=%d (%v), want 1 (compound-condition=1)", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	gotIneligible := map[int]string{}
 	for _, ig := range rep.IneligibleGuards {
@@ -4241,6 +4242,9 @@ func GuardUseAfterEnclosingBlock(cond bool, u *User) string {
 	}
 	if gotIneligible[54] != "already reported in baseline" {
 		t.Errorf("LoopInvalidated (line 54) ineligible reason = %q, want already reported in baseline", gotIneligible[54])
+	}
+	if gotIneligible[149] != "non-dominating branch guard: sibling path reaches use unguarded" {
+		t.Errorf("GuardUseAfterEnclosingBlock (line 149) ineligible reason = %q, want non-dominating branch guard", gotIneligible[149])
 	}
 }
 
@@ -6524,18 +6528,24 @@ func InLoopInnerIfUseAndTailCond(n *Node, cond bool) int {
 		if !byLine[180].allPostUsesInvalidated() {
 			t.Errorf("LoopWithGotoConservative (line 180) invalidated=false, want true")
 		}
-		// Unsupported:
-		// - loop-back-edge-use: lines 24, 40, 53, 91, 153, 186, 204 = 7
-		// - use-after-enclosing-block: lines 99, 109, 199 = 3
+		// Enclosing-block and loop-back-edge guards are evaluated instead of dropped as Unsupported:
+		// - Eligible tail guards: lines 24 (LinkedListIdiom), 53 (RangeLoopWithTailGuard), 186 (LoopWithGotoConservative)
+		// - Ineligible non-dominating/reassigned/pre-deref: lines 40, 91, 99, 109, 154, 200, 205
 		// - UnreachableOuterUseNotUnsupported (line 122) MUST NOT be counted!
-		if unsupported["loop-back-edge-use"] != 7 {
-			t.Errorf("unsupported[loop-back-edge-use] = %d, want 7 (all=%v)", unsupported["loop-back-edge-use"], unsupported)
+		if unsupported["loop-back-edge-use"] != 0 {
+			t.Errorf("unsupported[loop-back-edge-use] = %d, want 0 (all=%v)", unsupported["loop-back-edge-use"], unsupported)
 		}
-		if unsupported["use-after-enclosing-block"] != 3 {
-			t.Errorf("unsupported[use-after-enclosing-block] = %d, want 3 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
+		if unsupported["use-after-enclosing-block"] != 0 {
+			t.Errorf("unsupported[use-after-enclosing-block] = %d, want 0 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
+		}
+		for _, tailLine := range []int{24, 53, 186} {
+			if _, ok := byLine[tailLine]; !ok {
+				t.Errorf("expected tail guard at line %d to be Eligible", tailLine)
+			}
 		}
 
-		// Faulty baseline reporting `_ = n.Val` in LinkedListIdiom (line 22) MUST trigger BaselineConflict == 1!
+		// Faulty baseline reporting `_ = n.Val` in LinkedListIdiom (line 22) MUST trigger BaselineConflicts == 2
+		// (both pre-loop guard at line 18 and tail guard at line 24)!
 		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 			return &analysis.Analyzer{
 				Name: "faulty_tailguard",
@@ -6561,8 +6571,8 @@ func InLoopInnerIfUseAndTailCond(n *Node, cond bool) int {
 		if err != nil {
 			t.Fatalf("runGuardDeletionPackages(tailguards): %v", err)
 		}
-		if rep.BaselineConflicts != 1 {
-			t.Fatalf("tailguards BaselineConflicts = %d, want 1; results=%+v; ineligible=%+v",
+		if rep.BaselineConflicts != 2 {
+			t.Fatalf("tailguards BaselineConflicts = %d, want 2; results=%+v; ineligible=%+v",
 				rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
 		}
 	})
@@ -7936,12 +7946,16 @@ func SelectContinueGuardedStaysClean(a <-chan struct{}, n *Node) {
 		if err != nil {
 			t.Fatalf("runGuardDeletionPackages(loopselect, baseline): %v", err)
 		}
-		if rep.BaselineConflicts != 1 {
-			t.Fatalf("loopselect BaselineConflicts = %d, want 1 (only SelectContinueGuardedStaysClean); results=%+v; ineligible=%+v",
+		// Baseline reporting `_ = n.Val` on all 3 loops:
+		// - first 2 pre-loop guards are legitimately invalidated -> Ineligible (already reported in baseline),
+		//   and their tail guards (lines 21, 44) are non-dominating (bypassed by unguarded continue) -> Ineligible = 4;
+		// - third (SelectContinueGuardedStaysClean) has 3 clean dominating guards (lines 51, 59, 66) -> BaselineConflicts == 3!
+		if rep.BaselineConflicts != 3 {
+			t.Fatalf("loopselect BaselineConflicts = %d, want 3 (all 3 clean guards in SelectContinueGuardedStaysClean); results=%+v; ineligible=%+v",
 				rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
 		}
-		if rep.Ineligible != 2 {
-			t.Errorf("loopselect Ineligible = %d, want 2 (SelectContinueInvalidatesBackEdge + SwitchBreakAndContinueInvalidatesBackEdge); got=%+v",
+		if rep.Ineligible != 4 {
+			t.Errorf("loopselect Ineligible = %d, want 4 (2 invalidated pre-loop + 2 non-dominating tail guards); got=%+v",
 				rep.Ineligible, rep.IneligibleGuards)
 		}
 	})
@@ -10369,8 +10383,11 @@ func TestMapProofsClosureAndEnclosingUseEdgeCases(t *testing.T) {
 	}
 
 	// EnclosingBlockUseViaEqAlias & NonPanickingUseViaEqAlias:
-	if unsupported["use-after-enclosing-block"] != 1 {
-		t.Errorf("mapclosureedges unsupported[use-after-enclosing-block] = %d, want 1 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
+	if unsupported["use-after-enclosing-block"] != 0 {
+		t.Errorf("mapclosureedges unsupported[use-after-enclosing-block] = %d, want 0 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
+	}
+	if ineligByLine[200] != "non-dominating branch guard: sibling path reaches use unguarded" {
+		t.Errorf("EnclosingBlockUseViaEqAlias q@200 reason = %q, want non-dominating branch guard", ineligByLine[200])
 	}
 	if ineligByLine[209] != "only used in non-panicking operation" {
 		t.Errorf("NonPanickingUseViaEqAlias m2@209 reason = %q, want only used in non-panicking operation", ineligByLine[209])
@@ -11303,9 +11320,15 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 		if ineligByLine[102] != "reassigned before dereference" {
 			t.Errorf("f4post line 102 reason = %q, want reassigned before dereference", ineligByLine[102])
 		}
-		if unsupported["loop-back-edge-use"] != 2 {
-			t.Errorf("f4post unsupported[loop-back-edge-use] = %d, want 2 (all=%v)",
+		if unsupported["loop-back-edge-use"] != 0 {
+			t.Errorf("f4post unsupported[loop-back-edge-use] = %d, want 0 (all=%v)",
 				unsupported["loop-back-edge-use"], unsupported)
+		}
+		if ineligByLine[44] != "already guarded by dominating nil check" {
+			t.Errorf("f4post line 44 reason = %q, want already guarded by dominating nil check", ineligByLine[44])
+		}
+		if ineligByLine[95] != "already guarded by dominating nil check" {
+			t.Errorf("f4post line 95 reason = %q, want already guarded by dominating nil check", ineligByLine[95])
 		}
 		if ineligByLine[54] != "reassigned before dereference" {
 			t.Errorf("f4post line 54 reason = %q, want reassigned before dereference", ineligByLine[54])
@@ -13483,6 +13506,9 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		message   string
 	}
 	rules := []oracleRule{
+		{guardLine: 26, diagLine: 33, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "s"`},
+		{guardLine: 38, diagLine: 43, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "s"`},
+		{guardLine: 87, diagLine: 98, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "s"`},
 		{guardLine: 104, diagLine: 107, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "cfg.Log"`},
 		{guardLine: 134, diagLine: 137, diagCol: 6, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "c2.DB"`},
 		{guardLine: 138, diagLine: 141, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded use of pointer field "cfg.DB"`},
@@ -13531,7 +13557,7 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		t.Fatalf("runGuardDeletionPackages(enclosingdivoracle): %v", err)
 	}
 
-	wantEligibleLines := []int{104, 134, 138, 147, 157}
+	wantEligibleLines := []int{26, 38, 87, 104, 134, 138, 147, 157}
 	gotEligibleLines := make([]int, 0, len(rep.Results))
 	for _, res := range rep.Results {
 		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
@@ -13547,7 +13573,9 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 	}
 
 	wantIneligible := map[int]string{
-		73:  "only used in non-panicking operation",
+		51:  "non-dominating branch guard: sibling path reaches use unguarded",
+		63:  "non-dominating branch guard: sibling path reaches use unguarded",
+		73:  "reassigned to address-of expression (&...) before dereference",
 		113: "subsequent dereference independently nil-guarded",
 		116: "already guarded by dominating nil check",
 	}
@@ -13564,17 +13592,8 @@ func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 		}
 	}
 
-	wantUnsupported := map[string]int{
-		"use-after-enclosing-block": 3, // lines 26, 38, 87
-		"loop-back-edge-use":        2, // lines 51, 63
-	}
-	if rep.Unsupported != 5 {
-		t.Fatalf("enclosingdivoracle Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
-	}
-	for reason, wantCount := range wantUnsupported {
-		if got := rep.UnsupportedByReason[reason]; got != wantCount {
-			t.Errorf("enclosingdivoracle UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
-		}
+	if rep.Unsupported != 0 {
+		t.Fatalf("enclosingdivoracle Unsupported = %d, want 0; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 }
 
@@ -13813,24 +13832,24 @@ func TestEnclosingUseAndDivergenceAlgebraEdgeCases(t *testing.T) {
 	for _, marker := range []string{
 		"M:switch-break-unsup",
 		"M:labeled-break-unsup",
-		"M:continue-unsup",
-		"M:labeled-continue-unsup",
 		"M:cond-reassign-unsup",
 	} {
 		ln := lineOf(marker)
-		if eligLines[ln] || ineligByLine[ln] != "" {
-			t.Errorf("line %d (%s) expected Unsupported; elig=%v inelig=%q", ln, marker, eligLines[ln], ineligByLine[ln])
+		if !eligLines[ln] {
+			t.Errorf("line %d (%s) expected Eligible; inelig=%q unsupported=%v", ln, marker, ineligByLine[ln], unsupported)
 		}
 	}
-	if unsupported["use-after-enclosing-block"] != 3 || unsupported["loop-back-edge-use"] != 2 {
-		t.Errorf("edges3 unsupported = %v, want use-after-enclosing-block=3 loop-back-edge-use=2", unsupported)
+	if len(unsupported) != 0 {
+		t.Errorf("edges3 unsupported = %v, want empty", unsupported)
 	}
 
 	for _, tc := range []struct {
 		marker string
 		want   string
 	}{
-		{"M:branch-uncond-reassign-inelig", "only used in non-panicking operation"},
+		{"M:continue-unsup", "non-dominating branch guard: sibling path reaches use unguarded"},
+		{"M:labeled-continue-unsup", "non-dominating branch guard: sibling path reaches use unguarded"},
+		{"M:branch-uncond-reassign-inelig", "reassigned before dereference"},
 		{"M:uncond-return-inelig", "only used in non-panicking operation"},
 		{"M:preguard-nonnil-inelig", "non-nil origin: address-of expression (&...)"},
 	} {
@@ -14174,41 +14193,41 @@ func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 		`	}(p)`,
 		`}`,
 		``,
-		// --- Finding 2: classifyUnsupportedGuard break edges with NO intervening use ---
+		// --- Finding 2: Enclosing break edges with NO intervening use ---
 		`func F2ForBreakNoInterveningUse(p *User) int {`,
 		`	for {`,
-		`		if p == nil { // U:for-break-after`,
+		`		if p == nil { // G:for-break-after`,
 		`			return 0`,
 		`		}`,
 		`		break`,
 		`	}`,
-		`	return p.X`,
+		`	return p.X // D:for-break-after`,
 		`}`,
 		``,
 		`func F2SwitchBreakNoInterveningUse(p *User, k int) int {`,
 		`	switch k {`,
 		`	case 1:`,
-		`		if p == nil { // U:switch-break-after`,
+		`		if p == nil { // G:switch-break-after`,
 		`			return 0`,
 		`		}`,
 		`		break`,
 		`	default:`,
 		`		return 0`,
 		`	}`,
-		`	return p.X`,
+		`	return p.X // D:switch-break-after`,
 		`}`,
 		``,
 		`func F2LabeledNestedBreakNoInterveningUse(p *User) int {`,
 		`outer:`,
 		`	for {`,
 		`		for {`,
-		`			if p == nil { // U:labeled-break-after`,
+		`			if p == nil { // G:labeled-break-after`,
 		`				return 0`,
 		`			}`,
 		`			break outer`,
 		`		}`,
 		`	}`,
-		`	return p.X`,
+		`	return p.X // D:labeled-break-after`,
 		`}`,
 		``,
 		`func F2NestedLoopBreakBackEdgeNoInterveningUse(p *User, c bool) int {`,
@@ -14217,7 +14236,7 @@ func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 		`			_ = p.X`,
 		`		}`,
 		`		for {`,
-		`			if p == nil { // U:nested-break-backedge`,
+		`			if p == nil { // I:nested-break-backedge`,
 		`				return 0`,
 		`			}`,
 		`			break`,
@@ -14229,14 +14248,14 @@ func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 		`func F2SelectBreakNoInterveningUse(p *User, ch <-chan struct{}) int {`,
 		`	select {`,
 		`	case <-ch:`,
-		`		if p == nil { // U:select-break-after`,
+		`		if p == nil { // G:select-break-after`,
 		`			return 0`,
 		`		}`,
 		`		break`,
 		`	default:`,
 		`		return 0`,
 		`	}`,
-		`	return p.X`,
+		`	return p.X // D:select-break-after`,
 		`}`,
 		``,
 		// --- Finding 3: Pointer conversions & slice-to-array-pointer conversions ---
@@ -14462,6 +14481,11 @@ func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 		{"G:go-comp-param-user", "D:go-comp-param-user", "u.Name", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "u"`},
 		{"G:go-comp-red-req", "I:go-comp-red-outer", "req.User", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "req"`},
 		{"G:go-param-eq-arg", "D:go-param-eq-arg", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		// Finding 2 (enclosing breaks into continuation):
+		{"G:for-break-after", "D:for-break-after", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:switch-break-after", "D:switch-break-after", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:labeled-break-after", "D:labeled-break-after", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:select-break-after", "D:select-break-after", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
 		// Finding 3:
 		{"G:ptrconv-rev-alias", "D:ptrconv-rev-alias", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
 		{"G:ptrconv-fwd-alias", "D:ptrconv-fwd-alias", "q.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "q"`},
@@ -14569,6 +14593,7 @@ func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 		lineOf("I:go-comp-red-outer"):     "subsequent dereference independently nil-guarded",
 		lineOf("I:go-comp-red-inner"):     "already guarded by dominating nil check",
 		lineOf("I:iife-param-writeback"):  "non-nil origin: address-of expression (&...)",
+		lineOf("I:nested-break-backedge"): "non-dominating branch guard: sibling path reaches use unguarded",
 		lineOf("I:ptrconv-outer"):         "subsequent dereference independently nil-guarded",
 		lineOf("I:ptrconv-inner"):         "already guarded by dominating nil check",
 		lineOf("I:named-ptrconv-outer"):   "subsequent dereference independently nil-guarded",
@@ -14595,12 +14620,10 @@ func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 	}
 
 	wantUnsupported := map[string]int{
-		"use-after-enclosing-block": 4, // U:for-break-after, U:switch-break-after, U:labeled-break-after, U:select-break-after
-		"loop-back-edge-use":        1, // U:nested-break-backedge
-		"untracked-subsequent-use":  1, // U:unsafe-outer-untracked
+		"untracked-subsequent-use": 1, // U:unsafe-outer-untracked
 	}
-	if rep.Unsupported != 6 {
-		t.Fatalf("closureconvoracle Unsupported = %d, want 6; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+	if rep.Unsupported != 1 {
+		t.Fatalf("closureconvoracle Unsupported = %d, want 1; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
@@ -14882,8 +14905,11 @@ func TestClosureParamSeedingAndConversionEdgeCases(t *testing.T) {
 		}
 	}
 
-	if unsup["use-after-enclosing-block"] != 1 {
-		t.Errorf("expected use-after-enclosing-block=1 for switch-end fallthrough, got %v", unsup)
+	if got := ineligByLine[lineOf("U:switch-end-fallthrough")]; got != "non-dominating branch guard: sibling path reaches use unguarded" {
+		t.Errorf("switch-end fallthrough reason = %q, want non-dominating branch guard", got)
+	}
+	if len(unsup) != 0 {
+		t.Errorf("expected no unsupported guards for switch-end fallthrough, got %v", unsup)
 	}
 }
 
@@ -17017,7 +17043,7 @@ func TestConditionlessForLoopPostBreakStatesOracle(t *testing.T) {
 		`			}`,
 		`		default:`,
 		`			for i := 0; i < 3; i++ {`,
-		`				if c == nil { // I:labeled-inner-guard`,
+		`				if c == nil { // E:labeled-inner-guard`,
 		`					return 0`,
 		`				}`,
 		`				if done() {`,
@@ -17082,6 +17108,7 @@ func TestConditionlessForLoopPostBreakStatesOracle(t *testing.T) {
 		target      string
 	}
 	rules := []oracleRule{
+		{"E:labeled-inner-guard", 9, "c"},
 		{"E:labeled-active-break", 13, "c"},
 		{"E:conditioned-skip", 9, "c"},
 	}
@@ -17131,7 +17158,7 @@ func TestConditionlessForLoopPostBreakStatesOracle(t *testing.T) {
 		t.Fatalf("runGuardDeletionPackages(forloopbreak): %v", err)
 	}
 
-	wantEligible := []int{lineOf("E:labeled-active-break"), lineOf("E:conditioned-skip")}
+	wantEligible := []int{lineOf("E:labeled-inner-guard"), lineOf("E:labeled-active-break"), lineOf("E:conditioned-skip")}
 	gotEligible := make([]int, 0, len(rep.Results))
 	for _, res := range rep.Results {
 		gotEligible = append(gotEligible, res.Site.Line)
@@ -17151,6 +17178,7 @@ func TestConditionlessForLoopPostBreakStatesOracle(t *testing.T) {
 		lineOf("I:retry-reassign"):      "reassigned before dereference",
 		lineOf("I:const-true-retry"):    "reassigned before dereference",
 		lineOf("I:inner-guard-outer"):   "subsequent dereference independently nil-guarded",
+		lineOf("I:inner-guard-inner"):   "already guarded by dominating nil check",
 		lineOf("I:labeled-all-stopped"): "subsequent dereference independently nil-guarded",
 	}
 	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
@@ -17167,11 +17195,10 @@ func TestConditionlessForLoopPostBreakStatesOracle(t *testing.T) {
 		}
 	}
 	wantUnsupported := map[string]int{
-		unsupportedUnclassifiedUse:  1, // U:unreachable-post
-		"use-after-enclosing-block": 2, // inner guards inside for {} whose post-use is return c.X after loop
+		unsupportedUnclassifiedUse: 1, // U:unreachable-post
 	}
-	if rep.Unsupported != 3 {
-		t.Fatalf("forloopbreak Unsupported = %d (%v), want 3", rep.Unsupported, rep.UnsupportedByReason)
+	if rep.Unsupported != 1 {
+		t.Fatalf("forloopbreak Unsupported = %d (%v), want 1", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
@@ -17521,5 +17548,482 @@ func NotNil(t TestingT, obj any) bool { return obj != nil }
 	}
 	if rep.Unsupported != 0 {
 		t.Errorf("reqrefine Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestEnclosingContinuationAndLoopBackEdgeOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/enclosingeval\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package enclosingeval`,
+		``,
+		`type S struct {`,
+		`	X    int`,
+		`	Name string`,
+		`}`,
+		`type Marshaler struct {`,
+		`	Pool *S`,
+		`}`,
+		`func nextS() *S { return nil }`,
+		``,
+		// 1. Switch branch guard with exiting default -> continuation return s.Name is Eligible & Detected.
+		`func SwitchCaseGuardToContinuation(k int, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // G:switch-cont`,
+		`			return ""`,
+		`		}`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name // D:switch-cont`,
+		`}`,
+		``,
+		// 2. If-else guard where else exits early -> continuation return s.Name is Eligible & Detected.
+		`func IfElseExitGuardToContinuation(c bool, s *S) string {`,
+		`	if c {`,
+		`		if s == nil { // G:ifelse-exit`,
+		`			return ""`,
+		`		}`,
+		`	} else {`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name // D:ifelse-exit`,
+		`}`,
+		``,
+		// 3. If-else guard where else assigns guaranteed non-nil -> continuation return s.Name is Eligible & Detected.
+		`func IfElseReassignNonNilGuardToContinuation(c bool, s *S) string {`,
+		`	if c {`,
+		`		if s == nil { // G:ifelse-nonnil`,
+		`			return ""`,
+		`		}`,
+		`	} else {`,
+		`		s = &S{Name: "default"}`,
+		`	}`,
+		`	return s.Name // D:ifelse-nonnil`,
+		`}`,
+		``,
+		// 4. Negative control: sibling implicit else falls through WITHOUT guarding s -> Ineligible!
+		`func NonSoleSiblingFallthroughNegative(c bool, s *S) {`,
+		`	if c {`,
+		`		if s == nil { // I:sibling-fallthrough`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`	_ = s.X`,
+		`}`,
+		``,
+		// 5. Negative control: connect-go protocol_connect.go correlated-bool shape -> Ineligible!
+		`func CorrelatedBoolSiblingFallthroughNegative(m *Marshaler, isTooBig bool) {`,
+		`	if m == nil { // G:corr-outer-m`,
+		`		return`,
+		`	}`,
+		`	if isTooBig && m.Pool == nil { // D:corr-outer-m`,
+		`		return`,
+		`	}`,
+		`	if !isTooBig {`,
+		`		if m.Pool == nil { // I:corr-sibling-fallthrough`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`	_ = m.Pool.Name`,
+		`}`,
+		``,
+		// 6. Negative control: earlier unguarded break inside same switch case -> Ineligible!
+		`func SiblingBreakBeforeGuardNegative(k int, early bool, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if early {`,
+		`			break`,
+		`		}`,
+		`		if s == nil { // I:sibling-break-before`,
+		`			return ""`,
+		`		}`,
+		`	default:`,
+		`		return ""`,
+		`	}`,
+		`	return s.Name`,
+		`}`,
+		``,
+		// 7. Switch fallthrough: positive control (case s != nil direct entry safe) vs negative control (case 2 unguarded).
+		`func SwitchFallthroughDirectEntrySafePositive(flag bool, s *S) string {`,
+		`	switch {`,
+		`	case flag:`,
+		`		if s == nil { // G:fallthrough-safe`,
+		`			return ""`,
+		`		}`,
+		`		fallthrough`,
+		`	case s != nil:`,
+		`		return s.Name // D:fallthrough-safe`,
+		`	}`,
+		`	return ""`,
+		`}`,
+		``,
+		`func SwitchFallthroughDirectEntryUnguardedNegative(k int, s *S) string {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // I:fallthrough-unguarded`,
+		`			return ""`,
+		`		}`,
+		`		fallthrough`,
+		`	case 2:`,
+		`		return s.Name`,
+		`	}`,
+		`	return ""`,
+		`}`,
+		``,
+		// 8. Continuation closure deref records allowedLitSpans cleanly and is Eligible & Detected.
+		`func SwitchGuardToContinuationClosure(k int, s *S) {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if s == nil { // G:cont-closure`,
+		`			return`,
+		`		}`,
+		`	default:`,
+		`		return`,
+		`	}`,
+		`	func() {`,
+		`		_ = s.Name // D:cont-closure`,
+		`	}()`,
+		`}`,
+		``,
+		// 9. Loop back-edge positive (with pre-loop guard) & negative (without pre-loop guard).
+		`func LoopBackEdgeBothGuardsEligible(p *S) {`,
+		`	if p == nil { // G:loop-pre`,
+		`		return`,
+		`	}`,
+		`	for {`,
+		`		_ = p.X // D:loop-both`,
+		`		p = nextS()`,
+		`		if p == nil { // G:loop-tail`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		`func LoopBackEdgeNoPreGuardNegative(p *S) {`,
+		`	for {`,
+		`		_ = p.X`,
+		`		p = nextS()`,
+		`		if p == nil { // I:loop-no-preguard`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		// 10. Conditioned loop tail guard protecting post-loop continuation deref (when pre-loop is guarded).
+		`func ConditionedLoopGuardToPostLoopEligible(p *S, cond bool) int {`,
+		`	if p == nil { // G:condloop-pre`,
+		`		return 0`,
+		`	}`,
+		`	for cond {`,
+		`		p = nextS()`,
+		`		if p == nil { // G:condloop-inner`,
+		`			return 0`,
+		`		}`,
+		`	}`,
+		`	return p.X // D:condloop-both`,
+		`}`,
+		``,
+		// 11. Loop header deref (`for p.X > 0`) guarded before loop vs unguarded before loop.
+		`func LoopHeaderDerefWithPreGuardEligible(p *S) {`,
+		`	if p == nil { // G:hdr-pre`,
+		`		return`,
+		`	}`,
+		`	for p.X > 0 { // D:hdr-both`,
+		`		p = nextS()`,
+		`		if p == nil { // G:hdr-tail`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		// 12. Range-value guard overwritten on next iteration header -> Ineligible (reassigned before dereference).
+		`func RangeHeaderReassignsValueNegative(items []*S, flag bool) {`,
+		`	for _, v := range items {`,
+		`		if flag {`,
+		`			_ = v.X`,
+		`		}`,
+		`		if v == nil { // I:range-val-reassign`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "enclosingeval.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+	colOf := func(line int, tokenStr string) int {
+		idx := strings.Index(srcLines[line-1], tokenStr)
+		if idx < 0 {
+			t.Fatalf("token %q not found on line %d (%q)", tokenStr, line, srcLines[line-1])
+		}
+		return idx + 1
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagMarker  string
+		diagToken   string
+		target      string
+	}
+	ruleSpecs := []oracleRule{
+		{"G:switch-cont", "D:switch-cont", "s.Name", "s"},
+		{"G:ifelse-exit", "D:ifelse-exit", "s.Name", "s"},
+		{"G:ifelse-nonnil", "D:ifelse-nonnil", "s.Name", "s"},
+		{"G:corr-outer-m", "D:corr-outer-m", "m.Pool", "m"},
+		{"G:fallthrough-safe", "D:fallthrough-safe", "s.Name", "s"},
+		{"G:cont-closure", "D:cont-closure", "s.Name", "s"},
+		{"G:loop-pre", "D:loop-both", "p.X", "p"},
+		{"G:loop-tail", "D:loop-both", "p.X", "p"},
+		{"G:condloop-pre", "D:condloop-both", "p.X", "p"},
+		{"G:condloop-inner", "D:condloop-both", "p.X", "p"},
+		{"G:hdr-pre", "D:hdr-both", "p.X", "p"},
+		{"G:hdr-tail", "D:hdr-both", "p.X", "p"},
+	}
+
+	type resolvedRule struct {
+		guardLine int
+		diagLine  int
+		diagCol   int
+		target    string
+	}
+	rules := make([]resolvedRule, 0, len(ruleSpecs))
+	wantEligible := make([]int, 0, len(ruleSpecs))
+	for _, sp := range ruleSpecs {
+		gl := lineOf(sp.guardMarker)
+		dl := lineOf(sp.diagMarker)
+		dc := colOf(dl, sp.diagToken)
+		rules = append(rules, resolvedRule{
+			guardLine: gl,
+			diagLine:  dl,
+			diagCol:   dc,
+			target:    sp.target,
+		})
+		wantEligible = append(wantEligible, gl)
+	}
+	slices.Sort(wantEligible)
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "enclosing_and_backedge_oracle",
+			Doc:  "independent oracle for enclosing continuations and loop back-edges",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						if mutatedLines[r.guardLine] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(r.diagLine) + token.Pos(r.diagCol-1),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  fmt.Sprintf("unguarded use of pointer %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(enclosingeval): %v", err)
+	}
+
+	gotEligible := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligible = append(gotEligible, res.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("enclosingeval eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(wantEligible) || rep.Detected != len(wantEligible) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("enclosingeval report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:sibling-fallthrough"):      "non-dominating branch guard: sibling path reaches use unguarded",
+		lineOf("I:corr-sibling-fallthrough"): "non-dominating branch guard: sibling path reaches use unguarded",
+		lineOf("I:sibling-break-before"):     "non-dominating branch guard: sibling path reaches use unguarded",
+		lineOf("I:fallthrough-unguarded"):    "non-dominating branch guard: sibling path reaches use unguarded",
+		lineOf("I:loop-no-preguard"):         "non-dominating branch guard: sibling path reaches use unguarded",
+		lineOf("I:range-val-reassign"):       "reassigned before dereference",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("enclosingeval Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("enclosingeval Ineligible line %d (%q) reason = %q, want %q",
+				line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+		}
+	}
+	if rep.Unsupported != 1 || rep.UnsupportedByReason["compound-condition"] != 1 {
+		t.Errorf("enclosingeval Unsupported = %d (%v), want 1 (compound-condition=1)", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestGotoFailUntrackedControlFlowNotMaskedAsIneligible(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/gotofail\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package gotofail`,
+		``,
+		`type P struct {`,
+		`	X int`,
+		`	Y int`,
+		`}`,
+		``,
+		// 1. Exact regression snippet: `if err != nil || p == nil { goto fail }` must NOT mask first guard as Ineligible.
+		`func GotoFailCompoundNilCheck(p *P, err error) int {`,
+		`	if p == nil { // U:goto-fail-compound`,
+		`		return 0`,
+		`	}`,
+		`	if err != nil || p == nil {`,
+		`		goto fail`,
+		`	}`,
+		`	return p.X`,
+		`fail:`,
+		`	return p.Y`,
+		`}`,
+		``,
+		// 2. Direct nil check jumping to goto fail must also be Unsupported[untracked-control-flow], not Ineligible.
+		`func GotoFailDirectNilCheck(p *P) int {`,
+		`	if p == nil { // U:goto-fail-direct`,
+		`		return 0`,
+		`	}`,
+		`	if p == nil {`,
+		`		goto fail`,
+		`	}`,
+		`	return p.X`,
+		`fail:`,
+		`	return p.Y`,
+		`}`,
+		``,
+		// 3. Goto before a subsequent returning nil check must still report Unsupported[untracked-control-flow].
+		`func GotoBeforeSubsequentReturnGuard(p *P, cond bool) int {`,
+		`	if p == nil { // U:goto-before-return`,
+		`		return 0`,
+		`	}`,
+		`	if cond {`,
+		`		goto fail`,
+		`	}`,
+		`	if p == nil { // I:second-return-guard`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`fail:`,
+		`	return p.Y`,
+		`}`,
+		``,
+		// 4. Closure-only post-use behind goto fail must report Unsupported[untracked-control-flow], not Ineligible.
+		`func GotoFailClosureOnlyUse(p *P, err error) {`,
+		`	if p == nil { // U:goto-fail-closure`,
+		`		return`,
+		`	}`,
+		`	if err != nil || p == nil {`,
+		`		goto fail`,
+		`	}`,
+		`	return`,
+		`fail:`,
+		`	go func() {`,
+		`		_ = p.Y`,
+		`	}()`,
+		`	p = nil`,
+		`}`,
+		``,
+		// 5. Positive control: non-goto returning nil check remains Ineligible ("redundant before subsequent nil check").
+		`func NonGotoSubsequentReturnGuardRemainsIneligible(p *P, err error) int {`,
+		`	if p == nil { // I:redundant-non-goto`,
+		`		return 0`,
+		`	}`,
+		`	if err != nil || p == nil {`,
+		`		return 1`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "gotofail.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(gotofail): %v", err)
+	}
+	if len(targets) != 0 {
+		t.Fatalf("gotofail targets = %+v, want empty", targets)
+	}
+
+	ineligByLine := make(map[int]string, len(ineligible))
+	for _, ig := range ineligible {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	wantInelig := map[int]string{
+		lineOf("I:second-return-guard"): "already guarded by dominating nil check",
+		lineOf("I:redundant-non-goto"):  "redundant before subsequent nil check",
+	}
+	if len(ineligByLine) != len(wantInelig) {
+		t.Fatalf("gotofail ineligible = %+v, want %v", ineligible, wantInelig)
+	}
+	for ln, want := range wantInelig {
+		if got := ineligByLine[ln]; got != want {
+			t.Errorf("gotofail line %d ineligible reason = %q, want %q", ln, got, want)
+		}
+	}
+
+	// All 4 goto-fail guards (lines U:goto-fail-compound, U:goto-fail-direct, U:goto-before-return, U:goto-fail-closure)
+	// must be classified as Unsupported[untracked-control-flow] (never masked as Ineligible).
+	if got := unsupported[unsupportedUntrackedControlFlow]; got != 4 {
+		t.Errorf("gotofail unsupported[untracked-control-flow] = %d, want 4 (all=%v)", got, unsupported)
+	}
+	// Plus the inner `if err != nil || p == nil { goto fail }` / `{ return 1 }` (3 compound-condition)
+	// and `if p == nil { goto fail }` (1 non-return-exit).
+	if got := unsupported["compound-condition"]; got != 3 {
+		t.Errorf("gotofail unsupported[compound-condition] = %d, want 3 (all=%v)", got, unsupported)
+	}
+	if got := unsupported["non-return-exit"]; got != 1 {
+		t.Errorf("gotofail unsupported[non-return-exit] = %d, want 1 (all=%v)", got, unsupported)
 	}
 }

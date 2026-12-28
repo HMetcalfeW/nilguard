@@ -400,6 +400,7 @@ func runGitCommand(repoDir string, args ...string) (string, error) {
 		"-C", repoDir,
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.ignorecase=false",
 	}, args...)
 	cmd := exec.Command("git", fullArgs...)
 	cmd.Env = cleanGitEnv()

@@ -725,6 +725,7 @@ type guardUseLoc struct {
 	maskedBy       string
 	invalidated    bool
 	funcSuppressed bool
+	viaBackEdge    bool
 }
 
 type noLintLineKey struct {

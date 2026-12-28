@@ -137,14 +137,40 @@ type loopBreakCollector struct {
 type breakTarget struct {
 	label     string
 	collector *loopBreakCollector
-	contDepth int
-	loopDepth int
 }
 
-type enclosingLoopEntry struct {
-	label     string
-	loop      ast.Node
-	contDepth int
+type enclosingFrameKind uint8
+
+const (
+	frameTrailing enclosingFrameKind = iota
+	frameIfBranch
+	frameSwitchCase
+	frameSelectCase
+	frameFallthrough
+	frameLoop
+)
+
+type enclosingFrame struct {
+	kind          enclosingFrameKind
+	label         string
+	stmts         []ast.Stmt
+	ifStmt        *ast.IfStmt
+	inThen        bool
+	entryFacts    map[pathID]ptrFacts
+	switchNode    ast.Node
+	caseIdx       int
+	caseClauses   []ast.Stmt
+	caseEntries   map[int]map[pathID]ptrFacts
+	swBaseFacts   map[pathID]ptrFacts
+	swRemaining   map[pathID]ptrFacts
+	swTag         ast.Expr
+	refineConds   bool
+	selectStmt    *ast.SelectStmt
+	commIdx       int
+	selBaseFacts  map[pathID]ptrFacts
+	loopNode      ast.Node
+	preLoopFacts  map[pathID]ptrFacts
+	loopHeadFacts map[pathID]ptrFacts
 }
 
 type fileGuardCtx struct {
@@ -165,8 +191,9 @@ type fileGuardCtx struct {
 	deferEnclosingScope *funcScopeInfo
 	activeLoops         map[ast.Node]bool
 	breakStack          []breakTarget
-	enclosingLoops      []enclosingLoopEntry
-	continuationStack   [][]ast.Stmt
+	continueStack       []breakTarget
+	enclosingFrames     []enclosingFrame
+	pruneGuard          *ast.IfStmt
 	factsOnly           bool
 	returnExitFacts     *[]map[pathID]ptrFacts
 	iifeDeferCalls      *[]*ast.CallExpr
@@ -364,6 +391,8 @@ func loadBaseline(
 			Strict:           cfg.Strict,
 			ExcludeTests:     cfg.ExcludeTests,
 			IncludeGenerated: cfg.IncludeGenerated,
+			DisableNoLint:    cfg.DisableNoLint,
+			TrustedTypes:     cloneTrustedTypes(cfg.TrustedTypes),
 			Findings:         findings,
 			ByCategory:       make(map[string]int),
 		}
@@ -576,8 +605,9 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 		ctx.funcEndLine = savedEndLine
 		ctx.nestedLitSpans = savedSpans
 		ctx.breakStack = nil
-		ctx.enclosingLoops = nil
-		ctx.continuationStack = nil
+		ctx.continueStack = nil
+		ctx.enclosingFrames = nil
+		ctx.pruneGuard = nil
 	}()
 
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, nil, fn.Type, fn.Body, nil)
@@ -587,8 +617,9 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, fn.Body)
 	clear(ctx.activeLoops)
 	ctx.breakStack = nil
-	ctx.enclosingLoops = nil
-	ctx.continuationStack = nil
+	ctx.continueStack = nil
+	ctx.enclosingFrames = nil
+	ctx.pruneGuard = nil
 
 	initFacts := make(map[pathID]ptrFacts)
 	seedPkgNilEvidenceVars(ctx, initFacts)
@@ -656,8 +687,9 @@ func scanFuncLitWithCall(
 	savedSpans := ctx.nestedLitSpans
 	savedLoops := ctx.activeLoops
 	savedBreaks := ctx.breakStack
-	savedEncLoops := ctx.enclosingLoops
-	savedCont := ctx.continuationStack
+	savedConts := ctx.continueStack
+	savedFrames := ctx.enclosingFrames
+	savedPrune := ctx.pruneGuard
 
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit, lit.Type, lit.Body, savedScope)
 	if isDefer {
@@ -670,8 +702,9 @@ func scanFuncLitWithCall(
 	ctx.nestedLitSpans = collectNestedFuncLitSpans(ctx.tf, lit.Body)
 	ctx.activeLoops = make(map[ast.Node]bool)
 	ctx.breakStack = nil
-	ctx.enclosingLoops = nil
-	ctx.continuationStack = nil
+	ctx.continueStack = nil
+	ctx.enclosingFrames = nil
+	ctx.pruneGuard = nil
 
 	scanStmtListGuards(ctx, lit.Body.List, childFacts)
 
@@ -682,8 +715,9 @@ func scanFuncLitWithCall(
 	ctx.nestedLitSpans = savedSpans
 	ctx.activeLoops = savedLoops
 	ctx.breakStack = savedBreaks
-	ctx.enclosingLoops = savedEncLoops
-	ctx.continuationStack = savedCont
+	ctx.continueStack = savedConts
+	ctx.enclosingFrames = savedFrames
+	ctx.pruneGuard = savedPrune
 }
 
 func nodePosSpan(tf *token.File, n ast.Node) posSpan {
@@ -724,6 +758,9 @@ func scanStmtListGuards(
 				exited = false
 			}
 		}
+		if ctx.factsOnly && ctx.pruneGuard != nil && stmt == ctx.pruneGuard {
+			return cur, true
+		}
 		if ifStmt, ok := stmt.(*ast.IfStmt); ok && !ctx.factsOnly {
 			if inspectGuardIf(ctx, ifStmt, trailing, cur) {
 				// Condition executes unconditionally before entering body or falling through.
@@ -747,11 +784,14 @@ func scanStmtListGuards(
 		}
 		pushedCont := !ctx.factsOnly && len(trailing) > 0
 		if pushedCont {
-			ctx.continuationStack = append(ctx.continuationStack, trailing)
+			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+				kind:  frameTrailing,
+				stmts: trailing,
+			})
 		}
 		nextFacts, stmtExits := scanNestedStmtGuardsWithLabel(ctx, stmt, cur, "", exited)
 		if pushedCont {
-			ctx.continuationStack = ctx.continuationStack[:len(ctx.continuationStack)-1]
+			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 		}
 		cur = nextFacts
 		if stmtExits {
@@ -770,20 +810,28 @@ func scanNestedStmtGuards(
 }
 
 func (c *fileGuardCtx) recordBreakFacts(label *ast.Ident, facts map[pathID]ptrFacts) {
-	if len(c.breakStack) == 0 {
+	recordTargetBranchFacts(c.breakStack, label, facts)
+}
+
+func (c *fileGuardCtx) recordContinueFacts(label *ast.Ident, facts map[pathID]ptrFacts) {
+	recordTargetBranchFacts(c.continueStack, label, facts)
+}
+
+func recordTargetBranchFacts(stack []breakTarget, label *ast.Ident, facts map[pathID]ptrFacts) {
+	if len(stack) == 0 {
 		return
 	}
 	if label == nil {
-		top := c.breakStack[len(c.breakStack)-1]
+		top := stack[len(stack)-1]
 		if top.collector != nil {
 			top.collector.breakFacts = append(top.collector.breakFacts, maps.Clone(facts))
 		}
 		return
 	}
-	for i := len(c.breakStack) - 1; i >= 0; i-- {
-		if c.breakStack[i].label == label.Name {
-			if c.breakStack[i].collector != nil {
-				c.breakStack[i].collector.breakFacts = append(c.breakStack[i].collector.breakFacts, maps.Clone(facts))
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].label == label.Name {
+			if stack[i].collector != nil {
+				stack[i].collector.breakFacts = append(stack[i].collector.breakFacts, maps.Clone(facts))
 			}
 			return
 		}
@@ -809,12 +857,10 @@ func scanNestedStmtGuardsWithLabel(
 		return scanForStmtGuards(ctx, s, facts, label)
 
 	case *ast.RangeStmt:
-		ctx.breakStack = append(ctx.breakStack, breakTarget{
-			label:     label,
-			contDepth: len(ctx.continuationStack),
-			loopDepth: len(ctx.enclosingLoops),
-		})
+		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
+		ctx.continueStack = append(ctx.continueStack, breakTarget{label: label})
 		scanRangeStmtGuards(ctx, s, facts, label)
+		ctx.continueStack = ctx.continueStack[:len(ctx.continueStack)-1]
 		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 		return facts, false
 
@@ -864,6 +910,9 @@ func scanNestedStmtGuardsWithLabel(
 		if s.Tok == token.BREAK && !unreachable {
 			ctx.recordBreakFacts(s.Label, facts)
 		}
+		if s.Tok == token.CONTINUE && !unreachable {
+			ctx.recordContinueFacts(s.Label, facts)
+		}
 		exits := s.Tok == token.BREAK || s.Tok == token.CONTINUE || s.Tok == token.GOTO
 		return facts, exits
 
@@ -897,7 +946,18 @@ func scanIfStmtGuards(
 	applyCondTrueFacts(ctx, thenFacts, s.Cond)
 	thenExit, thenExits := thenFacts, false
 	if s.Body != nil {
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+				kind:       frameIfBranch,
+				ifStmt:     s,
+				inThen:     true,
+				entryFacts: initFacts,
+			})
+		}
 		thenExit, thenExits = scanStmtListGuards(ctx, s.Body.List, thenFacts)
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
+		}
 	}
 
 	// Never treat an `else if` as a standalone guard; only scan inside its branches.
@@ -905,6 +965,14 @@ func scanIfStmtGuards(
 	applyCondFalseFacts(ctx, elseFacts, s.Cond)
 	elseExit, elseExits := elseFacts, false
 	if s.Else != nil {
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+				kind:       frameIfBranch,
+				ifStmt:     s,
+				inThen:     false,
+				entryFacts: initFacts,
+			})
+		}
 		switch e := s.Else.(type) {
 		case *ast.BlockStmt:
 			elseExit, elseExits = scanStmtListGuards(ctx, e.List, elseFacts)
@@ -913,6 +981,9 @@ func scanIfStmtGuards(
 				ctx.recordUnsupported("else-if")
 			}
 			elseExit, elseExits = scanNestedStmtGuards(ctx, e, elseFacts)
+		}
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 		}
 	}
 
@@ -951,10 +1022,8 @@ func scanSwitchStmtGuards(
 	ctx.breakStack = append(ctx.breakStack, breakTarget{
 		label:     label,
 		collector: col,
-		contDepth: len(ctx.continuationStack),
-		loopDepth: len(ctx.enclosingLoops),
 	})
-	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true)
+	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true, s, label)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
@@ -994,10 +1063,8 @@ func scanTypeSwitchStmtGuards(
 	ctx.breakStack = append(ctx.breakStack, breakTarget{
 		label:     label,
 		collector: col,
-		contDepth: len(ctx.continuationStack),
-		loopDepth: len(ctx.enclosingLoops),
 	})
-	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
+	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false, s, label)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
@@ -1034,10 +1101,8 @@ func scanSelectStmtGuards(
 	ctx.breakStack = append(ctx.breakStack, breakTarget{
 		label:     label,
 		collector: col,
-		contDepth: len(ctx.continuationStack),
-		loopDepth: len(ctx.enclosingLoops),
 	})
-	exits := scanCommClauses(ctx, s.Body.List, facts)
+	exits := scanCommClauses(ctx, s.Body.List, facts, s, label)
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
@@ -1154,10 +1219,11 @@ func scanForStmtGuards(
 	label string,
 ) (map[pathID]ptrFacts, bool) {
 	info := ctx.pkg.TypesInfo
-	loopHeadFacts := maps.Clone(facts)
+	preLoopFacts := maps.Clone(facts)
 	if s.Init != nil {
-		updateFactsForSimpleStmt(ctx, loopHeadFacts, s.Init)
+		updateFactsForSimpleStmt(ctx, preLoopFacts, s.Init)
 	}
+	loopHeadFacts := maps.Clone(preLoopFacts)
 	invalidateMutatedVars(ctx, loopHeadFacts, s.Cond)
 	invalidateMutatedVars(ctx, loopHeadFacts, s.Post)
 	invalidateMutatedVars(ctx, loopHeadFacts, s.Body)
@@ -1175,28 +1241,30 @@ func scanForStmtGuards(
 	ctx.breakStack = append(ctx.breakStack, breakTarget{
 		label:     label,
 		collector: col,
-		contDepth: len(ctx.continuationStack),
-		loopDepth: len(ctx.enclosingLoops),
 	})
+	ctx.continueStack = append(ctx.continueStack, breakTarget{label: label})
 	ctx.activeLoops[s] = true
 	if !ctx.factsOnly {
-		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
-			label:     label,
-			loop:      s,
-			contDepth: len(ctx.continuationStack),
+		ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+			kind:          frameLoop,
+			label:         label,
+			loopNode:      s,
+			preLoopFacts:  preLoopFacts,
+			loopHeadFacts: loopHeadFacts,
 		})
 	}
 	scanExprFuncLits(ctx, s.Cond, bodyFacts)
 	if s.Body != nil {
 		scanStmtListGuards(ctx, s.Body.List, bodyFacts)
 	}
+	if !ctx.factsOnly {
+		ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
+	}
 	if s.Post != nil {
 		scanExprFuncLits(ctx, s.Post, bodyFacts)
 	}
-	if !ctx.factsOnly {
-		ctx.enclosingLoops = ctx.enclosingLoops[:len(ctx.enclosingLoops)-1]
-	}
 	delete(ctx.activeLoops, s)
+	ctx.continueStack = ctx.continueStack[:len(ctx.continueStack)-1]
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto {
@@ -1275,17 +1343,19 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, loopFacts)
 	ctx.activeLoops[s] = true
 	if !ctx.factsOnly {
-		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
-			label:     label,
-			loop:      s,
-			contDepth: len(ctx.continuationStack),
+		ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+			kind:          frameLoop,
+			label:         label,
+			loopNode:      s,
+			preLoopFacts:  preLoopFacts,
+			loopHeadFacts: loopFacts,
 		})
 	}
 	if s.Body != nil {
 		scanStmtListGuards(ctx, s.Body.List, loopFacts)
 	}
 	if !ctx.factsOnly {
-		ctx.enclosingLoops = ctx.enclosingLoops[:len(ctx.enclosingLoops)-1]
+		ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 	}
 	delete(ctx.activeLoops, s)
 	invalidateMutatedVars(ctx, facts, s)
@@ -1312,6 +1382,8 @@ func scanCaseClauses(
 	baseFacts map[pathID]ptrFacts,
 	tag ast.Expr,
 	refineConds bool,
+	switchNode ast.Node,
+	label string,
 ) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
 	info := ctx.pkg.TypesInfo
 	var nonExiting []map[pathID]ptrFacts
@@ -1391,16 +1463,43 @@ func scanCaseClauses(
 			caseFacts = joinFacts(ctx.paths, entryFacts, prevFallthrough)
 		}
 
+		pushedSwitch := false
 		pushedFallthrough := false
-		if !ctx.factsOnly && caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(stmts) {
-			if nextCC, ok := stmts[idx+1].(*ast.CaseClause); ok && len(nextCC.Body) > 0 {
-				ctx.continuationStack = append(ctx.continuationStack, nextCC.Body)
-				pushedFallthrough = true
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+				kind:        frameSwitchCase,
+				label:       label,
+				switchNode:  switchNode,
+				caseIdx:     idx,
+				caseClauses: stmts,
+				caseEntries: caseEntries,
+				swBaseFacts: baseFacts,
+				swRemaining: remaining,
+				swTag:       tag,
+				refineConds: refineConds,
+			})
+			pushedSwitch = true
+			if caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(stmts) {
+				if _, ok := stmts[idx+1].(*ast.CaseClause); ok {
+					ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+						kind:        frameFallthrough,
+						caseIdx:     idx + 1,
+						caseClauses: stmts,
+						caseEntries: caseEntries,
+						swBaseFacts: baseFacts,
+						swRemaining: remaining,
+						refineConds: refineConds,
+					})
+					pushedFallthrough = true
+				}
 			}
 		}
 		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, caseFacts)
 		if pushedFallthrough {
-			ctx.continuationStack = ctx.continuationStack[:len(ctx.continuationStack)-1]
+			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
+		}
+		if pushedSwitch {
+			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 		}
 		if !exited && caseClauseEndsWithFallthrough(cc.Body) {
 			prevFallthrough = exitFacts
@@ -1422,9 +1521,15 @@ func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
 	return &ast.BinaryExpr{X: tag, Op: token.EQL, Y: caseExpr}
 }
 
-func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) []map[pathID]ptrFacts {
+func scanCommClauses(
+	ctx *fileGuardCtx,
+	stmts []ast.Stmt,
+	baseFacts map[pathID]ptrFacts,
+	selectStmt *ast.SelectStmt,
+	label string,
+) []map[pathID]ptrFacts {
 	var nonExiting []map[pathID]ptrFacts
-	for _, stmt := range stmts {
+	for idx, stmt := range stmts {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
 			continue
@@ -1433,7 +1538,19 @@ func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]p
 		if cc.Comm != nil {
 			updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
 		}
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+				kind:         frameSelectCase,
+				label:        label,
+				selectStmt:   selectStmt,
+				commIdx:      idx,
+				selBaseFacts: baseFacts,
+			})
+		}
 		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, commFacts)
+		if !ctx.factsOnly {
+			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
+		}
 		if !exited {
 			nonExiting = append(nonExiting, exitFacts)
 		}
@@ -1461,23 +1578,22 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	initialAliases := eqAliasPaths(ctx, targetPath, facts)
-	hasDirect := stmtListHasUseAliases(info, trailing, initialAliases, nil)
-	hasClosure := !hasDirect && stmtListHasClosureOnlyUseAliases(info, trailing, initialAliases)
+	hasTrailingDirect := stmtListHasUseAliases(info, trailing, initialAliases, nil)
+	hasTrailingClosure := !hasTrailingDirect && stmtListHasClosureOnlyUseAliases(info, trailing, initialAliases)
+	hasEnclosingDirect, hasEnclosingClosure := false, false
+	if !hasTrailingDirect && len(ctx.enclosingFrames) > 0 {
+		hasEnclosingDirect, hasEnclosingClosure = hasReachableEnclosingUse(ctx, stmt, trailing, initialAliases)
+	}
+	hasDirect := hasTrailingDirect || hasEnclosingDirect
+	hasClosure := !hasDirect && (hasTrailingClosure || hasEnclosingClosure)
 	if !hasDirect && !hasClosure {
 		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
-			if len(ctx.continuationStack) > 0 || len(ctx.enclosingLoops) > 0 {
-				if reason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); reason != "" {
-					ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
-						Site:   site,
-						Reason: reason,
-					})
-					return true
-				}
-				postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
-				if enclosingReason := classifyPostResEnclosingUse(ctx, stmt, postRes); enclosingReason != "" {
-					ctx.recordUnsupported(enclosingReason)
-					return true
-				}
+			if reason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); reason != "" {
+				ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+					Site:   site,
+					Reason: reason,
+				})
+				return true
 			}
 			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 				Site:   site,
@@ -1493,7 +1609,6 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		return true
 	}
 
-	postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
 	if reason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); reason != "" {
 		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 			Site:   site,
@@ -1501,13 +1616,9 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		})
 		return true
 	}
+
+	postRes := collectPostGuardUses(ctx, stmt, trailing, targetPath, facts)
 	if reason := classifyPostGuardIneligibility(ctx, targetPath, initialAliases, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
-		if len(postRes.postUses) == 0 && reason != unsupportedUntrackedControlFlow {
-			if enclosingReason := classifyPostResEnclosingUse(ctx, stmt, postRes); enclosingReason != "" {
-				ctx.recordUnsupported(enclosingReason)
-				return true
-			}
-		}
 		switch reason {
 		case unsupportedUntrackedControlFlow, unsupportedNonInheritableClosureOnlyDeref, unsupportedUnclassifiedUse:
 			ctx.recordUnsupported(reason)
@@ -2023,6 +2134,8 @@ func analyzeMutatedTarget(
 				Strict:           cfg.Strict,
 				ExcludeTests:     cfg.ExcludeTests,
 				IncludeGenerated: cfg.IncludeGenerated,
+				DisableNoLint:    cfg.DisableNoLint,
+				TrustedTypes:     cloneTrustedTypes(cfg.TrustedTypes),
 				Findings:         findings,
 				ByCategory:       make(map[string]int),
 			}
@@ -2273,13 +2386,17 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		if _, existed := baselineLocs[loc]; existed {
 			continue
 		}
-		if f.Line <= target.site.Line || f.Line > target.funcEndLine {
+		matchedUse, ok := findMatchingPostUse(target, f.Line, f.Col)
+		if !ok {
+			continue
+		}
+		if f.Line > target.funcEndLine {
+			continue
+		}
+		if !matchedUse.viaBackEdge && f.Line <= target.site.Line {
 			continue
 		}
 		if inExcludedNestedLitSpan(target.nestedLitSpans, target.allowedLitSpans, f.Line, f.Col) {
-			continue
-		}
-		if !matchesPostUseLocation(target, f.Line, f.Col) {
 			continue
 		}
 		if !matchesGuardTarget(f.Message, diagTarget, target) {
@@ -2291,13 +2408,13 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 	return matched
 }
 
-func matchesPostUseLocation(target guardTarget, line, col int) bool {
+func findMatchingPostUse(target guardTarget, line, col int) (guardUseLoc, bool) {
 	for _, use := range target.postUses {
 		if use.line == line && (use.col == col || (use.altCol > 0 && use.altCol == col)) {
-			return true
+			return use, true
 		}
 	}
-	return false
+	return guardUseLoc{}, false
 }
 
 func matchesGuardTarget(msg, diagTarget string, target guardTarget) bool {

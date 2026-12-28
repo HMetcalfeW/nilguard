@@ -2882,8 +2882,20 @@ func classifyPostGuardIneligibility(
 ) string {
 	info := ctx.pkg.TypesInfo
 	if !hasDirect && hasClosure && len(postRes.postUses) == 0 && !postRes.sawInheritableClosureUse {
+		if postRes.sawUntrackedControlFlow {
+			return unsupportedUntrackedControlFlow
+		}
 		if reason := postGuardDominatedReason(info, trailing, initialAliases); reason != "" {
 			return reason
+		}
+		if postRes.sawGuardedUse {
+			return "subsequent dereference independently nil-guarded"
+		}
+		if postRes.sawReassignedBeforeUse {
+			return "reassigned before dereference"
+		}
+		if postRes.sawUnguardedSiblingUse {
+			return "non-dominating branch guard: sibling path reaches use unguarded"
 		}
 		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
 			return "only used in non-panicking operation"
@@ -2971,11 +2983,11 @@ func postGuardIneligibleReason(info *types.Info, trailing []ast.Stmt, initialAli
 	if len(postRes.postUses) > 0 {
 		return ""
 	}
-	if reason := postGuardDominatedReason(info, trailing, initialAliases); reason != "" {
-		return reason
-	}
 	if postRes.sawUntrackedControlFlow {
 		return unsupportedUntrackedControlFlow
+	}
+	if reason := postGuardDominatedReason(info, trailing, initialAliases); reason != "" {
+		return reason
 	}
 	if postRes.sawGuardedUse {
 		return "subsequent dereference independently nil-guarded"
@@ -2983,7 +2995,33 @@ func postGuardIneligibleReason(info *types.Info, trailing []ast.Stmt, initialAli
 	if postRes.sawReassignedBeforeUse {
 		return "reassigned before dereference"
 	}
+	if postRes.sawUnguardedSiblingUse {
+		return "non-dominating branch guard: sibling path reaches use unguarded"
+	}
 	return unsupportedUnclassifiedUse
+}
+
+func stmtHasGotoOrLabel(stmt ast.Stmt) bool {
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.LabeledStmt:
+			found = true
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.GOTO {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func postGuardDominatedReason(info *types.Info, trailing []ast.Stmt, initialAliases []guardPath) string {
@@ -2991,6 +3029,9 @@ func postGuardDominatedReason(info *types.Info, trailing []ast.Stmt, initialAlia
 	var lastReassignReason string
 	sawGuard := false
 	for _, stmt := range trailing {
+		if stmtHasGotoOrLabel(stmt) {
+			return ""
+		}
 		if allPathsGuardedByStmt(info, stmt, aliases) {
 			return "redundant before subsequent nil check"
 		}
@@ -3182,7 +3223,7 @@ func isDominatingEarlyNilGuard(info *types.Info, stmt ast.Stmt, target guardPath
 	if !ok || ifStmt.Init != nil || ifStmt.Else != nil {
 		return false
 	}
-	return blockExitsEarly(info, ifStmt.Body) &&
+	return blockExitsEarlyWithoutGoto(info, ifStmt.Body) &&
 		condImpliesPathNilState(info, ifStmt.Cond, target, false, true) &&
 		!nodeHasUnprotectedUse(info, ifStmt.Cond, target)
 }
@@ -3277,6 +3318,7 @@ const (
 	aliasStoppedByGuard
 	aliasStoppedByReassign
 	aliasStoppedByExit
+	aliasStoppedByUnguardedSibling
 )
 
 type trackedAlias struct {
@@ -3412,6 +3454,9 @@ func joinAliasStopReasons(a, b aliasStopReason) aliasStopReason {
 	if a == aliasStoppedByReassign || b == aliasStoppedByReassign {
 		return aliasStoppedByReassign
 	}
+	if a == aliasStoppedByUnguardedSibling || b == aliasStoppedByUnguardedSibling {
+		return aliasStoppedByUnguardedSibling
+	}
 	if a == aliasStoppedByUse || b == aliasStoppedByUse {
 		return aliasStoppedByUse
 	}
@@ -3507,8 +3552,9 @@ type postBreakTarget struct {
 }
 
 type escapingBranch struct {
-	label   string
-	aliases []guardPath
+	label          string
+	state          *postFlowState
+	originFrameIdx int
 }
 
 type postUseResult struct {
@@ -3516,13 +3562,11 @@ type postUseResult struct {
 	matchTargets             []string
 	prefixTargets            []string
 	allowedLitSpans          []posSpan
-	fallthroughAliases       []guardPath
-	escapingBreaks           []escapingBranch
-	escapingContinues        []escapingBranch
 	sawInheritableClosureUse bool
 	sawUntrackedControlFlow  bool
 	sawGuardedUse            bool
 	sawReassignedBeforeUse   bool
+	sawUnguardedSiblingUse   bool
 }
 
 type postUseCollector struct {
@@ -3533,6 +3577,9 @@ type postUseCollector struct {
 	activeLoops              map[ast.Node]bool
 	breakStack               []postBreakTarget
 	continueStack            []postBreakTarget
+	currentFrameIdx          int
+	inLoopBackEdge           bool
+	stopAtStmt               ast.Stmt
 	inFuncSuppressed         bool
 	inClosure                bool
 	directUseRecorded        bool
@@ -3546,28 +3593,18 @@ type postUseCollector struct {
 	sawUntrackedControlFlow  bool
 	sawGuardedUse            bool
 	sawReassignedBeforeUse   bool
-}
-
-func activeAliasPaths(state *postFlowState) []guardPath {
-	if state == nil {
-		return nil
-	}
-	var out []guardPath
-	for _, a := range state.aliases {
-		if !a.stopped && !containsGuardPath(out, a.path) {
-			out = append(out, a.path)
-		}
-	}
-	return out
+	sawUnguardedSiblingUse   bool
 }
 
 // collectPostGuardUses collects the frontier of unprotected dereferences or
 // nil-map writes of target (and copy-mediated aliases such as `u := req.User`,
 // `r := req`, or `cfg := *in`, plus inherited captures inside closures) across
-// trailing statements, tracking per-use branch-aware invalidation, flow-proven
-// non-nil paths, outer-prefix safety, stored closures, and address-taken aliases.
+// trailing statements and reachable enclosing continuations / loop back-edges,
+// tracking per-use branch-aware invalidation, flow-proven non-nil paths,
+// outer-prefix safety, stored closures, and address-taken aliases.
 func collectPostGuardUses(
 	ctx *fileGuardCtx,
+	guardStmt *ast.IfStmt,
 	trailing []ast.Stmt,
 	target guardPath,
 	facts map[pathID]ptrFacts,
@@ -3644,23 +3681,25 @@ func collectPostGuardUses(
 		initFacts:         facts,
 		curScope:          ctx.funcScope,
 		activeLoops:       activeLoops,
+		currentFrameIdx:   len(ctx.enclosingFrames) - 1,
 		inFuncSuppressed:  ctx.funcSuppressed,
 		usedMatchTargets:  slices.Clone(target.matchTargets()),
 		usedPrefixTargets: slices.Clone(target.prefixTargetNames()),
 	}
 	c.collectStmtList(trailing, true, state)
+	if len(ctx.enclosingFrames) > 0 {
+		c.propagateEnclosingFrames(guardStmt, trailing, state)
+	}
 	return postUseResult{
 		postUses:                 c.out,
 		matchTargets:             c.usedMatchTargets,
 		prefixTargets:            c.usedPrefixTargets,
 		allowedLitSpans:          c.allowedLitSpans,
-		fallthroughAliases:       activeAliasPaths(state),
-		escapingBreaks:           c.escapingBreaks,
-		escapingContinues:        c.escapingContinues,
 		sawInheritableClosureUse: c.sawInheritableClosureUse,
 		sawUntrackedControlFlow:  c.sawUntrackedControlFlow,
 		sawGuardedUse:            c.sawGuardedUse,
 		sawReassignedBeforeUse:   c.sawReassignedBeforeUse,
+		sawUnguardedSiblingUse:   c.sawUnguardedSiblingUse,
 	}
 }
 
@@ -3749,6 +3788,8 @@ func (c *postUseCollector) noteStoppedAliasUse(a *trackedAlias) {
 		c.sawGuardedUse = true
 	case aliasStoppedByReassign:
 		c.sawReassignedBeforeUse = true
+	case aliasStoppedByUnguardedSibling:
+		c.sawUnguardedSiblingUse = true
 	}
 }
 
@@ -3757,7 +3798,7 @@ func (c *postUseCollector) recordSkippedUseReason(stmts []ast.Stmt, state *postF
 		return
 	}
 	info := c.ctx.pkg.TypesInfo
-	var guardedPaths, reassignedPaths []guardPath
+	var guardedPaths, reassignedPaths, siblingPaths []guardPath
 	for _, a := range state.aliases {
 		if !a.stopped {
 			continue
@@ -3767,18 +3808,38 @@ func (c *postUseCollector) recordSkippedUseReason(stmts []ast.Stmt, state *postF
 			guardedPaths = append(guardedPaths, a.path)
 		case aliasStoppedByReassign:
 			reassignedPaths = append(reassignedPaths, a.path)
+		case aliasStoppedByUnguardedSibling:
+			siblingPaths = append(siblingPaths, a.path)
 		}
 	}
+	scanStmts := stmts
+	if c.stopAtStmt != nil {
+		for i, stmt := range stmts {
+			if stmt == c.stopAtStmt {
+				scanStmts = stmts[:i]
+				break
+			}
+		}
+	}
+	if len(scanStmts) == 0 {
+		return
+	}
 	if len(guardedPaths) > 0 && !c.sawGuardedUse {
-		if stmtListHasUseAliases(info, stmts, guardedPaths, nil) ||
-			stmtListHasClosureOnlyUseAliases(info, stmts, guardedPaths) {
+		if stmtListHasUseAliases(info, scanStmts, guardedPaths, c.stopAtStmt) ||
+			stmtListHasClosureOnlyUseAliases(info, scanStmts, guardedPaths) {
 			c.sawGuardedUse = true
 		}
 	}
 	if len(reassignedPaths) > 0 && !c.sawReassignedBeforeUse {
-		if stmtListHasUseAliases(info, stmts, reassignedPaths, nil) ||
-			stmtListHasClosureOnlyUseAliases(info, stmts, reassignedPaths) {
+		if stmtListHasUseAliases(info, scanStmts, reassignedPaths, c.stopAtStmt) ||
+			stmtListHasClosureOnlyUseAliases(info, scanStmts, reassignedPaths) {
 			c.sawReassignedBeforeUse = true
+		}
+	}
+	if len(siblingPaths) > 0 && !c.sawUnguardedSiblingUse {
+		if stmtListHasUseAliases(info, scanStmts, siblingPaths, c.stopAtStmt) ||
+			stmtListHasClosureOnlyUseAliases(info, scanStmts, siblingPaths) {
+			c.sawUnguardedSiblingUse = true
 		}
 	}
 }
@@ -3788,7 +3849,7 @@ func (c *postUseCollector) recordSkippedExprUseReason(expr ast.Expr, state *post
 		return
 	}
 	info := c.ctx.pkg.TypesInfo
-	var guardedPaths, reassignedPaths []guardPath
+	var guardedPaths, reassignedPaths, siblingPaths []guardPath
 	for _, a := range state.aliases {
 		if !a.stopped {
 			continue
@@ -3798,6 +3859,8 @@ func (c *postUseCollector) recordSkippedExprUseReason(expr ast.Expr, state *post
 			guardedPaths = append(guardedPaths, a.path)
 		case aliasStoppedByReassign:
 			reassignedPaths = append(reassignedPaths, a.path)
+		case aliasStoppedByUnguardedSibling:
+			siblingPaths = append(siblingPaths, a.path)
 		}
 	}
 	hasExprClosureUse := func(paths []guardPath) bool {
@@ -3825,6 +3888,11 @@ func (c *postUseCollector) recordSkippedExprUseReason(expr ast.Expr, state *post
 	if len(reassignedPaths) > 0 && !c.sawReassignedBeforeUse {
 		if nodeHasUseAliases(info, expr, reassignedPaths, nil) || hasExprClosureUse(reassignedPaths) {
 			c.sawReassignedBeforeUse = true
+		}
+	}
+	if len(siblingPaths) > 0 && !c.sawUnguardedSiblingUse {
+		if nodeHasUseAliases(info, expr, siblingPaths, nil) || hasExprClosureUse(siblingPaths) {
+			c.sawUnguardedSiblingUse = true
 		}
 	}
 }
@@ -5117,9 +5185,14 @@ func (c *postUseCollector) applyCondToState(info *types.Info, cond ast.Expr, con
 func (c *postUseCollector) collectStmtList(stmts []ast.Stmt, dominates bool, state *postFlowState) bool {
 	if state.allStopped() {
 		c.recordSkippedUseReason(stmts, state)
+		c.recordStoppedEscapingBranches(stmts, state)
 		return true
 	}
 	for i, stmt := range stmts {
+		if c.stopAtStmt != nil && stmt == c.stopAtStmt {
+			state.markAllStopped()
+			return true
+		}
 		if c.collectStmt(stmt, dominates, state) || state.allStopped() {
 			rest := stmts[i+1:]
 			if len(rest) > 0 {
@@ -5141,6 +5214,7 @@ func (c *postUseCollector) collectStmtList(stmts []ast.Stmt, dominates bool, sta
 							}
 						}
 					}
+					c.recordStoppedEscapingBranches(rest, state)
 				}
 				if c.curScope != nil && c.curScope.hasGoto && stmtListHasLabeledStmt(rest) {
 					c.sawUntrackedControlFlow = true
@@ -5874,18 +5948,22 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 		}
 		switch s.Tok {
 		case token.BREAK:
-			if !c.recordBreakState(s.Label, state) && !c.inClosure {
-				if active := activeAliasPaths(state); len(active) > 0 {
-					c.escapingBreaks = append(c.escapingBreaks, escapingBranch{label: lbl, aliases: active})
-				}
+			if !c.recordBreakState(s.Label, state) && !c.inClosure && stateCanContinueEnclosing(state) {
+				c.escapingBreaks = append(c.escapingBreaks, escapingBranch{
+					label:          lbl,
+					state:          state.clone(),
+					originFrameIdx: c.currentFrameIdx,
+				})
 			}
 			state.markAllStopped()
 			return true
 		case token.CONTINUE:
-			if !c.recordContinueState(s.Label, state) && !c.inClosure {
-				if active := activeAliasPaths(state); len(active) > 0 {
-					c.escapingContinues = append(c.escapingContinues, escapingBranch{label: lbl, aliases: active})
-				}
+			if !c.recordContinueState(s.Label, state) && !c.inClosure && stateCanContinueEnclosing(state) {
+				c.escapingContinues = append(c.escapingContinues, escapingBranch{
+					label:          lbl,
+					state:          state.clone(),
+					originFrameIdx: c.currentFrameIdx,
+				})
 			}
 			state.markAllStopped()
 			return true
@@ -6845,6 +6923,7 @@ func (c *postUseCollector) recordAliasUse(
 		maskedBy:       maskedBy,
 		invalidated:    alias.invalidated,
 		funcSuppressed: c.inFuncSuppressed,
+		viaBackEdge:    c.inLoopBackEdge,
 	})
 	for _, mt := range alias.path.matchTargets() {
 		if mt != "" && !slices.Contains(c.usedMatchTargets, mt) {
@@ -8519,17 +8598,24 @@ func nodeHasUnprotectedUse(info *types.Info, node ast.Node, target guardPath) bo
 	return found
 }
 
-func stmtListExitsEarly(info *types.Info, stmts []ast.Stmt) bool {
-	return stmtListExitsEarlyMode(info, stmts, true)
+func blockExitsEarlyWithoutGoto(info *types.Info, body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	return stmtListExitsEarlyFlags(info, body.List, false)
 }
 
-func stmtListExitsEarlyMode(info *types.Info, stmts []ast.Stmt, countContinue bool) bool {
+func stmtListExitsEarly(info *types.Info, stmts []ast.Stmt) bool {
+	return stmtListExitsEarlyFlags(info, stmts, true)
+}
+
+func stmtListExitsEarlyFlags(info *types.Info, stmts []ast.Stmt, countGoto bool) bool {
 	exits := false
 	for _, stmt := range stmts {
 		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
 			exits = false
 		}
-		if stmtExitsEarlyMode(info, stmt, countContinue) {
+		if stmtExitsEarlyFlags(info, stmt, countGoto) {
 			exits = true
 		}
 	}
@@ -8537,41 +8623,41 @@ func stmtListExitsEarlyMode(info *types.Info, stmts []ast.Stmt, countContinue bo
 }
 
 func stmtExitsEarly(info *types.Info, stmt ast.Stmt) bool {
-	return stmtExitsEarlyMode(info, stmt, true)
+	return stmtExitsEarlyFlags(info, stmt, true)
 }
 
-func stmtExitsEarlyMode(info *types.Info, stmt ast.Stmt, countContinue bool) bool {
+func stmtExitsEarlyFlags(info *types.Info, stmt ast.Stmt, countGoto bool) bool {
 	if stmt == nil {
 		return false
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return stmtListExitsEarlyMode(info, s.List, countContinue)
+		return stmtListExitsEarlyFlags(info, s.List, countGoto)
 	case *ast.ReturnStmt:
 		return true
 	case *ast.BranchStmt:
-		if s.Tok == token.CONTINUE {
-			return countContinue
+		if s.Tok == token.GOTO {
+			return countGoto
 		}
-		return s.Tok == token.BREAK || s.Tok == token.GOTO
+		return s.Tok == token.BREAK || s.Tok == token.CONTINUE
 	case *ast.ExprStmt:
 		return isTerminatingCall(info, s.X)
 	case *ast.IfStmt:
 		return s.Else != nil &&
 			s.Body != nil &&
-			stmtListExitsEarlyMode(info, s.Body.List, countContinue) &&
-			stmtExitsEarlyMode(info, s.Else, countContinue)
+			stmtListExitsEarlyFlags(info, s.Body.List, countGoto) &&
+			stmtExitsEarlyFlags(info, s.Else, countGoto)
 	case *ast.SwitchStmt:
-		return switchBodyExitsEarlyMode(info, s.Body, countContinue)
+		return switchBodyExitsEarlyFlags(info, s.Body, countGoto)
 	case *ast.TypeSwitchStmt:
-		return switchBodyExitsEarlyMode(info, s.Body, countContinue)
+		return switchBodyExitsEarlyFlags(info, s.Body, countGoto)
 	case *ast.LabeledStmt:
-		return stmtExitsEarlyMode(info, s.Stmt, countContinue)
+		return stmtExitsEarlyFlags(info, s.Stmt, countGoto)
 	}
 	return false
 }
 
-func switchBodyExitsEarlyMode(info *types.Info, body *ast.BlockStmt, countContinue bool) bool {
+func switchBodyExitsEarlyFlags(info *types.Info, body *ast.BlockStmt, countGoto bool) bool {
 	if body == nil || len(body.List) == 0 || hasSwitchBreak(body) {
 		return false
 	}
@@ -8585,7 +8671,7 @@ func switchBodyExitsEarlyMode(info *types.Info, body *ast.BlockStmt, countContin
 		if len(cc.List) == 0 {
 			hasDefault = true
 		}
-		if stmtListExitsEarlyMode(info, cc.Body, countContinue) {
+		if stmtListExitsEarlyFlags(info, cc.Body, countGoto) {
 			lastFellThrough = false
 			continue
 		}
@@ -12570,8 +12656,9 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, fa
 	savedScope := ctx.funcScope
 	savedLoops := ctx.activeLoops
 	savedBreaks := ctx.breakStack
-	savedEncLoops := ctx.enclosingLoops
-	savedCont := ctx.continuationStack
+	savedConts := ctx.continueStack
+	savedFrames := ctx.enclosingFrames
+	savedPrune := ctx.pruneGuard
 	savedFactsOnly := ctx.factsOnly
 	savedReturns := ctx.returnExitFacts
 	savedDefers := ctx.iifeDeferCalls
@@ -12583,8 +12670,9 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, fa
 	ctx.funcScope = iifeScope
 	ctx.activeLoops = make(map[ast.Node]bool)
 	ctx.breakStack = nil
-	ctx.enclosingLoops = nil
-	ctx.continuationStack = nil
+	ctx.continueStack = nil
+	ctx.enclosingFrames = nil
+	ctx.pruneGuard = nil
 	ctx.factsOnly = true
 	ctx.returnExitFacts = &returnExits
 	ctx.iifeDeferCalls = &deferCalls
@@ -12594,8 +12682,9 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, fa
 	ctx.funcScope = savedScope
 	ctx.activeLoops = savedLoops
 	ctx.breakStack = savedBreaks
-	ctx.enclosingLoops = savedEncLoops
-	ctx.continuationStack = savedCont
+	ctx.continueStack = savedConts
+	ctx.enclosingFrames = savedFrames
+	ctx.pruneGuard = savedPrune
 	ctx.factsOnly = savedFactsOnly
 	ctx.returnExitFacts = savedReturns
 	ctx.iifeDeferCalls = savedDefers
@@ -15644,15 +15733,6 @@ func classifyUnsupportedGuard(
 			return "non-return-exit"
 		}
 		aliases := eqAliasPaths(ctx, gp, facts)
-		if len(ctx.continuationStack) > 0 || len(ctx.enclosingLoops) > 0 || len(ctx.breakStack) > 0 {
-			postRes := collectPostGuardUses(ctx, trailing, gp, facts)
-			if reason := classifyPostResEnclosingUse(ctx, stmt, postRes); reason != "" {
-				return reason
-			}
-			if postRes.sawUntrackedControlFlow {
-				return unsupportedUntrackedControlFlow
-			}
-		}
 		if stmtListMentionsAnyPathOrPrefix(info, trailing, aliases) {
 			return "untracked-subsequent-use"
 		}
@@ -15666,148 +15746,1055 @@ func classifyUnsupportedGuard(
 	}
 }
 
-func classifyPostResEnclosingUse(ctx *fileGuardCtx, guardStmt *ast.IfStmt, postRes postUseResult) string {
-	if len(ctx.continuationStack) == 0 && len(ctx.enclosingLoops) == 0 {
-		return ""
+func stateHasSkippedDiagnosticReason(state *postFlowState) bool {
+	if state == nil {
+		return false
 	}
-	if len(postRes.fallthroughAliases) > 0 {
-		if reason := classifyEnclosingGuardUse(ctx, guardStmt, postRes.fallthroughAliases, false); reason != "" {
-			return reason
+	for _, a := range state.aliases {
+		if !a.stopped {
+			continue
 		}
-	}
-	for _, br := range postRes.escapingBreaks {
-		if reason := classifyEscapingBreakGuardUse(ctx, guardStmt, br); reason != "" {
-			return reason
-		}
-	}
-	for _, ct := range postRes.escapingContinues {
-		if reason := classifyEscapingContinueGuardUse(ctx, guardStmt, ct); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
-
-func classifyEscapingBreakGuardUse(ctx *fileGuardCtx, guardStmt *ast.IfStmt, br escapingBranch) string {
-	if len(br.aliases) == 0 || len(ctx.breakStack) == 0 {
-		return ""
-	}
-	idx := -1
-	if br.label == "" {
-		idx = len(ctx.breakStack) - 1
-	} else {
-		for i := len(ctx.breakStack) - 1; i >= 0; i-- {
-			if ctx.breakStack[i].label == br.label {
-				idx = i
-				break
-			}
-		}
-	}
-	if idx < 0 {
-		return ""
-	}
-	bt := ctx.breakStack[idx]
-	return classifyEnclosingGuardUseFrom(ctx, guardStmt, br.aliases, false, bt.contDepth, bt.loopDepth)
-}
-
-func classifyEscapingContinueGuardUse(ctx *fileGuardCtx, guardStmt *ast.IfStmt, ct escapingBranch) string {
-	if len(ct.aliases) == 0 || len(ctx.enclosingLoops) == 0 {
-		return ""
-	}
-	idx := -1
-	if ct.label == "" {
-		idx = len(ctx.enclosingLoops) - 1
-	} else {
-		for i := len(ctx.enclosingLoops) - 1; i >= 0; i-- {
-			if ctx.enclosingLoops[i].label == ct.label {
-				idx = i
-				break
-			}
-		}
-	}
-	if idx < 0 {
-		return ""
-	}
-	if loopHasBackEdgeUseAliases(ctx.pkg.TypesInfo, ctx.enclosingLoops[idx].loop, guardStmt, ct.aliases) {
-		return "loop-back-edge-use"
-	}
-	return ""
-}
-
-func classifyEnclosingGuardUse(
-	ctx *fileGuardCtx,
-	guardStmt *ast.IfStmt,
-	aliases []guardPath,
-	trailingExitsWithContinue bool,
-) string {
-	return classifyEnclosingGuardUseFrom(ctx, guardStmt, aliases, trailingExitsWithContinue, len(ctx.continuationStack), len(ctx.enclosingLoops))
-}
-
-func classifyEnclosingGuardUseFrom(
-	ctx *fileGuardCtx,
-	guardStmt *ast.IfStmt,
-	aliases []guardPath,
-	trailingExitsWithContinue bool,
-	contTop int,
-	loopTop int,
-) string {
-	info := ctx.pkg.TypesInfo
-	if contTop > len(ctx.continuationStack) {
-		contTop = len(ctx.continuationStack)
-	}
-	if loopTop > len(ctx.enclosingLoops) {
-		loopTop = len(ctx.enclosingLoops)
-	}
-	for li := loopTop - 1; li >= 0; li-- {
-		entry := ctx.enclosingLoops[li]
-		inLoopCont := ctx.continuationStack[entry.contDepth:contTop]
-		if !trailingExitsWithContinue {
-			if after := reachableContinuationSlice(info, inLoopCont); len(after) > 0 {
-				if stmtListHasUseAliases(info, after, aliases, nil) || stmtListHasClosureOnlyUseAliases(info, after, aliases) {
-					return "use-after-enclosing-block"
-				}
-			}
-		}
-		if trailingExitsWithContinue || !continuationSliceExits(info, inLoopCont, false) {
-			if loopHasBackEdgeUseAliases(info, entry.loop, guardStmt, aliases) {
-				return "loop-back-edge-use"
-			}
-		}
-		if trailingExitsWithContinue || continuationSliceExits(info, inLoopCont, true) {
-			return ""
-		}
-		contTop = entry.contDepth
-	}
-	if trailingExitsWithContinue {
-		return ""
-	}
-	if after := reachableContinuationSlice(info, ctx.continuationStack[:contTop]); len(after) > 0 {
-		if stmtListHasUseAliases(info, after, aliases, nil) || stmtListHasClosureOnlyUseAliases(info, after, aliases) {
-			return "use-after-enclosing-block"
-		}
-	}
-	return ""
-}
-
-func reachableContinuationSlice(info *types.Info, stack [][]ast.Stmt) []ast.Stmt {
-	var out []ast.Stmt
-	for i := len(stack) - 1; i >= 0; i-- {
-		cont := stack[i]
-		out = append(out, cont...)
-		if stmtListExitsEarly(info, cont) {
-			break
-		}
-	}
-	return out
-}
-
-func continuationSliceExits(info *types.Info, stack [][]ast.Stmt, countContinue bool) bool {
-	for i := len(stack) - 1; i >= 0; i-- {
-		if stmtListExitsEarlyMode(info, stack[i], countContinue) {
+		switch a.stopReason {
+		case aliasStoppedByGuard, aliasStoppedByReassign, aliasStoppedByUnguardedSibling:
 			return true
 		}
 	}
 	return false
+}
+
+func stateCanContinueEnclosing(state *postFlowState) bool {
+	return state != nil && (!state.allStopped() || stateHasSkippedDiagnosticReason(state))
+}
+
+func collectTrailingDerivedAliases(info *types.Info, stmts []ast.Stmt, initial []guardPath) []guardPath {
+	cur := slices.Clone(initial)
+	var walk func(list []ast.Stmt)
+	walk = func(list []ast.Stmt) {
+		for _, stmt := range list {
+			switch s := stmt.(type) {
+			case *ast.AssignStmt:
+				if (s.Tok == token.ASSIGN || s.Tok == token.DEFINE) && len(s.Lhs) == len(s.Rhs) {
+					cur = appendUniquePaths(cur, deriveCopyAliasesForAssign(info, s.Lhs, s.Rhs, cur))
+				}
+			case *ast.DeclStmt:
+				cur = addDeclCopyAliases(info, s, cur)
+			case *ast.BlockStmt:
+				walk(s.List)
+			case *ast.IfStmt:
+				if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && len(assign.Lhs) == len(assign.Rhs) {
+					cur = appendUniquePaths(cur, deriveCopyAliasesForAssign(info, assign.Lhs, assign.Rhs, cur))
+				}
+				if s.Body != nil {
+					walk(s.Body.List)
+				}
+				if s.Else != nil {
+					walk([]ast.Stmt{s.Else})
+				}
+			}
+		}
+	}
+	walk(stmts)
+	return cur
+}
+
+type escapingBranchTargets struct {
+	breaks    []string // "" means unlabeled
+	continues []string // "" means unlabeled
+}
+
+func collectEscapingBranchTargets(stmts []ast.Stmt) escapingBranchTargets {
+	var out escapingBranchTargets
+	addUnique := func(dst *[]string, lbl string) {
+		if !slices.Contains(*dst, lbl) {
+			*dst = append(*dst, lbl)
+		}
+	}
+	var walk func(n ast.Node, breakDepth, contDepth int, localLabels map[string]bool)
+	walk = func(n ast.Node, breakDepth, contDepth int, localLabels map[string]bool) {
+		if n == nil {
+			return
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return
+		case *ast.BlockStmt:
+			for _, st := range x.List {
+				walk(st, breakDepth, contDepth, localLabels)
+			}
+		case *ast.IfStmt:
+			walk(x.Body, breakDepth, contDepth, localLabels)
+			walk(x.Else, breakDepth, contDepth, localLabels)
+		case *ast.ForStmt:
+			walk(x.Body, breakDepth+1, contDepth+1, localLabels)
+		case *ast.RangeStmt:
+			walk(x.Body, breakDepth+1, contDepth+1, localLabels)
+		case *ast.SwitchStmt:
+			walk(x.Body, breakDepth+1, contDepth, localLabels)
+		case *ast.TypeSwitchStmt:
+			walk(x.Body, breakDepth+1, contDepth, localLabels)
+		case *ast.SelectStmt:
+			walk(x.Body, breakDepth+1, contDepth, localLabels)
+		case *ast.CaseClause:
+			for _, st := range x.Body {
+				walk(st, breakDepth, contDepth, localLabels)
+			}
+		case *ast.CommClause:
+			for _, st := range x.Body {
+				walk(st, breakDepth, contDepth, localLabels)
+			}
+		case *ast.LabeledStmt:
+			nextLabels := localLabels
+			if x.Label != nil {
+				nextLabels = maps.Clone(localLabels)
+				if nextLabels == nil {
+					nextLabels = make(map[string]bool)
+				}
+				nextLabels[x.Label.Name] = true
+			}
+			walk(x.Stmt, breakDepth, contDepth, nextLabels)
+		case *ast.BranchStmt:
+			lbl := ""
+			if x.Label != nil {
+				lbl = x.Label.Name
+			}
+			switch x.Tok {
+			case token.BREAK:
+				if lbl == "" {
+					if breakDepth == 0 {
+						addUnique(&out.breaks, "")
+					}
+				} else if !localLabels[lbl] {
+					addUnique(&out.breaks, lbl)
+				}
+			case token.CONTINUE:
+				if lbl == "" {
+					if contDepth == 0 {
+						addUnique(&out.continues, "")
+					}
+				} else if !localLabels[lbl] {
+					addUnique(&out.continues, lbl)
+				}
+			}
+		}
+	}
+	for _, st := range stmts {
+		walk(st, 0, 0, nil)
+	}
+	return out
+}
+
+func (c *postUseCollector) recordStoppedEscapingBranches(stmts []ast.Stmt, state *postFlowState) {
+	if c.inClosure || len(stmts) == 0 || !stateHasSkippedDiagnosticReason(state) {
+		return
+	}
+	targets := collectEscapingBranchTargets(stmts)
+	for _, lbl := range targets.breaks {
+		if c.hasLocalBreakTarget(lbl) {
+			continue
+		}
+		c.escapingBreaks = append(c.escapingBreaks, escapingBranch{
+			label:          lbl,
+			state:          state.clone(),
+			originFrameIdx: c.currentFrameIdx,
+		})
+	}
+	for _, lbl := range targets.continues {
+		if c.hasLocalContinueTarget(lbl) {
+			continue
+		}
+		c.escapingContinues = append(c.escapingContinues, escapingBranch{
+			label:          lbl,
+			state:          state.clone(),
+			originFrameIdx: c.currentFrameIdx,
+		})
+	}
+}
+
+func (c *postUseCollector) hasLocalBreakTarget(lbl string) bool {
+	if len(c.breakStack) == 0 {
+		return false
+	}
+	if lbl == "" {
+		return true
+	}
+	for i := len(c.breakStack) - 1; i >= 0; i-- {
+		if c.breakStack[i].label == lbl {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *postUseCollector) hasLocalContinueTarget(lbl string) bool {
+	if len(c.continueStack) == 0 {
+		return false
+	}
+	if lbl == "" {
+		return true
+	}
+	for i := len(c.continueStack) - 1; i >= 0; i-- {
+		if c.continueStack[i].label == lbl {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveEnclosingBreakFrame(frames []enclosingFrame, fromIdx int, label string) int {
+	if fromIdx >= len(frames) {
+		fromIdx = len(frames) - 1
+	}
+	for i := fromIdx; i >= 0; i-- {
+		switch frames[i].kind {
+		case frameSwitchCase, frameSelectCase, frameLoop:
+			if label == "" || frames[i].label == label {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func resolveEnclosingContinueFrame(frames []enclosingFrame, fromIdx int, label string) int {
+	if fromIdx >= len(frames) {
+		fromIdx = len(frames) - 1
+	}
+	for i := fromIdx; i >= 0; i-- {
+		if frames[i].kind == frameLoop && (label == "" || frames[i].label == label) {
+			return i
+		}
+	}
+	return -1
+}
+
+func loopHasBackEdgeClosureUseAliases(info *types.Info, loop ast.Node, aliases []guardPath) bool {
+	switch s := loop.(type) {
+	case *ast.ForStmt:
+		if s.Cond != nil && stmtListHasClosureOnlyUseAliases(info, []ast.Stmt{&ast.ExprStmt{X: s.Cond}}, aliases) {
+			return true
+		}
+		if s.Post != nil && stmtListHasClosureOnlyUseAliases(info, []ast.Stmt{s.Post}, aliases) {
+			return true
+		}
+		return s.Body != nil && stmtListHasClosureOnlyUseAliases(info, s.Body.List, aliases)
+	case *ast.RangeStmt:
+		if s.X != nil && !isUnevaluatedRangeExpr(info, s) && stmtListHasClosureOnlyUseAliases(info, []ast.Stmt{&ast.ExprStmt{X: s.X}}, aliases) {
+			return true
+		}
+		return s.Body != nil && stmtListHasClosureOnlyUseAliases(info, s.Body.List, aliases)
+	}
+	return false
+}
+
+func hasReachableEnclosingUse(
+	ctx *fileGuardCtx,
+	guardStmt *ast.IfStmt,
+	trailing []ast.Stmt,
+	initialAliases []guardPath,
+) (hasDirect, hasClosure bool) {
+	info := ctx.pkg.TypesInfo
+	frames := ctx.enclosingFrames
+	if len(frames) == 0 {
+		return false, false
+	}
+	aliases := collectTrailingDerivedAliases(info, trailing, initialAliases)
+
+	type probeTask struct {
+		frameIdx int
+		isBreak  bool
+		isCont   bool
+	}
+	var queue []probeTask
+	visited := make(map[probeTask]bool)
+	enqueue := func(t probeTask) {
+		if t.frameIdx < 0 || t.frameIdx >= len(frames) || visited[t] {
+			return
+		}
+		visited[t] = true
+		queue = append(queue, t)
+	}
+
+	if !stmtListExitsEarly(info, trailing) {
+		enqueue(probeTask{frameIdx: len(frames) - 1})
+	}
+	branches := collectEscapingBranchTargets(trailing)
+	for _, lbl := range branches.breaks {
+		if idx := resolveEnclosingBreakFrame(frames, len(frames)-1, lbl); idx >= 0 {
+			enqueue(probeTask{frameIdx: idx, isBreak: true})
+		}
+	}
+	for _, lbl := range branches.continues {
+		if idx := resolveEnclosingContinueFrame(frames, len(frames)-1, lbl); idx >= 0 {
+			enqueue(probeTask{frameIdx: idx, isCont: true})
+		}
+	}
+
+	checkStmts := func(stmts []ast.Stmt, originIdx int) {
+		aliases = collectTrailingDerivedAliases(info, stmts, aliases)
+		if !hasDirect && stmtListHasUseAliases(info, stmts, aliases, nil) {
+			hasDirect = true
+		}
+		if !hasDirect && !hasClosure && stmtListHasClosureOnlyUseAliases(info, stmts, aliases) {
+			hasClosure = true
+		}
+		brs := collectEscapingBranchTargets(stmts)
+		for _, lbl := range brs.breaks {
+			if idx := resolveEnclosingBreakFrame(frames, originIdx, lbl); idx >= 0 {
+				enqueue(probeTask{frameIdx: idx, isBreak: true})
+			}
+		}
+		for _, lbl := range brs.continues {
+			if idx := resolveEnclosingContinueFrame(frames, originIdx, lbl); idx >= 0 {
+				enqueue(probeTask{frameIdx: idx, isCont: true})
+			}
+		}
+	}
+
+	for len(queue) > 0 && !hasDirect {
+		task := queue[0]
+		queue = queue[1:]
+		f := frames[task.frameIdx]
+		if task.isBreak {
+			enqueue(probeTask{frameIdx: task.frameIdx - 1})
+			continue
+		}
+		if task.isCont || f.kind == frameLoop {
+			if loopHasBackEdgeUseAliases(info, f.loopNode, guardStmt, aliases) {
+				hasDirect = true
+				break
+			}
+			if !hasClosure && loopHasBackEdgeClosureUseAliases(info, f.loopNode, aliases) {
+				hasClosure = true
+			}
+			// A conditioned ForStmt or RangeStmt can exit normally after the back-edge.
+			canExitLoop := true
+			if fs, ok := f.loopNode.(*ast.ForStmt); ok {
+				if fs.Cond == nil {
+					canExitLoop = false
+				} else if val, isConst := boolConstValue(info, fs.Cond); isConst && val {
+					canExitLoop = false
+				}
+			}
+			if canExitLoop {
+				enqueue(probeTask{frameIdx: task.frameIdx - 1})
+			}
+			continue
+		}
+		switch f.kind {
+		case frameTrailing:
+			checkStmts(f.stmts, task.frameIdx-1)
+			if !stmtListExitsEarly(info, f.stmts) {
+				enqueue(probeTask{frameIdx: task.frameIdx - 1})
+			}
+		case frameIfBranch, frameSwitchCase, frameSelectCase:
+			enqueue(probeTask{frameIdx: task.frameIdx - 1})
+		case frameFallthrough:
+			for idx := f.caseIdx; idx < len(f.caseClauses); idx++ {
+				cc, ok := f.caseClauses[idx].(*ast.CaseClause)
+				if !ok {
+					break
+				}
+				checkStmts(cc.Body, task.frameIdx-1)
+				if stmtListExitsEarly(info, cc.Body) {
+					break
+				}
+				if caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(f.caseClauses) {
+					continue
+				}
+				enqueue(probeTask{frameIdx: task.frameIdx - 1})
+				break
+			}
+		}
+	}
+	return hasDirect, !hasDirect && hasClosure
+}
+
+type enclosingTaskKind uint8
+
+const (
+	enclosingTaskFallthrough enclosingTaskKind = iota
+	enclosingTaskBreak
+	enclosingTaskContinue
+)
+
+type enclosingTask struct {
+	kind         enclosingTaskKind
+	frameIdx     int
+	state        *postFlowState
+	visitedLoops map[ast.Node]bool
+}
+
+func (c *postUseCollector) collectStmtListAtFrame(stmts []ast.Stmt, dominates bool, state *postFlowState, frameIdx int) bool {
+	saved := c.currentFrameIdx
+	c.currentFrameIdx = frameIdx
+	res := c.collectStmtList(stmts, dominates, state)
+	c.currentFrameIdx = saved
+	return res
+}
+
+func (c *postUseCollector) propagateEnclosingFrames(guardStmt *ast.IfStmt, trailing []ast.Stmt, state *postFlowState) {
+	info := c.ctx.pkg.TypesInfo
+	frames := c.ctx.enclosingFrames
+	var worklist []enclosingTask
+
+	drainEscaping := func(visitedLoops map[ast.Node]bool) {
+		for _, br := range c.escapingBreaks {
+			if idx := resolveEnclosingBreakFrame(frames, br.originFrameIdx, br.label); idx >= 0 {
+				worklist = append(worklist, enclosingTask{
+					kind:         enclosingTaskBreak,
+					frameIdx:     idx,
+					state:        br.state,
+					visitedLoops: maps.Clone(visitedLoops),
+				})
+			}
+		}
+		c.escapingBreaks = nil
+		for _, ct := range c.escapingContinues {
+			if idx := resolveEnclosingContinueFrame(frames, ct.originFrameIdx, ct.label); idx >= 0 {
+				worklist = append(worklist, enclosingTask{
+					kind:         enclosingTaskContinue,
+					frameIdx:     idx,
+					state:        ct.state,
+					visitedLoops: maps.Clone(visitedLoops),
+				})
+			}
+		}
+		c.escapingContinues = nil
+	}
+
+	if stateCanContinueEnclosing(state) && !stmtListExitsEarly(info, trailing) {
+		worklist = append(worklist, enclosingTask{
+			kind:     enclosingTaskFallthrough,
+			frameIdx: len(frames) - 1,
+			state:    state.clone(),
+		})
+	}
+	drainEscaping(nil)
+
+	for len(worklist) > 0 {
+		task := worklist[0]
+		worklist = worklist[1:]
+		if task.frameIdx < 0 || task.frameIdx >= len(frames) || !stateCanContinueEnclosing(task.state) {
+			continue
+		}
+		f := frames[task.frameIdx]
+		switch task.kind {
+		case enclosingTaskBreak:
+			var siblings []map[pathID]ptrFacts
+			switch f.kind {
+			case frameSwitchCase:
+				siblings = evalOtherSwitchExits(c.ctx, f, guardStmt)
+			case frameSelectCase:
+				siblings = evalOtherSelectExits(c.ctx, f, guardStmt)
+			case frameLoop:
+				siblings = evalOtherLoopBreakExits(c.ctx, f, guardStmt)
+			}
+			c.mergeStateWithSiblingFacts(task.state, siblings)
+			if stateCanContinueEnclosing(task.state) {
+				worklist = append(worklist, enclosingTask{
+					kind:         enclosingTaskFallthrough,
+					frameIdx:     task.frameIdx - 1,
+					state:        task.state,
+					visitedLoops: task.visitedLoops,
+				})
+			}
+
+		case enclosingTaskContinue:
+			nextVisited := c.propagateLoopBackEdge(guardStmt, task.state, task.frameIdx, task.visitedLoops, &worklist)
+			drainEscaping(nextVisited)
+
+		case enclosingTaskFallthrough:
+			switch f.kind {
+			case frameTrailing:
+				c.collectStmtListAtFrame(f.stmts, false, task.state, task.frameIdx-1)
+				drainEscaping(task.visitedLoops)
+				if stateCanContinueEnclosing(task.state) && !stmtListExitsEarly(info, f.stmts) {
+					worklist = append(worklist, enclosingTask{
+						kind:         enclosingTaskFallthrough,
+						frameIdx:     task.frameIdx - 1,
+						state:        task.state,
+						visitedLoops: task.visitedLoops,
+					})
+				}
+
+			case frameIfBranch:
+				siblings := evalOtherIfExits(c.ctx, f, guardStmt)
+				c.mergeStateWithSiblingFacts(task.state, siblings)
+				if stateCanContinueEnclosing(task.state) {
+					worklist = append(worklist, enclosingTask{
+						kind:         enclosingTaskFallthrough,
+						frameIdx:     task.frameIdx - 1,
+						state:        task.state,
+						visitedLoops: task.visitedLoops,
+					})
+				}
+
+			case frameSwitchCase:
+				siblings := evalOtherSwitchExits(c.ctx, f, guardStmt)
+				c.mergeStateWithSiblingFacts(task.state, siblings)
+				if stateCanContinueEnclosing(task.state) {
+					worklist = append(worklist, enclosingTask{
+						kind:         enclosingTaskFallthrough,
+						frameIdx:     task.frameIdx - 1,
+						state:        task.state,
+						visitedLoops: task.visitedLoops,
+					})
+				}
+
+			case frameSelectCase:
+				siblings := evalOtherSelectExits(c.ctx, f, guardStmt)
+				c.mergeStateWithSiblingFacts(task.state, siblings)
+				if stateCanContinueEnclosing(task.state) {
+					worklist = append(worklist, enclosingTask{
+						kind:         enclosingTaskFallthrough,
+						frameIdx:     task.frameIdx - 1,
+						state:        task.state,
+						visitedLoops: task.visitedLoops,
+					})
+				}
+
+			case frameFallthrough:
+				for idx := f.caseIdx; idx < len(f.caseClauses); idx++ {
+					cc, ok := f.caseClauses[idx].(*ast.CaseClause)
+					if !ok {
+						break
+					}
+					directEntry := evalFallthroughDirectEntry(f, idx)
+					c.mergeStateWithSiblingFacts(task.state, []map[pathID]ptrFacts{directEntry})
+					c.collectStmtListAtFrame(cc.Body, false, task.state, task.frameIdx-1)
+					drainEscaping(task.visitedLoops)
+					if !stateCanContinueEnclosing(task.state) || stmtListExitsEarly(info, cc.Body) {
+						break
+					}
+					if caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(f.caseClauses) {
+						continue
+					}
+					worklist = append(worklist, enclosingTask{
+						kind:         enclosingTaskFallthrough,
+						frameIdx:     task.frameIdx - 1,
+						state:        task.state,
+						visitedLoops: task.visitedLoops,
+					})
+					break
+				}
+
+			case frameLoop:
+				nextVisited := c.propagateLoopBackEdge(guardStmt, task.state, task.frameIdx, task.visitedLoops, &worklist)
+				drainEscaping(nextVisited)
+			}
+		}
+	}
+}
+
+func loopHasGotoLabel(loop ast.Node) bool {
+	if loop == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(loop, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		if _, isLbl := n.(*ast.LabeledStmt); isLbl {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (c *postUseCollector) propagateLoopBackEdge(
+	guardStmt *ast.IfStmt,
+	state *postFlowState,
+	frameIdx int,
+	visitedLoops map[ast.Node]bool,
+	worklist *[]enclosingTask,
+) map[ast.Node]bool {
+	f := c.ctx.enclosingFrames[frameIdx]
+	if visitedLoops[f.loopNode] {
+		return visitedLoops
+	}
+	nextVisited := maps.Clone(visitedLoops)
+	if nextVisited == nil {
+		nextVisited = make(map[ast.Node]bool)
+	}
+	nextVisited[f.loopNode] = true
+
+	if c.curScope != nil && c.curScope.hasGoto && loopHasGotoLabel(f.loopNode) {
+		c.sawUntrackedControlFlow = true
+		return nextVisited
+	}
+
+	info := c.ctx.pkg.TypesInfo
+	otherPrePost, otherPostPost, otherBreaks := evalOtherLoopBackEdges(c.ctx, f, guardStmt)
+
+	savedBackEdge := c.inLoopBackEdge
+	savedStop := c.stopAtStmt
+	defer func() {
+		c.inLoopBackEdge = savedBackEdge
+		c.stopAtStmt = savedStop
+	}()
+
+	switch s := f.loopNode.(type) {
+	case *ast.ForStmt:
+		if s.Post != nil {
+			c.mergeStateWithSiblingFacts(state, otherPrePost)
+			c.inLoopBackEdge = true
+			if state.allStopped() {
+				c.recordSkippedUseReason([]ast.Stmt{s.Post}, state)
+			} else {
+				c.collectStmt(s.Post, false, state)
+			}
+			c.inLoopBackEdge = savedBackEdge
+			if !stateCanContinueEnclosing(state) {
+				return nextVisited
+			}
+		}
+
+		headerSiblings := make([]map[pathID]ptrFacts, 0, 1+len(otherPostPost))
+		headerSiblings = append(headerSiblings, f.preLoopFacts)
+		headerSiblings = append(headerSiblings, otherPostPost...)
+		c.mergeStateWithSiblingFacts(state, headerSiblings)
+
+		c.inLoopBackEdge = true
+		if s.Cond != nil {
+			branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
+			if state.allStopped() {
+				c.recordSkippedExprUseReason(s.Cond, state)
+			} else {
+				c.collectExprWithSkip(s.Cond, true, false, state, false, branchErrorsAs)
+			}
+		}
+
+		alwaysEnters := s.Cond == nil
+		if !alwaysEnters {
+			if val, isConst := boolConstValue(info, s.Cond); isConst && val {
+				alwaysEnters = true
+			}
+		}
+		if !alwaysEnters && stateCanContinueEnclosing(state) {
+			exitState := state.clone()
+			if !exitState.allStopped() {
+				c.applyCondToState(info, s.Cond, false, exitState)
+			}
+			c.mergeStateWithSiblingFacts(exitState, otherBreaks)
+			if stateCanContinueEnclosing(exitState) {
+				*worklist = append(*worklist, enclosingTask{
+					kind:         enclosingTaskFallthrough,
+					frameIdx:     frameIdx - 1,
+					state:        exitState,
+					visitedLoops: nextVisited,
+				})
+			}
+		}
+
+		if s.Body != nil && stateCanContinueEnclosing(state) {
+			if s.Cond != nil && !state.allStopped() {
+				c.applyCondToState(info, s.Cond, true, state)
+			}
+			c.stopAtStmt = guardStmt
+			c.collectStmtListAtFrame(s.Body.List, false, state, frameIdx)
+		}
+
+	case *ast.RangeStmt:
+		// Post-loop exit after finishing range iterations.
+		exitState := state.clone()
+		exitSiblings := make([]map[pathID]ptrFacts, 0, 1+len(otherPostPost)+len(otherBreaks))
+		exitSiblings = append(exitSiblings, f.preLoopFacts)
+		exitSiblings = append(exitSiblings, otherPostPost...)
+		exitSiblings = append(exitSiblings, otherBreaks...)
+		c.mergeStateWithSiblingFacts(exitState, exitSiblings)
+		if stateCanContinueEnclosing(exitState) {
+			*worklist = append(*worklist, enclosingTask{
+				kind:         enclosingTaskFallthrough,
+				frameIdx:     frameIdx - 1,
+				state:        exitState,
+				visitedLoops: nextVisited,
+			})
+		}
+
+		rangeValAllNonNil := c.isRangeSourceAllElemsNonNil(s.X, state.nonNilPaths, state.allElemsNonNil)
+		c.applyRangeHeaderInvalidation(s, state, rangeValAllNonNil)
+		for _, l := range []ast.Expr{s.Key, s.Value} {
+			if l == nil {
+				continue
+			}
+			rhsNonNil := rangeValAllNonNil && l == s.Value
+			for i := range state.aliases {
+				a := &state.aliases[i]
+				if a.stopped {
+					continue
+				}
+				if lhsInvalidatesPath(info, l, a.path) {
+					a.stopped = true
+					a.stopReason = aliasStoppedByReassign
+					if !rhsNonNil || !exprMatchesPath(info, l, a.path) {
+						a.reassignedRaw = true
+					}
+				}
+			}
+		}
+		if rangeValAllNonNil && s.Value != nil {
+			if vp, st := resolveGuardPath(info, s.Value); st == pathOK {
+				vid := c.ctx.paths.intern(vp)
+				state.nonNilPaths[vid] = true
+				state.indepNonNil[vid] = true
+				delete(state.knownNilPaths, vid)
+			}
+		}
+
+		rangeIter0 := buildRangeIter0BodyFacts(c.ctx, s, f.preLoopFacts)
+		bodySiblings := make([]map[pathID]ptrFacts, 0, 1+len(otherPostPost))
+		bodySiblings = append(bodySiblings, rangeIter0)
+		bodySiblings = append(bodySiblings, otherPostPost...)
+		c.mergeStateWithSiblingFacts(state, bodySiblings)
+
+		c.inLoopBackEdge = true
+		c.stopAtStmt = guardStmt
+		if s.Key != nil {
+			if state.allStopped() {
+				c.recordSkippedExprUseReason(s.Key, state)
+			} else {
+				c.collectExpr(s.Key, true, false, state, false)
+			}
+		}
+		if s.Body != nil && stateCanContinueEnclosing(state) {
+			c.collectStmtListAtFrame(s.Body.List, false, state, frameIdx)
+		}
+	}
+	return nextVisited
+}
+
+func (c *postUseCollector) mergeStateWithSiblingFacts(state *postFlowState, siblingEdges []map[pathID]ptrFacts) {
+	if state == nil || len(siblingEdges) == 0 {
+		return
+	}
+	ctx := c.ctx
+	for _, sf := range siblingEdges {
+		for i := range state.aliases {
+			a := &state.aliases[i]
+			if a.stopped {
+				continue
+			}
+			if !isPathGuaranteedSafe(ctx, a.path, sf) {
+				a.stopped = true
+				a.stopReason = aliasStoppedByUnguardedSibling
+				continue
+			}
+			for j, pref := range a.prefixes {
+				if a.prefixSafe[j] && !isPathGuaranteedSafe(ctx, pref, sf) {
+					a.prefixSafe[j] = false
+				}
+			}
+		}
+
+		sfNonNil := make(map[pathID]bool, len(sf))
+		sfIndep := make(map[pathID]bool, len(sf))
+		sfKnownNil := make(map[pathID]bool)
+		sfAllElems := make(map[pathID]bool)
+		var sfErrLinks map[pathID]*types.Var
+		for id, pf := range sf {
+			if isProvenNonNil(pf) {
+				sfNonNil[id] = true
+				sfIndep[id] = true
+			}
+			if pf.knownNil {
+				sfKnownNil[id] = true
+			}
+			if pf.allElemsNonNil {
+				sfAllElems[id] = true
+			}
+			if pf.fromErrVar != nil {
+				if sfErrLinks == nil {
+					sfErrLinks = make(map[pathID]*types.Var)
+				}
+				sfErrLinks[id] = pf.fromErrVar
+			}
+			if len(pf.closureLits) > 0 {
+				state.closures[id] = unionFuncLits(state.closures[id], pf.closureLits)
+			}
+			if len(pf.addrTargets) > 0 {
+				state.addrAliases[id] = unionPathIDs(state.addrAliases[id], pf.addrTargets)
+			}
+		}
+		for id := range state.nonNilPaths {
+			if !sfNonNil[id] && isPathGuaranteedSafe(ctx, ctx.paths.get(id), sf) {
+				sfNonNil[id] = true
+			}
+		}
+		for id := range state.indepNonNil {
+			if !sfIndep[id] && isPathGuaranteedSafe(ctx, ctx.paths.get(id), sf) {
+				sfIndep[id] = true
+			}
+		}
+
+		sfBoolLinks := factsBoolNilLinks(ctx.paths, sf)
+		state.boolNilLinks = joinBoolNilLinkMaps(ctx.paths, state.boolNilLinks, sfBoolLinks, state.nonNilPaths, sfNonNil)
+		state.errLinks = joinErrLinks(state.errLinks, sfErrLinks, state.nonNilPaths, sfNonNil)
+		state.nonNilPaths = intersectNonNilPaths(state.nonNilPaths, sfNonNil)
+		state.indepNonNil = intersectNonNilPaths(state.indepNonNil, sfIndep)
+		state.knownNilPaths = intersectNonNilPaths(state.knownNilPaths, sfKnownNil)
+		state.allElemsNonNil = intersectNonNilPaths(state.allElemsNonNil, sfAllElems)
+		state.eqAliases = intersectEqPartitions(state.eqAliases, eqPartitionFromFacts(sf))
+	}
+}
+
+func runFactsOnlyPruned(ctx *fileGuardCtx, guardStmt *ast.IfStmt, fn func()) {
+	savedFactsOnly := ctx.factsOnly
+	savedPrune := ctx.pruneGuard
+	savedFrames := ctx.enclosingFrames
+	savedBreaks := ctx.breakStack
+	savedConts := ctx.continueStack
+	savedLoops := ctx.activeLoops
+	savedReturns := ctx.returnExitFacts
+	savedDefers := ctx.iifeDeferCalls
+
+	ctx.factsOnly = true
+	ctx.pruneGuard = guardStmt
+	ctx.enclosingFrames = nil
+	ctx.breakStack = nil
+	ctx.continueStack = nil
+	ctx.activeLoops = make(map[ast.Node]bool)
+	ctx.returnExitFacts = nil
+	ctx.iifeDeferCalls = nil
+
+	fn()
+
+	ctx.factsOnly = savedFactsOnly
+	ctx.pruneGuard = savedPrune
+	ctx.enclosingFrames = savedFrames
+	ctx.breakStack = savedBreaks
+	ctx.continueStack = savedConts
+	ctx.activeLoops = savedLoops
+	ctx.returnExitFacts = savedReturns
+	ctx.iifeDeferCalls = savedDefers
+}
+
+func evalOtherIfExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.IfStmt) []map[pathID]ptrFacts {
+	var exits []map[pathID]ptrFacts
+	runFactsOnlyPruned(ctx, guardStmt, func() {
+		thenFacts := maps.Clone(f.entryFacts)
+		applyCondTrueFacts(ctx, thenFacts, f.ifStmt.Cond)
+		if f.ifStmt.Body != nil {
+			thenOut, thenExited := scanStmtListGuards(ctx, f.ifStmt.Body.List, thenFacts)
+			if !thenExited {
+				exits = append(exits, thenOut)
+			}
+		} else {
+			exits = append(exits, thenFacts)
+		}
+
+		elseFacts := maps.Clone(f.entryFacts)
+		applyCondFalseFacts(ctx, elseFacts, f.ifStmt.Cond)
+		if f.ifStmt.Else == nil {
+			exits = append(exits, elseFacts)
+		} else {
+			elseOut, elseExited := scanNestedStmtGuards(ctx, f.ifStmt.Else, elseFacts)
+			if !elseExited {
+				exits = append(exits, elseOut)
+			}
+		}
+	})
+	return exits
+}
+
+func evalOtherSwitchExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.IfStmt) []map[pathID]ptrFacts {
+	var exits []map[pathID]ptrFacts
+	runFactsOnlyPruned(ctx, guardStmt, func() {
+		col := &loopBreakCollector{}
+		ctx.breakStack = []breakTarget{{label: f.label, collector: col}}
+		caseExits, remaining, hasDefault := scanCaseClauses(ctx, f.caseClauses, maps.Clone(f.swBaseFacts), f.swTag, f.refineConds, f.switchNode, f.label)
+		exits = append(exits, caseExits...)
+		exits = append(exits, col.breakFacts...)
+		if !hasDefault {
+			exits = append(exits, remaining)
+		}
+	})
+	return exits
+}
+
+func evalFallthroughDirectEntry(f enclosingFrame, caseIdx int) map[pathID]ptrFacts {
+	if caseIdx < 0 || caseIdx >= len(f.caseClauses) {
+		return f.swBaseFacts
+	}
+	cc, ok := f.caseClauses[caseIdx].(*ast.CaseClause)
+	if !ok {
+		return f.swBaseFacts
+	}
+	if len(cc.List) == 0 {
+		if f.refineConds {
+			return f.swRemaining
+		}
+		return f.swBaseFacts
+	}
+	if f.refineConds && f.caseEntries[caseIdx] != nil {
+		return f.caseEntries[caseIdx]
+	}
+	return f.swBaseFacts
+}
+
+func evalOtherSelectExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.IfStmt) []map[pathID]ptrFacts {
+	if f.selectStmt == nil || f.selectStmt.Body == nil {
+		return nil
+	}
+	var exits []map[pathID]ptrFacts
+	runFactsOnlyPruned(ctx, guardStmt, func() {
+		col := &loopBreakCollector{}
+		ctx.breakStack = []breakTarget{{label: f.label, collector: col}}
+		commExits := scanCommClauses(ctx, f.selectStmt.Body.List, maps.Clone(f.selBaseFacts), f.selectStmt, f.label)
+		exits = append(exits, commExits...)
+		exits = append(exits, col.breakFacts...)
+	})
+	return exits
+}
+
+func buildForIterBodyFacts(ctx *fileGuardCtx, s *ast.ForStmt, headFacts map[pathID]ptrFacts) map[pathID]ptrFacts {
+	info := ctx.pkg.TypesInfo
+	out := maps.Clone(headFacts)
+	if s.Cond != nil {
+		recordUnconditionalDerefs(ctx, out, s.Cond)
+		applyClosureCallsInExpr(ctx, out, s.Cond, callSiteNormal)
+		branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
+		invalidateAddrTakenVarsWithSkip(ctx, out, s.Cond, false, branchErrorsAs)
+		applyCondTrueFacts(ctx, out, s.Cond)
+	}
+	return out
+}
+
+func buildRangeIter0BodyFacts(ctx *fileGuardCtx, s *ast.RangeStmt, preLoopFacts map[pathID]ptrFacts) map[pathID]ptrFacts {
+	info := ctx.pkg.TypesInfo
+	out := maps.Clone(preLoopFacts)
+	if mapPath, st := resolveGuardPath(info, s.X); st == pathOK && mapPath.isMap {
+		if len(mapPath.segs) == 0 || effectivePathDepth(ctx, mapPath, out) <= maxTrackedPathDepth {
+			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, out, ctx.paths.intern(mapPath)) {
+				pf := out[memberID]
+				if !isProvenNonNil(pf) {
+					pf.nonNilOrigin = "map range body entry"
+				}
+				pf.knownNil = false
+				pf.localNilEvidence = false
+				out[memberID] = pf
+			}
+		}
+	}
+	if s.Key != nil {
+		invalidateMutatedVars(ctx, out, s.Key)
+	}
+	if s.Value != nil {
+		invalidateMutatedVars(ctx, out, s.Value)
+	}
+	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, out)
+	return out
+}
+
+func evalOtherLoopBackEdges(
+	ctx *fileGuardCtx,
+	f enclosingFrame,
+	guardStmt *ast.IfStmt,
+) (prePost, postPost, breaks []map[pathID]ptrFacts) {
+	var body *ast.BlockStmt
+	var forStmt *ast.ForStmt
+	var rangeStmt *ast.RangeStmt
+	var iter0 map[pathID]ptrFacts
+
+	switch s := f.loopNode.(type) {
+	case *ast.ForStmt:
+		forStmt = s
+		body = s.Body
+		iter0 = buildForIterBodyFacts(ctx, s, f.preLoopFacts)
+	case *ast.RangeStmt:
+		rangeStmt = s
+		body = s.Body
+		iter0 = buildRangeIter0BodyFacts(ctx, s, f.preLoopFacts)
+	default:
+		return nil, nil, nil
+	}
+	if body == nil {
+		return nil, nil, nil
+	}
+
+	runPass := func(seed map[pathID]ptrFacts) (pPre, pPost, pBreaks []map[pathID]ptrFacts) {
+		runFactsOnlyPruned(ctx, guardStmt, func() {
+			breakCol := &loopBreakCollector{}
+			contCol := &loopBreakCollector{}
+			ctx.breakStack = []breakTarget{{label: f.label, collector: breakCol}}
+			ctx.continueStack = []breakTarget{{label: f.label, collector: contCol}}
+			ctx.activeLoops[f.loopNode] = true
+			endFacts, exited := scanStmtListGuards(ctx, body.List, maps.Clone(seed))
+			pPre = append(pPre, contCol.breakFacts...)
+			if !exited {
+				pPre = append(pPre, endFacts)
+			}
+			pBreaks = breakCol.breakFacts
+			if forStmt != nil && forStmt.Post != nil {
+				for _, edge := range pPre {
+					afterPost := maps.Clone(edge)
+					updateFactsForSimpleStmt(ctx, afterPost, forStmt.Post)
+					pPost = append(pPost, afterPost)
+				}
+			} else {
+				pPost = pPre
+			}
+		})
+		return pPre, pPost, pBreaks
+	}
+
+	prePost, postPost, breaks = runPass(iter0)
+	if len(postPost) > 0 {
+		// Second monotone pass propagates loop-carried mutations (e.g., p = q; q = next()).
+		joined := maps.Clone(iter0)
+		for _, edge := range postPost {
+			var nextEntry map[pathID]ptrFacts
+			if forStmt != nil {
+				nextEntry = buildForIterBodyFacts(ctx, forStmt, edge)
+			} else {
+				nextEntry = buildRangeIter0BodyFacts(ctx, rangeStmt, edge)
+			}
+			joined = joinFacts(ctx.paths, joined, nextEntry)
+		}
+		prePost, postPost, breaks = runPass(joined)
+	}
+	return prePost, postPost, breaks
+}
+
+func evalOtherLoopBreakExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.IfStmt) []map[pathID]ptrFacts {
+	info := ctx.pkg.TypesInfo
+	_, otherPostPost, otherBreaks := evalOtherLoopBackEdges(ctx, f, guardStmt)
+	var exits []map[pathID]ptrFacts
+	exits = append(exits, otherBreaks...)
+
+	switch s := f.loopNode.(type) {
+	case *ast.ForStmt:
+		alwaysEnters := s.Cond == nil
+		if !alwaysEnters {
+			if val, isConst := boolConstValue(info, s.Cond); isConst && val {
+				alwaysEnters = true
+			}
+		}
+		if !alwaysEnters {
+			addCondFalse := func(head map[pathID]ptrFacts) {
+				out := maps.Clone(head)
+				recordUnconditionalDerefs(ctx, out, s.Cond)
+				applyClosureCallsInExpr(ctx, out, s.Cond, callSiteNormal)
+				branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
+				invalidateAddrTakenVarsWithSkip(ctx, out, s.Cond, false, branchErrorsAs)
+				applyCondFalseFacts(ctx, out, s.Cond)
+				exits = append(exits, out)
+			}
+			addCondFalse(f.preLoopFacts)
+			for _, edge := range otherPostPost {
+				addCondFalse(edge)
+			}
+		}
+	case *ast.RangeStmt:
+		exits = append(exits, maps.Clone(f.preLoopFacts))
+		exits = append(exits, otherPostPost...)
+	}
+	return exits
 }
 
 func condHasNilEql(info *types.Info, expr ast.Expr) bool {

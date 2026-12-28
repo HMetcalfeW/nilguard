@@ -212,6 +212,24 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if _, err := SampleReportFindings(withGenRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "IncludeGenerated=false") {
 			t.Fatalf("SampleReportFindings(generated included) err = %v, want IncludeGenerated=false error", err)
 		}
+		disableNoLintRep := &Report{
+			Repo:          "pgx",
+			ExcludeTests:  true,
+			DisableNoLint: true,
+			Findings:      []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(disableNoLintRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "DisableNoLint=false") {
+			t.Fatalf("SampleReportFindings(DisableNoLint=true) err = %v, want DisableNoLint=false error", err)
+		}
+		trustedTypesRep := &Report{
+			Repo:         "pgx",
+			ExcludeTests: true,
+			TrustedTypes: []string{"*example.com/pkg.T"},
+			Findings:     []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(trustedTypesRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "default TrustedTypes") {
+			t.Fatalf("SampleReportFindings(custom TrustedTypes) err = %v, want default TrustedTypes error", err)
+		}
 	})
 
 	t.Run("empty inputs, zero sample size, and validation errors", func(t *testing.T) {
@@ -260,6 +278,14 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		genIncludedRep := &Report{Target: "with-gen", ExcludeTests: true, IncludeGenerated: true}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, genIncludedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "IncludeGenerated=false") {
 			t.Errorf("SampleFindings(IncludeGenerated=true) err = %v, want IncludeGenerated=false error", err)
+		}
+		noLintDisabledRep := &Report{Target: "no-nolint", ExcludeTests: true, DisableNoLint: true}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, noLintDisabledRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "DisableNoLint=false") {
+			t.Errorf("SampleFindings(DisableNoLint=true) err = %v, want DisableNoLint=false error", err)
+		}
+		customTrustedRep := &Report{Target: "custom-trusted", ExcludeTests: true, TrustedTypes: []string{"*example.com/p.T"}}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, customTrustedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "default TrustedTypes") {
+			t.Errorf("SampleFindings(custom TrustedTypes) err = %v, want default TrustedTypes error", err)
 		}
 	})
 }
@@ -471,19 +497,28 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			}
 			return out
 		}
-		r1 := &Report{
-			Repo:         "chi",
-			ExcludeTests: true,
-			NonEmptyLOC:  12000,
-			Findings:     makeFindings("mux.go", 120),
+		makeManifestReports := func(counts map[string]int, locPerRepo int) []*Report {
+			manifest := DefaultManifest()
+			out := make([]*Report, 0, len(manifest))
+			for _, spec := range manifest {
+				out = append(out, &Report{
+					Repo:         spec.Name,
+					ExcludeTests: true,
+					NonEmptyLOC:  locPerRepo,
+					Findings:     makeFindings(spec.Name+".go", counts[spec.Name]),
+				})
+			}
+			return out
 		}
-		r2 := &Report{
-			Repo:         "cobra",
-			ExcludeTests: true,
-			NonEmptyLOC:  18000,
-			Findings:     makeFindings("cmd.go", 80),
-		}
-		reports := []*Report{r1, r2}
+		// All 5 manifest repos (chi, pgx, connect-go, controller-runtime, cobra):
+		// 200 findings across 30,000 non-empty LOC (6,000 per repo).
+		reports := makeManifestReports(map[string]int{
+			"chi":                40,
+			"pgx":                40,
+			"connect-go":         40,
+			"controller-runtime": 40,
+			"cobra":              40,
+		}, 6000)
 		sample, err := SampleFindings(reports, DefaultGate5Seed, DefaultGate5SampleSize)
 		if err != nil {
 			t.Fatalf("SampleFindings(reports): %v", err)
@@ -502,9 +537,9 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			t.Fatalf("ComputeGate5SummaryFromReports summary = %+v, want 200 findings / 30000 LOC / PASS", s)
 		}
 
-		// Zero findings across valid reports passes cleanly.
-		zeroRep := &Report{Repo: "clean", ExcludeTests: true, NonEmptyLOC: 5000}
-		zeroSummary, err := ComputeGate5SummaryFromReports([]*Report{zeroRep}, DefaultGate5Seed, nil)
+		// Zero findings across all 5 manifest repos passes cleanly.
+		zeroReports := makeManifestReports(nil, 1000)
+		zeroSummary, err := ComputeGate5SummaryFromReports(zeroReports, DefaultGate5Seed, nil)
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports(zero): %v", err)
 		}
@@ -538,14 +573,9 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			wrongSeedAudited[i] = AuditedFinding{Index: i, Finding: sf, Label: AuditAccepted}
 		}
 
-		// Too many audited entries (> totalFindings) must fail.
-		smallRep := &Report{
-			Repo:         "small",
-			ExcludeTests: true,
-			NonEmptyLOC:  2000,
-			Findings:     makeFindings("small.go", 2),
-		}
-		smallSample, err := SampleFindings([]*Report{smallRep}, DefaultGate5Seed, 2)
+		// Too many audited entries (> totalFindings) across all 5 manifest repos must fail.
+		smallReports := makeManifestReports(map[string]int{"chi": 2}, 400)
+		smallSample, err := SampleFindings(smallReports, DefaultGate5Seed, 2)
 		if err != nil {
 			t.Fatalf("SampleFindings(small): %v", err)
 		}
@@ -555,6 +585,22 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{Index: 2, Finding: smallSample[0], Label: AuditAccepted},
 		}
 
+		// Zero summed NonEmptyLOC across all 5 manifest repos must fail.
+		zeroLOCReports := makeManifestReports(nil, 0)
+
+		// Missing one manifest repo must fail.
+		missingManifestRepo := reports[:len(reports)-1]
+
+		// Extra/unknown non-manifest repo alongside all 5 manifest repos must fail.
+		extraUnknownRepo := append(slices.Clone(zeroReports), &Report{Repo: "unknown-repo", ExcludeTests: true, NonEmptyLOC: 1000})
+
+		// Non-default DisableNoLint or TrustedTypes on any report must fail.
+		disableNoLintReports := makeManifestReports(nil, 1000)
+		disableNoLintReports[0].DisableNoLint = true
+
+		customTrustedReports := makeManifestReports(nil, 1000)
+		customTrustedReports[0].TrustedTypes = []string{"*example.com/pkg.T"}
+
 		errCases := []struct {
 			name       string
 			reports    []*Report
@@ -562,16 +608,20 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			wantSubstr string
 		}{
 			{"empty reports", nil, nil, "must not be empty"},
-			{"nil report entry", []*Report{zeroRep, nil}, nil, "must not be nil"},
+			{"nil report entry", []*Report{zeroReports[0], nil}, nil, "must not be nil"},
 			{"empty repo identity rejected", []*Report{{ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "non-empty Repo or Target"},
-			{"duplicate repo identity rejected", []*Report{r1, {Repo: "chi", ExcludeTests: true, NonEmptyLOC: 1000}}, audited, "duplicate repo identity"},
-			{"strict report rejected", []*Report{{Repo: "s", Strict: true, ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "strict-mode"},
-			{"tests-included report rejected", []*Report{{Repo: "t", ExcludeTests: false, NonEmptyLOC: 1000}}, nil, "ExcludeTests=true"},
-			{"generated-included report rejected", []*Report{{Repo: "g", ExcludeTests: true, IncludeGenerated: true, NonEmptyLOC: 1000}}, nil, "IncludeGenerated=false"},
-			{"negative NonEmptyLOC rejected", []*Report{{Repo: "neg", ExcludeTests: true, NonEmptyLOC: -1}}, nil, "negative NonEmptyLOC"},
-			{"zero summed NonEmptyLOC rejected", []*Report{{Repo: "z", ExcludeTests: true, NonEmptyLOC: 0}}, nil, "nonEmptyLOC"},
-			{"audited entries supplied for zero findings rejected", []*Report{zeroRep}, audited[:1], "exceeds totalFindings (0)"},
-			{"audited entries exceeding totalFindings rejected", []*Report{smallRep}, tooManySmall, "exceeds totalFindings"},
+			{"duplicate repo identity rejected", []*Report{reports[0], {Repo: "chi", ExcludeTests: true, NonEmptyLOC: 1000}}, audited, "duplicate repo identity"},
+			{"strict report rejected", []*Report{{Repo: "chi", Strict: true, ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "strict-mode"},
+			{"tests-included report rejected", []*Report{{Repo: "chi", ExcludeTests: false, NonEmptyLOC: 1000}}, nil, "ExcludeTests=true"},
+			{"generated-included report rejected", []*Report{{Repo: "chi", ExcludeTests: true, IncludeGenerated: true, NonEmptyLOC: 1000}}, nil, "IncludeGenerated=false"},
+			{"DisableNoLint=true report rejected", disableNoLintReports, nil, "DisableNoLint=false"},
+			{"non-empty TrustedTypes report rejected", customTrustedReports, nil, "default TrustedTypes"},
+			{"missing manifest repo rejected", missingManifestRepo, audited, "missing required corpus manifest repo(s): cobra"},
+			{"extra unknown repo rejected", extraUnknownRepo, nil, "unknown non-manifest repo(s): unknown-repo"},
+			{"negative NonEmptyLOC rejected", []*Report{{Repo: "chi", ExcludeTests: true, NonEmptyLOC: -1}}, nil, "negative NonEmptyLOC"},
+			{"zero summed NonEmptyLOC rejected", zeroLOCReports, nil, "nonEmptyLOC"},
+			{"audited entries supplied for zero findings rejected", zeroReports, audited[:1], "exceeds totalFindings (0)"},
+			{"audited entries exceeding totalFindings rejected", smallReports, tooManySmall, "exceeds totalFindings"},
 			{"partial sample rejected", reports, audited[:99], "minimum required Gate 5 sample size"},
 			{"reordered sample rejected", reports, reordered, "finding mismatch"},
 			{"mismatched Index rejected", reports, badIndex, "has Index=99, want 3"},

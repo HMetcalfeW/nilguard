@@ -37,6 +37,8 @@ type Report struct {
 	Strict              bool
 	ExcludeTests        bool
 	IncludeGenerated    bool
+	DisableNoLint       bool
+	TrustedTypes        []string
 	GOOS                string
 	GOARCH              string
 	CGOEnabled          bool
@@ -80,8 +82,8 @@ func AnalyzePackages(dir string, patterns []string, cfg nilguard.Config) (Report
 
 // AnalyzePackagesWithOptions loads and type-checks Go packages matching
 // patterns under dir offline using opts.Config, recording opts.Repo (defaulting
-// to filepath.Base of the resolved directory when empty), ExcludeTests, and
-// IncludeGenerated on the returned Report.
+// to filepath.Base of the resolved directory when empty), ExcludeTests,
+// IncludeGenerated, DisableNoLint, and TrustedTypes on the returned Report.
 func AnalyzePackagesWithOptions(dir string, patterns []string, opts AnalyzeOptions) (Report, error) {
 	return analyzePackagesWithOverlay(dir, patterns, opts, nil)
 }
@@ -136,6 +138,8 @@ func analyzePackagesWithAnalyzer(
 		Strict:           cfg.Strict,
 		ExcludeTests:     cfg.ExcludeTests,
 		IncludeGenerated: cfg.IncludeGenerated,
+		DisableNoLint:    cfg.DisableNoLint,
+		TrustedTypes:     cloneTrustedTypes(cfg.TrustedTypes),
 		GOOS:             runtime.GOOS,
 		GOARCH:           runtime.GOARCH,
 		CGOEnabled:       false,
@@ -172,6 +176,17 @@ func finalizeReport(report *Report) {
 	if report.NonEmptyLOC > 0 {
 		report.SuppressionsPerKLOC = float64(report.Suppressions) * 1000.0 / float64(report.NonEmptyLOC)
 	}
+}
+
+func cloneTrustedTypes(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, raw := range in {
+		out[i] = strings.TrimSpace(raw)
+	}
+	return out
 }
 
 func validatePatterns(patterns []string) ([]string, error) {
