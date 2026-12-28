@@ -90,7 +90,8 @@ func singleCommitDedupAndUpgrade(p1, p2, p3, p4, p5 *S) {
 	useTwo(p4.PtrInt(), p4.X) // want "pointer \"p4\" is used in this function but never nil-checked" "pointer \"p4\" is used in this function but never nil-checked"
 	_ = p4.Y
 
-	// PolicyTrusted -> Proven upgrade preserved after call in same statement.
+	// PolicyTrusted deref does not upgrade to hardProvenNonNil; explicit == nil
+	// revokes policyTrusted and clears postReportNonNil per [R-EMIT] Kill (b).
 	res1, err1 := open()
 	if err1 != nil {
 		return
@@ -99,7 +100,7 @@ func singleCommitDedupAndUpgrade(p1, p2, p3, p4, p5 *S) {
 	if res1 == nil {
 		_ = 1
 	}
-	_ = res1.B
+	_ = res1.B // want "pointer \"res1\" has a nil check that may not cover this use"
 
 	res2, err2 := open()
 	if err2 != nil {
@@ -109,7 +110,7 @@ func singleCommitDedupAndUpgrade(p1, p2, p3, p4, p5 *S) {
 	if res2 == nil {
 		_ = 1
 	}
-	_ = res2.Y
+	_ = res2.Y // want "pointer \"res2\" has a nil check that may not cover this use"
 
 	// Parallel bool assign with sibling err mutation still invalidates ok link.
 	res3, err3 := open()

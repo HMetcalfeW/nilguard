@@ -297,6 +297,7 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 				}
 				neqBranch.setPolicyTrustedNonNil(pid)
 				eqBranch.revokePolicyTrusted(pid)
+				eqBranch.postReportNonNil.clear(pid)
 			}
 			return
 		}
@@ -367,6 +368,14 @@ func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond fl
 			demoteTargets.union(preCond.provenFalseOkLinks[obj])
 			clearNilTargets.union(preCond.trueNilLinks[obj])
 			clearNilTargets.union(preCond.falseNilLinks[obj])
+			if r, ok := preCond.errorsAsRestores[obj]; ok {
+				if r.hardProvenNonNil {
+					demoteTargets.set(r.target)
+				}
+				if r.knownNil {
+					clearNilTargets.set(r.target)
+				}
+			}
 		}
 		demoteTargets.andNot(preCond.provenNonNil())
 		if !demoteTargets.isEmpty() {
@@ -400,6 +409,21 @@ func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond fl
 		revokeMap(preCond.falseOkLinks, obj, false)
 		revokeMap(preCond.provenOkLinks, obj, true)
 		revokeMap(preCond.provenFalseOkLinks, obj, true)
+		if r, ok := preCond.errorsAsRestores[obj]; ok {
+			if r.hardProvenNonNil && !preCond.isHardProvenNonNil(r.target) {
+				if preCond.nonNil.has(r.target) {
+					branch.policyTrusted.set(r.target)
+				} else {
+					branch.nonNil.clear(r.target)
+					branch.policyTrusted.clear(r.target)
+				}
+			} else if r.policyTrusted && !preCond.nonNil.has(r.target) {
+				branch.revokePolicyTrusted(r.target)
+			}
+			if r.knownNil && !preCond.knownNil.has(r.target) {
+				branch.knownNil.clear(r.target)
+			}
+		}
 	}
 	// If targetArg is unsequenced with postArgs and refines a pointer via
 	// pointer equality `p == q` / `p != q` where one side was mutated by

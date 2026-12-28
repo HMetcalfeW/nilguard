@@ -30,6 +30,7 @@ import (
 	"errors"
 	"log"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,7 +56,14 @@ func (e *MyErr) Error() string {
 
 func open() (*S, error) { return nil, nil }
 func lookup() *S        { return nil }
+func lookupMyErr() *MyErr { return nil }
 func cond() bool        { return false }
+func foo()              {}
+func mutatePtr(_ **S)   {}
+
+var pkgG *S
+var pkgG2 *S
+var pkgG3 *S
 
 // Finding #1 & #5: applyPtrEq knownNil precedence, both operand orders, no reverse
 // non-nil transfer, hardProvenNonNil contradiction pruning, and priorNilCheck (NG004).
@@ -275,20 +283,43 @@ func f117LoopControlsAndHTTPClientDo(xs []int) {
 		}
 	}
 
-	// Positive control: loop-entry knownNil blocks stale errLink inside loop -> NG004.
-	res4, err4 := open()
-	if res4 == nil {
-		for cond() {
-			if err4 == nil && res4.X > 0 { // want "pointer \"res4\" has a nil check that may not cover this use"
-				return
-			}
-			res4, err4 = open()
+	// Positive control: knownNil path without errLink drops errLink at merge -> NG004 (F1-04).
+	var res4 *S
+	var err4 error
+	if cond() {
+		res4, err4 = open()
+	} else if res4 != nil {
+		return
+	}
+	if err4 != nil {
+		return
+	}
+	_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
+
+	// Nested guard with early return matches if cond() && res != nil { return } -> 0.
+	res5, err5 := open()
+	if cond() {
+		if res5 != nil {
+			return
 		}
 	}
+	if err5 != nil {
+		return
+	}
+	_ = res5.X
+
+	res6, err6 := open()
+	if cond() && res6 != nil {
+		return
+	}
+	if err6 != nil {
+		return
+	}
+	_ = res6.X
 }
 
 // Finding #3: applyNilCompare contradiction pruning & postReportNonNil non-pruning.
-func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, p6, other1, other2, other3 *S) {
+func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, p6, p7, other1, other2, other3 *S) {
 	// Contradictory p == nil after dominating guard is pruned (lookup unreachable).
 	if p1 == nil {
 		return
@@ -333,11 +364,12 @@ func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, 
 		_ = other1.X
 	}
 
-	// postReportNonNil MUST NOT prune subsequent p == nil branches!
+	// postReportNonNil MUST NOT prune subsequent p == nil branches AND is cleared on == nil!
 	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
 	if p5 == nil {
 		_ = other1.Y // want "pointer \"other1\" is used in this function but never nil-checked"
 	}
+	_ = p5.Y // want "pointer \"p5\" has a nil check that may not cover this use"
 
 	// postReportNonNil MUST NOT prune p = lookup() inside if p == nil!
 	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
@@ -348,12 +380,12 @@ func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, 
 
 	// Joining postReportNonNil with hardProvenNonNil keeps post-report deduplication
 	// without promoting to hardProvenNonNil (so subsequent if == nil is still reachable).
+	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
 	if p1 != nil {
-		// p1 is hardProvenNonNil; reassigning p5 = p1 on one branch preserves dedup on p5.
 		if cond() {
-			p5 = p1
+			p7 = p1
 		}
-		_ = p5.Y
+		_ = p7.Y
 	}
 
 	// policyTrusted MUST NOT prune res == nil (even after an earlier covered deref).
@@ -551,6 +583,315 @@ func errorsAsDemotesHardProvenNonNil(err error, other1, other2 *S) {
 	}
 	_ = t8.Msg // want "pointer \"t8\" has a nil check that may not cover this use"
 }
+
+// --- Follow-up review fixes #1-#7 regression fixtures ---
+
+// Fix #1: revokeAndMarkKnownNil clears postReportNonNil on == nil / known-nil wins / testify / bool links.
+func fix1PostReportClearedOnNilEdge(t *testing.T, p1, p2, p3, p4, p5, p6 *S) {
+	// Locked F1-19: _ = p.X; if p == nil { _ = p.Y } -> 2 NG004s.
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	if p1 == nil {
+		_ = p1.Y // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	// Non-exiting nil check after deref: _ = p.Y must NOT be suppressed -> 2 NG004s.
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	if p2 == nil {
+		log.Print("nil")
+	}
+	_ = p2.Y // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// known-nil wins clears postReportNonNil -> 2 NG004s.
+	var z *S
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	if p3 == z {
+		_ = p3.Y // want "pointer \"p3\" has a nil check that may not cover this use"
+	}
+
+	// Both known-nil equality clears postReportNonNil.
+	var a, b *S
+	_ = a.X // want "pointer \"a\" is used in this function but never nil-checked"
+	if a == b {
+		_ = a.Y // want "pointer \"a\" has a nil check that may not cover this use"
+	}
+
+	// Bool-stored nil link clears postReportNonNil -> 2 NG004s.
+	missing := p4 == nil
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	if missing {
+		_ = p4.Y // want "pointer \"p4\" has a nil check that may not cover this use"
+	}
+
+	// Testify assert.Nil clears postReportNonNil -> 2 NG004s.
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	if assert.Nil(t, p5) {
+		_ = p5.Y // want "pointer \"p5\" has a nil check that may not cover this use"
+	}
+
+	// Testify require.Nil clears postReportNonNil -> 2 NG004s.
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	require.Nil(t, p6)
+	_ = p6.Y // want "pointer \"p6\" has a nil check that may not cover this use"
+}
+
+// Fix #2: applyPointerAssign copies postReportNonNil on q := p (and transparent conversions).
+func fix2CopyPostReportNonNil(p1, p2, p3, p4, p5, p6 *S) {
+	// Locked F1-19: _ = p.X; q := p; _ = q.Y -> 1 NG001.
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	q1 := p1
+	_ = q1.Y
+
+	// Contrast: explicit == nil on copied q clears postReportNonNil -> NG001 on p2.X + NG004 on q2.Y.
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	q2 := p2
+	if q2 == nil {
+		_ = q2.Y // want "pointer \"q2\" has a nil check that may not cover this use"
+	}
+
+	// Contrast: reassigning p before copy clears postReportNonNil -> 2 NG001s.
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	p3 = lookup()
+	q3 := p3
+	_ = q3.Y // want "pointer \"q3\" is used in this function but never nil-checked"
+
+	// Transparent pointer conversion copies postReportNonNil -> 1 NG001.
+	type aliasS *S
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	q4 := (*S)(aliasS(p4))
+	_ = q4.Y
+
+	// unsafe.Pointer conversion does NOT copy postReportNonNil -> 2 NG001s.
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+	q5 := (*S)(unsafe.Pointer(p5))
+	_ = q5.Y // want "pointer \"q5\" is used in this function but never nil-checked"
+
+	// Same-statement mutation of source inhibits postReportNonNil copy -> 2 NG001s.
+	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+	_, q6 := func() int { p6 = lookup(); return 0 }(), p6
+	_ = q6.Y // want "pointer \"q6\" is used in this function but never nil-checked"
+}
+
+// Fix #3: demoteEscapedProven preserves postReportNonNil without promoting to policyTrusted.
+func fix3DemoteEscapedProvenNoPostReportPromotion(p *S) {
+	// NonTargetingOp foo() keeps pkgG in postReportNonNil (NOT policyTrusted),
+	// so p == pkgG must NOT transfer non-nil to p!
+	_ = pkgG.X // want "pointer \"pkgG\" is used in this function but never nil-checked"
+	foo()
+	if p == pkgG {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+
+	// NonTargetingOp foo() still preserves postReportNonNil deduplication on pkgG2 itself.
+	_ = pkgG2.X // want "pointer \"pkgG2\" is used in this function but never nil-checked"
+	foo()
+	_ = pkgG2.Y
+
+	// postReportNonNil after foo() must NOT vacuously satisfy errLinks at CFG merge.
+	var err error
+	if cond() {
+		pkgG3, err = open()
+	} else {
+		_ = pkgG3.X // want "pointer \"pkgG3\" is used in this function but never nil-checked"
+		foo()
+	}
+	if err == nil {
+		_ = pkgG3.Y // want "pointer \"pkgG3\" is used in this function but never nil-checked"
+	}
+}
+
+// Fix #5: Pre-intern synchronous IIFE captures (sequential & nested direct IIFEs).
+func fix5SequentialIIFEGuard(p *S) {
+	func() {
+		if p == nil {
+			panic("x")
+		}
+	}()
+	func() {
+		_ = p.X
+	}()
+}
+
+func fix5SequentialIIFEPostReport(p *S) {
+	func() {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}()
+	func() {
+		_ = p.Y
+	}()
+}
+
+func fix5SequentialIIFEPriorCheck(p *S) {
+	func() {
+		if p == nil {
+			log.Print("nil")
+		}
+	}()
+	func() {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+}
+
+func fix5NestedDirectIIFEGuard(p *S) {
+	func() {
+		func() {
+			if p == nil {
+				panic("x")
+			}
+		}()
+	}()
+	func() {
+		_ = p.X
+	}()
+}
+
+func fix5SequentialIIFEDeferWrite(p *S) {
+	func() {
+		defer func() {
+			p = &S{}
+		}()
+	}()
+	func() {
+		_ = p.X
+	}()
+}
+
+// Fix #6: errors.As !errors.As / !ok pre-call restoration (direct + bool-stored + invalidation).
+func fix6ErrorsAsFalseRestore(err error, tParam1, tParam2, tParam3 *MyErr, other1, other2, other3, other4 *S) {
+	// (a) Direct !errors.As with hardProvenNonNil t := &MyErr{}: dead t == nil pruned -> 0.
+	t1 := &MyErr{}
+	if !errors.As(err, &t1) {
+		if t1 == nil {
+			log.Print("dead")
+			_ = other1.X
+		}
+		_ = t1.Msg
+	}
+
+	// (a) Bool-stored ok := errors.As with hardProvenNonNil t := &MyErr{}: dead t == nil pruned -> 0.
+	t2 := &MyErr{}
+	ok2 := errors.As(err, &t2)
+	if !ok2 {
+		if t2 == nil {
+			log.Print("dead")
+			_ = other2.X
+		}
+		_ = t2.Msg
+	}
+
+	// (b) Direct !errors.As with knownNil var t *MyErr: t != nil pruned (0 on other3),
+	// t3.Msg reports NG004 due to the explicit if t3 != nil; without that check, t3b emits NG001.
+	var t3 *MyErr
+	if !errors.As(err, &t3) {
+		if t3 != nil {
+			_ = other3.X
+		}
+		_ = t3.Msg // want "pointer \"t3\" has a nil check that may not cover this use"
+	}
+	var t3b *MyErr
+	if !errors.As(err, &t3b) {
+		_ = t3b.Msg // want "pointer \"t3b\" is used in this function but never nil-checked"
+	}
+
+	// (b) Bool-stored ok := errors.As with knownNil var t *MyErr: t != nil pruned (0 on other4),
+	// t4.Msg reports NG004 due to if t4 != nil; without that check, t4b emits NG001 (no spurious priorNilCheck).
+	var t4 *MyErr
+	ok4 := errors.As(err, &t4)
+	if !ok4 {
+		if t4 != nil {
+			_ = other4.X
+		}
+		_ = t4.Msg // want "pointer \"t4\" has a nil check that may not cover this use"
+	}
+	var t4b *MyErr
+	ok4b := errors.As(err, &t4b)
+	if !ok4b {
+		_ = t4b.Msg // want "pointer \"t4b\" is used in this function but never nil-checked"
+	}
+
+	// (c) Mutating t between ok := errors.As and if !ok invalidates restore -> NG001.
+	t5 := &MyErr{}
+	ok5 := errors.As(err, &t5)
+	t5 = lookupMyErr()
+	if !ok5 {
+		_ = t5.Msg // want "pointer \"t5\" is used in this function but never nil-checked"
+	}
+
+	// (c) Mutating ok between ok := errors.As and if !ok invalidates restore -> NG004 after t6 == nil.
+	t6 := &MyErr{}
+	ok6 := errors.As(err, &t6)
+	ok6 = cond()
+	if !ok6 {
+		if t6 == nil {
+			log.Print("reachable")
+		}
+		_ = t6.Msg // want "pointer \"t6\" has a nil check that may not cover this use"
+	}
+
+	// Negated bool-stored and copied bool preserve restore cleanly.
+	t7 := &MyErr{}
+	notOk7 := !errors.As(err, &t7)
+	if notOk7 {
+		if t7 == nil {
+			log.Print("dead")
+		}
+		_ = t7.Msg
+	}
+	t8 := &MyErr{}
+	ok8 := errors.As(err, &t8)
+	ok8Copy := ok8
+	if !ok8Copy {
+		if t8 == nil {
+			log.Print("dead")
+		}
+		_ = t8.Msg
+	}
+
+	// Post-report restoration on !errors.As / !ok vs kill when ok is unchecked.
+	_ = tParam1.Msg // want "pointer \"tParam1\" is used in this function but never nil-checked"
+	if !errors.As(err, &tParam1) {
+		_ = tParam1.Msg
+	}
+
+	_ = tParam2.Msg // want "pointer \"tParam2\" is used in this function but never nil-checked"
+	okP2 := errors.As(err, &tParam2)
+	if !okP2 {
+		_ = tParam2.Msg
+	}
+
+	_ = tParam3.Msg // want "pointer \"tParam3\" is used in this function but never nil-checked"
+	okP3 := errors.As(err, &tParam3)
+	_ = okP3
+	_ = tParam3.Msg // want "pointer \"tParam3\" is used in this function but never nil-checked"
+}
+
+// Fix #7: Irreducible goto cycle and opaque call in loop are NOT check-masked.
+func fix7IrreducibleGotoCycleNotMasked(p, q *S, flag bool) {
+	// Multi-entry irreducible goto cycle: neither A nor B dominates the other,
+	// so p's check on the cycle edge must NOT be masked -> NG004.
+	if flag {
+		goto entryB
+	}
+entryA:
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	p = lookup()
+	if p == nil {
+		return
+	}
+entryB:
+	if cond() {
+		goto entryA
+	}
+
+	// Opaque address-taken call inside a natural loop does NOT enter the
+	// direct-reassignment check-mask set -> NG004.
+	for {
+		_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+		mutatePtr(&q)
+		if q == nil {
+			return
+		}
+	}
+}
 `,
 	}
 	runFlowPackageBothModes(t, files, "specfindings")
@@ -619,23 +960,21 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 
 	// clampToPhase1a with unreachable frozen1a yields bottom.
 	clampedBottom := s.clone()
-	clampedBottom.clampToPhase1a(flowState{}, bitSet{})
+	clampedBottom.clampToPhase1a(flowState{})
 	if clampedBottom.reachable {
 		t.Fatalf("clampToPhase1a(bottom) must yield unreachable: %+v", clampedBottom)
 	}
 
-	// clampToPhase1a demotes non-frozen nonNil to policyTrusted, pins knownNil, and applies linkKill.
+	// clampToPhase1a demotes non-frozen nonNil to policyTrusted and pins knownNil.
 	frozen := flowState{reachable: true}
 	frozen.setProvenNonNil(0)
 	frozen.knownNil.set(1)
-	var linkKill bitSet
-	linkKill.set(4)
 	clamped := s.clone()
 	clamped.setProvenNonNil(7) // not in frozen -> demoted to policyTrusted
-	clamped.clampToPhase1a(frozen, linkKill)
+	clamped.clampToPhase1a(frozen)
 	if !clamped.isHardProvenNonNil(0) || clamped.nonNil.has(1) || !clamped.knownNil.has(1) ||
 		!clamped.nonNil.has(7) || !clamped.policyTrusted.has(7) ||
-		len(clamped.errLinks) != 0 || len(clamped.okLinks) != 0 || len(clamped.falseOkLinks) != 0 {
+		!clamped.errLinks[vErr].has(4) || !clamped.okLinks[vOk].has(4) || !clamped.falseOkLinks[vOk].has(4) {
 		t.Fatalf("unexpected clampToPhase1a result: %+v", clamped)
 	}
 
@@ -661,9 +1000,90 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 	eb := flowState{reachable: true}
 	eb.addProvenOkLink(vOk, 0)
 	eb.addProvenFalseOkLink(vOk, 1)
+	eb.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true, knownNil: true})
 	eb.demoteEscapedBoolLinkKeys(map[types.Object]bool{vOk: true}, true)
-	if len(eb.provenOkLinks) != 0 || len(eb.provenFalseOkLinks) != 0 || len(eb.okLinks) != 0 || len(eb.falseOkLinks) != 0 {
+	if len(eb.provenOkLinks) != 0 || len(eb.provenFalseOkLinks) != 0 || len(eb.okLinks) != 0 || len(eb.falseOkLinks) != 0 || len(eb.errorsAsRestores) != 0 {
 		t.Fatalf("demoteEscapedBoolLinkKeys(hardOnly=true) failed: %+v", eb)
+	}
+
+	// demoteEscapedBoolLinkKeys in Phase 1b demotes errorsAsRestores hardProvenNonNil -> policyTrusted and clears knownNil.
+	ebSoft := flowState{reachable: true}
+	ebSoft.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true})
+	vOk2 := types.NewVar(token.NoPos, nil, "ok2", types.Typ[types.Bool])
+	ebSoft.setErrorsAsRestore(vOk2, errorsAsRestore{target: 1, knownNil: true})
+	ebSoft.demoteEscapedBoolLinkKeys(map[types.Object]bool{vOk: true, vOk2: true}, false)
+	if r := ebSoft.errorsAsRestores[vOk]; r.hardProvenNonNil || !r.policyTrusted {
+		t.Fatalf("demoteEscapedBoolLinkKeys(hardOnly=false) did not demote hard errorsAsRestore: %+v", r)
+	}
+	if _, exists := ebSoft.errorsAsRestores[vOk2]; exists {
+		t.Fatalf("demoteEscapedBoolLinkKeys(hardOnly=false) did not drop knownNil-only errorsAsRestore: %+v", ebSoft.errorsAsRestores)
+	}
+
+	// demoteEscapedProven MUST preserve postReportNonNil unchanged (never promoting to policyTrusted)
+	// and demote/clear hard errorsAsRestores targeting escaped pointers.
+	var escTargets bitSet
+	escTargets.set(0)
+	escTargets.set(1)
+	dep := flowState{reachable: true}
+	dep.postReportNonNil.set(0)
+	dep.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true})
+	dep.setErrorsAsRestore(vOk2, errorsAsRestore{target: 1, knownNil: true})
+	dep.demoteEscapedProven(escTargets, false)
+	if !dep.postReportNonNil.has(0) || dep.nonNil.has(0) || dep.policyTrusted.has(0) {
+		t.Fatalf("demoteEscapedProven promoted postReportNonNil: %+v", dep)
+	}
+	if r := dep.errorsAsRestores[vOk]; r.hardProvenNonNil || !r.policyTrusted {
+		t.Fatalf("demoteEscapedProven(hardOnly=false) errorsAsRestore = %+v", r)
+	}
+	if _, exists := dep.errorsAsRestores[vOk2]; exists {
+		t.Fatalf("demoteEscapedProven(hardOnly=false) did not drop knownNil-only errorsAsRestore: %+v", dep.errorsAsRestores)
+	}
+	depHard := flowState{reachable: true}
+	depHard.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true, knownNil: true})
+	depHard.demoteEscapedProven(escTargets, true)
+	if len(depHard.errorsAsRestores) != 0 {
+		t.Fatalf("demoteEscapedProven(hardOnly=true) did not clear errorsAsRestores: %+v", depHard.errorsAsRestores)
+	}
+
+	// applyErrorsAsRestore contradiction pruning, soft restoration, and clamp/clear helpers.
+	pruneKN := flowState{reachable: true}
+	pruneKN.knownNil.set(0)
+	pruneKN.applyErrorsAsRestore(errorsAsRestore{target: 0, hardProvenNonNil: true}, false)
+	if pruneKN.reachable {
+		t.Fatalf("applyErrorsAsRestore(hard vs knownNil) should prune: %+v", pruneKN)
+	}
+	pruneHard := flowState{reachable: true}
+	pruneHard.setProvenNonNil(0)
+	pruneHard.applyErrorsAsRestore(errorsAsRestore{target: 0, knownNil: true}, false)
+	if pruneHard.reachable {
+		t.Fatalf("applyErrorsAsRestore(knownNil vs hard) should prune: %+v", pruneHard)
+	}
+	softRestore := flowState{reachable: true}
+	softRestore.applyErrorsAsRestore(errorsAsRestore{target: 0, policyTrusted: true, postReportNonNil: true, priorNilCheck: true}, false)
+	if !softRestore.policyTrusted.has(0) || !softRestore.postReportNonNil.has(0) || !softRestore.priorNilCheck.has(0) {
+		t.Fatalf("applyErrorsAsRestore(soft) failed: %+v", softRestore)
+	}
+	clrKN := flowState{reachable: true}
+	clrKN.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, knownNil: true})
+	clrKN.setErrorsAsRestore(vOk2, errorsAsRestore{target: 0, knownNil: true, postReportNonNil: true})
+	clrKN.clearKnownNilOnPossibleNonNilWrite(0)
+	if _, exists := clrKN.errorsAsRestores[vOk]; exists {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite did not delete empty restore: %+v", clrKN.errorsAsRestores)
+	}
+	if r := clrKN.errorsAsRestores[vOk2]; r.knownNil || !r.postReportNonNil {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite mangled remaining bits: %+v", r)
+	}
+	clampEA := flowState{reachable: true}
+	clampEA.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true, postReportNonNil: true})
+	clampEA.setErrorsAsRestore(vOk2, errorsAsRestore{target: 1, hardProvenNonNil: true, knownNil: true})
+	frozenEA := flowState{reachable: true}
+	frozenEA.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true})
+	clampEA.clampToPhase1a(frozenEA)
+	if r := clampEA.errorsAsRestores[vOk]; !r.hardProvenNonNil || !r.postReportNonNil {
+		t.Fatalf("clampToPhase1a lost soft bits on matching frozen errorsAsRestore: %+v", r)
+	}
+	if r := clampEA.errorsAsRestores[vOk2]; r.hardProvenNonNil || r.knownNil || !r.policyTrusted {
+		t.Fatalf("clampToPhase1a did not demote non-frozen errorsAsRestore: %+v", r)
 	}
 
 	// Verify Finding #7: funcFlow must not contain ambient per-statement/emission scratch fields.

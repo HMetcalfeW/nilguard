@@ -1214,18 +1214,6 @@ func deferCloseBeforeErrCheckSafe() {
 	_ = res.X
 }
 
-func derefUpgradesPolicyTrustedToProvenSafe() {
-	res, err := open()
-	if err != nil {
-		return
-	}
-	_ = res.X
-	if res == nil {
-		_ = 1
-	}
-	_ = res.X
-}
-
 // --- Loop proven bool aliases, guaranteed non-nil closure/indirect writes clearing knownNil, and bool-alias inverse ---
 
 func loopProvenBoolAliasSafe(nodes []*S) {
@@ -1500,28 +1488,6 @@ func (srv *ResetServer) Reset() {
 }
 
 func nextInt() int { return 1 }
-
-func policyTrustedUpgradeSurvivesCallInSameStmtSafe() {
-	res1, err1 := open()
-	if err1 != nil {
-		return
-	}
-	res1.X = nextInt()
-	if res1 == nil {
-		_ = 1
-	}
-	_ = res1.X
-
-	res2, err2 := open()
-	if err2 != nil {
-		return
-	}
-	useTwo(nextInt(), res2.X)
-	if res2 == nil {
-		_ = 1
-	}
-	_ = res2.X
-}
 
 func holderAliasDetachedOnRebindSafe(p *S, fresh *ResetServer) {
 	if p == nil || fresh == nil {

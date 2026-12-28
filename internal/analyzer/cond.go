@@ -218,6 +218,8 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenEq, whenNeq *
 	//   and proves the other operand non-nil on the unequal edge.
 	if lhsKN && rhsKN {
 		*whenNeq = flowState{}
+		whenEq.revokeAndMarkKnownNil(lhsPID)
+		whenEq.revokeAndMarkKnownNil(rhsPID)
 		if !hardOnly && !suppressPrior {
 			whenEq.priorNilCheck.set(lhsPID)
 			whenEq.priorNilCheck.set(rhsPID)
@@ -283,8 +285,67 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState, ec *evalCtx) (flowStat
 		whenTrue.promoteOkLink(obj, hardOnly)
 		whenFalse.applyNilLinks(whenFalse.falseNilLinks, obj, hardOnly, suppressPrior)
 		whenFalse.promoteFalseOkLink(obj, hardOnly)
+		if r, ok := in.errorsAsRestores[obj]; ok {
+			if r.onTrue {
+				whenTrue.applyErrorsAsRestore(r, hardOnly)
+			} else {
+				whenFalse.applyErrorsAsRestore(r, hardOnly)
+			}
+		}
 	}
 	return whenTrue, whenFalse
+}
+
+// peelBoolNegation strips parentheses, logical negation (!), and comparisons
+// against predeclared true/false literals, returning the inner expression and
+// whether the overall boolean polarity is inverted.
+func peelBoolNegation(info *types.Info, expr ast.Expr) (ast.Expr, bool) {
+	negated := false
+	for expr != nil {
+		expr = unwrapParen(expr)
+		switch e := expr.(type) {
+		case *ast.UnaryExpr:
+			if e.Op == token.NOT {
+				negated = !negated
+				expr = e.X
+				continue
+			}
+		case *ast.BinaryExpr:
+			if e.Op == token.EQL || e.Op == token.NEQ {
+				if val, ok := boolConstVal(info, e.Y); ok {
+					if (e.Op == token.EQL && !val) || (e.Op == token.NEQ && val) {
+						negated = !negated
+					}
+					expr = e.X
+					continue
+				}
+				if val, ok := boolConstVal(info, e.X); ok {
+					if (e.Op == token.EQL && !val) || (e.Op == token.NEQ && val) {
+						negated = !negated
+					}
+					expr = e.Y
+					continue
+				}
+			}
+		}
+		return expr, negated
+	}
+	return nil, negated
+}
+
+func (f *funcFlow) captureErrorsAsRestore(state flowState, pid pathID, hardOnly bool) errorsAsRestore {
+	escaped := f.pkgAndAddrTakenKnownNilTargets.has(pid)
+	r := errorsAsRestore{
+		target:           pid,
+		hardProvenNonNil: !escaped && state.isHardProvenNonNil(pid),
+		knownNil:         !escaped && state.knownNil.has(pid),
+	}
+	if !hardOnly {
+		r.policyTrusted = state.policyTrusted.has(pid) || (escaped && state.nonNil.has(pid))
+		r.postReportNonNil = state.postReportNonNil.has(pid)
+		r.priorNilCheck = state.priorNilCheck.has(pid)
+	}
+	return r
 }
 
 func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, ec *evalCtx, recorded map[types.Object]bool) (flowState, flowState) {
@@ -299,19 +360,40 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, ec *evalCtx, recor
 		return f.evalTestifyValueCall(call, kind, targetArg, in, ec, recorded)
 	}
 
-	base := in.clone()
-	f.evalExpr(call, &base, ec, recorded)
-	whenTrue, whenFalse := base, base.clone()
-
 	if targetID := errorsAsTarget(f.info, call); targetID != nil {
-		if (ec == nil || !ec.hardOnly) && whenTrue.reachable {
-			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(targetID)); ok {
-				whenTrue.setPolicyTrustedNonNil(pid)
+		base := in.clone()
+		argMask := f.evalCallCalleeAndArgs(call, call.Args, &base, ec, recorded)
+		if !base.reachable {
+			return flowState{}, flowState{}
+		}
+		hardOnly := ec != nil && ec.hardOnly
+		var targetPID pathID
+		var hasTarget bool
+		var saved errorsAsRestore
+		if targetObj := f.info.ObjectOf(targetID); targetObj != nil {
+			if pid, ok := f.paths.lookupVar(targetObj); ok {
+				targetPID = pid
+				hasTarget = true
+				saved = f.captureErrorsAsRestore(base, pid, hardOnly)
 			}
+		}
+		f.applySingleCallSideEffects(call, &base, argMask, ec, recorded)
+		if !base.reachable {
+			return flowState{}, flowState{}
+		}
+		whenTrue, whenFalse := base, base.clone()
+		if hasTarget {
+			if !hardOnly {
+				whenTrue.setPolicyTrustedNonNil(targetPID)
+			}
+			whenFalse.applyErrorsAsRestore(saved, hardOnly)
 		}
 		return whenTrue, whenFalse
 	}
-	return whenTrue, whenFalse
+
+	base := in.clone()
+	f.evalExpr(call, &base, ec, recorded)
+	return base, base.clone()
 }
 
 // evalExpr evaluates expr following Go's evaluation order: calls, channel

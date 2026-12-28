@@ -392,10 +392,11 @@ func adversarialIIFEOrderShortCircuitDeferAndAliases(p1, p2, p3, p4, p5 *S, cond
 	}
 	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
 
-	// 5. Non-nil closure write between deref and nil check in loop still separates them (NG001).
+	// 5. Closure write inside a natural loop does NOT mask the loop back-edge
+	// check per [R-JOIN] (only direct reassignments/rebinds enter the mask set) -> NG004.
 	initP5 := func() { p5 = &S{} }
 	for {
-		useInt(p5.X) // want "pointer \"p5\" is used in this function but never nil-checked"
+		useInt(p5.X) // want "pointer \"p5\" has a nil check that may not cover this use"
 		initP5()
 		if p5 == nil {
 			return
@@ -1025,7 +1026,7 @@ func multiBlockLoopExits(verbose bool, n int, p4 *S) {
 	}
 	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
 
-	// Case (b): post-write break kills maskedPriorCheck so unrelated check does not over-restore -> NG001.
+	// Case (b): post-write break retains loop-header masked(H) and restores priorNilCheck -> NG004 per [R-JOIN].
 	var p2 *S
 	for {
 		p2 = next()
@@ -1037,9 +1038,9 @@ func multiBlockLoopExits(verbose bool, n int, p4 *S) {
 			log.Print("nil")
 		}
 	}
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
 
-	// Case (b2): multi-block loop with write before break kills maskedPriorCheck -> NG001.
+	// Case (b2): multi-block loop with write before break retains masked(H) and restores on exit -> NG004.
 	var p2b *S
 	for {
 		if verbose {
@@ -1054,7 +1055,7 @@ func multiBlockLoopExits(verbose bool, n int, p4 *S) {
 			break
 		}
 	}
-	_ = p2b.X // want "pointer \"p2b\" is used in this function but never nil-checked"
+	_ = p2b.X // want "pointer \"p2b\" has a nil check that may not cover this use"
 
 	// Case (d): inner loop not checking p4 must not prematurely restore outer mask.
 	for {
@@ -1087,7 +1088,7 @@ outer:
 	}
 	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
 
-	// Case (f): direct IIFE writing p6 before break kills maskedPriorCheck -> NG001.
+	// Case (f): direct IIFE writing p6 before break retains masked(H) and restores on exit -> NG004.
 	var p6 *S
 	for {
 		func() {
@@ -1101,7 +1102,7 @@ outer:
 			log.Print("nil")
 		}
 	}
-	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
 }
 
 func inLoopMultiBlockReassignNG001(verbose bool, p3 *S) {
@@ -1549,31 +1550,31 @@ func open() (*S, error)  { return &S{}, nil }
 func cond() bool         { return true }
 func use()               {}
 
-// Loop where iteration 1 enters with knownNil res and the back-edge drops
-// knownNil while retaining errLink must still report NG004 (deduped once).
-func errLinkLoopKnownNilEntry(t *testing.T) {
+// Plain [R-JOIN] link intersection preserves companion links when both incoming
+// edges carry the link (including nested if-guards and re-opened loops), while
+// rejecting knownNil paths that keep knownNil or lack the companion link.
+func errLinkLoopKnownNilEntry(t *testing.T, flag bool) {
+	// Loop where res stays knownNil across all iterations blocks errLink -> NG004.
 	res, err := open()
 	if res == nil {
 		for cond() {
 			if err == nil && res.X > 0 { // want "pointer \"res\" has a nil check that may not cover this use"
 				use()
 			}
-			res, err = open()
 		}
 	}
 
-	// Post-report propagation still deduplicates same-expression res.X && res.Y.
+	// Post-report propagation deduplicates same-expression res2.X && res2.Y.
 	res2, err2 := open()
 	if res2 == nil {
 		for cond() {
 			if err2 == nil && res2.X > 0 && res2.Y > 0 { // want "pointer \"res2\" has a nil check that may not cover this use"
 				use()
 			}
-			res2, err2 = open()
 		}
 	}
 
-	// Same-block require.Nil + require.NoError reports NG004 standalone and in a loop.
+	// Same-block require.Nil + require.NoError reports NG004 standalone and when loop retains knownNil.
 	res3, err3 := open()
 	require.Nil(t, res3)
 	require.NoError(t, err3)
@@ -1584,19 +1585,38 @@ func errLinkLoopKnownNilEntry(t *testing.T) {
 	for cond() {
 		require.NoError(t, err4)
 		_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
-		res4, err4 = open()
 	}
 
-	// Guaranteed-first-iter loop starting with knownNil res still reports NG004.
-	res5, err5 := open()
-	if res5 == nil {
-		for i := 0; i < 3; i++ {
-			if err5 == nil && res5.X > 0 { // want "pointer \"res5\" has a nil check that may not cover this use"
-				use()
-			}
-			res5, err5 = open()
+	// Guaranteed-first-iter loop starting with knownNil res and no errLink on entry -> NG001.
+	var res5 *S
+	var err5 error
+	for i := 0; i < 3; i++ {
+		if err5 == nil && res5.X > 0 { // want "pointer \"res5\" is used in this function but never nil-checked"
+			use()
+		}
+		res5, err5 = open()
+	}
+
+	// Nested guard with early return matches if flag && res != nil { return } -> 0.
+	res6, err6 := open()
+	if flag {
+		if res6 != nil {
+			return
 		}
 	}
+	if err6 != nil {
+		return
+	}
+	_ = res6.X
+
+	res7, err7 := open()
+	if flag && res7 != nil {
+		return
+	}
+	if err7 != nil {
+		return
+	}
+	_ = res7.X
 }
 
 // Guaranteed-first-iter loops inside a diamond branch converge before the join
@@ -1736,14 +1756,13 @@ type S struct {
 func cond() bool { return true }
 func use()       {}
 
-func okAndFalseOkLoopKnownNilEntry(m map[string]*S, k string) {
+func okAndFalseOkLoopKnownNilEntry(m map[string]*S, k string, flag bool) {
 	p, ok := m[k]
 	if p == nil {
 		for cond() {
 			if ok && p.X > 0 && p.Y > 0 { // want "pointer \"p\" has a nil check that may not cover this use"
 				use()
 			}
-			p, ok = m[k]
 		}
 	}
 
@@ -1754,10 +1773,20 @@ func okAndFalseOkLoopKnownNilEntry(m map[string]*S, k string) {
 			if !missing && q.X > 0 { // want "pointer \"q\" has a nil check that may not cover this use"
 				use()
 			}
-			q, ok2 = m[k]
-			missing = !ok2
 		}
 	}
+
+	// Nested guard with early return matches if flag && v != nil { return } -> 0.
+	v, ok3 := m[k]
+	if flag {
+		if v != nil {
+			return
+		}
+	}
+	if !ok3 {
+		return
+	}
+	_ = v.X
 }
 
 func okLinkGuaranteedFirstIterLoopDiamondSafe(m map[string]*S, k string) {

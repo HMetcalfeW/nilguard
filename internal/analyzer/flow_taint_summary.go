@@ -55,8 +55,9 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 		subLocalDef:  make(map[*ast.FuncLit]map[types.Object]bool),
 	}
 	var addrVars []types.Object
-	var walk func(lit *ast.FuncLit)
-	walk = func(lit *ast.FuncLit) {
+	var syncIIFEPtrUses []types.Object
+	var walk func(lit *ast.FuncLit, inSyncIIFE bool)
+	walk = func(lit *ast.FuncLit, inSyncIIFE bool) {
 		subDefs := make(map[types.Object]bool)
 		tree.subLocalDef[lit] = subDefs
 		if lit.Type != nil && lit.Type.Params != nil {
@@ -69,12 +70,16 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 			}
 		}
 		nonSyncCalls := make(map[*ast.CallExpr]bool)
+		var deferDirectLits map[*ast.FuncLit]bool
 		ast.Inspect(lit, func(n ast.Node) bool {
 			if n == nil {
 				return false
 			}
 			if nested, ok := n.(*ast.FuncLit); ok && nested != lit {
-				walk(nested)
+				if f.inCgoFile && isCgoSynthesizedFuncLit(nested) {
+					return true
+				}
+				walk(nested, inSyncIIFE && (f.syncIIFELits[nested] || deferDirectLits[nested]))
 				return false
 			}
 			if implObj := f.info.Implicits[n]; implObj != nil {
@@ -89,6 +94,14 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 			case *ast.DeferStmt:
 				if x.Call != nil {
 					nonSyncCalls[x.Call] = true
+					if inSyncIIFE {
+						if nestedLit, ok := unwrapParen(x.Call.Fun).(*ast.FuncLit); ok {
+							if deferDirectLits == nil {
+								deferDirectLits = make(map[*ast.FuncLit]bool)
+							}
+							deferDirectLits[nestedLit] = true
+						}
+					}
 				}
 			case *ast.CallExpr:
 				if isUnsafeNoEvalCall(f.info, x) {
@@ -110,6 +123,11 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 				if useVar, ok := f.info.Uses[x].(*types.Var); ok {
 					f.usedVars[useVar] = true
 				}
+				if inSyncIIFE && isPointerIdent(f.info, x) && !f.isCgoSynthetic(x) {
+					if obj := f.info.ObjectOf(x); obj != nil {
+						syncIIFEPtrUses = append(syncIIFEPtrUses, obj)
+					}
+				}
 			case *ast.UnaryExpr:
 				if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
 					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
@@ -127,10 +145,15 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 		})
 		tree.postOrder = append(tree.postOrder, lit)
 	}
-	walk(root)
+	walk(root, f.syncIIFELits[root])
 	for _, v := range addrVars {
 		if !tree.rootLocalDef[v] {
 			f.recordAddrTakenObj(v)
+		}
+	}
+	for _, obj := range syncIIFEPtrUses {
+		if !tree.rootLocalDef[obj] {
+			f.paths.internVar(obj)
 		}
 	}
 	return tree

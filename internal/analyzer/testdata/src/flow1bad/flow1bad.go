@@ -1688,3 +1688,42 @@ func f116IfCondAndNotNilFallthrough(cond bool, p *S, log func()) {
 	}
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
+
+// --- [R-EMIT] Kill (b): deref on policy-trusted pointer does NOT protect against explicit == nil ---
+
+func nextIntVal() int     { return 1 }
+func useTwoVals(_, _ int) {}
+
+func derefDoesNotUpgradePolicyTrustedAcrossNilCheck() {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	_ = res.X
+	if res == nil {
+		_ = 1
+	}
+	_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+}
+
+func policyTrustedDerefWithCallStillRevokedOnNilCheck() {
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	res1.X = nextIntVal()
+	if res1 == nil {
+		_ = 1
+	}
+	_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	useTwoVals(nextIntVal(), res2.X)
+	if res2 == nil {
+		_ = 1
+	}
+	_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+}

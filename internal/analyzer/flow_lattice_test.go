@@ -832,6 +832,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"provenFalseOkLinks": "enclosingKillSummary never carries provenFalseOkLinks into nested FuncLits",
 		"trueNilLinks":       "enclosingKillSummary never carries trueNilLinks into nested FuncLits",
 		"falseNilLinks":      "enclosingKillSummary never carries falseNilLinks into nested FuncLits",
+		"errorsAsRestores":   "enclosingKillSummary never carries errors.As restore links into nested FuncLits",
 	}
 
 	// Use bit >= 64 (overflow hi slice) in clone/equal checks to verify bitSet
@@ -1243,6 +1244,47 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseNilLinks[vOk].has(id) || got.falseNilLinks[vOk].has(0) {
 					t.Fatalf("adoptIIFEExitState falseNilLinks = %+v, want bit %d only", got.falseNilLinks, id)
+				}
+			},
+		},
+		"errorsAsRestores": {
+			base: defaultBase,
+			set: func(s *flowState) {
+				s.errorsAsRestores = map[types.Object]errorsAsRestore{
+					vOk: {target: hiBitA, hardProvenNonNil: true},
+				}
+			},
+			mutate: func(s *flowState) {
+				r := s.errorsAsRestores[vOk]
+				r.postReportNonNil = true
+				s.errorsAsRestores[vOk] = r
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, errorsAsRestores: map[types.Object]errorsAsRestore{
+					vOk: {target: 0, hardProvenNonNil: true, postReportNonNil: true},
+				}}
+				b := flowState{reachable: true, errorsAsRestores: map[types.Object]errorsAsRestore{
+					vOk: {target: 0, policyTrusted: true},
+				}}
+				m := meetFlowState(a, b)
+				got, ok := m.errorsAsRestores[vOk]
+				if !ok || got.hardProvenNonNil || !got.policyTrusted || !got.postReportNonNil {
+					t.Fatalf("meetFlowState errorsAsRestores = %+v, want policyTrusted+postReportNonNil", m.errorsAsRestores)
+				}
+			},
+			setForRemap: func(s *flowState) {
+				s.errorsAsRestores = map[types.Object]errorsAsRestore{
+					vOk: {target: 0, hardProvenNonNil: true},
+				}
+			},
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || got.errorsAsRestores[vOk].target != id || !got.errorsAsRestores[vOk].hardProvenNonNil {
+					t.Fatalf("remapStateToSub errorsAsRestores = %+v, want target %d", got.errorsAsRestores, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || got.errorsAsRestores[vOk].target != id || !got.errorsAsRestores[vOk].hardProvenNonNil {
+					t.Fatalf("adoptIIFEExitState errorsAsRestores = %+v, want target %d", got.errorsAsRestores, id)
 				}
 			},
 		},

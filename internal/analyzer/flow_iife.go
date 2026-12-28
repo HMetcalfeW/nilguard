@@ -320,7 +320,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 
 	var inStates []flowState
 	if hardOnly {
-		inStates = sub.solvePhase1a(entry.g, entry.rpo, subEntry).inStates
+		inStates = sub.solvePhase1a(entry.g, entry.rpo, subEntry)
 	} else {
 		inStates = sub.solveFixpoint(entry.g, entry.rpo, subEntry)
 	}
@@ -1581,6 +1581,7 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		provenFalseOkLinks: remapLinkMap(outer.provenFalseOkLinks, f.paths, sub.paths, nil, true),
 		trueNilLinks:       remapLinkMap(outer.trueNilLinks, f.paths, sub.paths, nil, true),
 		falseNilLinks:      remapLinkMap(outer.falseNilLinks, f.paths, sub.paths, nil, true),
+		errorsAsRestores:   remapErrorsAsRestores(outer.errorsAsRestores, f.paths, sub.paths, nil, true),
 		holderState:        outer.remap(f.holderTables(), sub.holderTables(), nil),
 	}
 	return out
@@ -1601,6 +1602,7 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 		provenFalseOkLinks: remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false),
 		trueNilLinks:       remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false),
 		falseNilLinks:      remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false),
+		errorsAsRestores:   remapErrorsAsRestores(exit.errorsAsRestores, sub.paths, f.paths, localDefs, false),
 	}
 	out.priorNilCheck.union(remapPathSet(exit.priorNilCheck, sub.paths, f.paths, false))
 	f.adoptIIFEHolders(exit, sub, localDefs, &out)

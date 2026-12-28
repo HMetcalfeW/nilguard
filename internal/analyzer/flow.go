@@ -78,6 +78,7 @@ type funcFlow struct {
 	iifeDepth      int
 	preds          [][]*cfg.Block
 	rpoPos         []int
+	dom            []bitSet
 	loopHeaders    []int32
 	loopReassigned []bitSet
 	loopBodyBlocks []bitSet
@@ -439,9 +440,65 @@ func (f *funcFlow) computeRPO(g *cfg.CFG) []*cfg.Block {
 	return post
 }
 
-// buildLoopReassigned computes RPO positions and, for every loop header (target
-// of a CFG back-edge where rpoPos[target] <= rpoPos[blk]), the set of natural
-// loop body blocks and tracked pointer variables written inside that loop.
+// computeDominators computes the dominator bitSet for every reachable block in
+// rpo over the effective CFG (with edges routed via resolveEdgeTarget).
+func (f *funcFlow) computeDominators(g *cfg.CFG, rpo []*cfg.Block) []bitSet {
+	dom := make([]bitSet, len(g.Blocks))
+	if len(rpo) == 0 {
+		return dom
+	}
+	var allReachable bitSet
+	for _, blk := range rpo {
+		allReachable.set(pathID(blk.Index))
+	}
+	entry := rpo[0]
+	dom[entry.Index].set(pathID(entry.Index))
+	for _, blk := range rpo[1:] {
+		dom[blk.Index] = allReachable.clone()
+	}
+	for {
+		changed := false
+		for _, blk := range rpo[1:] {
+			var next bitSet
+			first := true
+			for _, pred := range f.preds[blk.Index] {
+				if f.rpoPos[pred.Index] < 0 {
+					continue
+				}
+				if first {
+					next = dom[pred.Index].clone()
+					first = false
+				} else {
+					next.intersect(dom[pred.Index])
+				}
+			}
+			next.set(pathID(blk.Index))
+			if !next.equal(dom[blk.Index]) {
+				dom[blk.Index] = next
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return dom
+}
+
+// isNaturalBackEdge reports whether edge src -> target is a natural-loop
+// back-edge (target is reachable and dominates src). Irreducible multi-entry
+// goto cycles fail header dominance and return false.
+func (f *funcFlow) isNaturalBackEdge(src, target *cfg.Block) bool {
+	if src == nil || target == nil || int(src.Index) >= len(f.dom) || int(target.Index) >= len(f.rpoPos) {
+		return false
+	}
+	return f.rpoPos[target.Index] >= 0 && f.dom[src.Index].has(pathID(target.Index))
+}
+
+// buildLoopReassigned computes RPO positions, dominators, and — for every true
+// natural-loop header (target of a CFG back-edge u -> H where H dominates u) —
+// the set of natural loop body blocks and tracked pointer variables directly
+// reassigned or rebound inside that loop.
 func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 	f.rpoPos = make([]int, len(g.Blocks))
 	for i := range f.rpoPos {
@@ -450,17 +507,19 @@ func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 	for pos, blk := range rpo {
 		f.rpoPos[blk.Index] = pos
 	}
+	f.dom = f.computeDominators(g, rpo)
 	f.loopHeaders = nil
 	f.loopReassigned = make([]bitSet, len(g.Blocks))
 	f.loopBodyBlocks = make([]bitSet, len(g.Blocks))
 
-	// Group back-edge sources by header so each natural loop is walked once.
+	// Group natural back-edge sources by dominating header so each natural loop
+	// is walked once; irreducible goto cycles are skipped per [R-JOIN].
 	var headers []*cfg.Block
 	backSources := make(map[int32][]*cfg.Block)
 	for _, blk := range rpo {
 		for _, succ := range blk.Succs {
 			target := f.resolveEdgeTarget(blk, succ)
-			if f.rpoPos[target.Index] < 0 || f.rpoPos[target.Index] > f.rpoPos[blk.Index] {
+			if !f.isNaturalBackEdge(blk, target) {
 				continue
 			}
 			if _, seen := backSources[target.Index]; !seen {
@@ -474,7 +533,7 @@ func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 		return
 	}
 
-	// Precompute per-block written tracked variables in one linear pass over rpo.
+	// Precompute per-block directly written/rebound tracked variables in one linear pass over rpo.
 	blockWritten := make([]bitSet, len(g.Blocks))
 	for _, blk := range rpo {
 		blockWritten[blk.Index] = f.collectBlockWrittenVars(blk)
@@ -485,7 +544,6 @@ func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 	var loopBlocks []*cfg.Block
 	for _, header := range headers {
 		hIdx := header.Index
-		hRPO := f.rpoPos[hIdx]
 		queue = queue[:0]
 		loopBlocks = loopBlocks[:0]
 
@@ -502,7 +560,7 @@ func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 			cur := queue[0]
 			queue = queue[1:]
 			for _, pred := range f.preds[cur.Index] {
-				if f.rpoPos[pred.Index] >= hRPO && !inLoop[pred.Index] {
+				if f.rpoPos[pred.Index] >= 0 && !inLoop[pred.Index] {
 					inLoop[pred.Index] = true
 					queue = append(queue, pred)
 					loopBlocks = append(loopBlocks, pred)
@@ -517,15 +575,14 @@ func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 	}
 }
 
+// collectBlockWrittenVars collects tracked pointer variables directly
+// reassigned or rebound inside blk (excluding opaque address-taken calls,
+// indirect pointer writes, and closure writes per [R-JOIN]).
 func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 	var out bitSet
 	if blk == nil || len(f.paths.objs) == 0 {
 		return out
 	}
-	curPkg := f.curPkg()
-	hasClosureTaint := len(f.closureMutates) > 0 || len(f.closureNonNilWrites) > 0 ||
-		len(f.closureRefs) > 0 || len(f.closureRetRefs) > 0 || len(f.closureStarWrites) > 0 || len(f.closureReturns) > 0 ||
-		f.mayFlowTaint.hasClosureTaint()
 
 	addObj := func(obj types.Object) {
 		if obj == nil {
@@ -535,82 +592,13 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 			out.set(pid)
 		}
 	}
-	addMutSet := func(bs bitSet) {
-		if bs.isEmpty() {
-			return
-		}
-		bs.forEach(func(id pathID) {
-			addObj(f.mutVars.objOf(id))
-		})
-	}
-	addExprMutations := func(expr ast.Expr) {
-		if expr == nil {
-			return
-		}
-		ast.Inspect(expr, func(n ast.Node) bool {
-			if n == nil {
-				return false
-			}
-			switch x := n.(type) {
-			case *ast.FuncLit:
-				return f.inCgoFile && isCgoSynthesizedFuncLit(x)
-			case *ast.CallExpr:
-				if isUnsafeNoEvalCall(f.info, x) {
-					return false
-				}
-				if !isRealCall(f.info, x) {
-					return true
-				}
-				f.visitCallMutationTargets(x, callMutationVisitor{
-					state: &f.mayFlowTaint,
-					onDirectObj: func(obj types.Object) bool {
-						addObj(obj)
-						return true
-					},
-					onHeldSet: func(held bitSet) bool {
-						addMutSet(held)
-						return true
-					},
-					onFallbackType: func(t types.Type) bool {
-						if t == nil {
-							return true
-						}
-						for _, obj := range f.addrTakenObjs {
-							if typeMayContainPtrTo(t, obj.Type(), curPkg) {
-								addObj(obj)
-							}
-						}
-						return true
-					},
-				})
-				if hasClosureTaint {
-					taint := f.expandInvokedTaint(f.callTaint(x, f.mayFlowTaint), f.mayFlowTaint)
-					addMutSet(taint.mut)
-					addMutSet(taint.nonNilWrites)
-				}
-			}
-			return true
-		})
-	}
 	addTarget := func(target ast.Expr) {
-		if target == nil {
-			return
-		}
 		if id := baseIdentOf(target); id != nil && id.Name != "_" {
 			addObj(f.info.ObjectOf(id))
-		} else if star, isStar := unwrapParen(target).(*ast.StarExpr); isStar {
-			f.forEachStarWriteTarget(star, addObj)
 		}
-		addExprMutations(target)
 	}
 
 	switch blk.Kind {
-	case cfg.KindRangeLoop, cfg.KindRangeDone:
-		if rs, ok := blk.Stmt.(*ast.RangeStmt); ok && f.isRangeOverFunc(rs) && hasClosureTaint {
-			taint := f.expandInvokedTaint(f.exprTaint(rs.X, f.mayFlowTaint), f.mayFlowTaint)
-			addMutSet(taint.mut)
-			addMutSet(taint.nonNilWrites)
-		}
 	case cfg.KindRangeBody:
 		if rs, ok := blk.Stmt.(*ast.RangeStmt); ok {
 			addTarget(rs.Key)
@@ -628,19 +616,8 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 
 	for _, n := range blk.Nodes {
 		f.visitNodeEffects(n, nodeEffectsVisitor{
-			includeGoCall: true,
 			onWriteIdent: func(id *ast.Ident) bool {
 				addObj(f.info.ObjectOf(id))
-				return true
-			},
-			onWriteStar: func(star *ast.StarExpr) bool {
-				if len(f.addrTakenObjs) > 0 {
-					f.forEachStarWriteTarget(star, addObj)
-				}
-				return true
-			},
-			onExpr: func(expr ast.Expr) bool {
-				addExprMutations(expr)
 				return true
 			},
 		})
@@ -648,19 +625,10 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 	return out
 }
 
-// phase1aResult holds the frozen Phase 1a converged hard-fact entry states
-// (reachability, hardProvenNonNil, knownNil, hard bool-stored links, and
-// holderState) plus per-block soft-link kill masks computed once from frozen
-// Phase 1a edge states.
-type phase1aResult struct {
-	inStates      []flowState
-	blockLinkKill []bitSet
-}
-
 // solvePhase1a computes the stratified Phase 1a hard-fact fixpoint over rpo
 // (excluding policyTrusted, soft companion links, check history, and
 // postReportNonNil) and freezes the converged states before Phase 1b runs.
-func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) phase1aResult {
+func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) []flowState {
 	inStates := make([]flowState, len(g.Blocks))
 	entryIdx := g.Blocks[0].Index
 	entry1a := entry.hardProjection()
@@ -701,45 +669,7 @@ func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) p
 			break
 		}
 	}
-
-	// Freeze per-block soft-link kills: if a target enters a merge knownNil on
-	// some reachable Phase 1a edge, loses knownNil at the merge, and is NOT
-	// hardProvenNonNil on any incoming edge (i.e. not a complementary
-	// `if res != nil { ... }` diamond), clear stale pre-knownNil soft
-	// companion links (err/ok/falseOk) at that merge.
-	anyPredKN := make([]bitSet, len(g.Blocks))
-	anyPredHardNN := make([]bitSet, len(g.Blocks))
-	anyPredKN[entryIdx] = entry1a.knownNil.clone()
-	anyPredHardNN[entryIdx] = entry1a.nonNil.clone()
-	for _, blk := range rpo {
-		if !inStates[blk.Index].reachable {
-			continue
-		}
-		outEdges := f.transferBlock(blk, inStates[blk.Index], ec)
-		for i, succ := range blk.Succs {
-			if !outEdges[i].reachable {
-				continue
-			}
-			target := f.resolveEdgeTarget(blk, succ)
-			anyPredKN[target.Index].union(outEdges[i].knownNil)
-			anyPredHardNN[target.Index].union(outEdges[i].nonNil)
-		}
-	}
-
-	blockLinkKill := make([]bitSet, len(g.Blocks))
-	for _, blk := range rpo {
-		if !inStates[blk.Index].reachable {
-			continue
-		}
-		kill := anyPredKN[blk.Index].clone()
-		kill.andNot(inStates[blk.Index].knownNil)
-		kill.andNot(anyPredHardNN[blk.Index])
-		blockLinkKill[blk.Index] = kill
-	}
-	return phase1aResult{
-		inStates:      inStates,
-		blockLinkKill: blockLinkKill,
-	}
+	return inStates
 }
 
 // solveFixpoint runs the stratified two-phase fixpoint solver per [R-JOIN]:
@@ -752,11 +682,11 @@ func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block, entry flowState) 
 	return f.solvePhase1b(g, rpo, entry, p1a)
 }
 
-func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p1a phase1aResult) []flowState {
+func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p1a []flowState) []flowState {
 	inStates := make([]flowState, len(g.Blocks))
 	entryIdx := g.Blocks[0].Index
 	entry1b := entry.clone()
-	entry1b.clampToPhase1a(p1a.inStates[entryIdx], p1a.blockLinkKill[entryIdx])
+	entry1b.clampToPhase1a(p1a[entryIdx])
 	inStates[entryIdx] = entry1b
 
 	var preHeaderPriorCheck []bitSet
@@ -778,7 +708,7 @@ func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p
 			}
 			dirty[blk.Index] = false
 			in := inStates[blk.Index]
-			if !in.reachable || !p1a.inStates[blk.Index].reachable {
+			if !in.reachable || !p1a[blk.Index].reachable {
 				continue
 			}
 
@@ -789,7 +719,7 @@ func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p
 					continue
 				}
 				target := f.resolveEdgeTarget(blk, succ)
-				if !p1a.inStates[target.Index].reachable {
+				if !p1a[target.Index].reachable {
 					continue
 				}
 				if headerMaskedPrior != nil {
@@ -810,7 +740,7 @@ func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p
 							edgeState.maskedPriorCheck.andNot(restored)
 						}
 					}
-					isBackEdge := f.rpoPos[target.Index] >= 0 && f.rpoPos[target.Index] <= f.rpoPos[blk.Index]
+					isBackEdge := f.isNaturalBackEdge(blk, target)
 					if isBackEdge {
 						if !f.loopReassigned[target.Index].isEmpty() {
 							cleared := f.loopReassigned[target.Index].clone()
@@ -840,7 +770,7 @@ func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p
 					}
 				}
 				merged := meetFlowState(inStates[target.Index], edgeState)
-				merged.clampToPhase1a(p1a.inStates[target.Index], p1a.blockLinkKill[target.Index])
+				merged.clampToPhase1a(p1a[target.Index])
 				if !merged.equal(inStates[target.Index]) {
 					inStates[target.Index] = merged
 					dirty[target.Index] = true
@@ -1380,10 +1310,14 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 	var boolOutcomes []boolOutcomeFacts
 	var boolPreSlots []flowState
 	var hasBoolOutcome []bool
+	var eaRestores []errorsAsRestore
+	var hasEARestore []bool
 	if len(lhs) == len(rhs) {
 		boolOutcomes = make([]boolOutcomeFacts, len(rhs))
 		boolPreSlots = make([]flowState, len(rhs))
 		hasBoolOutcome = make([]bool, len(rhs))
+		eaRestores = make([]errorsAsRestore, len(rhs))
+		hasEARestore = make([]bool, len(rhs))
 	}
 
 	evalLHS := func() {
@@ -1402,13 +1336,12 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 			slot := make(map[types.Object]bool)
 			rhsEffects[i] = slot
 			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
-				preSlot := out.clone()
-				tState, fState := f.cond(r, *out, ec, slot)
-				boolOutcomes[i] = diffBoolOutcomeFacts(preSlot, tState, fState)
+				facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot)
+				boolOutcomes[i] = facts
 				boolPreSlots[i] = preSlot
 				hasBoolOutcome[i] = true
-				*out = meetFlowState(tState, fState)
-				f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
+				eaRestores[i] = eaRestore
+				hasEARestore[i] = hasRestore
 			} else {
 				f.evalExpr(r, out, ec, slot)
 			}
@@ -1430,7 +1363,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 		evalRHS()
 		evalLHS()
 	} else {
-		f.evalAssignOperandsPhased(lhs, rhs, out, ec, lhsEffects, rhsEffects, boolOutcomes, boolPreSlots, hasBoolOutcome)
+		f.evalAssignOperandsPhased(lhs, rhs, out, ec, lhsEffects, rhsEffects, boolOutcomes, boolPreSlots, hasBoolOutcome, eaRestores, hasEARestore)
 	}
 	if !out.reachable {
 		return
@@ -1522,6 +1455,8 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 				hasBoolOutcome:       hasBoolOutcome[i],
 				boolFacts:            boolOutcomes[i],
 				boolPreSlot:          boolPreSlots[i],
+				hasErrorsAsRestore:   hasEARestore[i],
+				errorsAsRestore:      eaRestores[i],
 				siblingHasCallOrRecv: siblingHasCallOrRecv,
 			}, out, ec)
 		}
@@ -1530,6 +1465,76 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 	if len(lhs) >= 2 && len(rhs) == 1 {
 		f.applyMultiAssign(lhs, rhs[0], rhsSnaps[0], clearedPrefixes, out, ec)
 	}
+}
+
+func (f *funcFlow) evalBoolAssignRHS(
+	r ast.Expr,
+	out *flowState,
+	ec *evalCtx,
+	slot map[types.Object]bool,
+) (boolOutcomeFacts, flowState, errorsAsRestore, bool) {
+	preSlot := out.clone()
+	inner, negated := peelBoolNegation(f.info, r)
+	if call, ok := inner.(*ast.CallExpr); ok {
+		if targetID := errorsAsTarget(f.info, call); targetID != nil {
+			argMask := f.evalCallCalleeAndArgs(call, call.Args, out, ec, slot)
+			if !out.reachable {
+				return boolOutcomeFacts{}, preSlot, errorsAsRestore{}, false
+			}
+			hardOnly := ec != nil && ec.hardOnly
+			var targetPID pathID
+			var hasTarget bool
+			var saved errorsAsRestore
+			if targetObj := f.info.ObjectOf(targetID); targetObj != nil {
+				if pid, found := f.paths.lookupVar(targetObj); found {
+					targetPID = pid
+					hasTarget = true
+					saved = f.captureErrorsAsRestore(*out, pid, hardOnly)
+					saved.onTrue = negated
+				}
+			}
+			f.applySingleCallSideEffects(call, out, argMask, ec, slot)
+			var facts boolOutcomeFacts
+			if hasTarget && !hardOnly {
+				if negated {
+					facts.falseNonNil.set(targetPID)
+				} else {
+					facts.okNonNil.set(targetPID)
+				}
+			}
+			return facts, preSlot, saved, hasTarget && !saved.isEmpty()
+		}
+	}
+
+	var copiedRestore errorsAsRestore
+	hasCopied := false
+	if id, ok := inner.(*ast.Ident); ok {
+		if srcObj := f.info.ObjectOf(id); srcObj != nil {
+			if saved, found := preSlot.errorsAsRestores[srcObj]; found && !saved.isEmpty() {
+				copiedRestore = saved
+				copiedRestore.onTrue = saved.onTrue != negated
+				hasCopied = true
+			}
+		}
+	}
+
+	tState, fState := f.cond(r, *out, ec, slot)
+	facts := diffBoolOutcomeFacts(preSlot, tState, fState)
+	*out = meetFlowState(tState, fState)
+	f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
+	if hasCopied {
+		// Preserve errorsAsRestore semantics on bool copy/negation without
+		// leaking silent knownNil into trueNilLinks/falseNilLinks (which set
+		// priorNilCheck) or fabricating postReportNonNil on the unchecked out state.
+		facts.trueNil.clear(copiedRestore.target)
+		facts.falseNil.clear(copiedRestore.target)
+		facts.okProven.clear(copiedRestore.target)
+		facts.falseProven.clear(copiedRestore.target)
+		if !preSlot.postReportNonNil.has(copiedRestore.target) {
+			out.postReportNonNil.clear(copiedRestore.target)
+		}
+	}
+	return facts, preSlot, copiedRestore, hasCopied
 }
 
 func (f *funcFlow) evalAssignOperandsPhased(
@@ -1541,6 +1546,8 @@ func (f *funcFlow) evalAssignOperandsPhased(
 	boolOutcomes []boolOutcomeFacts,
 	boolPreSlots []flowState,
 	hasBoolOutcome []bool,
+	eaRestores []errorsAsRestore,
+	hasEARestore []bool,
 ) {
 	boolInPhase1 := make([]bool, len(rhs))
 	if len(lhs) == len(rhs) {
@@ -1566,13 +1573,12 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			slot := make(map[types.Object]bool)
 			rhsEffects[i] = slot
 			if boolInPhase1[i] {
-				preSlot := out.clone()
-				tState, fState := f.cond(r, *out, ec, slot)
-				boolOutcomes[i] = diffBoolOutcomeFacts(preSlot, tState, fState)
+				facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot)
+				boolOutcomes[i] = facts
 				boolPreSlots[i] = preSlot
 				hasBoolOutcome[i] = true
-				*out = meetFlowState(tState, fState)
-				f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
+				eaRestores[i] = eaRestore
+				hasEARestore[i] = hasRestore
 			} else {
 				f.evalSequencedOps(r, out, ec, slot)
 			}
@@ -1589,13 +1595,12 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			slot := rhsEffects[i]
 			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
 				if !f.exprHasSequencedOp(r) {
-					preSlot := out.clone()
-					tState, fState := f.cond(r, *out, ec, slot)
-					boolOutcomes[i] = diffBoolOutcomeFacts(preSlot, tState, fState)
+					facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot)
+					boolOutcomes[i] = facts
 					boolPreSlots[i] = preSlot
 					hasBoolOutcome[i] = true
-					*out = meetFlowState(tState, fState)
-					f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
+					eaRestores[i] = eaRestore
+					hasEARestore[i] = hasRestore
 				} else {
 					f.evalRemainingOps(r, out, ec, slot)
 					if out.reachable {
@@ -1635,6 +1640,8 @@ type singleAssignInput struct {
 	hasBoolOutcome       bool
 	boolFacts            boolOutcomeFacts
 	boolPreSlot          flowState
+	hasErrorsAsRestore   bool
+	errorsAsRestore      errorsAsRestore
 	siblingHasCallOrRecv bool
 }
 
@@ -1741,6 +1748,34 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 		out.setTrueNilLinkSet(lhsObj, facts.trueNil)
 		out.setFalseNilLinkSet(lhsObj, facts.falseNil)
 	}
+	if in.hasErrorsAsRestore {
+		r := in.errorsAsRestore
+		targetObj := f.paths.objOf(r.target)
+		invalid := targetObj == nil || in.lhsKilled[targetObj] || in.lhsEffects[targetObj]
+		if !invalid {
+			for j, taken := range in.rhsEffects {
+				if j != in.slot && taken[targetObj] {
+					invalid = true
+					break
+				}
+			}
+		}
+		if !invalid && in.siblingHasCallOrRecv && (f.escapedBoolObjs[lhsObj] || f.pkgAndAddrTakenKnownNilTargets.has(r.target)) {
+			if ec.hardOnly {
+				invalid = true
+			} else {
+				if r.hardProvenNonNil {
+					r.hardProvenNonNil = false
+					r.policyTrusted = true
+				}
+				r.knownNil = false
+				invalid = r.isEmpty()
+			}
+		}
+		if !invalid {
+			out.setErrorsAsRestore(lhsObj, r)
+		}
+	}
 }
 
 type boolOutcomeFacts struct {
@@ -1842,6 +1877,9 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 		out.setPolicyTrustedNonNil(lhsPID)
 	} else if in.knownNil.has(srcPID) {
 		out.knownNil.set(lhsPID)
+	}
+	if !ec.hardOnly && in.postReportNonNil.has(srcPID) {
+		out.postReportNonNil.set(lhsPID)
 	}
 	if !ec.hardOnly {
 		copyLinksForVar(in.errLinks, &out.errLinks, srcPID, lhsPID, lhsKilled, allEffects)
@@ -1970,7 +2008,6 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 		state.policyTrusted.clear(pid)
 		state.postReportNonNil.clear(pid)
 		state.knownNil.clear(pid)
-		state.maskedPriorCheck.clear(pid)
 		clearBitInLinkMap(state.errLinks, pid)
 		clearBitInLinkMap(state.okLinks, pid)
 		clearBitInLinkMap(state.falseOkLinks, pid)
@@ -1978,6 +2015,7 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 		clearBitInLinkMap(state.provenFalseOkLinks, pid)
 		clearBitInLinkMap(state.trueNilLinks, pid)
 		clearBitInLinkMap(state.falseNilLinks, pid)
+		clearTargetInErrorsAsRestores(state.errorsAsRestores, pid)
 	}
 	delete(state.errLinks, obj)
 	delete(state.okLinks, obj)
@@ -1986,6 +2024,7 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 	delete(state.provenFalseOkLinks, obj)
 	delete(state.trueNilLinks, obj)
 	delete(state.falseNilLinks, obj)
+	delete(state.errorsAsRestores, obj)
 }
 
 // collectRealCallsInOrder collects real calls within expr in Go's post-order
@@ -2063,12 +2102,13 @@ func (f *funcFlow) applyCallEffects(call *ast.CallExpr, state *flowState, ec *ev
 }
 
 // clearEscapedKnownNil demotes proven non-nil facts (and proven ok-links) to
-// policy-trusted (or clears them in Phase 1a), clears postReportNonNil, and
-// clears knownNil (and nil-alias links) on tracked package-scope variables,
-// address-taken locals, closure-written locals, captured outer variables, and
-// escaped companion bool link keys after any real call, goroutine launch, or
-// channel synchronization that may mutate them without leaving unescaped bare
-// locals affected.
+// policy-trusted (or clears them in Phase 1a) and clears knownNil (and
+// nil-alias links) on tracked package-scope variables, address-taken locals,
+// closure-written locals, captured outer variables, and escaped companion bool
+// link keys after any real call, goroutine launch, or channel synchronization
+// that may mutate them without leaving unescaped bare locals affected.
+// Post-report deduplication bits (postReportNonNil) remain preserved per
+// [R-EMIT] for NonTargetingOps.
 func (f *funcFlow) clearEscapedKnownNil(state *flowState, ec *evalCtx) {
 	if !state.reachable {
 		return

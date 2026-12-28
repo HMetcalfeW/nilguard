@@ -842,7 +842,7 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Obj
 		blk := queue[0]
 		queue = queue[1:]
 		for _, pred := range f.preds[blk.Index] {
-			if hasPID && len(f.rpoPos) > 0 && f.rpoPos[blk.Index] >= 0 && f.rpoPos[blk.Index] <= f.rpoPos[pred.Index] && f.loopReassigned[blk.Index].has(pid) {
+			if hasPID && f.isNaturalBackEdge(pred, blk) && f.loopReassigned[blk.Index].has(pid) {
 				continue
 			}
 			if visited[pred.Index] {
