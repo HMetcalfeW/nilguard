@@ -82,6 +82,25 @@ func (p guardPath) appendField(fld *types.Var) guardPath {
 	}
 }
 
+func (p guardPath) appendConstIndex(key string, elemType types.Type, isMapIndex bool) guardPath {
+	depth := p.depth
+	if isPtrOrMapType(elemType) {
+		depth++
+	}
+	name := "[" + key + "]"
+	return guardPath{
+		root:         p.root,
+		segs:         append(slices.Clone(p.segs), pathSeg{kind: segIndexConst, indexKey: key, isMapIndex: isMapIndex}),
+		segNames:     append(slices.Clone(p.segNames), name),
+		segTypes:     append(slices.Clone(p.segTypes), elemType),
+		typ:          elemType,
+		isMap:        isMapType(elemType),
+		depth:        depth,
+		display:      p.display + name,
+		canonDisplay: p.canonDisplay + name,
+	}
+}
+
 func (p guardPath) equal(other guardPath) bool {
 	return p.root == other.root && slices.EqualFunc(p.segs, other.segs, pathSeg.equal)
 }

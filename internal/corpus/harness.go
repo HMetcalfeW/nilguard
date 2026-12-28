@@ -32,8 +32,11 @@ type Finding struct {
 // Gate5Summary.EstimatedSuppressionsPerKLOC, which extrapolates audited Gate 5
 // requires-suppression findings across the corpus.
 type Report struct {
+	Repo                string
 	Target              string
 	Strict              bool
+	ExcludeTests        bool
+	IncludeGenerated    bool
 	GOOS                string
 	GOARCH              string
 	CGOEnabled          bool
@@ -44,6 +47,14 @@ type Report struct {
 	SuppressionsPerKLOC float64
 	Findings            []Finding
 	ByCategory          map[string]int
+}
+
+// AnalyzeOptions configures a corpus analysis run with an optional canonical
+// repository identifier (used for machine-independent Gate 5 sampling) and
+// nilguard analyzer configuration.
+type AnalyzeOptions struct {
+	Repo   string
+	Config nilguard.Config
 }
 
 // DiffReport summarizes the deterministic set difference between two reports.
@@ -64,29 +75,38 @@ func AnalyzeDir(dir string, cfg nilguard.Config) (Report, error) {
 // offline, runs nilguard with cfg, and returns sorted findings alongside LOC
 // and suppression metrics.
 func AnalyzePackages(dir string, patterns []string, cfg nilguard.Config) (Report, error) {
-	return analyzePackagesWithOverlay(dir, patterns, cfg, nil)
+	return AnalyzePackagesWithOptions(dir, patterns, AnalyzeOptions{Config: cfg})
+}
+
+// AnalyzePackagesWithOptions loads and type-checks Go packages matching
+// patterns under dir offline using opts.Config, recording opts.Repo (defaulting
+// to filepath.Base of the resolved directory when empty), ExcludeTests, and
+// IncludeGenerated on the returned Report.
+func AnalyzePackagesWithOptions(dir string, patterns []string, opts AnalyzeOptions) (Report, error) {
+	return analyzePackagesWithOverlay(dir, patterns, opts, nil)
 }
 
 func analyzePackagesWithOverlay(
 	dir string,
 	patterns []string,
-	cfg nilguard.Config,
+	opts AnalyzeOptions,
 	overlay map[string][]byte,
 ) (Report, error) {
-	analyzer, err := nilguard.NewAnalyzer(cfg)
+	analyzer, err := nilguard.NewAnalyzer(opts.Config)
 	if err != nil {
 		return Report{}, fmt.Errorf("create analyzer: %w", err)
 	}
-	return analyzePackagesWithAnalyzer(dir, patterns, cfg, overlay, analyzer)
+	return analyzePackagesWithAnalyzer(dir, patterns, opts, overlay, analyzer)
 }
 
 func analyzePackagesWithAnalyzer(
 	dir string,
 	patterns []string,
-	cfg nilguard.Config,
+	opts AnalyzeOptions,
 	overlay map[string][]byte,
 	analyzer *analysis.Analyzer,
 ) (Report, error) {
+	cfg := opts.Config
 	cleanPatterns, err := validatePatterns(patterns)
 	if err != nil {
 		return Report{}, err
@@ -106,14 +126,21 @@ func analyzePackagesWithAnalyzer(
 		return Report{}, fmt.Errorf("no Go packages found in %s", dir)
 	}
 
+	repo := strings.TrimSpace(opts.Repo)
+	if repo == "" {
+		repo = filepath.Base(rootDir)
+	}
 	report := Report{
-		Target:     filepath.Clean(dir),
-		Strict:     cfg.Strict,
-		GOOS:       runtime.GOOS,
-		GOARCH:     runtime.GOARCH,
-		CGOEnabled: false,
-		GoVersion:  runtime.Version(),
-		ByCategory: make(map[string]int),
+		Repo:             repo,
+		Target:           filepath.Clean(dir),
+		Strict:           cfg.Strict,
+		ExcludeTests:     cfg.ExcludeTests,
+		IncludeGenerated: cfg.IncludeGenerated,
+		GOOS:             runtime.GOOS,
+		GOARCH:           runtime.GOARCH,
+		CGOEnabled:       false,
+		GoVersion:        runtime.Version(),
+		ByCategory:       make(map[string]int),
 	}
 	seenFiles := make(map[string]bool)
 

@@ -14887,3 +14887,1430 @@ func TestOpusRound4EdgeCasesAndParamSeeding(t *testing.T) {
 		t.Errorf("expected use-after-enclosing-block=1 for switch-end fallthrough, got %v", unsup)
 	}
 }
+
+func TestOpusRound5CompositeLitAndRangePropagation(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround5complit\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package opusround5complit`,
+		``,
+		`import "net/http"`,
+		``,
+		`type T struct{ X int }`,
+		`type DB struct{ Host string }`,
+		`type Config struct {`,
+		`	DB    *DB`,
+		`	Map   map[string]*T`,
+		`	Items []*T`,
+		`}`,
+		``,
+		`func getVal() *T             { return nil }`,
+		`func getReq() *http.Request  { return nil }`,
+		`func mutatePtr(p **T)        { *p = nil }`,
+		`func getSlice() []*T         { return nil }`,
+		``,
+		// 1. Constant-key map literal elements (elided {}, &T{}, explicit nil, missing key, nested)
+		`func MapCompositeLitElements() {`,
+		`	m := map[string]*T{"a": {}, "b": &T{}, "c": nil}`,
+		`	if m["a"] == nil { // I:map-elided`,
+		`		return`,
+		`	}`,
+		`	_ = m["a"].X`,
+		`	if m["b"] == nil { // I:map-addr`,
+		`		return`,
+		`	}`,
+		`	_ = m["b"].X`,
+		`	if m["c"] == nil { // E:map-explicit-nil`,
+		`		return`,
+		`	}`,
+		`	_ = m["c"].X`,
+		`	if m["missing"] == nil { // E:map-missing-key`,
+		`		return`,
+		`	}`,
+		`	_ = m["missing"].X`,
+		`	nm := map[string]map[string]*T{"outer": {"inner": {}}}`,
+		`	if nm["outer"]["inner"] == nil { // I:map-nested-elided`,
+		`		return`,
+		`	}`,
+		`	_ = nm["outer"]["inner"].X`,
+		`	mc := map[string]*Config{"a": {DB: &DB{}}}`,
+		`	if mc["a"].DB == nil { // I:map-elided-struct-field`,
+		`		return`,
+		`	}`,
+		`	_ = mc["a"].DB.Host`,
+		`	cfg := &Config{Map: map[string]*T{"a": {}}, Items: []*T{{}}}`,
+		`	if cfg.Map["a"] == nil { // I:struct-field-map-elided`,
+		`		return`,
+		`	}`,
+		`	_ = cfg.Map["a"].X`,
+		`	if cfg.Items[0] == nil { // I:struct-field-slice-elided`,
+		`		return`,
+		`	}`,
+		`	_ = cfg.Items[0].X`,
+		`}`,
+		``,
+		// 2. Constant-index slice & array literals (elided {}, explicit nil, keyed gap, omitted array index, R-COPY)
+		`func SliceAndArrayCompositeLitElements() {`,
+		`	xs := []*T{{}, nil}`,
+		`	if xs[0] == nil { // I:slice-elided-0`,
+		`		return`,
+		`	}`,
+		`	_ = xs[0].X`,
+		`	if xs[1] == nil { // E:slice-nil-1`,
+		`		return`,
+		`	}`,
+		`	_ = xs[1].X`,
+		`	arr := [2]*T{&T{}, nil}`,
+		`	if arr[0] == nil { // I:array-addr-0`,
+		`		return`,
+		`	}`,
+		`	_ = arr[0].X`,
+		`	if arr[1] == nil { // E:array-nil-1`,
+		`		return`,
+		`	}`,
+		`	_ = arr[1].X`,
+		`	sparse := []*T{1: {}}`,
+		`	if sparse[1] == nil { // I:slice-keyed-1`,
+		`		return`,
+		`	}`,
+		`	_ = sparse[1].X`,
+		`	if sparse[0] == nil { // E:slice-keyed-gap-0`,
+		`		return`,
+		`	}`,
+		`	_ = sparse[0].X`,
+		`	partialArr := [2]*T{&T{}}`,
+		`	if partialArr[0] == nil { // I:array-partial-0`,
+		`		return`,
+		`	}`,
+		`	_ = partialArr[0].X`,
+		`	if partialArr[1] == nil { // E:array-omitted-1`,
+		`		return`,
+		`	}`,
+		`	_ = partialArr[1].X`,
+		`	p := &T{}`,
+		`	copied := []*T{p, getVal()}`,
+		`	if copied[0] == nil { // I:slice-copy-nonnil`,
+		`		return`,
+		`	}`,
+		`	_ = copied[0].X`,
+		`	if copied[1] == nil { // E:slice-unproven-1`,
+		`		return`,
+		`	}`,
+		`	_ = copied[1].X`,
+		`	var zeroReqArr [2]*http.Request`,
+		`	if zeroReqArr[0] == nil { // E:zero-trusted-array`,
+		`		return`,
+		`	}`,
+		`	_ = zeroReqArr[0].Method`,
+		`}`,
+		``,
+		// 3. All-non-nil composite-literal ranges (inline + local + CFG join)
+		`func AllNonNilCompositeLitRanges(cond bool) {`,
+		`	for _, v := range []*T{{}, {}} {`,
+		`		if v == nil { // I:inline-slice-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	for _, v := range [2]*T{&T{}, {}} {`,
+		`		if v == nil { // I:inline-array-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	for _, v := range map[string]*T{"a": {}, "b": &T{}} {`,
+		`		if v == nil { // I:inline-map-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xs := []*T{{}, &T{}}`,
+		`	for _, v := range xs {`,
+		`		if v == nil { // I:local-slice-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	keyedFull := []*T{1: {}, 0: {}}`,
+		`	for _, v := range keyedFull {`,
+		`		if v == nil { // I:local-keyed-full-slice-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	arr := [2]*T{{}, &T{}}`,
+		`	for _, v := range &arr {`,
+		`		if v == nil { // I:local-array-ptr-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	m := map[string]*T{"a": {}}`,
+		`	for _, v := range m {`,
+		`		if v == nil { // I:local-map-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	var joined []*T`,
+		`	if cond {`,
+		`		joined = []*T{{}}`,
+		`	} else {`,
+		`		joined = []*T{&T{}}`,
+		`	}`,
+		`	for _, v := range joined {`,
+		`		if v == nil { // I:joined-both-allnonnil`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	for _, r := range []*http.Request{{}, getReq()} {`,
+		`		if r == nil { // I:inline-trusted-unproven-range`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`	}`,
+		`}`,
+		``,
+		// 4. Negative controls: explicit nil, omitted array index, keyed slice gap, unproven elem, mutations
+		`func RangeNegativeControls(cond bool) {`,
+		`	for _, v := range []*T{{}, nil} {`,
+		`		if v == nil { // E:range-explicit-nil`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	for _, r := range []*http.Request{{}, nil} {`,
+		`		if r == nil { // E:range-trusted-explicit-nil`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`	}`,
+		`	for _, r := range [2]*http.Request{{}} {`,
+		`		if r == nil { // E:range-trusted-omitted-array`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`	}`,
+		`	for _, v := range [2]*T{&T{}} {`,
+		`		if v == nil { // E:range-omitted-array`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	for _, v := range []*T{1: {}} {`,
+		`		if v == nil { // E:range-keyed-slice-gap`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	for _, v := range []*T{{}, getVal()} {`,
+		`		if v == nil { // E:range-unproven-elem`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xsMut := []*T{{}, &T{}}`,
+		`	xsMut[0] = nil`,
+		`	for _, v := range xsMut {`,
+		`		if v == nil { // E:range-mutated-elem`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xsApp := []*T{{}, &T{}}`,
+		`	xsApp = append(xsApp, nil)`,
+		`	for _, v := range xsApp {`,
+		`		if v == nil { // E:range-appended`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xsCopy := []*T{{}, &T{}}`,
+		`	copy(xsCopy, getSlice())`,
+		`	for _, v := range xsCopy {`,
+		`		if v == nil { // E:range-copied`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xsClear := []*T{{}, &T{}}`,
+		`	clear(xsClear)`,
+		`	for _, v := range xsClear {`,
+		`		if v == nil { // E:range-cleared`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	mAlias := map[string]*T{"a": {}}`,
+		`	mAlias2 := mAlias`,
+		`	mAlias2["b"] = nil`,
+		`	for _, v := range mAlias {`,
+		`		if v == nil { // E:range-map-alias-mutated`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xsAddr := []*T{{}, &T{}}`,
+		`	mutatePtr(&xsAddr[0])`,
+		`	for _, v := range xsAddr {`,
+		`		if v == nil { // E:range-addr-elem-mutated`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	xsInLoop := []*T{{}, &T{}}`,
+		`	for _, v := range xsInLoop {`,
+		`		xsInLoop[0] = nil`,
+		`		if v == nil { // E:range-mutated-in-loop`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`	var joinedBad []*T`,
+		`	if cond {`,
+		`		joinedBad = []*T{{}}`,
+		`	} else {`,
+		`		joinedBad = []*T{nil}`,
+		`	}`,
+		`	for _, v := range joinedBad {`,
+		`		if v == nil { // E:range-joined-one-nil`,
+		`			return`,
+		`		}`,
+		`		_ = v.X`,
+		`	}`,
+		`}`,
+		``,
+		// 5. Post-use collector & loop back-edge integration
+		`func PostUseAndLoopBackEdgeCompositeLit(p *T, m map[string]*T, xs []*T) {`,
+		`	if p == nil { // I:post-range-eq-guarded`,
+		`		return`,
+		`	}`,
+		`	ys := []*T{{}, &T{}}`,
+		`	for _, v := range ys {`,
+		`		if p == v {`,
+		`			_ = p.X`,
+		`		}`,
+		`	}`,
+		`	if m["a"] == nil { // I:post-map-lit-reassign`,
+		`		return`,
+		`	}`,
+		`	m = map[string]*T{"a": {}}`,
+		`	_ = m["a"].X`,
+		`	if xs[0] == nil { // I:post-slice-lit-reassign`,
+		`		return`,
+		`	}`,
+		`	xs = []*T{{}}`,
+		`	_ = xs[0].X`,
+		`}`,
+		``,
+		`func PostRangeReassignDirect(p *T) {`,
+		`	if p == nil { // I:post-range-reassign-direct`,
+		`		return`,
+		`	}`,
+		`	for _, p = range []*T{{}, {}} {`,
+		`		_ = p.X`,
+		`	}`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "complit.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int // lines after guardMarker line
+		target      string
+		category    string
+	}
+	rules := []oracleRule{
+		{"E:map-explicit-nil", 3, `m["c"]`, nilguard.CategoryUnguardedPath},
+		{"E:map-missing-key", 3, `m["missing"]`, nilguard.CategoryUnguardedPath},
+		{"E:slice-nil-1", 3, "xs[1]", nilguard.CategoryUnguardedPath},
+		{"E:array-nil-1", 3, "arr[1]", nilguard.CategoryUnguardedPath},
+		{"E:slice-keyed-gap-0", 3, "sparse[0]", nilguard.CategoryUnguardedPath},
+		{"E:array-omitted-1", 3, "partialArr[1]", nilguard.CategoryUnguardedPath},
+		{"E:slice-unproven-1", 3, "copied[1]", nilguard.CategoryUnguardedPath},
+		{"E:zero-trusted-array", 3, "zeroReqArr[0]", nilguard.CategoryUnguardedPath},
+		{"E:range-explicit-nil", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-trusted-explicit-nil", 3, "r", nilguard.CategoryUnguardedPointer},
+		{"E:range-trusted-omitted-array", 3, "r", nilguard.CategoryUnguardedPointer},
+		{"E:range-omitted-array", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-keyed-slice-gap", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-unproven-elem", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-mutated-elem", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-appended", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-copied", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-cleared", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-map-alias-mutated", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-addr-elem-mutated", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-mutated-in-loop", 3, "v", nilguard.CategoryUnguardedPointer},
+		{"E:range-joined-one-nil", 3, "v", nilguard.CategoryUnguardedPointer},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "opus_round5_complit_oracle",
+			Doc:  "independent hand-written policy oracle for composite-lit and range propagation",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(gl + r.diagOffset),
+								Category: r.category,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(complit): %v", err)
+	}
+
+	wantEligibleLines := make([]int, 0, len(rules))
+	for _, r := range rules {
+		wantEligibleLines = append(wantEligibleLines, lineOf(r.guardMarker))
+	}
+	slices.Sort(wantEligibleLines)
+
+	gotEligibleLines := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
+	}
+	slices.Sort(gotEligibleLines)
+	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
+		t.Fatalf("complit eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligibleLines, wantEligibleLines, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("complit report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	ineligByLine := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	wantIneligibleMarkers := []string{
+		"I:map-elided",
+		"I:map-addr",
+		"I:map-nested-elided",
+		"I:map-elided-struct-field",
+		"I:struct-field-map-elided",
+		"I:struct-field-slice-elided",
+		"I:slice-elided-0",
+		"I:array-addr-0",
+		"I:slice-keyed-1",
+		"I:array-partial-0",
+		"I:slice-copy-nonnil",
+		"I:inline-slice-range",
+		"I:inline-array-range",
+		"I:inline-map-range",
+		"I:local-slice-range",
+		"I:local-keyed-full-slice-range",
+		"I:local-array-ptr-range",
+		"I:local-map-range",
+		"I:joined-both-allnonnil",
+		"I:inline-trusted-unproven-range",
+		"I:post-range-eq-guarded",
+		"I:post-map-lit-reassign",
+		"I:post-slice-lit-reassign",
+		"I:post-range-reassign-direct",
+	}
+	if len(ineligByLine) != len(wantIneligibleMarkers) {
+		t.Fatalf("complit Ineligible len = %d, want %d; got=%+v", len(ineligByLine), len(wantIneligibleMarkers), rep.IneligibleGuards)
+	}
+	for _, m := range wantIneligibleMarkers {
+		ln := lineOf(m)
+		if _, ok := ineligByLine[ln]; !ok {
+			t.Errorf("line %d (%s) expected Ineligible, not found in %+v", ln, m, ineligByLine)
+		}
+	}
+	if got := ineligByLine[lineOf("I:inline-trusted-unproven-range")]; got != "trusted type *net/http.Request" {
+		t.Errorf("I:inline-trusted-unproven-range reason = %q, want trusted type *net/http.Request", got)
+	}
+	if rep.Unsupported != 0 {
+		t.Errorf("complit Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestOpusRound5TrustedTypeOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround5trusted\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package opusround5trusted`,
+		``,
+		`import "net/http"`,
+		``,
+		`var pkgReqInitNil *http.Request = nil`,
+		`var pkgReqAssignedNil *http.Request`,
+		`var pkgReqClean *http.Request`,
+		``,
+		`func resetPkgReq() {`,
+		`	pkgReqAssignedNil = nil`,
+		`}`,
+		``,
+		`func loadReq() *http.Request { return nil }`,
+		``,
+		// 1. Post-use (b) nil check overrides trusted type (*http.Request and (*http.Request).URL)
+		`func PostUseTrustedOverride(r *http.Request) {`,
+		`	if r == nil { // E:post-use-req`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	if r == nil { // I:post-use-req-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.Host`,
+		`}`,
+		``,
+		`func PostUseTrustedURLOverride(r *http.Request) {`,
+		`	if r.URL == nil { // E:post-use-url`,
+		`		return`,
+		`	}`,
+		`	_ = r.URL.Path`,
+		`	if r.URL == nil { // I:post-use-url-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.URL.Host`,
+		`}`,
+		``,
+		// 2. Disjoint sibling-branch (c) nil check overrides trusted type (exact policy/review example)
+		`func SiblingTrustedOverride(r *http.Request, fast bool) {`,
+		`	if fast {`,
+		`		if r == nil { // E:sibling-first`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`		return`,
+		`	}`,
+		`	if r == nil { // E:sibling-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.URL`,
+		`}`,
+		``,
+		`func SwitchSiblingTrustedOverride(r *http.Request, fast bool) {`,
+		`	if fast {`,
+		`		if r == nil { // E:switch-sibling`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`		return`,
+		`	}`,
+		`	switch r {`,
+		`	case nil:`,
+		`		return`,
+		`	}`,
+		`	_ = r.Host`,
+		`}`,
+		``,
+		`func UnbranchedPriorTrustedOverride(r *http.Request) {`,
+		`	valid := r != nil`,
+		`	_ = valid`,
+		`	if r == nil { // E:prior-unbranched`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`}`,
+		``,
+		// 3. Package-level variable nil-evidence overrides trusted type (init nil, assigned nil, copy, closure)
+		`func PkgVarInitNilOverride() {`,
+		`	if pkgReqInitNil == nil { // E:pkg-init-nil`,
+		`		return`,
+		`	}`,
+		`	_ = pkgReqInitNil.Method`,
+		`}`,
+		``,
+		`func PkgVarAssignedNilOverride() {`,
+		`	if pkgReqAssignedNil == nil { // E:pkg-assigned-nil`,
+		`		return`,
+		`	}`,
+		`	_ = pkgReqAssignedNil.Method`,
+		`}`,
+		``,
+		`func PkgVarCopiedNilOverride() {`,
+		`	r := pkgReqAssignedNil`,
+		`	if r == nil { // E:pkg-copied-nil`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`}`,
+		``,
+		`func PkgVarClosureNilOverride() {`,
+		`	go func() {`,
+		`		if pkgReqAssignedNil == nil { // E:pkg-closure-nil`,
+		`			return`,
+		`		}`,
+		`		_ = pkgReqAssignedNil.Method`,
+		`	}()`,
+		`}`,
+		``,
+		// 4. Clean negative controls: NO other qualifying check / intervening write / shadowed var / nested closure
+		`func CleanTrustedNoOtherCheck(r *http.Request) {`,
+		`	if r == nil { // I:clean-trusted`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`}`,
+		``,
+		`func CleanPkgVarNoNilEvidence() {`,
+		`	if pkgReqClean == nil { // I:clean-pkg-var`,
+		`		return`,
+		`	}`,
+		`	_ = pkgReqClean.Method`,
+		`}`,
+		``,
+		`func InterveningWriteBlocksPostUse(r *http.Request) {`,
+		`	if r == nil { // I:write-blocks-post-first`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	r = loadReq()`,
+		`	if r == nil { // I:write-blocks-post-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.Host`,
+		`}`,
+		``,
+		`func InterveningWriteBlocksSibling(r *http.Request, fast bool) {`,
+		`	if fast {`,
+		`		if r == nil { // I:write-blocks-sibling-first`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`		return`,
+		`	}`,
+		`	r = loadReq()`,
+		`	if r == nil { // I:write-blocks-sibling-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.Host`,
+		`}`,
+		``,
+		`func ShadowedVarDoesNotMatchSibling(r *http.Request, fast bool) {`,
+		`	if fast {`,
+		`		if r == nil { // I:shadowed-outer`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`		return`,
+		`	}`,
+		`	{`,
+		`		r := loadReq()`,
+		`		if r == nil { // I:shadowed-inner`,
+		`			return`,
+		`		}`,
+		`		_ = r.Host`,
+		`	}`,
+		`}`,
+		``,
+		`func NestedFuncLitCheckDoesNotOverrideOuter(r *http.Request) {`,
+		`	if r == nil { // I:nested-lit-outer`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	_ = func() {`,
+		`		if r == nil {`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "trusted_overrides.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+		category    string
+	}
+	rules := []oracleRule{
+		{"E:post-use-req", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:post-use-url", 3, "r.URL", nilguard.CategoryIncompleteGuard},
+		{"E:sibling-first", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:sibling-second", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:switch-sibling", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:prior-unbranched", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:pkg-init-nil", 3, "pkgReqInitNil", nilguard.CategoryUnguardedPointer},
+		{"E:pkg-assigned-nil", 3, "pkgReqAssignedNil", nilguard.CategoryUnguardedPointer},
+		{"E:pkg-copied-nil", 3, "r", nilguard.CategoryUnguardedPointer},
+		{"E:pkg-closure-nil", 3, "pkgReqAssignedNil", nilguard.CategoryUnguardedPointer},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "opus_round5_trusted_oracle",
+			Doc:  "independent hand-written policy oracle for trusted-type local nil-evidence overrides",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(gl + r.diagOffset),
+								Category: r.category,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(trusted_overrides): %v", err)
+	}
+
+	wantEligibleLines := make([]int, 0, len(rules))
+	for _, r := range rules {
+		wantEligibleLines = append(wantEligibleLines, lineOf(r.guardMarker))
+	}
+	slices.Sort(wantEligibleLines)
+
+	gotEligibleLines := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
+	}
+	slices.Sort(gotEligibleLines)
+	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
+		t.Fatalf("trusted_overrides eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligibleLines, wantEligibleLines, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("trusted_overrides report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:post-use-req-second"):         "already guarded by dominating nil check",
+		lineOf("I:post-use-url-second"):         "already guarded by dominating nil check",
+		lineOf("I:clean-trusted"):               "trusted type *net/http.Request",
+		lineOf("I:clean-pkg-var"):               "trusted type *net/http.Request",
+		lineOf("I:write-blocks-post-first"):     "trusted type *net/http.Request",
+		lineOf("I:write-blocks-post-second"):    "trusted type *net/http.Request",
+		lineOf("I:write-blocks-sibling-first"):  "trusted type *net/http.Request",
+		lineOf("I:write-blocks-sibling-second"): "trusted type *net/http.Request",
+		lineOf("I:shadowed-outer"):              "trusted type *net/http.Request",
+		lineOf("I:shadowed-inner"):              "trusted type *net/http.Request",
+		lineOf("I:nested-lit-outer"):            "trusted type *net/http.Request",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("trusted_overrides Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("trusted_overrides Ineligible line %d (%q) reason = %q, want %q",
+				line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+		}
+	}
+	if rep.Unsupported != 0 {
+		t.Errorf("trusted_overrides Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestOpusRound5CompositeLitPostUseAndInvalidation(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus_r5_post\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package post`,
+		``,
+		`import "net/http"`,
+		``,
+		`type Item struct{ V int }`,
+		`type Box struct{ Sub *Item }`,
+		`type Holder struct{ Items []*Item }`,
+		`type ReqBox struct{ Req *http.Request }`,
+		`type ReqArrHolder struct {`,
+		`	Arr    [2]*http.Request`,
+		`	Nested [2][2]*http.Request`,
+		`	Boxes  [2]ReqBox`,
+		`}`,
+		``,
+		`func getItem() *Item { return nil }`,
+		`func getBox() *Box { return nil }`,
+		``,
+		// 1. Forward-flow star-write invalidations of allElemsNonNil (slice elem, array, map)
+		`func StarWriteElemInvalidatesSliceAllElems() {`,
+		`	xs := []*Item{{}, {}}`,
+		`	p := &xs[0]`,
+		`	*p = nil`,
+		`	for _, v := range xs {`,
+		`		if v == nil { // E:star-slice-elem`,
+		`			return`,
+		`		}`,
+		`		_ = v.V`,
+		`	}`,
+		`}`,
+		``,
+		`func StarWriteArrayInvalidatesAllElems() {`,
+		`	arr := [2]*Item{{}, {}}`,
+		`	ap := &arr`,
+		`	*ap = [2]*Item{}`,
+		`	for _, v := range arr {`,
+		`		if v == nil { // E:star-array`,
+		`			return`,
+		`		}`,
+		`		_ = v.V`,
+		`	}`,
+		`}`,
+		``,
+		`func StarWriteMapInvalidatesAllElems() {`,
+		`	m := map[string]*Item{"a": {}}`,
+		`	mp := &m`,
+		`	*mp = nil`,
+		`	for _, v := range m {`,
+		`		if v == nil { // E:star-map`,
+		`			return`,
+		`		}`,
+		`		_ = v.V`,
+		`	}`,
+		`}`,
+		``,
+		// 2. Zero-initialized struct containing fixed arrays of trusted pointers / structs / nested arrays
+		`func ZeroStructArrayNilEvidenceOverridesTrusted() {`,
+		`	h := ReqArrHolder{}`,
+		`	if h.Arr[0] == nil { // E:zero-arr`,
+		`		return`,
+		`	}`,
+		`	_ = h.Arr[0].Method`,
+		`}`,
+		``,
+		`func ZeroStructNestedArrayNilEvidenceOverridesTrusted() {`,
+		`	h := ReqArrHolder{}`,
+		`	if h.Nested[0][1] == nil { // E:zero-nested-arr`,
+		`		return`,
+		`	}`,
+		`	_ = h.Nested[0][1].Method`,
+		`}`,
+		``,
+		`func ZeroStructArrayOfStructNilEvidenceOverridesTrusted() {`,
+		`	h := ReqArrHolder{}`,
+		`	if h.Boxes[0].Req == nil { // E:zero-arr-box`,
+		`		return`,
+		`	}`,
+		`	_ = h.Boxes[0].Req.Method`,
+		`}`,
+		``,
+		`func ParamStructArrayTrustedControl(h ReqArrHolder) {`,
+		`	if h.Arr[0] == nil { // I:param-arr-trusted`,
+		`		return`,
+		`	}`,
+		`	_ = h.Arr[0].Method`,
+		`}`,
+		``,
+		// 3. Map & slice literals with new(Box), non-const map keys, empty & non-ptr literals
+		`func MapNewBoxZeroFieldOverridesOrEligible() {`,
+		`	m := map[string]*Box{"a": new(Box)}`,
+		`	if m["a"].Sub == nil { // E:map-new-box-sub`,
+		`		return`,
+		`	}`,
+		`	_ = m["a"].Sub.V`,
+		`}`,
+		``,
+		`func SliceNewBoxZeroFieldEligible() {`,
+		`	xs := []*Box{new(Box)}`,
+		`	if xs[0].Sub == nil { // E:slice-new-box-sub`,
+		`		return`,
+		`	}`,
+		`	_ = xs[0].Sub.V`,
+		`}`,
+		``,
+		`func NonConstKeyMapRangeAllNonNil(k string) {`,
+		`	m := map[string]*Item{k: {}}`,
+		`	for _, v := range m {`,
+		`		if v == nil { // I:dyn-key-map-range`,
+		`			return`,
+		`		}`,
+		`		_ = v.V`,
+		`	}`,
+		`}`,
+		``,
+		`func EmptyAndNonPtrCompositeLits(v *Item) {`,
+		`	if v == nil { // E:empty-lits-surviving`,
+		`		return`,
+		`	}`,
+		`	for range []int{1, 2} {`,
+		`		_ = v.V`,
+		`	}`,
+		`	for range map[string]*Item{} {`,
+		`		_ = v.V`,
+		`	}`,
+		`	for range []*Item{} {`,
+		`		_ = v.V`,
+		`	}`,
+		`	_ = v.V`,
+		`}`,
+		``,
+		// 4. Post-use composite-literal re-initialization (compositeLitPathGuaranteedNonNil)
+		`func PostUseMapReinitKillsUse(m map[string]*Item) {`,
+		`	if m["a"] == nil { // I:post-map-reinit`,
+		`		return`,
+		`	}`,
+		`	m = map[string]*Item{"a": {}}`,
+		`	_ = m["a"].V`,
+		`}`,
+		``,
+		`func PostUseMapNestedReinitKillsUse() {`,
+		`	m := map[string]*Box{"a": {Sub: getItem()}}`,
+		`	if m["a"].Sub == nil { // I:post-map-nested-reinit`,
+		`		return`,
+		`	}`,
+		`	m = map[string]*Box{"a": {Sub: &Item{}}}`,
+		`	_ = m["a"].Sub.V`,
+		`}`,
+		``,
+		`func PostUseSliceReinitKillsUse(xs []*Item) {`,
+		`	if xs[0] == nil { // I:post-slice-reinit`,
+		`		return`,
+		`	}`,
+		`	xs = []*Item{{}}`,
+		`	_ = xs[0].V`,
+		`}`,
+		``,
+		`func PostUseSliceNestedReinitKillsUse() {`,
+		`	xs := []*Box{{Sub: getItem()}}`,
+		`	if xs[0].Sub == nil { // I:post-slice-nested-reinit`,
+		`		return`,
+		`	}`,
+		`	xs = []*Box{{Sub: &Item{}}}`,
+		`	_ = xs[0].Sub.V`,
+		`}`,
+		``,
+		`func PostUseArrayReinitKillsUse(arr [2]*Item) {`,
+		`	if arr[0] == nil { // I:post-arr-reinit`,
+		`		return`,
+		`	}`,
+		`	arr = [2]*Item{{}, {}}`,
+		`	_ = arr[0].V`,
+		`}`,
+		``,
+		// 5. Post-use range over allElemsNonNil containers + post-use invalidations
+		`func PostUseRangeOverAllNonNilContainers(v *Item, h *Holder) {`,
+		`	p := &Item{}`,
+		`	if v == nil { // E:post-range-invalidation`,
+		`		return`,
+		`	}`,
+		`	m := map[string]*Item{"a": {}}`,
+		`	for _, x := range m {`,
+		`		_ = x.V`,
+		`	}`,
+		`	delete(m, "a")`,
+		`	clear(m)`,
+		`	xs := []*Item{{}, {}}`,
+		`	xs[0] = nil`,
+		`	clear(xs)`,
+		`	xs2 := []*Item{{}, {}}`,
+		`	xp := &xs2[0]`,
+		`	*xp = nil`,
+		`	h.Items = []*Item{{}, {}}`,
+		`	h.Items[0] = nil`,
+		`	arr := [2]*Item{{}, {}}`,
+		`	for _, x := range &arr {`,
+		`		_ = x.V`,
+		`	}`,
+		`	for _, x := range []*Item{{}, p} {`,
+		`		_ = x.V`,
+		`	}`,
+		`	for _, x := range []*Item{{}, getItem()} {`,
+		`		_ = x`,
+		`	}`,
+		`	_ = v.V`,
+		`}`,
+		``,
+		`func PostUseMapFieldDeleteAndRange(v *Item, h *struct{ M map[string]*Item }) {`,
+		`	if v == nil { // E:post-field-map-delete`,
+		`		return`,
+		`	}`,
+		`	h.M = map[string]*Item{"a": {}}`,
+		`	delete(h.M, "a")`,
+		`	for _, x := range h.M {`,
+		`		_ = x`,
+		`	}`,
+		`	_ = v.V`,
+		`}`,
+		``,
+		`func PostUseBoxHelper() { _ = getBox() }`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "post_invalidation.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+	}
+	rules := []oracleRule{
+		{"E:star-slice-elem", 3, "v"},
+		{"E:star-array", 3, "v"},
+		{"E:star-map", 3, "v"},
+		{"E:zero-arr", 3, "h.Arr[0]"},
+		{"E:zero-nested-arr", 3, "h.Nested[0][1]"},
+		{"E:zero-arr-box", 3, "h.Boxes[0].Req"},
+		{"E:map-new-box-sub", 3, `m["a"].Sub`},
+		{"E:slice-new-box-sub", 3, "xs[0].Sub"},
+		{"E:empty-lits-surviving", 13, "v"},
+		{"E:post-range-invalidation", 27, "v"},
+		{"E:post-field-map-delete", 9, "v"},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "opus_round5_post_oracle",
+			Doc:  "independent oracle for composite-lit post-use and invalidation",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(gl + r.diagOffset),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(post_invalidation): %v", err)
+	}
+
+	wantEligible := make([]int, 0, len(rules))
+	for _, r := range rules {
+		wantEligible = append(wantEligible, lineOf(r.guardMarker))
+	}
+	slices.Sort(wantEligible)
+	gotEligible := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligible = append(gotEligible, res.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("post_invalidation eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("post_invalidation report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:param-arr-trusted"):        "trusted type *net/http.Request",
+		lineOf("I:dyn-key-map-range"):        "non-nil origin: all-non-nil composite literal range",
+		lineOf("I:post-map-reinit"):          "reassigned before dereference",
+		lineOf("I:post-map-nested-reinit"):   "reassigned before dereference",
+		lineOf("I:post-slice-reinit"):        "reassigned before dereference",
+		lineOf("I:post-slice-nested-reinit"): "reassigned before dereference",
+		lineOf("I:post-arr-reinit"):          "reassigned before dereference",
+	}
+	if len(rep.IneligibleGuards) != len(wantIneligible) {
+		t.Fatalf("post_invalidation Ineligible = %+v, want %v", rep.IneligibleGuards, wantIneligible)
+	}
+	for _, ig := range rep.IneligibleGuards {
+		if want := wantIneligible[ig.Site.Line]; ig.Reason != want {
+			t.Errorf("Ineligible line %d reason = %q, want %q", ig.Site.Line, ig.Reason, want)
+		}
+	}
+	if rep.Unsupported != 0 {
+		t.Errorf("post_invalidation Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestOpusRound5TrustedTypeOverridesExtended(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus_r5_trusted_ext\n\ngo 1.24\n")
+	if err := os.MkdirAll(filepath.Join(tmp, "internal", "stretchr", "testify", "require"), 0o755); err != nil {
+		t.Fatalf("mkdir require: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "internal", "stretchr", "testify", "assert"), 0o755); err != nil {
+		t.Fatalf("mkdir assert: %v", err)
+	}
+	writeTestFile(t, filepath.Join(tmp, "internal", "stretchr", "testify", "require", "require.go"), `package require
+
+type TestingT interface{}
+
+type Assertions struct{ t TestingT }
+
+func New(t TestingT) *Assertions { return &Assertions{t: t} }
+func NotNil(t TestingT, obj any) {}
+func (a *Assertions) NotNil(obj any) {}
+`)
+	writeTestFile(t, filepath.Join(tmp, "internal", "stretchr", "testify", "assert", "assert.go"), `package assert
+
+type TestingT interface{}
+
+func NotNil(t TestingT, obj any) bool { return obj != nil }
+`)
+
+	srcLines := []string{
+		`package trustedext`,
+		``,
+		`import (`,
+		`	"errors"`,
+		`	"net/http"`,
+		``,
+		`	"example.com/opus_r5_trusted_ext/internal/stretchr/testify/assert"`,
+		`	"example.com/opus_r5_trusted_ext/internal/stretchr/testify/require"`,
+		`)`,
+		``,
+		`type ReqHolder struct{ Req *http.Request }`,
+		``,
+		`func (h *ReqHolder) Reset() { h.Req = nil }`,
+		`func mutateReq(r **http.Request) { *r = nil }`,
+		`func loadReq() *http.Request { return nil }`,
+		``,
+		// 1. testify require/assert qualifying nil checks override trusted type; bare assert does not
+		`func RequireNotNilPostUseOverrides(t require.TestingT, r *http.Request) {`,
+		`	if r == nil { // E:require-post`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	require.NotNil(t, r)`,
+		`}`,
+		``,
+		`func RequireReceiverNotNilSiblingOverrides(t require.TestingT, r *http.Request, fast bool) {`,
+		`	if fast {`,
+		`		if r == nil { // E:require-recv-sibling`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`		return`,
+		`	}`,
+		`	req := require.New(t)`,
+		`	req.NotNil(r)`,
+		`}`,
+		``,
+		`func AssertCondPostUseOverrides(t assert.TestingT, r *http.Request) {`,
+		`	if r == nil { // E:assert-cond-post`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	if assert.NotNil(t, r) {`,
+		`		_ = r.Host`,
+		`	}`,
+		`}`,
+		``,
+		`func BareAssertDoesNotOverrideTrusted(t assert.TestingT, r *http.Request) {`,
+		`	if r == nil { // I:bare-assert`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	assert.NotNil(t, r)`,
+		`}`,
+		``,
+		// 2. Must-equal alias post-use check overrides; intervening write to alias blocks override
+		`func AliasPostUseOverridesTrusted(r *http.Request) {`,
+		`	alias := r`,
+		`	if r == nil { // E:alias-post`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	if alias == nil { // I:alias-post-second`,
+		`		return`,
+		`	}`,
+		`	_ = alias.Host`,
+		`}`,
+		``,
+		`func AliasWriteBlocksPostUse(r *http.Request) {`,
+		`	alias := r`,
+		`	if r == nil { // I:alias-write-first`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	alias = loadReq()`,
+		`	if alias == nil { // I:alias-write-second`,
+		`		return`,
+		`	}`,
+		`	_ = alias.Host`,
+		`}`,
+		``,
+		// 3. Intervening write blockers in cfgNodeWritesPath & cfgBlockRangeHasWrite
+		`func ClearSliceBlocksPostUse(xs []*http.Request) {`,
+		`	if xs[0] == nil { // I:clear-blocks-first`,
+		`		return`,
+		`	}`,
+		`	_ = xs[0].Method`,
+		`	clear(xs)`,
+		`	if xs[0] == nil { // E:clear-sets-nil`,
+		`		return`,
+		`	}`,
+		`	_ = xs[0].Host`,
+		`}`,
+		``,
+		`func AddrArgCallBlocksPostUse(r *http.Request) {`,
+		`	if r == nil { // I:addr-arg-first`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	mutateReq(&r)`,
+		`	if r == nil { // I:addr-arg-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.Host`,
+		`}`,
+		``,
+		`func MethodRecvBlocksPostUse(h ReqHolder) {`,
+		`	if h.Req == nil { // I:method-recv-first`,
+		`		return`,
+		`	}`,
+		`	_ = h.Req.Method`,
+		`	h.Reset()`,
+		`	if h.Req == nil { // I:method-recv-second`,
+		`		return`,
+		`	}`,
+		`	_ = h.Req.Host`,
+		`}`,
+		``,
+		`func IncDecIndexBlocksPostUse(xs []*http.Request, i int) {`,
+		`	if xs[i] == nil { // I:incdec-first`,
+		`		return`,
+		`	}`,
+		`	_ = xs[i].Method`,
+		`	i++`,
+		`	if xs[i] == nil { // I:incdec-second`,
+		`		return`,
+		`	}`,
+		`	_ = xs[i].Host`,
+		`}`,
+		``,
+		`func RangeLoopWriteBlocksPostUse(r *http.Request, reqs []*http.Request) {`,
+		`	if r == nil { // I:range-write-first`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	for _, r = range reqs {`,
+		`		if r == nil { // I:range-write-second`,
+		`			return`,
+		`		}`,
+		`		_ = r.Host`,
+		`	}`,
+		`}`,
+		``,
+		`func ErrorsAsBlocksPostUse(err error, r *http.Request) {`,
+		`	if r == nil { // I:errors-as-first`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`	var target any`,
+		`	_ = errors.As(err, &r)`,
+		`	_ = target`,
+		`	if r == nil { // I:errors-as-second`,
+		`		return`,
+		`	}`,
+		`	_ = r.Host`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "trusted_overrides_ext.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+		category    string
+	}
+	rules := []oracleRule{
+		{"E:require-post", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:require-recv-sibling", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:assert-cond-post", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:alias-post", 3, "r", nilguard.CategoryIncompleteGuard},
+		{"E:clear-sets-nil", 3, "xs[0]", nilguard.CategoryUnguardedPointer},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "opus_round5_trusted_ext_oracle",
+			Doc:  "independent oracle for extended trusted-type overrides",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(gl + r.diagOffset),
+								Category: r.category,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(trusted_overrides_ext): %v", err)
+	}
+
+	wantEligible := make([]int, 0, len(rules))
+	for _, r := range rules {
+		wantEligible = append(wantEligible, lineOf(r.guardMarker))
+	}
+	slices.Sort(wantEligible)
+	gotEligible := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligible = append(gotEligible, res.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("trusted_overrides_ext eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("trusted_overrides_ext report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:bare-assert"):        "trusted type *net/http.Request",
+		lineOf("I:alias-post-second"):  "already guarded by dominating nil check",
+		lineOf("I:alias-write-first"):  "trusted type *net/http.Request",
+		lineOf("I:alias-write-second"): "trusted type *net/http.Request",
+		lineOf("I:clear-blocks-first"): "trusted type *net/http.Request",
+		lineOf("I:addr-arg-first"):     "trusted type *net/http.Request",
+		lineOf("I:addr-arg-second"):    "trusted type *net/http.Request",
+		lineOf("I:method-recv-first"):  "trusted type *net/http.Request",
+		lineOf("I:method-recv-second"): "trusted type *net/http.Request",
+		lineOf("I:incdec-first"):       "trusted type *net/http.Request",
+		lineOf("I:incdec-second"):      "trusted type *net/http.Request",
+		lineOf("I:range-write-first"):  "trusted type *net/http.Request",
+		lineOf("I:range-write-second"): "trusted type *net/http.Request",
+		lineOf("I:errors-as-first"):    "trusted type *net/http.Request",
+		lineOf("I:errors-as-second"):   "trusted type *net/http.Request",
+	}
+	if len(rep.IneligibleGuards) != len(wantIneligible) {
+		t.Fatalf("trusted_overrides_ext Ineligible len = %d, want %d; got=%+v",
+			len(rep.IneligibleGuards), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for _, ig := range rep.IneligibleGuards {
+		if want := wantIneligible[ig.Site.Line]; ig.Reason != want {
+			t.Errorf("Ineligible line %d (%q) reason = %q, want %q",
+				ig.Site.Line, strings.TrimSpace(srcLines[ig.Site.Line-1]), ig.Reason, want)
+		}
+	}
+	if rep.Unsupported != 0 {
+		t.Errorf("trusted_overrides_ext Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}

@@ -157,6 +157,7 @@ type fileGuardCtx struct {
 	pkgDir              string
 	trustedTypes        map[string]bool
 	pkgNonNilVars       map[*types.Var]string
+	pkgNilEvidenceVars  map[*types.Var]bool
 	disableNoLint       bool
 	noLint              *fileNoLintTracker
 	paths               *pathTable
@@ -359,16 +360,18 @@ func loadBaseline(
 			return Report{}, fmt.Errorf("baseline analysis in %s: %w", pkgDir, err)
 		}
 		rep := Report{
-			Target:     pkgDir,
-			Strict:     cfg.Strict,
-			Findings:   findings,
-			ByCategory: make(map[string]int),
+			Target:           pkgDir,
+			Strict:           cfg.Strict,
+			ExcludeTests:     cfg.ExcludeTests,
+			IncludeGenerated: cfg.IncludeGenerated,
+			Findings:         findings,
+			ByCategory:       make(map[string]int),
 		}
 		finalizeReport(&rep)
 		cache[pkgDir] = rep
 		return rep, nil
 	}
-	rep, err := analyzePackagesWithAnalyzer(pkgDir, []string{"."}, cfg, nil, analyzer)
+	rep, err := analyzePackagesWithAnalyzer(pkgDir, []string{"."}, AnalyzeOptions{Config: cfg}, nil, analyzer)
 	if err != nil {
 		return Report{}, fmt.Errorf("baseline analysis in %s: %w", pkgDir, err)
 	}
@@ -478,6 +481,7 @@ func findGuardTargets(
 			continue
 		}
 		pkgNonNilVars := collectPkgNonNilVars(pkg)
+		pkgNilEvidenceVars := collectPkgNilEvidenceVars(pkg)
 		for _, f := range pkg.Syntax {
 			if f == nil || (!cfg.IncludeGenerated && ast.IsGenerated(f)) {
 				continue
@@ -492,7 +496,7 @@ func findGuardTargets(
 			}
 			seenFiles[path] = true
 			fileTargets, fileIneligible, fileUnsupported := scanFileGuards(
-				pkg, f, tf, rootDir, trusted, pkgNonNilVars, cfg.DisableNoLint,
+				pkg, f, tf, rootDir, trusted, pkgNonNilVars, pkgNilEvidenceVars, cfg.DisableNoLint,
 			)
 			targets = append(targets, fileTargets...)
 			ineligible = append(ineligible, fileIneligible...)
@@ -514,6 +518,7 @@ func scanFileGuards(
 	rootDir string,
 	trusted map[string]bool,
 	pkgNonNilVars map[*types.Var]string,
+	pkgNilEvidenceVars map[*types.Var]bool,
 	disableNoLint bool,
 ) ([]guardTarget, []IneligibleGuard, map[string]int) {
 	absFile := tf.Name()
@@ -527,6 +532,7 @@ func scanFileGuards(
 		pkgDir:              filepath.Dir(absFile),
 		trustedTypes:        trusted,
 		pkgNonNilVars:       pkgNonNilVars,
+		pkgNilEvidenceVars:  pkgNilEvidenceVars,
 		disableNoLint:       disableNoLint,
 		noLint:              buildFileNoLintTracker(tf, f),
 		paths:               newPathTable(),
@@ -585,6 +591,7 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	ctx.continuationStack = nil
 
 	initFacts := make(map[pathID]ptrFacts)
+	seedPkgNilEvidenceVars(ctx, initFacts)
 	seedExportedParamOrigins(ctx, fn, initFacts)
 	seedNamedResultNilEvidence(ctx, fn.Type, initFacts)
 	scanStmtListGuards(ctx, fn.Body.List, initFacts)
@@ -826,6 +833,7 @@ func scanNestedStmtGuardsWithLabel(
 		// solely as break/continue targets (e.g., `outer: for ...`) cannot be jumped into.
 		if ctx.funcScope == nil || ctx.funcScope.hasGoto {
 			clear(facts)
+			seedPkgNilEvidenceVars(ctx, facts)
 		}
 		if !ctx.factsOnly {
 			if ifStmt, ok := s.Stmt.(*ast.IfStmt); ok && condHasNilEql(info, ifStmt.Cond) && blockExitsEarly(info, ifStmt.Body) {
@@ -1245,6 +1253,7 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 		}
 	}
 
+	preLoopFacts := maps.Clone(facts)
 	loopFacts := maps.Clone(facts)
 	// Policy [R-JOIN] / F2-23: on entry to a `for range m` body, the map base m
 	// (and any path currently must-equal to m) is proven non-nil in both modes
@@ -1263,6 +1272,7 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 		}
 	}
 	invalidateMutatedVars(ctx, loopFacts, s)
+	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, loopFacts)
 	ctx.activeLoops[s] = true
 	if !ctx.factsOnly {
 		ctx.enclosingLoops = append(ctx.enclosingLoops, enclosingLoopEntry{
@@ -1456,7 +1466,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	if !hasDirect && !hasClosure {
 		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
 			if len(ctx.continuationStack) > 0 || len(ctx.enclosingLoops) > 0 {
-				if reason := classifyPreGuardIneligibility(ctx, targetPath, facts); reason != "" {
+				if reason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); reason != "" {
 					ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 						Site:   site,
 						Reason: reason,
@@ -1484,7 +1494,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
-	if reason := classifyPreGuardIneligibility(ctx, targetPath, facts); reason != "" {
+	if reason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); reason != "" {
 		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 			Site:   site,
 			Reason: reason,
@@ -2009,10 +2019,12 @@ func analyzeMutatedTarget(
 				return Report{}, runErr
 			}
 			rep := Report{
-				Target:     target.pkgDir,
-				Strict:     cfg.Strict,
-				Findings:   findings,
-				ByCategory: make(map[string]int),
+				Target:           target.pkgDir,
+				Strict:           cfg.Strict,
+				ExcludeTests:     cfg.ExcludeTests,
+				IncludeGenerated: cfg.IncludeGenerated,
+				Findings:         findings,
+				ByCategory:       make(map[string]int),
 			}
 			finalizeReport(&rep)
 			return rep, nil
@@ -2023,7 +2035,7 @@ func analyzeMutatedTarget(
 	}
 
 	overlay := map[string][]byte{target.absFile: mutated}
-	return analyzePackagesWithAnalyzer(target.pkgDir, []string{"."}, cfg, overlay, analyzer)
+	return analyzePackagesWithAnalyzer(target.pkgDir, []string{"."}, AnalyzeOptions{Config: cfg}, overlay, analyzer)
 }
 
 // retypecheckMutatedPackage re-parses and type-checks only the mutated package

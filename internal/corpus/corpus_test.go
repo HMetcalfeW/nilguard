@@ -711,6 +711,10 @@ func TestAnalyzeDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AnalyzeDir(findings) unexpected error: %v", err)
 		}
+		if rep.Repo != "findings" || !rep.ExcludeTests || rep.IncludeGenerated {
+			t.Errorf("Report metadata = (Repo=%q ExcludeTests=%t IncludeGenerated=%t), want (\"findings\", true, false)",
+				rep.Repo, rep.ExcludeTests, rep.IncludeGenerated)
+		}
 		// Only findings.go is counted (gen.go skipped, findings_test.go excluded).
 		if rep.Files != 1 {
 			t.Errorf("Files = %d, want 1", rep.Files)
@@ -747,8 +751,9 @@ func TestAnalyzeDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AnalyzeDir(findings all) unexpected error: %v", err)
 		}
-		if !rep.Strict {
-			t.Errorf("Strict = false, want true")
+		if !rep.Strict || rep.ExcludeTests || !rep.IncludeGenerated {
+			t.Errorf("Report flags = (Strict=%t ExcludeTests=%t IncludeGenerated=%t), want (true, false, true)",
+				rep.Strict, rep.ExcludeTests, rep.IncludeGenerated)
 		}
 		// findings.go + gen.go + findings_test.go (no duplicate counting).
 		if rep.Files != 3 {
@@ -946,6 +951,153 @@ func TestRunPassSafeRecoversPanicAndErrors(t *testing.T) {
 		_, err = runAnalyzerOnPackage(parent, pkgs[0], rootDir)
 		if err == nil || !strings.Contains(err.Error(), "req boom") {
 			t.Fatalf("runAnalyzerOnPackage() err = %v, want req boom", err)
+		}
+	})
+}
+
+func TestHarnessEdgeCases(t *testing.T) {
+	t.Run("runAnalyzerOnPackage rejects missing type information", func(t *testing.T) {
+		a := &analysis.Analyzer{
+			Name: "noop",
+			Doc:  "noop analyzer",
+			Run:  func(*analysis.Pass) (any, error) { return nil, nil },
+		}
+		_, err := runAnalyzerOnPackage(a, &packages.Package{PkgPath: "example.com/missing"}, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "missing type information") {
+			t.Fatalf("runAnalyzerOnPackage() err = %v, want missing type information", err)
+		}
+	})
+
+	t.Run("executeAnalyzerTree caches diamond Requires, handles nil report, and invokes fact stubs", func(t *testing.T) {
+		rootDir, err := resolveDir(filepath.Join("testdata", "clean"))
+		if err != nil {
+			t.Fatalf("resolveDir: %v", err)
+		}
+		pkgs, err := loadPackages(rootDir, []string{"./..."}, false, nil)
+		if err != nil {
+			t.Fatalf("loadPackages: %v", err)
+		}
+		leafRuns := 0
+		leaf := &analysis.Analyzer{
+			Name: "leaf",
+			Doc:  "shared leaf dependency",
+			Run: func(pass *analysis.Pass) (any, error) {
+				leafRuns++
+				pass.Report(analysis.Diagnostic{Pos: pass.Files[0].Pos(), Message: "ignored required diagnostic"})
+				_ = pass.ImportObjectFact(nil, nil)
+				pass.ExportObjectFact(nil, nil)
+				_ = pass.ImportPackageFact(pass.Pkg, nil)
+				pass.ExportPackageFact(nil)
+				_ = pass.AllObjectFacts()
+				_ = pass.AllPackageFacts()
+				return "leaf-res", nil
+			},
+		}
+		left := &analysis.Analyzer{
+			Name:     "left",
+			Doc:      "left branch",
+			Requires: []*analysis.Analyzer{leaf},
+			Run:      func(pass *analysis.Pass) (any, error) { return pass.ResultOf[leaf], nil },
+		}
+		right := &analysis.Analyzer{
+			Name:     "right",
+			Doc:      "right branch",
+			Requires: []*analysis.Analyzer{leaf},
+			Run:      func(pass *analysis.Pass) (any, error) { return pass.ResultOf[leaf], nil },
+		}
+		top := &analysis.Analyzer{
+			Name:     "top",
+			Doc:      "diamond top",
+			Requires: []*analysis.Analyzer{left, right},
+			Run: func(pass *analysis.Pass) (any, error) {
+				if pass.ResultOf[left] != "leaf-res" || pass.ResultOf[right] != "leaf-res" {
+					return nil, errors.New("missing cached leaf result")
+				}
+				return nil, nil
+			},
+		}
+		findings, err := runAnalyzerOnPackage(top, pkgs[0], rootDir)
+		if err != nil {
+			t.Fatalf("runAnalyzerOnPackage(diamond): %v", err)
+		}
+		if leafRuns != 1 {
+			t.Errorf("leafRuns = %d, want 1", leafRuns)
+		}
+		if len(findings) != 0 {
+			t.Errorf("findings = %+v, want empty (required pass diagnostics ignored)", findings)
+		}
+	})
+
+	t.Run("analyzePackagesWithAnalyzer propagates analyzer errors", func(t *testing.T) {
+		failAnalyzer := &analysis.Analyzer{
+			Name: "failer",
+			Doc:  "always errors",
+			Run:  func(*analysis.Pass) (any, error) { return nil, errors.New("boom-analyzer") },
+		}
+		_, err := analyzePackagesWithAnalyzer(
+			filepath.Join("testdata", "clean"),
+			[]string{"./..."},
+			AnalyzeOptions{Config: nilguard.DefaultConfig()},
+			nil,
+			failAnalyzer,
+		)
+		if err == nil || !strings.Contains(err.Error(), "boom-analyzer") {
+			t.Fatalf("analyzePackagesWithAnalyzer() err = %v, want boom-analyzer", err)
+		}
+	})
+
+	t.Run("collectPackageMetrics handles nil Fset, nil/untracked files, duplicates, ExcludeTests, and read errors", func(t *testing.T) {
+		files, loc, supps, err := collectPackageMetrics(&packages.Package{}, nilguard.DefaultConfig(), map[string]bool{}, nil)
+		if err != nil || files != 0 || loc != 0 || supps != 0 {
+			t.Fatalf("collectPackageMetrics(nil Fset) = (%d,%d,%d,%v), want (0,0,0,nil)", files, loc, supps, err)
+		}
+
+		fset := token.NewFileSet()
+		tmp := t.TempDir()
+		realPath := filepath.Join(tmp, "ok.go")
+		writeTestFile(t, realPath, "package p\n")
+		testPath := filepath.Join(tmp, "ok_test.go")
+		writeTestFile(t, testPath, "package p\n")
+		missingPath := filepath.Join(tmp, "missing.go")
+
+		tfReal := fset.AddFile(realPath, -1, 10)
+		tfTest := fset.AddFile(testPath, -1, 10)
+		tfMissing := fset.AddFile(missingPath, -1, 10)
+
+		pkg := &packages.Package{
+			Fset: fset,
+			Syntax: []*ast.File{
+				nil,
+				{Package: token.NoPos},
+				{Package: tfReal.Pos(0)},
+				{Package: tfReal.Pos(0)}, // duplicate seen path
+				{Package: tfTest.Pos(0)}, // excluded when ExcludeTests=true
+			},
+		}
+		seen := make(map[string]bool)
+		cfg := nilguard.DefaultConfig()
+		cfg.ExcludeTests = true
+		files, loc, supps, err = collectPackageMetrics(pkg, cfg, seen, nil)
+		if err != nil || files != 1 || loc != 1 || supps != 0 {
+			t.Fatalf("collectPackageMetrics(valid+skips) = (%d,%d,%d,%v), want (1,1,0,nil)", files, loc, supps, err)
+		}
+
+		missingPkg := &packages.Package{
+			Fset:   fset,
+			Syntax: []*ast.File{{Package: tfMissing.Pos(0)}},
+		}
+		_, _, _, err = collectPackageMetrics(missingPkg, cfg, make(map[string]bool), nil)
+		if err == nil || !strings.Contains(err.Error(), "read ") {
+			t.Fatalf("collectPackageMetrics(missing file) err = %v, want read error", err)
+		}
+	})
+
+	t.Run("relSlashPath falls back to slash filename when outside rootDir", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "root")
+		other := filepath.Join(t.TempDir(), "outside.go")
+		got := relSlashPath(root, other)
+		if got != filepath.ToSlash(other) {
+			t.Errorf("relSlashPath(%q, %q) = %q, want %q", root, other, got, filepath.ToSlash(other))
 		}
 	})
 }
@@ -1913,9 +2065,16 @@ func TestAnalyzePackages(t *testing.T) {
 			t.Errorf("AnalyzePackages(./clean) got Files=%d Findings=%d, want 1 and 0", rep.Files, len(rep.Findings))
 		}
 
-		multi, err := AnalyzePackages("testdata", []string{"./clean", "./findings"}, nilguard.Config{ExcludeTests: true})
+		multi, err := AnalyzePackagesWithOptions("testdata", []string{"./clean", "./findings"}, AnalyzeOptions{
+			Repo:   "custom-repo",
+			Config: nilguard.Config{ExcludeTests: true},
+		})
 		if err != nil {
-			t.Fatalf("AnalyzePackages(./clean, ./findings) unexpected error: %v", err)
+			t.Fatalf("AnalyzePackagesWithOptions(./clean, ./findings) unexpected error: %v", err)
+		}
+		if multi.Repo != "custom-repo" || !multi.ExcludeTests || multi.IncludeGenerated {
+			t.Errorf("multi metadata = (Repo=%q ExcludeTests=%t IncludeGenerated=%t), want (\"custom-repo\", true, false)",
+				multi.Repo, multi.ExcludeTests, multi.IncludeGenerated)
 		}
 		if multi.Files != 2 || len(multi.Findings) != 4 || multi.Suppressions != 2 {
 			t.Errorf("multi report = Files:%d Findings:%d Suppressions:%d, want 2, 4, 2",
@@ -2502,6 +2661,37 @@ func TestOptInLocalCorpus(t *testing.T) {
 	}
 
 	analyzed := 0
+	defaultReports := make([]*Report, 0, len(specs))
+	allowedRepos := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		allowedRepos[spec.Name] = true
+	}
+
+	maxUnsupportedByRepoReason := map[string]map[string]int{
+		"chi": {
+			"compound-condition": 1,
+			"non-return-exit":    2,
+		},
+		"pgx": {
+			"if-else":                  1,
+			"untracked-subsequent-use": 2,
+		},
+		"connect-go": {
+			"compound-condition":        4,
+			"untracked-subsequent-use":  9,
+			"use-after-enclosing-block": 1,
+		},
+		"controller-runtime": {
+			"compound-condition":       10,
+			"non-stable-path":          1,
+			"untracked-subsequent-use": 7,
+		},
+		"cobra": {
+			"compound-condition":       3,
+			"untracked-subsequent-use": 2,
+		},
+	}
+
 	for _, spec := range specs {
 		repoDir := filepath.Join(corpusRoot, spec.Name)
 		info, err := os.Stat(repoDir)
@@ -2514,16 +2704,27 @@ func TestOptInLocalCorpus(t *testing.T) {
 		analyzed++
 
 		t.Run(spec.Name, func(t *testing.T) {
-			defaultRep, err := AnalyzePackages(repoDir, spec.Packages, nilguard.Config{ExcludeTests: true})
+			defaultRep, err := AnalyzePackagesWithOptions(repoDir, spec.Packages, AnalyzeOptions{
+				Repo: spec.Name,
+				Config: nilguard.Config{
+					ExcludeTests:     true,
+					IncludeGenerated: false,
+				},
+			})
 			if err != nil {
-				t.Fatalf("AnalyzePackages(%s, default, %v) failed: %v", spec.Name, spec.Packages, err)
+				t.Fatalf("AnalyzePackagesWithOptions(%s, default, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
+			repCopy := defaultRep
+			defaultReports = append(defaultReports, &repCopy)
 			t.Log("default:\n" + FormatReport(defaultRep))
 
 			strictCfg := nilguard.Config{ExcludeTests: true, Strict: true}
-			strictRep, err := AnalyzePackages(repoDir, spec.Packages, strictCfg)
+			strictRep, err := AnalyzePackagesWithOptions(repoDir, spec.Packages, AnalyzeOptions{
+				Repo:   spec.Name,
+				Config: strictCfg,
+			})
 			if err != nil {
-				t.Fatalf("AnalyzePackages(%s, strict, %v) failed: %v", spec.Name, spec.Packages, err)
+				t.Fatalf("AnalyzePackagesWithOptions(%s, strict, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
 			t.Log("strict:\n" + FormatReport(strictRep))
 
@@ -2560,18 +2761,23 @@ func TestOptInLocalCorpus(t *testing.T) {
 				"controller-runtime": 6,
 				"cobra":              0,
 			}
-			maxUnsupportedByRepo := map[string]int{
-				"chi":                3,
-				"pgx":                3,
-				"connect-go":         14,
-				"controller-runtime": 18,
-				"cobra":              5,
-			}
-			if maxAllowed, ok := maxUnsupportedByRepo[spec.Name]; !ok {
-				t.Errorf("RunGuardDeletionPackages(%s) missing maxUnsupportedByRepo pin", spec.Name)
-			} else if recallRep.Unsupported > maxAllowed {
-				t.Errorf("RunGuardDeletionPackages(%s) unsupported=%d exceeds upper bound %d (%v)",
-					spec.Name, recallRep.Unsupported, maxAllowed, recallRep.UnsupportedByReason)
+			allowedReasons, ok := maxUnsupportedByRepoReason[spec.Name]
+			if !ok {
+				t.Errorf("RunGuardDeletionPackages(%s) missing maxUnsupportedByRepoReason pin", spec.Name)
+			} else {
+				for reason, count := range recallRep.UnsupportedByReason {
+					if count == 0 {
+						continue
+					}
+					maxAllowed, allowlisted := allowedReasons[reason]
+					if !allowlisted {
+						t.Errorf("RunGuardDeletionPackages(%s) observed non-allowlisted unsupported reason %q=%d (all=%v)",
+							spec.Name, reason, count, recallRep.UnsupportedByReason)
+					} else if count > maxAllowed {
+						t.Errorf("RunGuardDeletionPackages(%s) unsupported reason %q=%d exceeds upper bound %d (all=%v)",
+							spec.Name, reason, count, maxAllowed, recallRep.UnsupportedByReason)
+					}
+				}
 			}
 			if maxInelig, ok := maxIneligibleByRepo[spec.Name]; !ok {
 				t.Errorf("RunGuardDeletionPackages(%s) missing maxIneligibleByRepo pin", spec.Name)
@@ -2613,6 +2819,32 @@ func TestOptInLocalCorpus(t *testing.T) {
 	if analyzed == 0 {
 		t.Fatalf("NILGUARD_CORPUS_DIR=%q analyzed 0 repos", corpusRoot)
 	}
+
+	t.Run("gate5-sample", func(t *testing.T) {
+		totalFindings := 0
+		totalLOC := 0
+		for _, rep := range defaultReports {
+			totalFindings += len(rep.Findings)
+			totalLOC += rep.NonEmptyLOC
+		}
+		sample, err := SampleFindings(defaultReports, DefaultGate5Seed, DefaultGate5SampleSize)
+		if err != nil {
+			t.Fatalf("SampleFindings(defaultReports) unexpected error: %v", err)
+		}
+		wantLen := min(DefaultGate5SampleSize, totalFindings)
+		if len(sample) != wantLen {
+			t.Fatalf("SampleFindings() len = %d, want %d (totalFindings=%d)", len(sample), wantLen, totalFindings)
+		}
+		byRepo := make(map[string]int, len(defaultReports))
+		for _, sf := range sample {
+			if !allowedRepos[sf.Repo] {
+				t.Errorf("SampledFinding.Repo = %q, want one of manifest repo names %v", sf.Repo, allowedRepos)
+			}
+			byRepo[sf.Repo]++
+		}
+		t.Logf("Gate 5 sample (seed=%d): sampled=%d / total=%d default findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v",
+			DefaultGate5Seed, len(sample), totalFindings, len(defaultReports), totalLOC, float64(totalLOC)/1000.0, byRepo)
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

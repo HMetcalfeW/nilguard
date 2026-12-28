@@ -75,27 +75,51 @@ type SampledFinding struct {
 	Finding Finding
 }
 
+func reportRepoName(rep *Report) string {
+	if repo := strings.TrimSpace(rep.Repo); repo != "" {
+		return repo
+	}
+	return rep.Target
+}
+
+func validateGate5Report(i int, rep *Report) error {
+	if rep == nil {
+		return fmt.Errorf("reports[%d] must not be nil", i)
+	}
+	name := reportRepoName(rep)
+	if rep.Strict {
+		return fmt.Errorf("reports[%d] (%q) is a strict-mode report; Gate 5 requires default-mode findings only", i, name)
+	}
+	if !rep.ExcludeTests {
+		return fmt.Errorf("reports[%d] (%q) did not exclude test files; Gate 5 requires ExcludeTests=true", i, name)
+	}
+	if rep.IncludeGenerated {
+		return fmt.Errorf("reports[%d] (%q) included generated files; Gate 5 requires IncludeGenerated=false", i, name)
+	}
+	return nil
+}
+
 // SampleFindings draws a deterministic seeded random sample of up to sampleSize
 // findings across reports without mutating any input Report or its Findings.
 //
 // Determinism & PRNG algorithm (docs/policy.md §7 Gate 5):
-//  1. Collect all findings across reports as SampledFinding{Repo: rep.Target, Finding: f}.
-//  2. Sort canonically by (Repo, File, Line, Col, Category, Message).
-//  3. Run a descending Fisher-Yates shuffle using math/rand/v2 PCG-XSL-RR
+//  1. Validate every report is Gate-5-conforming (default mode, ExcludeTests=true,
+//     IncludeGenerated=false).
+//  2. Collect all findings across reports as SampledFinding{Repo: repo, Finding: f},
+//     using rep.Repo when non-empty and falling back to rep.Target.
+//  3. Sort canonically by (Repo, File, Line, Col, Category, Message).
+//  4. Run a descending Fisher-Yates shuffle using math/rand/v2 PCG-XSL-RR
 //     (rand.New(rand.NewPCG(seed, 0))), swapping items[i] with
 //     items[rng.IntN(i+1)] for i = len(items)-1 down to 1.
-//  4. Return the first min(sampleSize, len(items)) elements.
+//  5. Return the first min(sampleSize, len(items)) elements.
 func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFinding, error) {
 	if sampleSize < 0 {
 		return nil, fmt.Errorf("sample size must be >= 0, got %d", sampleSize)
 	}
 	total := 0
 	for i, rep := range reports {
-		if rep == nil {
-			return nil, fmt.Errorf("reports[%d] must not be nil", i)
-		}
-		if rep.Strict {
-			return nil, fmt.Errorf("reports[%d] (%q) is a strict-mode report; Gate 5 samples default-mode findings only", i, rep.Target)
+		if err := validateGate5Report(i, rep); err != nil {
+			return nil, err
 		}
 		total += len(rep.Findings)
 	}
@@ -105,9 +129,10 @@ func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFi
 
 	all := make([]SampledFinding, 0, total)
 	for _, rep := range reports {
+		repo := reportRepoName(rep)
 		for _, f := range rep.Findings {
 			all = append(all, SampledFinding{
-				Repo:    rep.Target,
+				Repo:    repo,
 				Finding: f,
 			})
 		}
@@ -258,6 +283,29 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 		Gate1Pass:                    gate1Pass,
 		Gate5Pass:                    gate5Pass,
 	}, nil
+}
+
+// ComputeGate5SummaryFromReports validates that every report in reports is a
+// Gate-5-conforming default-mode, non-test, non-generated Report, sums
+// TotalFindings and NonEmptyLOC directly from reports, and delegates to
+// ComputeGate5Summary so callers cannot supply mismatched totals.
+func ComputeGate5SummaryFromReports(reports []*Report, labels []AuditLabel) (Gate5Summary, error) {
+	if len(reports) == 0 {
+		return Gate5Summary{}, fmt.Errorf("reports must not be empty")
+	}
+	totalFindings := 0
+	totalLOC := 0
+	for i, rep := range reports {
+		if err := validateGate5Report(i, rep); err != nil {
+			return Gate5Summary{}, err
+		}
+		if rep.NonEmptyLOC < 0 {
+			return Gate5Summary{}, fmt.Errorf("reports[%d] (%q) has negative NonEmptyLOC (%d)", i, reportRepoName(rep), rep.NonEmptyLOC)
+		}
+		totalFindings += len(rep.Findings)
+		totalLOC += rep.NonEmptyLOC
+	}
+	return ComputeGate5Summary(totalFindings, totalLOC, labels)
 }
 
 // FormatGate5Summary renders a concise, deterministic text summary of s.

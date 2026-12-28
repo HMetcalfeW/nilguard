@@ -39,9 +39,11 @@ func TestAuditLabelValidateAndRequiresSuppression(t *testing.T) {
 }
 
 func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
-	t.Run("multi-repo sampling is order-independent, non-mutating, and matches exact PCG Fisher-Yates golden", func(t *testing.T) {
+	t.Run("multi-repo sampling is order-independent, non-mutating, uses Repo over Target, and matches exact PCG Fisher-Yates golden", func(t *testing.T) {
 		repA := &Report{
-			Target: "chi",
+			Repo:         "chi",
+			Target:       "/machine-a/checkout/chi",
+			ExcludeTests: true,
 			Findings: []Finding{
 				{File: "mux.go", Line: 42, Col: 10, Category: "NG001", Message: "msg-z"},
 				{File: "mux.go", Line: 42, Col: 10, Category: "NG001", Message: "msg-a"},
@@ -52,7 +54,8 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			},
 		}
 		repB := &Report{
-			Target: "cobra",
+			Target:       "cobra", // Repo omitted: falls back to Target
+			ExcludeTests: true,
 			Findings: []Finding{
 				{File: "command.go", Line: 20, Col: 4, Category: "NG001", Message: "cobra-2"},
 				{File: "command.go", Line: 10, Col: 4, Category: "NG004", Message: "cobra-1"},
@@ -62,7 +65,8 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		origA := slices.Clone(repA.Findings)
 		origB := slices.Clone(repB.Findings)
 
-		// Sample with reports in forward order vs reversed order and reversed findings.
+		// Sample with reports in forward order vs reversed order, reversed findings,
+		// and a different machine-specific Target path for repA.
 		sample1, err := SampleFindings([]*Report{repA, repB}, DefaultGate5Seed, 5)
 		if err != nil {
 			t.Fatalf("SampleFindings(forward): %v", err)
@@ -71,9 +75,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			t.Fatalf("SampleFindings mutated input reports")
 		}
 
-		repARev := &Report{Target: repA.Target, Findings: slices.Clone(repA.Findings)}
+		repARev := &Report{Repo: "chi", Target: "/machine-b/ci/chi", ExcludeTests: true, Findings: slices.Clone(repA.Findings)}
 		slices.Reverse(repARev.Findings)
-		repBRev := &Report{Target: repB.Target, Findings: slices.Clone(repB.Findings)}
+		repBRev := &Report{Target: repB.Target, ExcludeTests: true, Findings: slices.Clone(repB.Findings)}
 		slices.Reverse(repBRev.Findings)
 
 		sample2, err := SampleFindings([]*Report{repBRev, repARev}, DefaultGate5Seed, 5)
@@ -139,10 +143,12 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		}
 	})
 
-	t.Run("SampleReportFindings samples a single report and rejects nil", func(t *testing.T) {
+	t.Run("SampleReportFindings samples a single report and rejects invalid reports", func(t *testing.T) {
 		rep := &Report{
-			Target:   "pgx",
-			Findings: make([]Finding, 150),
+			Repo:         "pgx",
+			Target:       "/tmp/pgx",
+			ExcludeTests: true,
+			Findings:     make([]Finding, 150),
 		}
 		for i := range rep.Findings {
 			rep.Findings[i] = Finding{
@@ -181,12 +187,30 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			t.Fatalf("SampleReportFindings(nil) = nil error, want error")
 		}
 		strictRep := &Report{
-			Target:   "pgx",
-			Strict:   true,
-			Findings: []Finding{{File: "conn.go", Line: 1, Col: 5, Category: "NG001", Message: "strict-finding"}},
+			Repo:         "pgx",
+			Strict:       true,
+			ExcludeTests: true,
+			Findings:     []Finding{{File: "conn.go", Line: 1, Col: 5, Category: "NG001", Message: "strict-finding"}},
 		}
 		if _, err := SampleReportFindings(strictRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "strict-mode") {
 			t.Fatalf("SampleReportFindings(strict) err = %v, want strict-mode error", err)
+		}
+		withTestsRep := &Report{
+			Repo:         "pgx",
+			ExcludeTests: false,
+			Findings:     []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(withTestsRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "ExcludeTests=true") {
+			t.Fatalf("SampleReportFindings(tests included) err = %v, want ExcludeTests=true error", err)
+		}
+		withGenRep := &Report{
+			Repo:             "pgx",
+			ExcludeTests:     true,
+			IncludeGenerated: true,
+			Findings:         []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(withGenRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "IncludeGenerated=false") {
+			t.Fatalf("SampleReportFindings(generated included) err = %v, want IncludeGenerated=false error", err)
 		}
 	})
 
@@ -194,11 +218,11 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if got, err := SampleFindings(nil, DefaultGate5Seed, 10); err != nil || len(got) != 0 {
 			t.Errorf("SampleFindings(nil) = (%v, %v), want (nil, nil)", got, err)
 		}
-		emptyRep := &Report{Target: "empty"}
+		emptyRep := &Report{Target: "empty", ExcludeTests: true}
 		if got, err := SampleFindings([]*Report{emptyRep}, DefaultGate5Seed, 10); err != nil || len(got) != 0 {
 			t.Errorf("SampleFindings(emptyRep) = (%v, %v), want (nil, nil)", got, err)
 		}
-		nonEmptyRep := &Report{Target: "chi", Findings: []Finding{{File: "a.go", Line: 1}}}
+		nonEmptyRep := &Report{Target: "chi", ExcludeTests: true, Findings: []Finding{{File: "a.go", Line: 1}}}
 		if got, err := SampleFindings([]*Report{nonEmptyRep}, DefaultGate5Seed, 0); err != nil || len(got) != 0 {
 			t.Errorf("SampleFindings(sampleSize=0) = (%v, %v), want (nil, nil)", got, err)
 		}
@@ -208,13 +232,21 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if _, err := SampleFindings([]*Report{nonEmptyRep, nil}, DefaultGate5Seed, 5); err == nil {
 			t.Errorf("SampleFindings(nil element) = nil error, want error")
 		}
-		strictEmptyRep := &Report{Target: "strict-empty", Strict: true}
+		strictEmptyRep := &Report{Target: "strict-empty", Strict: true, ExcludeTests: true}
 		if _, err := SampleFindings([]*Report{strictEmptyRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
 			t.Errorf("SampleFindings(strict empty) err = %v, want strict-mode error", err)
 		}
-		strictMixedRep := &Report{Target: "strict-cobra", Strict: true, Findings: []Finding{{File: "cmd.go", Line: 1}}}
+		strictMixedRep := &Report{Target: "strict-cobra", Strict: true, ExcludeTests: true, Findings: []Finding{{File: "cmd.go", Line: 1}}}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, strictMixedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
 			t.Errorf("SampleFindings(mixed default+strict) err = %v, want strict-mode error", err)
+		}
+		testsIncludedRep := &Report{Target: "with-tests", ExcludeTests: false}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, testsIncludedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "ExcludeTests=true") {
+			t.Errorf("SampleFindings(ExcludeTests=false) err = %v, want ExcludeTests=true error", err)
+		}
+		genIncludedRep := &Report{Target: "with-gen", ExcludeTests: true, IncludeGenerated: true}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, genIncludedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "IncludeGenerated=false") {
+			t.Errorf("SampleFindings(IncludeGenerated=true) err = %v, want IncludeGenerated=false error", err)
 		}
 	})
 }
@@ -389,6 +421,61 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 				_, err := ComputeGate5Summary(tc.totalFindings, tc.nonEmptyLOC, tc.labels)
 				if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
 					t.Errorf("ComputeGate5Summary() err = %v, want substring %q", err, tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("ComputeGate5SummaryFromReports sums findings and LOC and enforces Gate 5 compliance", func(t *testing.T) {
+		r1 := &Report{
+			Repo:         "chi",
+			ExcludeTests: true,
+			NonEmptyLOC:  12000,
+			Findings:     make([]Finding, 120),
+		}
+		r2 := &Report{
+			Repo:         "cobra",
+			ExcludeTests: true,
+			NonEmptyLOC:  18000,
+			Findings:     make([]Finding, 80),
+		}
+		s, err := ComputeGate5SummaryFromReports([]*Report{r1, r2}, makeLabels(70, 20, 10, 0))
+		if err != nil {
+			t.Fatalf("ComputeGate5SummaryFromReports: %v", err)
+		}
+		if s.TotalFindings != 200 || s.NonEmptyLOC != 30000 || s.SampleSize != 100 || !s.Gate1Pass || !s.Gate5Pass {
+			t.Fatalf("ComputeGate5SummaryFromReports summary = %+v, want 200 findings / 30000 LOC / PASS", s)
+		}
+
+		// Zero findings across valid reports passes cleanly.
+		zeroRep := &Report{Repo: "clean", ExcludeTests: true, NonEmptyLOC: 5000}
+		zeroSummary, err := ComputeGate5SummaryFromReports([]*Report{zeroRep}, nil)
+		if err != nil {
+			t.Fatalf("ComputeGate5SummaryFromReports(zero): %v", err)
+		}
+		if !zeroSummary.Gate1Pass || !zeroSummary.Gate5Pass || zeroSummary.NonEmptyLOC != 5000 {
+			t.Errorf("zeroSummary = %+v, want PASS with 5000 LOC", zeroSummary)
+		}
+
+		errCases := []struct {
+			name       string
+			reports    []*Report
+			labels     []AuditLabel
+			wantSubstr string
+		}{
+			{"empty reports", nil, nil, "must not be empty"},
+			{"nil report entry", []*Report{zeroRep, nil}, nil, "must not be nil"},
+			{"strict report rejected", []*Report{{Repo: "s", Strict: true, ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "strict-mode"},
+			{"tests-included report rejected", []*Report{{Repo: "t", ExcludeTests: false, NonEmptyLOC: 1000}}, nil, "ExcludeTests=true"},
+			{"generated-included report rejected", []*Report{{Repo: "g", ExcludeTests: true, IncludeGenerated: true, NonEmptyLOC: 1000}}, nil, "IncludeGenerated=false"},
+			{"negative NonEmptyLOC rejected", []*Report{{Repo: "neg", ExcludeTests: true, NonEmptyLOC: -1}}, nil, "negative NonEmptyLOC"},
+			{"zero summed NonEmptyLOC rejected", []*Report{{Repo: "z", ExcludeTests: true, NonEmptyLOC: 0}}, nil, "nonEmptyLOC"},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ComputeGate5SummaryFromReports(tc.reports, tc.labels)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Errorf("ComputeGate5SummaryFromReports() err = %v, want substring %q", err, tc.wantSubstr)
 				}
 			})
 		}
