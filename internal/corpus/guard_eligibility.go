@@ -3765,6 +3765,10 @@ type postUseCollector struct {
 	inFuncSuppressed         bool
 	inClosure                bool
 	directUseRecorded        bool
+	iifeReturnExits          *[]*postFlowState
+	iifeDeferCalls           *[]*ast.CallExpr
+	iifeHasRecoverDefer      bool
+	activeSyncIIFEs          map[*ast.FuncLit]bool
 	out                      []guardUseLoc
 	usedMatchTargets         []string
 	usedPrefixTargets        []string
@@ -6121,6 +6125,9 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 			return true
 		}
 		if isTerminatingCall(info, s.X) {
+			if c.iifeReturnExits != nil && c.iifeHasRecoverDefer && isRecoverablePanicCall(info, s.X) {
+				*c.iifeReturnExits = append(*c.iifeReturnExits, state.clone())
+			}
 			state.markAllStopped()
 			return true
 		}
@@ -6130,9 +6137,15 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 	case *ast.ReturnStmt:
 		for _, r := range s.Results {
 			if c.collectExpr(r, true, dominates, state, false) {
+				if c.iifeReturnExits != nil {
+					*c.iifeReturnExits = append(*c.iifeReturnExits, state.clone())
+				}
 				return true
 			}
 			c.applyEscapingExprInvalidation(r, state)
+		}
+		if c.iifeReturnExits != nil {
+			*c.iifeReturnExits = append(*c.iifeReturnExits, state.clone())
 		}
 		state.markAllStopped()
 		return true
@@ -6148,7 +6161,14 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 		return c.shouldStopCollecting(dominates, state)
 
 	case *ast.DeferStmt:
-		return c.collectExpr(s.Call, true, dominates, state, true)
+		stopped := c.collectExpr(s.Call, true, dominates, state, true)
+		if c.iifeDeferCalls != nil && s.Call != nil {
+			*c.iifeDeferCalls = append(*c.iifeDeferCalls, s.Call)
+			if deferCallMayRecover(info, s.Call) {
+				c.iifeHasRecoverDefer = true
+			}
+		}
+		return stopped
 
 	case *ast.GoStmt:
 		return c.collectExpr(s.Call, true, dominates, state, false)
@@ -6498,9 +6518,18 @@ func (c *postUseCollector) collectExprWithCalled(
 						return false
 					}
 				}
-				c.collectInheritableClosureWithArgs(lit, x.Args, state)
+				adopted := c.collectInheritableClosureWithArgs(lit, x.Args, state)
 				if !deferTopCall || x != topCall {
-					c.applyCallInvalidation(x, state, nil, skipErrorsAs)
+					if adopted {
+						for _, arg := range x.Args {
+							c.applyEscapingExprInvalidation(arg, state)
+						}
+					} else {
+						c.applyCallInvalidation(x, state, nil, skipErrorsAs)
+					}
+				}
+				if c.shouldStopCollecting(dominates, state) {
+					stopped = true
 				}
 				return false
 			}
@@ -6545,12 +6574,25 @@ func (c *postUseCollector) collectExprWithCalled(
 					stopped = true
 					return false
 				}
+				if val, isConst := boolConstValue(info, x.X); isConst {
+					if (x.Op == token.LAND && !val) || (x.Op == token.LOR && val) {
+						return false
+					}
+					if c.collectExprWithCalled(x.Y, localUncond, dominates, state, calledSels, false, skipErrorsAs) {
+						stopped = true
+					}
+					return false
+				}
 				yState := state.clone()
 				c.applyCondToState(info, x.X, x.Op == token.LAND, yState)
 				if c.shouldStopCollecting(false, yState) {
 					c.recordSkippedExprUseReason(x.Y, yState)
 				} else {
 					c.collectExprWithCalled(x.Y, true, false, yState, calledSels, false, skipErrorsAs)
+				}
+				*state = *joinPostFlowState(c.ctx.paths, state, yState)
+				if c.shouldStopCollecting(dominates, state) {
+					stopped = true
 				}
 				return false
 			}
@@ -6733,12 +6775,15 @@ func (c *postUseCollector) collectExprWithCalled(
 	return stopped || c.shouldStopCollecting(dominates, state)
 }
 
-func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, callArgs []ast.Expr, state *postFlowState) {
+func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, callArgs []ast.Expr, state *postFlowState) bool {
 	if lit == nil || lit.Body == nil {
-		return
+		return false
 	}
 	info := c.ctx.pkg.TypesInfo
 	isSyncIIFE := hasSyncIIFE(c.curScope, lit)
+	if isSyncIIFE && c.activeSyncIIFEs[lit] {
+		return false
+	}
 	paramBindings := matchDirectFuncLitParamArgs(info, lit.Type, callArgs)
 
 	canInheritVar := func(v *types.Var) bool {
@@ -6751,9 +6796,13 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 
 	var inheritable []trackedAlias
 	var inheritablePaths []guardPath
-	addInheritable := func(a trackedAlias) {
-		if !containsGuardPath(inheritablePaths, a.path) {
+	var childAliasPaths []guardPath
+	addChildAlias := func(a trackedAlias, recordInheritable bool) {
+		if !containsGuardPath(childAliasPaths, a.path) {
 			inheritable = append(inheritable, a)
+			childAliasPaths = append(childAliasPaths, a.path)
+		}
+		if recordInheritable && !containsGuardPath(inheritablePaths, a.path) {
 			inheritablePaths = append(inheritablePaths, a.path)
 		}
 	}
@@ -6781,13 +6830,16 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 					c.noteStoppedAliasUse(a)
 				}
 			}
+			if isSyncIIFE {
+				addChildAlias(a.clone(), false)
+			}
 			continue
 		}
 		if isSyncIIFE {
-			addInheritable(a.clone())
+			addChildAlias(a.clone(), true)
 		} else if len(a.path.segs) == 0 && a.path.root != nil && !isPackageScopeVar(a.path.root) &&
 			canInheritVarInClosure(a.path.root, lit, c.activeLoops, c.curScope) {
-			addInheritable(a.clone())
+			addChildAlias(a.clone(), true)
 		}
 		// Direct FuncLit invocation arguments are evaluated synchronously at the
 		// call/go/defer site under [R-COPY] regardless of later writes to the arg var.
@@ -6796,10 +6848,10 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 			if exprMatchesPath(info, arg, a.path) {
 				paramPath := bareVarPath(pb.param)
 				if isPtrOrMapType(paramPath.typ) {
-					addInheritable(trackedAlias{
+					addChildAlias(trackedAlias{
 						path:        paramPath,
 						invalidated: a.invalidated,
-					})
+					}, true)
 				}
 				continue
 			}
@@ -6830,19 +6882,19 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 					prefSafe[k] = c.isPrefixSafeAtSegLen(*a, srcSegLen)
 				}
 			}
-			addInheritable(trackedAlias{
+			addChildAlias(trackedAlias{
 				path:        rebased,
 				prefixes:    prefs,
 				prefixSafe:  prefSafe,
 				invalidated: a.invalidated,
-			})
+			}, true)
 		}
 	}
 	if len(inheritable) == 0 {
-		return
+		return false
 	}
-	if stmtListHasUseAliases(info, lit.Body.List, inheritablePaths, nil) ||
-		stmtListHasClosureOnlyUseAliases(info, lit.Body.List, inheritablePaths) {
+	if len(inheritablePaths) > 0 && (stmtListHasUseAliases(info, lit.Body.List, inheritablePaths, nil) ||
+		stmtListHasClosureOnlyUseAliases(info, lit.Body.List, inheritablePaths)) {
 		c.sawInheritableClosureUse = true
 	}
 
@@ -6988,14 +7040,34 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 	savedFuncSuppressed := c.inFuncSuppressed
 	savedInClosure := c.inClosure
 	savedDirectUse := c.directUseRecorded
+	savedReturnExits := c.iifeReturnExits
+	savedDeferCalls := c.iifeDeferCalls
+	savedRecoverDefer := c.iifeHasRecoverDefer
 
-	c.curScope = collectFuncScopeInfo(info, c.ctx.file, lit, lit.Type, lit.Body, savedScope)
+	var returnExits []*postFlowState
+	var deferCalls []*ast.CallExpr
+	iifeScope := collectFuncScopeInfo(info, c.ctx.file, lit, lit.Type, lit.Body, savedScope)
+
+	c.curScope = iifeScope
 	c.activeLoops = make(map[ast.Node]bool)
 	c.breakStack = nil
 	c.continueStack = nil
 	c.inFuncSuppressed = savedFuncSuppressed || c.ctx.noLint.hasFunc(lit)
 	c.inClosure = true
 	c.directUseRecorded = false
+	if isSyncIIFE {
+		if c.activeSyncIIFEs == nil {
+			c.activeSyncIIFEs = make(map[*ast.FuncLit]bool)
+		}
+		c.activeSyncIIFEs[lit] = true
+		c.iifeReturnExits = &returnExits
+		c.iifeDeferCalls = &deferCalls
+		c.iifeHasRecoverDefer = false
+	} else {
+		c.iifeReturnExits = nil
+		c.iifeDeferCalls = nil
+		c.iifeHasRecoverDefer = false
+	}
 
 	c.collectStmtList(lit.Body.List, false, closureState)
 
@@ -7006,6 +7078,9 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 		}
 	}
 
+	if isSyncIIFE {
+		delete(c.activeSyncIIFEs, lit)
+	}
 	c.curScope = savedScope
 	c.activeLoops = savedLoops
 	c.breakStack = savedBreakStack
@@ -7013,6 +7088,197 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 	c.inFuncSuppressed = savedFuncSuppressed
 	c.inClosure = savedInClosure
 	c.directUseRecorded = savedDirectUse
+	c.iifeReturnExits = savedReturnExits
+	c.iifeDeferCalls = savedDeferCalls
+	c.iifeHasRecoverDefer = savedRecoverDefer
+
+	if !isSyncIIFE || iifeScope.hasGoto {
+		return false
+	}
+	exits := returnExits
+	if !stmtListExitsEarly(info, lit.Body.List) && !allAliasesStoppedByExit(closureState) {
+		exits = append(exits, closureState)
+	}
+	if len(exits) == 0 {
+		return false
+	}
+	joined := joinPostFlowStates(c.ctx.paths, exits)
+	for i := len(deferCalls) - 1; i >= 0; i-- {
+		c.applyCallInvalidation(deferCalls[i], joined, nil, nil)
+	}
+	c.adoptSyncIIFEPostState(lit, joined, state)
+	return true
+}
+
+func allAliasesStoppedByExit(s *postFlowState) bool {
+	if s == nil || len(s.aliases) == 0 {
+		return false
+	}
+	for _, a := range s.aliases {
+		if !a.stopped || a.stopReason != aliasStoppedByExit {
+			return false
+		}
+	}
+	return true
+}
+
+func isGuardPathCapturedForLit(gp guardPath, lit *ast.FuncLit) bool {
+	if !isCapturedVarForLit(gp.root, lit) {
+		return false
+	}
+	for _, seg := range gp.segs {
+		if (seg.kind == segIndexVar || seg.kind == segIndexPath) && seg.indexVar != nil && !isCapturedVarForLit(seg.indexVar, lit) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *postUseCollector) adoptSyncIIFEPostState(lit *ast.FuncLit, joined, dst *postFlowState) {
+	keepCapturedVar := func(v *types.Var) bool {
+		return v != nil && isCapturedVarForLit(v, lit)
+	}
+	keepCapturedPath := func(id pathID) bool {
+		return isGuardPathCapturedForLit(c.ctx.paths.get(id), lit)
+	}
+
+	nextAliases := make([]trackedAlias, 0, len(dst.aliases))
+	for _, a := range joined.aliases {
+		if isGuardPathCapturedForLit(a.path, lit) {
+			nextAliases = append(nextAliases, a.clone())
+		}
+	}
+	dst.aliases = nextAliases
+
+	nextClosures := make(map[pathID][]*ast.FuncLit, len(joined.closures))
+	for id, lits := range joined.closures {
+		if keepCapturedPath(id) && len(lits) > 0 {
+			nextClosures[id] = slices.Clone(lits)
+		}
+	}
+	dst.closures = nextClosures
+
+	nextAddrs := make(map[pathID][]pathID, len(joined.addrAliases))
+	for id, tgts := range joined.addrAliases {
+		if !keepCapturedPath(id) {
+			continue
+		}
+		var kept []pathID
+		for _, tid := range tgts {
+			if keepCapturedPath(tid) {
+				kept = append(kept, tid)
+			}
+		}
+		if len(kept) > 0 {
+			nextAddrs[id] = kept
+		}
+	}
+	dst.addrAliases = nextAddrs
+
+	filterPathSet := func(src map[pathID]bool) map[pathID]bool {
+		out := make(map[pathID]bool, len(src))
+		for id := range src {
+			if keepCapturedPath(id) {
+				out[id] = true
+			}
+		}
+		return out
+	}
+	dst.nonNilPaths = filterPathSet(joined.nonNilPaths)
+	dst.indepNonNil = filterPathSet(joined.indepNonNil)
+	dst.knownNilPaths = filterPathSet(joined.knownNilPaths)
+	dst.allElemsNonNil = filterPathSet(joined.allElemsNonNil)
+
+	var nextBoolLinks map[*types.Var]*boolGuardLink
+	for v, link := range joined.boolNilLinks {
+		if !keepCapturedVar(v) {
+			continue
+		}
+		if filtered := filterBoolGuardLink(c.ctx.paths, link, keepCapturedPath, keepCapturedVar); filtered != nil {
+			if nextBoolLinks == nil {
+				nextBoolLinks = make(map[*types.Var]*boolGuardLink)
+			}
+			nextBoolLinks[v] = filtered
+		}
+	}
+	dst.boolNilLinks = nextBoolLinks
+
+	var nextErrLinks map[pathID]*types.Var
+	for id, ev := range joined.errLinks {
+		if keepCapturedPath(id) && keepCapturedVar(ev) {
+			if nextErrLinks == nil {
+				nextErrLinks = make(map[pathID]*types.Var)
+			}
+			nextErrLinks[id] = ev
+		}
+	}
+	dst.errLinks = nextErrLinks
+	dst.eqAliases = filterEqPartition(joined.eqAliases, keepCapturedPath)
+}
+
+func isRecoverablePanicCall(info *types.Info, expr ast.Expr) bool {
+	if isPanicCall(info, expr) {
+		return true
+	}
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	fn := calledFunc(info, call.Fun)
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "log" {
+		return false
+	}
+	switch fn.Name() {
+	case "Panic", "Panicf", "Panicln":
+		return true
+	default:
+		return false
+	}
+}
+
+func deferCallMayRecover(info *types.Info, call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	fun := unwrapParens(call.Fun)
+	if lit, ok := fun.(*ast.FuncLit); ok {
+		return funcLitDirectlyCallsRecover(info, lit)
+	}
+	if id, ok := fun.(*ast.Ident); ok {
+		if _, isBuiltin := info.ObjectOf(id).(*types.Builtin); isBuiltin {
+			return false
+		}
+	}
+	return true
+}
+
+func funcLitDirectlyCallsRecover(info *types.Info, lit *ast.FuncLit) bool {
+	if lit == nil || lit.Body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		if _, isNestedLit := n.(*ast.FuncLit); isNestedLit {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		id, ok := unwrapParens(call.Fun).(*ast.Ident)
+		if !ok || id.Name != "recover" {
+			return true
+		}
+		if _, isBuiltin := info.Uses[id].(*types.Builtin); isBuiltin {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (c *postUseCollector) isPathSafeInPostState(gp guardPath, state *postFlowState) bool {
@@ -12836,6 +13102,7 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, fa
 	savedFactsOnly := ctx.factsOnly
 	savedReturns := ctx.returnExitFacts
 	savedDefers := ctx.iifeDeferCalls
+	savedRecoverDefer := ctx.iifeHasRecoverDefer
 
 	var returnExits []map[pathID]ptrFacts
 	var deferCalls []*ast.CallExpr
@@ -12850,6 +13117,7 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, fa
 	ctx.factsOnly = true
 	ctx.returnExitFacts = &returnExits
 	ctx.iifeDeferCalls = &deferCalls
+	ctx.iifeHasRecoverDefer = false
 
 	fallthroughFacts, exited := scanStmtListGuards(ctx, lit.Body.List, iifeFacts)
 
@@ -12862,6 +13130,7 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, fa
 	ctx.factsOnly = savedFactsOnly
 	ctx.returnExitFacts = savedReturns
 	ctx.iifeDeferCalls = savedDefers
+	ctx.iifeHasRecoverDefer = savedRecoverDefer
 
 	exits := returnExits
 	if !exited {
@@ -13575,11 +13844,198 @@ func recordUnconditionalDerefsInner(ctx *fileGuardCtx, facts map[pathID]ptrFacts
 }
 
 func applyCondTrueFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr) {
-	applyCondFacts(ctx, facts, cond, true)
+	whenTrue, _ := evalCondFacts(ctx, facts, cond)
+	replaceFacts(facts, whenTrue)
 }
 
 func applyCondFalseFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr) {
-	applyCondFacts(ctx, facts, cond, false)
+	_, whenFalse := evalCondFacts(ctx, facts, cond)
+	replaceFacts(facts, whenFalse)
+}
+
+func replaceFacts(dst, src map[pathID]ptrFacts) {
+	clear(dst)
+	maps.Copy(dst, src)
+}
+
+type condBranchState struct {
+	facts     map[pathID]ptrFacts
+	eqPairs   [][2]guardPath
+	uneqPairs [][2]guardPath
+}
+
+func (s condBranchState) clone() condBranchState {
+	return condBranchState{
+		facts:     maps.Clone(s.facts),
+		eqPairs:   slices.Clone(s.eqPairs),
+		uneqPairs: slices.Clone(s.uneqPairs),
+	}
+}
+
+func condPairEqual(a, b [2]guardPath) bool {
+	return (a[0].equal(b[0]) && a[1].equal(b[1])) || (a[0].equal(b[1]) && a[1].equal(b[0]))
+}
+
+func appendUniqueCondPairs(base, extra [][2]guardPath) [][2]guardPath {
+	for _, p := range extra {
+		found := false
+		for _, existing := range base {
+			if condPairEqual(existing, p) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			base = append(base, p)
+		}
+	}
+	return base
+}
+
+func intersectCondPairs(a, b [][2]guardPath) [][2]guardPath {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out [][2]guardPath
+	for _, pa := range a {
+		for _, pb := range b {
+			if condPairEqual(pa, pb) {
+				out = appendUniqueCondPairs(out, [][2]guardPath{pa})
+				break
+			}
+		}
+	}
+	return out
+}
+
+func joinCondBranchStates(paths *pathTable, a, b condBranchState) condBranchState {
+	return condBranchState{
+		facts:     joinFacts(paths, a.facts, b.facts),
+		eqPairs:   intersectCondPairs(a.eqPairs, b.eqPairs),
+		uneqPairs: intersectCondPairs(a.uneqPairs, b.uneqPairs),
+	}
+}
+
+func filterCondPairsForVar(pairs [][2]guardPath, targetVar *types.Var) [][2]guardPath {
+	if len(pairs) == 0 || targetVar == nil {
+		return pairs
+	}
+	var out [][2]guardPath
+	for _, p := range pairs {
+		if p[0].root == targetVar || p[0].usesIndexVar(targetVar) ||
+			p[1].root == targetVar || p[1].usesIndexVar(targetVar) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func condLeafHasPotentialCall(info *types.Info, expr ast.Expr, branchErrorsAs map[*ast.CallExpr]bool) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if branchErrorsAs[call] {
+			return true
+		}
+		if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+			return true
+		}
+		if id, ok := unwrapParens(call.Fun).(*ast.Ident); ok {
+			if b, isBuiltin := info.ObjectOf(id).(*types.Builtin); isBuiltin {
+				switch b.Name() {
+				case "len", "cap", "complex", "real", "imag", "min", "max":
+					return true
+				}
+			}
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+// evalCondFacts evaluates cond in Go's left-to-right short-circuit order,
+// applying leaf side effects (dereferences, sync IIFEs/closures, escaping
+// address-taken arguments, container mutations) before each leaf's branch
+// refinements, and returns the resulting (whenTrue, whenFalse) fact maps.
+func evalCondFacts(ctx *fileGuardCtx, in map[pathID]ptrFacts, cond ast.Expr) (whenTrue, whenFalse map[pathID]ptrFacts) {
+	if cond == nil {
+		return maps.Clone(in), maps.Clone(in)
+	}
+	tState, fState := evalCondBranch(ctx, condBranchState{facts: maps.Clone(in)}, cond)
+	return tState.facts, fState.facts
+}
+
+func evalCondBranch(ctx *fileGuardCtx, in condBranchState, cond ast.Expr) (whenTrue, whenFalse condBranchState) {
+	if cond == nil {
+		return in.clone(), in.clone()
+	}
+	info := ctx.pkg.TypesInfo
+	expr := unwrapParens(cond)
+	switch e := expr.(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			t, f := evalCondBranch(ctx, in, e.X)
+			return f, t
+		}
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.LAND:
+			aTrue, aFalse := evalCondBranch(ctx, in, e.X)
+			if val, isConst := boolConstValue(info, e.X); isConst {
+				if !val {
+					return aTrue, aFalse
+				}
+				return evalCondBranch(ctx, aTrue, e.Y)
+			}
+			bTrue, bFalse := evalCondBranch(ctx, aTrue, e.Y)
+			return bTrue, joinCondBranchStates(ctx.paths, aFalse, bFalse)
+		case token.LOR:
+			aTrue, aFalse := evalCondBranch(ctx, in, e.X)
+			if val, isConst := boolConstValue(info, e.X); isConst {
+				if val {
+					return aTrue, aFalse
+				}
+				return evalCondBranch(ctx, aFalse, e.Y)
+			}
+			bTrue, bFalse := evalCondBranch(ctx, aFalse, e.Y)
+			return joinCondBranchStates(ctx.paths, aTrue, bTrue), bFalse
+		case token.EQL, token.NEQ:
+			if other, val, isBoolConst := matchBoolConstComparison(info, e); isBoolConst {
+				oTrue, oFalse := evalCondBranch(ctx, in, other)
+				if (e.Op == token.EQL) == val {
+					return oTrue, oFalse
+				}
+				return oFalse, oTrue
+			}
+		}
+	}
+
+	// Atomic sub-expression: apply side effects FIRST, then branch refinements.
+	base := in.clone()
+	recordUnconditionalDerefs(ctx, base.facts, expr)
+	applyClosureCallsInExpr(ctx, base.facts, expr, callSiteNormal)
+	branchErrorsAs := collectBranchControlledErrorsAsCalls(info, expr)
+	invalidateAddrTakenVarsWithSkip(ctx, base.facts, expr, false, branchErrorsAs)
+	invalidateMapMutationCall(ctx, base.facts, expr)
+	invalidateAppendAndCopyCallsInExpr(ctx, base.facts, expr)
+	if (len(base.eqPairs) > 0 || len(base.uneqPairs) > 0) && condLeafHasPotentialCall(info, expr, branchErrorsAs) {
+		base.eqPairs = nil
+		base.uneqPairs = nil
+	}
+
+	tState := base.clone()
+	applyAtomicCondFacts(ctx, &tState, expr, true)
+	fState := base.clone()
+	applyAtomicCondFacts(ctx, &fState, expr, false)
+	return tState, fState
 }
 
 func knownNonNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func(guardPath) bool {
@@ -13628,7 +14084,16 @@ func knownNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func(guardP
 	}
 }
 
-func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr, condTrue bool) {
+// applyPureCondFacts applies branch refinements for cond without re-evaluating
+// expression side effects (used for tagged switch cases where tag was evaluated
+// once at the switch header).
+func applyPureCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr, condTrue bool) {
+	st := condBranchState{facts: facts}
+	applyAtomicCondFacts(ctx, &st, cond, condTrue)
+}
+
+func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr, condTrue bool) {
+	facts := st.facts
 	info := ctx.pkg.TypesInfo
 	boolLinks := factsBoolNilLinks(ctx.paths, facts)
 	knownNonNil := knownNonNilFromFacts(ctx, facts)
@@ -13663,6 +14128,8 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 	for _, ptrVar := range collectCondMayMatchErrorsAsTargets(info, cond, condTrue, boolLinks) {
 		unlinkEqAlias(facts, ctx.paths.bareVar(ptrVar))
 		invalidateStrictSubPathsForVar(ctx, facts, ptrVar)
+		st.eqPairs = filterCondPairsForVar(st.eqPairs, ptrVar)
+		st.uneqPairs = filterCondPairsForVar(st.uneqPairs, ptrVar)
 	}
 	for _, ptrVar := range collectCondMayMatchErrorsAsTargets(info, cond, condTrue, nil) {
 		clearPendingVarLinks(facts, ptrVar)
@@ -13734,36 +14201,94 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 			facts[memberID] = ppf
 		}
 	}
-	// Propagate newly unlocked non-nil facts (from err == nil, errors.As, etc.)
-	// across p == q equal-edges in the same condition.
 	if pairs := collectCondEqualPointerPairs(info, cond, condTrue); len(pairs) > 0 {
-		changed := true
-		for changed {
-			changed = false
-			for _, pair := range pairs {
-				aNonNil := knownNonNil(pair[0])
-				bNonNil := knownNonNil(pair[1])
-				if aNonNil && !bNonNil {
-					for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(pair[1])) {
-						pf := facts[memberID]
-						if !isProvenNonNil(pf) {
-							pf.nilGuarded = true
-							pf.knownNil = false
-							pf.localNilEvidence = false
-							facts[memberID] = pf
-							changed = true
-						}
+		st.eqPairs = appendUniqueCondPairs(st.eqPairs, pairs)
+	}
+	if pairs := collectCondUnequalPointerPairs(info, cond, condTrue); len(pairs) > 0 {
+		st.uneqPairs = appendUniqueCondPairs(st.uneqPairs, pairs)
+	}
+	propagateCondPairs(ctx, st)
+}
+
+func propagateCondPairs(ctx *fileGuardCtx, st *condBranchState) {
+	if len(st.eqPairs) == 0 && len(st.uneqPairs) == 0 {
+		return
+	}
+	facts := st.facts
+	knownNonNil := knownNonNilFromFacts(ctx, facts)
+	markNonNil := func(gp guardPath) bool {
+		changed := false
+		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
+			pf := facts[memberID]
+			if !isProvenNonNil(pf) {
+				pf.nilGuarded = true
+				pf.knownNil = false
+				pf.localNilEvidence = false
+				facts[memberID] = pf
+				changed = true
+			}
+		}
+		return changed
+	}
+	markKnownNil := func(gp guardPath) bool {
+		changed := false
+		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
+			pf := facts[memberID]
+			if !pf.knownNil && !isProvenNonNil(pf) {
+				facts[memberID] = ptrFacts{
+					boolLink:         pf.boolLink,
+					knownNil:         true,
+					localNilEvidence: true,
+					originExported:   pf.originExported,
+					accumulatedDepth: pf.accumulatedDepth,
+					closureLits:      pf.closureLits,
+					addrTargets:      pf.addrTargets,
+					methodRecvPaths:  pf.methodRecvPaths,
+					eqAliases:        pf.eqAliases,
+					eqDiverged:       pf.eqDiverged,
+				}
+				changed = true
+			}
+		}
+		return changed
+	}
+	changed := true
+	for changed {
+		changed = false
+		knownNil := knownNilFromFacts(ctx, facts)
+		for _, pair := range st.uneqPairs {
+			if knownNil != nil && knownNil(pair[0]) && !knownNonNil(pair[1]) {
+				if markNonNil(pair[1]) {
+					changed = true
+				}
+			}
+			if knownNil != nil && knownNil(pair[1]) && !knownNonNil(pair[0]) {
+				if markNonNil(pair[0]) {
+					changed = true
+				}
+			}
+		}
+		for _, pair := range st.eqPairs {
+			aNonNil := knownNonNil(pair[0])
+			bNonNil := knownNonNil(pair[1])
+			if aNonNil && !bNonNil {
+				if markNonNil(pair[1]) {
+					changed = true
+				}
+			} else if bNonNil && !aNonNil {
+				if markNonNil(pair[0]) {
+					changed = true
+				}
+			} else if knownNil != nil {
+				aNil := knownNil(pair[0])
+				bNil := knownNil(pair[1])
+				if aNil && !bNil {
+					if markKnownNil(pair[1]) {
+						changed = true
 					}
-				} else if bNonNil && !aNonNil {
-					for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(pair[0])) {
-						pf := facts[memberID]
-						if !isProvenNonNil(pf) {
-							pf.nilGuarded = true
-							pf.knownNil = false
-							pf.localNilEvidence = false
-							facts[memberID] = pf
-							changed = true
-						}
+				} else if bNil && !aNil {
+					if markKnownNil(pair[0]) {
+						changed = true
 					}
 				}
 			}
@@ -16994,6 +17519,7 @@ func runFactsOnlyPruned(ctx *fileGuardCtx, guardStmt *ast.IfStmt, fn func()) {
 	savedLoops := ctx.activeLoops
 	savedReturns := ctx.returnExitFacts
 	savedDefers := ctx.iifeDeferCalls
+	savedRecoverDefer := ctx.iifeHasRecoverDefer
 
 	ctx.factsOnly = true
 	ctx.pruneGuard = guardStmt
@@ -17003,6 +17529,7 @@ func runFactsOnlyPruned(ctx *fileGuardCtx, guardStmt *ast.IfStmt, fn func()) {
 	ctx.activeLoops = make(map[ast.Node]bool)
 	ctx.returnExitFacts = nil
 	ctx.iifeDeferCalls = nil
+	ctx.iifeHasRecoverDefer = false
 
 	fn()
 
@@ -17014,13 +17541,13 @@ func runFactsOnlyPruned(ctx *fileGuardCtx, guardStmt *ast.IfStmt, fn func()) {
 	ctx.activeLoops = savedLoops
 	ctx.returnExitFacts = savedReturns
 	ctx.iifeDeferCalls = savedDefers
+	ctx.iifeHasRecoverDefer = savedRecoverDefer
 }
 
 func evalOtherIfExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.IfStmt) []map[pathID]ptrFacts {
 	var exits []map[pathID]ptrFacts
 	runFactsOnlyPruned(ctx, guardStmt, func() {
-		thenFacts := maps.Clone(f.entryFacts)
-		applyCondTrueFacts(ctx, thenFacts, f.ifStmt.Cond)
+		thenFacts, elseFacts := evalCondFacts(ctx, f.entryFacts, f.ifStmt.Cond)
 		if f.ifStmt.Body != nil {
 			thenOut, thenExited := scanStmtListGuards(ctx, f.ifStmt.Body.List, thenFacts)
 			if !thenExited {
@@ -17030,8 +17557,6 @@ func evalOtherIfExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.IfStmt
 			exits = append(exits, thenFacts)
 		}
 
-		elseFacts := maps.Clone(f.entryFacts)
-		applyCondFalseFacts(ctx, elseFacts, f.ifStmt.Cond)
 		if f.ifStmt.Else == nil {
 			exits = append(exits, elseFacts)
 		} else {
@@ -17094,23 +17619,12 @@ func evalOtherSelectExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast.If
 	return exits
 }
 
-func applyForCondEvalFacts(ctx *fileGuardCtx, out map[pathID]ptrFacts, cond ast.Expr) {
-	if cond == nil {
-		return
-	}
-	recordUnconditionalDerefs(ctx, out, cond)
-	applyClosureCallsInExpr(ctx, out, cond, callSiteNormal)
-	branchErrorsAs := collectBranchControlledErrorsAsCalls(ctx.pkg.TypesInfo, cond)
-	invalidateAddrTakenVarsWithSkip(ctx, out, cond, false, branchErrorsAs)
-}
-
 func buildForIterBodyFacts(ctx *fileGuardCtx, s *ast.ForStmt, headFacts map[pathID]ptrFacts) map[pathID]ptrFacts {
-	out := maps.Clone(headFacts)
 	if s.Cond != nil {
-		applyForCondEvalFacts(ctx, out, s.Cond)
-		applyCondTrueFacts(ctx, out, s.Cond)
+		out, _ := evalCondFacts(ctx, headFacts, s.Cond)
+		return out
 	}
-	return out
+	return maps.Clone(headFacts)
 }
 
 func invalidateRangeHeaderTarget(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs ast.Expr) {
@@ -17331,6 +17845,7 @@ func evalLoopBodyPasses(
 	savedFrames := ctx.enclosingFrames
 	savedReturns := ctx.returnExitFacts
 	savedDefers := ctx.iifeDeferCalls
+	savedRecoverDefer := ctx.iifeHasRecoverDefer
 	savedPrune := ctx.pruneGuard
 	savedBreaks := ctx.breakStack
 	savedConts := ctx.continueStack
@@ -17340,6 +17855,7 @@ func evalLoopBodyPasses(
 	ctx.enclosingFrames = nil
 	ctx.returnExitFacts = nil
 	ctx.iifeDeferCalls = nil
+	ctx.iifeHasRecoverDefer = false
 	if !savedFactsOnly {
 		ctx.pruneGuard = nil
 		ctx.breakStack = nil
@@ -17353,6 +17869,7 @@ func evalLoopBodyPasses(
 		ctx.enclosingFrames = savedFrames
 		ctx.returnExitFacts = savedReturns
 		ctx.iifeDeferCalls = savedDefers
+		ctx.iifeHasRecoverDefer = savedRecoverDefer
 		ctx.pruneGuard = savedPrune
 		ctx.breakStack = savedBreaks
 		ctx.continueStack = savedConts
@@ -17445,9 +17962,7 @@ func evalForLoopFacts(
 	if s.Cond != nil {
 		if val, isConst := boolConstValue(info, s.Cond); isConst && !val {
 			head := maps.Clone(preLoopFacts)
-			applyForCondEvalFacts(ctx, head, s.Cond)
-			exit := maps.Clone(head)
-			applyCondFalseFacts(ctx, exit, s.Cond)
+			_, exit := evalCondFacts(ctx, preLoopFacts, s.Cond)
 			return head, exit, false
 		}
 	}
@@ -17461,12 +17976,11 @@ func evalForLoopFacts(
 
 	if s.Body == nil {
 		head := maps.Clone(preLoopFacts)
-		applyForCondEvalFacts(ctx, head, s.Cond)
 		if alwaysEnters {
-			return head, head, true
+			trueFacts, _ := evalCondFacts(ctx, preLoopFacts, s.Cond)
+			return head, trueFacts, true
 		}
-		exit := maps.Clone(head)
-		applyCondFalseFacts(ctx, exit, s.Cond)
+		_, exit := evalCondFacts(ctx, preLoopFacts, s.Cond)
 		return head, exit, false
 	}
 
@@ -17476,14 +17990,11 @@ func evalForLoopFacts(
 	for _, edge := range postPost {
 		convergedHead = joinFacts(ctx.paths, convergedHead, edge)
 	}
-	applyForCondEvalFacts(ctx, convergedHead, s.Cond)
 
 	var exitEdges []map[pathID]ptrFacts
 	if !alwaysEnters {
 		addCondFalse := func(head map[pathID]ptrFacts) {
-			out := maps.Clone(head)
-			applyForCondEvalFacts(ctx, out, s.Cond)
-			applyCondFalseFacts(ctx, out, s.Cond)
+			_, out := evalCondFacts(ctx, head, s.Cond)
 			exitEdges = append(exitEdges, out)
 		}
 		addCondFalse(preLoopFacts)
@@ -17547,12 +18058,7 @@ func evalOtherLoopBreakExits(ctx *fileGuardCtx, f enclosingFrame, guardStmt *ast
 		}
 		if !alwaysEnters {
 			addCondFalse := func(head map[pathID]ptrFacts) {
-				out := maps.Clone(head)
-				recordUnconditionalDerefs(ctx, out, s.Cond)
-				applyClosureCallsInExpr(ctx, out, s.Cond, callSiteNormal)
-				branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
-				invalidateAddrTakenVarsWithSkip(ctx, out, s.Cond, false, branchErrorsAs)
-				applyCondFalseFacts(ctx, out, s.Cond)
+				_, out := evalCondFacts(ctx, head, s.Cond)
 				exits = append(exits, out)
 			}
 			addCondFalse(f.preLoopFacts)

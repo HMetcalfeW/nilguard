@@ -216,13 +216,13 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 		return fmt.Errorf("verify pin for %s: %w", spec.Name, err)
 	}
 
+	if err := checkCleanLocalGitConfig(resolvedDir, repoDir, spec.Name); err != nil {
+		return err
+	}
+
 	headSHA, err := gitRevParse(resolvedDir, "HEAD^{commit}")
 	if err != nil {
 		return fmt.Errorf("verify pin for %s in %s: resolve HEAD: %w", spec.Name, repoDir, err)
-	}
-
-	if err := checkCleanLocalGitConfig(resolvedDir, repoDir, spec.Name); err != nil {
-		return err
 	}
 
 	commit := strings.TrimSpace(spec.Commit)

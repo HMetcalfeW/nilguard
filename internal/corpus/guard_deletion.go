@@ -197,6 +197,7 @@ type fileGuardCtx struct {
 	factsOnly           bool
 	returnExitFacts     *[]map[pathID]ptrFacts
 	iifeDeferCalls      *[]*ast.CallExpr
+	iifeHasRecoverDefer bool
 	activeSyncIIFEs     map[*ast.FuncLit]bool
 	funcSuppressed      bool
 	funcEndLine         int
@@ -759,23 +760,26 @@ func scanStmtListGuards(
 			}
 		}
 		if ctx.factsOnly && ctx.pruneGuard != nil && stmt == ctx.pruneGuard {
+			if ctx.pruneGuard.Body != nil {
+				esc := collectEscapingBranchTargets(ctx.pruneGuard.Body.List)
+				if len(esc.breaks) > 0 || len(esc.continues) > 0 {
+					thenFacts, _ := evalCondFacts(ctx, cur, ctx.pruneGuard.Cond)
+					scanStmtListGuards(ctx, ctx.pruneGuard.Body.List, thenFacts)
+				}
+			}
 			return cur, true
 		}
 		if ifStmt, ok := stmt.(*ast.IfStmt); ok && !ctx.factsOnly {
 			if inspectGuardIf(ctx, ifStmt, trailing, cur) {
-				// Condition executes unconditionally before entering body or falling through.
-				recordUnconditionalDerefs(ctx, cur, ifStmt.Cond)
-				applyClosureCallsInExpr(ctx, cur, ifStmt.Cond, callSiteNormal)
-				invalidateAddrTakenVars(ctx, cur, ifStmt.Cond, false)
+				// Evaluate condition left-to-right to produce branch-true and fallthrough facts.
+				thenFacts, fallthroughFacts := evalCondFacts(ctx, cur, ifStmt.Cond)
 
 				// Scan nested guards and closures inside the guard body with branch-true facts.
 				if ifStmt.Body != nil {
-					thenFacts := maps.Clone(cur)
-					applyCondTrueFacts(ctx, thenFacts, ifStmt.Cond)
 					scanStmtListGuards(ctx, ifStmt.Body.List, thenFacts)
 				}
 
-				applyCondFalseFacts(ctx, cur, ifStmt.Cond)
+				cur = fallthroughFacts
 				continue
 			}
 			if reason := classifyUnsupportedGuard(ctx, ifStmt, trailing, cur); reason != "" {
@@ -898,6 +902,9 @@ func scanNestedStmtGuardsWithLabel(
 		updateFactsForSimpleStmt(ctx, facts, s)
 		if ctx.iifeDeferCalls != nil && !unreachable && s.Call != nil {
 			*ctx.iifeDeferCalls = append(*ctx.iifeDeferCalls, s.Call)
+			if deferCallMayRecover(info, s.Call) {
+				ctx.iifeHasRecoverDefer = true
+			}
 		}
 		return facts, false
 
@@ -913,7 +920,13 @@ func scanNestedStmtGuardsWithLabel(
 
 	case *ast.ExprStmt:
 		updateFactsForSimpleStmt(ctx, facts, s)
-		return facts, isTerminatingCall(info, s.X)
+		if isTerminatingCall(info, s.X) {
+			if ctx.returnExitFacts != nil && !unreachable && ctx.iifeHasRecoverDefer && isRecoverablePanicCall(info, s.X) {
+				*ctx.returnExitFacts = append(*ctx.returnExitFacts, maps.Clone(facts))
+			}
+			return facts, true
+		}
+		return facts, false
 
 	default:
 		updateFactsForSimpleStmt(ctx, facts, stmt)
@@ -932,13 +945,8 @@ func scanIfStmtGuards(
 		updateFactsForSimpleStmt(ctx, initFacts, s.Init)
 	}
 	scanExprFuncLits(ctx, s.Cond, initFacts)
-	recordUnconditionalDerefs(ctx, initFacts, s.Cond)
-	applyClosureCallsInExpr(ctx, initFacts, s.Cond, callSiteNormal)
-	branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
-	invalidateAddrTakenVarsWithSkip(ctx, initFacts, s.Cond, false, branchErrorsAs)
+	thenFacts, elseFacts := evalCondFacts(ctx, initFacts, s.Cond)
 
-	thenFacts := maps.Clone(initFacts)
-	applyCondTrueFacts(ctx, thenFacts, s.Cond)
 	thenExit, thenExits := thenFacts, false
 	if s.Body != nil {
 		if !ctx.factsOnly {
@@ -956,8 +964,6 @@ func scanIfStmtGuards(
 	}
 
 	// Never treat an `else if` as a standalone guard; only scan inside its branches.
-	elseFacts := maps.Clone(initFacts)
-	applyCondFalseFacts(ctx, elseFacts, s.Cond)
 	elseExit, elseExits := elseFacts, false
 	if s.Else != nil {
 		if !ctx.factsOnly {
@@ -1225,7 +1231,6 @@ func scanForStmtGuards(
 		invalidateMutatedVars(ctx, loopHeadFacts, s.Cond)
 		invalidateMutatedVars(ctx, loopHeadFacts, s.Post)
 		invalidateMutatedVars(ctx, loopHeadFacts, s.Body)
-		applyForCondEvalFacts(ctx, loopHeadFacts, s.Cond)
 
 		exitFacts = maps.Clone(facts)
 		if s.Init != nil {
@@ -1244,8 +1249,7 @@ func scanForStmtGuards(
 		return exitFacts, exitsEarly
 	}
 
-	bodyFacts := maps.Clone(loopHeadFacts)
-	applyCondTrueFacts(ctx, bodyFacts, s.Cond)
+	bodyFacts, _ := evalCondFacts(ctx, loopHeadFacts, s.Cond)
 
 	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
 	ctx.continueStack = append(ctx.continueStack, breakTarget{label: label})
@@ -1380,7 +1384,6 @@ func scanCaseClauses(
 	switchNode ast.Node,
 	label string,
 ) ([]map[pathID]ptrFacts, map[pathID]ptrFacts, bool) {
-	info := ctx.pkg.TypesInfo
 	var nonExiting []map[pathID]ptrFacts
 	hasDefault := false
 
@@ -1398,20 +1401,22 @@ func scanCaseClauses(
 			}
 			var matchEdges []map[pathID]ptrFacts
 			for _, expr := range cc.List {
-				var skipErrorsAs map[*ast.CallExpr]bool
-				if tag == nil {
-					skipErrorsAs = collectBranchControlledErrorsAsCalls(info, expr)
-				}
 				scanExprFuncLits(ctx, expr, remaining)
+				if tag == nil {
+					matchFacts, nextRemaining := evalCondFacts(ctx, remaining, expr)
+					matchEdges = append(matchEdges, matchFacts)
+					remaining = nextRemaining
+					continue
+				}
 				recordUnconditionalDerefs(ctx, remaining, expr)
 				applyClosureCallsInExpr(ctx, remaining, expr, callSiteNormal)
-				invalidateAddrTakenVarsWithSkip(ctx, remaining, expr, false, skipErrorsAs)
+				invalidateAddrTakenVars(ctx, remaining, expr, false)
 
 				matchFacts := maps.Clone(remaining)
 				cond := switchCaseCondExpr(tag, expr)
-				applyCondTrueFacts(ctx, matchFacts, cond)
+				applyPureCondFacts(ctx, matchFacts, cond, true)
 				matchEdges = append(matchEdges, matchFacts)
-				applyCondFalseFacts(ctx, remaining, cond)
+				applyPureCondFacts(ctx, remaining, cond, false)
 			}
 			if len(matchEdges) > 0 {
 				joined := matchEdges[0]
@@ -1704,6 +1709,41 @@ func guardExitKind(info *types.Info, body *ast.BlockStmt) string {
 }
 
 func stmtListGuardExitKind(info *types.Info, stmts []ast.Stmt) string {
+	esc := collectEscapingBranchTargets(stmts)
+	if len(esc.breaks) > 0 || len(esc.continues) > 0 || hasEscapingGotoTarget(stmts, esc.gotos) {
+		return ""
+	}
+	return stmtListGuardExitKindInner(info, stmts)
+}
+
+func hasEscapingGotoTarget(stmts []ast.Stmt, gotos []string) bool {
+	if len(gotos) == 0 {
+		return false
+	}
+	defined := make(map[string]bool)
+	for _, st := range stmts {
+		ast.Inspect(st, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if _, isLit := n.(*ast.FuncLit); isLit {
+				return false
+			}
+			if lbl, ok := n.(*ast.LabeledStmt); ok && lbl.Label != nil {
+				defined[lbl.Label.Name] = true
+			}
+			return true
+		})
+	}
+	for _, lbl := range gotos {
+		if !defined[lbl] {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtListGuardExitKindInner(info *types.Info, stmts []ast.Stmt) string {
 	kind := ""
 	for _, stmt := range stmts {
 		if _, isLabeled := stmt.(*ast.LabeledStmt); isLabeled {
@@ -1732,7 +1772,7 @@ func stmtGuardExitKind(info *types.Info, stmt ast.Stmt) string {
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return stmtListGuardExitKind(info, s.List)
+		return stmtListGuardExitKindInner(info, s.List)
 	case *ast.ReturnStmt:
 		return "return"
 	case *ast.ExprStmt:
@@ -1743,7 +1783,11 @@ func stmtGuardExitKind(info *types.Info, stmt ast.Stmt) string {
 		if s.Else == nil {
 			return ""
 		}
-		return mergeGuardExitKinds(guardExitKind(info, s.Body), stmtGuardExitKind(info, s.Else))
+		var bodyKind string
+		if s.Body != nil {
+			bodyKind = stmtListGuardExitKindInner(info, s.Body.List)
+		}
+		return mergeGuardExitKinds(bodyKind, stmtGuardExitKind(info, s.Else))
 	case *ast.SwitchStmt:
 		return switchBodyGuardExitKind(info, s.Body)
 	case *ast.TypeSwitchStmt:
@@ -1769,7 +1813,7 @@ func switchBodyGuardExitKind(info *types.Info, body *ast.BlockStmt) string {
 		if len(cc.List) == 0 {
 			hasDefault = true
 		}
-		if k := stmtListGuardExitKind(info, cc.Body); k != "" {
+		if k := stmtListGuardExitKindInner(info, cc.Body); k != "" {
 			lastFellThrough = false
 			if kind == "" {
 				kind = k

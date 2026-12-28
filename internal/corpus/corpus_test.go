@@ -418,6 +418,29 @@ func TestVerifyRepoPin(t *testing.T) {
 			t.Errorf("VerifyRepoPin(core.checkstat) = %v, want disallowed local git config key core.checkstat error", err)
 		}
 		runGit("config", "--unset", "core.checkstat")
+
+		// Repo-local core.sshCommand must be rejected BEFORE any HEAD^{commit}
+		// object lookup (verified on an unborn repository with no commits).
+		unbornDir := t.TempDir()
+		runUnborn := func(args ...string) {
+			t.Helper()
+			fullArgs := append([]string{"-C", unbornDir}, args...)
+			cmd := exec.Command("git", fullArgs...)
+			cmd.Env = cleanGitEnv()
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git -C %s %v failed: %v\n%s", unbornDir, args, err, string(out))
+			}
+		}
+		runUnborn("init")
+		sshMarker := filepath.Join(t.TempDir(), "ssh-ran")
+		runUnborn("config", "core.sshCommand", "sh -c 'touch "+sshMarker+" && exit 1'")
+		if err := VerifyRepoPin(unbornDir, RepoSpec{Name: "ssh-before-head", Commit: sha1}); err == nil ||
+			!strings.Contains(err.Error(), `disallowed local git config key "core.sshcommand"`) {
+			t.Errorf("VerifyRepoPin(unborn repo with core.sshCommand) = %v, want disallowed local git config key core.sshcommand before HEAD lookup", err)
+		}
+		if _, err := os.Stat(sshMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("core.sshCommand executed (marker stat err = %v)", err)
+		}
 	})
 
 	t.Run("runGitCommand keeps stdout separate from stderr warnings and reports stderr on error", func(t *testing.T) {
@@ -746,7 +769,7 @@ func TestVerifyRepoPin(t *testing.T) {
 			name:    "non-git directory rejected",
 			dir:     t.TempDir(),
 			spec:    RepoSpec{Name: "nongit", Commit: sha2},
-			wantErr: "resolve HEAD",
+			wantErr: "inspect local git config",
 		},
 		{
 			name:    "missing directory rejected",
