@@ -2450,11 +2450,32 @@ func seedDirectFuncLitParamFacts(
 					rebaseSubPathFacts(ctx, childFacts, enclosingFacts, paramPath, srcBase)
 				}
 			}
+			enclEq := eqPartitionFromFacts(enclosingFacts)
+			ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, enclosingFacts, enclEq), pb.arg, paramPath.typ)
+			sb := evalSliceBasesForRHS(info, ctx.paths, enclEq, sliceBasesFromFacts(enclosingFacts), pb.arg)
+			if ci.allElemsNonNil || ci.elemsZeroNilEvidence || ci.knownLenPlusOne > 0 || len(sb) > 0 {
+				pf := childFacts[paramID]
+				if ci.allElemsNonNil {
+					pf.allElemsNonNil = true
+				}
+				if ci.elemsZeroNilEvidence {
+					pf.elemsZeroNilEvidence = true
+					pf.allElemsNonNil = false
+				}
+				if ci.knownLenPlusOne > 0 {
+					pf.knownLenPlusOne = ci.knownLenPlusOne
+				}
+				if len(sb) > 0 {
+					pf.sliceBases = removePathID(sb, paramID)
+				}
+				childFacts[paramID] = pf
+			}
 		}
 
 		if src, srcOK := resolveEqCopyPath(info, pb.arg); srcOK &&
 			isPtrOrMapType(paramPath.typ) == isPtrOrMapType(src.typ) &&
 			isStructType(paramPath.typ) == isStructType(src.typ) &&
+			isSliceType(paramPath.typ) == isSliceType(src.typ) &&
 			src.depth <= maxTrackedPathDepth {
 			if isSyncIIFE || (len(src.segs) == 0 && canInheritVar(src.root)) {
 				srcID := ctx.paths.intern(src)
@@ -2498,9 +2519,11 @@ func seedClosureFacts(
 					allElemsNonNil:       pf.allElemsNonNil,
 					elemsZeroNilEvidence: pf.elemsZeroNilEvidence,
 					zeroElemOverwritten:  pf.zeroElemOverwritten,
+					knownLenPlusOne:      pf.knownLenPlusOne,
 					closureLits:          slices.Clone(pf.closureLits),
 					addrTargets:          slices.Clone(pf.addrTargets),
 					methodRecvPaths:      slices.Clone(pf.methodRecvPaths),
+					sliceBases:           slices.Clone(pf.sliceBases),
 					eqAliases:            slices.Clone(pf.eqAliases),
 					eqDiverged:           clonePeerDiverged(pf.eqDiverged),
 				}
@@ -2516,9 +2539,11 @@ func seedClosureFacts(
 				allElemsNonNil:       pf.allElemsNonNil,
 				elemsZeroNilEvidence: pf.elemsZeroNilEvidence,
 				zeroElemOverwritten:  pf.zeroElemOverwritten,
+				knownLenPlusOne:      pf.knownLenPlusOne,
 				closureLits:          slices.Clone(pf.closureLits),
 				addrTargets:          slices.Clone(pf.addrTargets),
 				methodRecvPaths:      slices.Clone(pf.methodRecvPaths),
+				sliceBases:           slices.Clone(pf.sliceBases),
 				eqAliases:            slices.Clone(pf.eqAliases),
 				eqDiverged:           clonePeerDiverged(pf.eqDiverged),
 			}

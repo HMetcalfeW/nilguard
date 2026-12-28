@@ -17,8 +17,9 @@ func markCompositeLitAllElemsNonNil(
 	expectedElemType types.Type,
 	preNonNil map[pathID]bool,
 	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
 ) {
-	if lit == nil || allElemsNonNil == nil {
+	if lit == nil || (allElemsNonNil == nil && knownSliceLen == nil) {
 		return
 	}
 	contentType := compositeLitContentType(info, lit, expectedElemType)
@@ -61,13 +62,13 @@ func markCompositeLitAllElemsNonNil(
 				continue
 			}
 			if innerLit := extractCompositeLitForElem(info, fld.Type(), valExpr); innerLit != nil {
-				markCompositeLitAllElemsNonNil(info, paths, fieldPath, innerLit, fld.Type(), preNonNil, allElemsNonNil)
+				markCompositeLitAllElemsNonNil(info, paths, fieldPath, innerLit, fld.Type(), preNonNil, allElemsNonNil, knownSliceLen)
 			}
 		}
 
 	case *types.Map:
 		elemType := u.Elem()
-		allNonNil := len(lit.Elts) > 0 && isPtrOrMapType(elemType)
+		allNonNil := isPtrOrMapType(elemType)
 		for _, elt := range lit.Elts {
 			kv, isKV := elt.(*ast.KeyValueExpr)
 			if !isKV {
@@ -81,13 +82,19 @@ func markCompositeLitAllElemsNonNil(
 				elemPath := basePath.appendConstIndex(constKey, elemType, true)
 				if elemPath.depth <= maxTrackedPathDepth {
 					if innerLit := extractCompositeLitForElem(info, elemType, kv.Value); innerLit != nil {
-						markCompositeLitAllElemsNonNil(info, paths, elemPath, innerLit, elemType, preNonNil, allElemsNonNil)
+						markCompositeLitAllElemsNonNil(info, paths, elemPath, innerLit, elemType, preNonNil, allElemsNonNil, knownSliceLen)
 					}
 				}
 			}
 		}
-		if allNonNil && basePath.depth <= maxTrackedPathDepth {
-			allElemsNonNil[paths.intern(basePath)] = true
+		if basePath.depth <= maxTrackedPathDepth {
+			id := paths.intern(basePath)
+			if allElemsNonNil != nil && allNonNil {
+				allElemsNonNil[id] = true
+			}
+			if knownSliceLen != nil && len(lit.Elts) == 0 {
+				knownSliceLen[id] = 0
+			}
 		}
 
 	case *types.Slice, *types.Array:
@@ -99,8 +106,8 @@ func markCompositeLitAllElemsNonNil(
 		} else {
 			elemType = u.(*types.Slice).Elem()
 		}
-		provided, keys, _, hasOmitted, _ := parseSeqCompositeLitElts(info, lit, fixedLen)
-		allNonNil := !hasOmitted && len(provided) > 0 && isPtrOrMapType(elemType)
+		provided, keys, totalLen, hasOmitted, badKey := parseSeqCompositeLitElts(info, lit, fixedLen)
+		allNonNil := !hasOmitted && isPtrOrMapType(elemType)
 		for _, idx := range keys {
 			valExpr := provided[idx]
 			if allNonNil && !elemNonNil(elemType, valExpr) {
@@ -110,12 +117,18 @@ func markCompositeLitAllElemsNonNil(
 			elemPath := basePath.appendConstIndex(key, elemType, false)
 			if elemPath.depth <= maxTrackedPathDepth {
 				if innerLit := extractCompositeLitForElem(info, elemType, valExpr); innerLit != nil {
-					markCompositeLitAllElemsNonNil(info, paths, elemPath, innerLit, elemType, preNonNil, allElemsNonNil)
+					markCompositeLitAllElemsNonNil(info, paths, elemPath, innerLit, elemType, preNonNil, allElemsNonNil, knownSliceLen)
 				}
 			}
 		}
-		if allNonNil && basePath.depth <= maxTrackedPathDepth {
-			allElemsNonNil[paths.intern(basePath)] = true
+		if basePath.depth <= maxTrackedPathDepth {
+			id := paths.intern(basePath)
+			if allElemsNonNil != nil && allNonNil {
+				allElemsNonNil[id] = true
+			}
+			if knownSliceLen != nil && !badKey && totalLen >= 0 {
+				knownSliceLen[id] = int(totalLen)
+			}
 		}
 	}
 }
@@ -400,6 +413,7 @@ func updateKnownNilPathsForAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs, rhsExpr ast.Expr,
 	rhsKnownNil bool,
 	writeTargets []guardPath,
@@ -412,7 +426,7 @@ func updateKnownNilPathsForAssignLHSWithEq(
 	for id := range knownNilPaths {
 		gp := paths.get(id)
 		if lhsInvalidatesPath(info, lhs, gp) ||
-			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, lhs, rhsExpr, false, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) {
 			delete(knownNilPaths, id)
 			continue
@@ -495,13 +509,26 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 			if len(vs.Values) == 0 {
 				for _, name := range vs.Names {
 					if v, ok := isPtrOrMapVar(info, name); ok {
-						facts[ctx.paths.bareVar(v)] = ptrFacts{localNilEvidence: true, knownNil: true}
+						pf := ptrFacts{localNilEvidence: true, knownNil: true}
+						if mp, isMap := v.Type().Underlying().(*types.Map); isMap && isPtrOrMapType(mp.Elem()) {
+							pf.allElemsNonNil = true
+							pf.knownLenPlusOne = 1
+						}
+						facts[ctx.paths.bareVar(v)] = pf
 					} else if v, ok := info.ObjectOf(name).(*types.Var); ok && v.Type() != nil {
 						switch u := v.Type().Underlying().(type) {
 						case *types.Struct:
 							markZeroStructFieldsNilEvidence(ctx, facts, bareVarPath(v), u)
+						case *types.Slice:
+							if isPtrOrMapType(u.Elem()) {
+								facts[ctx.paths.bareVar(v)] = ptrFacts{allElemsNonNil: true, knownLenPlusOne: 1}
+							}
 						case *types.Array:
-							markZeroArrayElemsNilEvidence(ctx, facts, bareVarPath(v), u)
+							if u.Len() == 0 && isPtrOrMapType(u.Elem()) {
+								facts[ctx.paths.bareVar(v)] = ptrFacts{allElemsNonNil: true, knownLenPlusOne: 1}
+							} else {
+								markZeroArrayElemsNilEvidence(ctx, facts, bareVarPath(v), u)
+							}
 						}
 					}
 				}
@@ -551,6 +578,7 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 		invalidateAddrTakenVars(ctx, facts, s.Chan, addrEscapeNone)
 		invalidateAddrTakenVars(ctx, facts, s.Value, addrEscapeStorage)
 		invalidateAppendAndCopyCallsInExpr(ctx, facts, s.Value)
+		demoteFactsForNonTargetingOp(ctx, facts)
 
 	case *ast.IncDecStmt:
 		if idx, ok := unwrapParens(s.X).(*ast.IndexExpr); ok {
@@ -633,6 +661,7 @@ func isEscapingAssignLHS(lhs ast.Expr) bool {
 func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []ast.Expr, tok token.Token) {
 	info := ctx.pkg.TypesInfo
 	preEq := eqPartitionFromFacts(facts)
+	preSliceBases := sliceBasesFromFacts(facts)
 
 	if len(lhs) >= 2 && len(rhs) == 1 {
 		rhs0 := unwrapParens(rhs[0])
@@ -689,6 +718,8 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 	rhsClosures := make([][]*ast.FuncLit, len(rhs))
 	rhsAddrs := make([][]pathID, len(rhs))
 	rhsMethodRecvs := make([][]pathID, len(rhs))
+	rhsSliceBases := make([][]pathID, len(rhs))
+	rhsContainers := make([]containerElemsInfo, len(rhs))
 	var preAssignFacts map[pathID]ptrFacts
 	var preBoolLinks map[*types.Var]*boolGuardLink
 	var pendingBoolLinks []pendingBoolNilLink
@@ -702,13 +733,16 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			return gp.depth <= maxTrackedPathDepth
 		}
 		eqBindings = collectDirectCopyEqBindings(
-			info, ctx.funcScope, ctx.paths, preEq, lhs, rhs,
+			info, ctx.funcScope, ctx.paths, preEq, preSliceBases, lhs, rhs,
 			func(id pathID) []pathID { return eqClassSorted(facts, id) },
 			depthOK,
 		)
+		containerEnv := factsContainerElemsEnv(ctx, facts, preEq)
 		for i, r := range rhs {
 			rhsSnapshots[i] = evalAssignRHSFact(ctx, facts, r)
 			rhsClosures[i], rhsAddrs[i], rhsMethodRecvs[i] = evalAssignRHSClosuresAndAddrs(ctx, facts, r)
+			rhsSliceBases[i] = evalSliceBasesForRHS(info, ctx.paths, preEq, preSliceBases, r)
+			rhsContainers[i] = evalContainerElemsExpr(containerEnv, r, info.TypeOf(lhs[i]))
 			if bv, isBool := isBoolVar(info, lhs[i]); isBool {
 				if link := extractBoolGuardLinkWithKnown(info, r, ctx.paths, preBoolLinks, depthOK, preKnownNonNil, preKnownNil); link != nil {
 					pendingBoolLinks = append(pendingBoolLinks, pendingBoolNilLink{
@@ -765,6 +799,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 					pf.closureLits = rhsClosures[i]
 					pf.addrTargets = rhsAddrs[i]
 					pf.methodRecvPaths = rhsMethodRecvs[i]
+					pf.sliceBases = removePathID(rhsSliceBases[i], id)
 					if pf.isEmpty() {
 						delete(facts, id)
 					} else {
@@ -777,6 +812,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 				pf.closureLits = rhsClosures[i]
 				pf.addrTargets = rhsAddrs[i]
 				pf.methodRecvPaths = rhsMethodRecvs[i]
+				pf.sliceBases = removePathID(rhsSliceBases[i], id)
 				if pf.isEmpty() {
 					delete(facts, id)
 				} else {
@@ -825,6 +861,9 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 					id := ctx.paths.intern(basePath)
 					pf := facts[id]
 					pf.elemsZeroNilEvidence = true
+					if rhsContainers[i].knownLenPlusOne > 0 {
+						pf.knownLenPlusOne = rhsContainers[i].knownLenPlusOne
+					}
 					facts[id] = pf
 				}
 			}
@@ -842,10 +881,34 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 				}
 			}
 		}
+
+		// Apply container allElemsNonNil / elemsZeroNilEvidence / knownLenPlusOne
+		// from [R-COPY] transfers (empty containers, append, safe/unsafe slicing,
+		// direct container copies) on non-star direct writeTargets.
+		if ci := rhsContainers[i]; (ci.allElemsNonNil || ci.elemsZeroNilEvidence || ci.knownLenPlusOne > 0) && len(writeTargets) > 0 {
+			for _, wt := range writeTargets {
+				if wt.depth > maxTrackedPathDepth {
+					continue
+				}
+				id := ctx.paths.intern(wt)
+				pf := facts[id]
+				if ci.allElemsNonNil {
+					pf.allElemsNonNil = true
+				}
+				if ci.elemsZeroNilEvidence {
+					pf.elemsZeroNilEvidence = true
+					pf.allElemsNonNil = false
+				}
+				if ci.knownLenPlusOne > 0 {
+					pf.knownLenPlusOne = ci.knownLenPlusOne
+				}
+				facts[id] = pf
+			}
+		}
 	}
 
 	if isDirectAssign {
-		applyDirectCopyEqBindings(info, ctx.funcScope, ctx.paths, preEq, lhs, eqBindings, func(group []pathID, origins map[pathID]pathID) {
+		applyDirectCopyEqBindings(info, ctx.funcScope, ctx.paths, preEq, preSliceBases, lhs, eqBindings, func(group []pathID, origins map[pathID]pathID) {
 			linkEqGroupWithOrigins(facts, group, origins, preEq)
 		})
 	}
@@ -1058,8 +1121,11 @@ func rebaseSubPathFacts(
 			continue
 		}
 		copied := copyDirectPtrFact(srcPF)
+		copied.allElemsNonNil = srcPF.allElemsNonNil
 		copied.elemsZeroNilEvidence = srcPF.elemsZeroNilEvidence
 		copied.zeroElemOverwritten = srcPF.zeroElemOverwritten
+		copied.knownLenPlusOne = srcPF.knownLenPlusOne
+		copied.sliceBases = slices.Clone(srcPF.sliceBases)
 		if !copied.isEmpty() {
 			resetFact(facts, ctx.paths.intern(rebased), copied)
 		}
@@ -1178,8 +1244,8 @@ func resolveCommaOkMapEqBinding(
 	if vPath.isMap != elemPath.isMap {
 		return guardPath{}, guardPath{}, false
 	}
-	if pathInvalidatedByAnyAssignLHS(info, scope, paths, preEq, lhs, elemPath) ||
-		dstInvalidatedByOtherAssignLHS(info, scope, paths, preEq, lhs, 0, vPath) {
+	if pathInvalidatedByAnyAssignLHS(info, scope, paths, preEq, nil, lhs, elemPath) ||
+		dstInvalidatedByOtherAssignLHS(info, scope, paths, preEq, nil, lhs, 0, vPath) {
 		return guardPath{}, guardPath{}, false
 	}
 	return vPath, elemPath, true
@@ -1209,7 +1275,7 @@ func collectCommaOkEqGroup(
 			continue
 		}
 		peerPath := paths.get(peer)
-		if peerPath.root == nil || pathInvalidatedByAnyAssignLHS(info, scope, paths, preEq, lhs, peerPath) {
+		if peerPath.root == nil || pathInvalidatedByAnyAssignLHS(info, scope, paths, preEq, nil, lhs, peerPath) {
 			continue
 		}
 		group = append(group, peer)
@@ -1346,7 +1412,7 @@ func rangeLoopSuppressesBodyEntryLink(
 		if lhsInvalidatesPath(info, lhs, containerPath) || lhsMutatesValueStructPrefix(info, lhs, containerPath) {
 			return true
 		}
-		if assignLHSMayInvalidateTargetWithEq(info, scope, paths, eqPartition{}, lhs, nil, false, containerPath) {
+		if assignLHSMayInvalidateTargetWithEq(info, scope, paths, eqPartition{}, nil, lhs, nil, false, containerPath) {
 			return true
 		}
 		if isValueArray {
@@ -1576,56 +1642,6 @@ func evalCompositeElemFact(
 	return evalAssignRHSFact(ctx, preFacts, valExpr)
 }
 
-func compositeLitAllElemsNonNil(
-	info *types.Info,
-	lit *ast.CompositeLit,
-	expectedElemType types.Type,
-	elemNonNil func(elemType types.Type, valExpr ast.Expr) bool,
-) bool {
-	contentType := compositeLitContentType(info, lit, expectedElemType)
-	if contentType == nil {
-		return false
-	}
-	switch u := contentType.Underlying().(type) {
-	case *types.Map:
-		elemType := u.Elem()
-		if len(lit.Elts) == 0 || !isPtrOrMapType(elemType) {
-			return false
-		}
-		for _, elt := range lit.Elts {
-			kv, isKV := elt.(*ast.KeyValueExpr)
-			if !isKV || !elemNonNil(elemType, kv.Value) {
-				return false
-			}
-		}
-		return true
-	case *types.Slice, *types.Array:
-		var elemType types.Type
-		fixedLen := int64(-1)
-		if arr, isArr := u.(*types.Array); isArr {
-			elemType = arr.Elem()
-			fixedLen = arr.Len()
-		} else {
-			elemType = u.(*types.Slice).Elem()
-		}
-		if !isPtrOrMapType(elemType) {
-			return false
-		}
-		provided, keys, _, hasOmitted, _ := parseSeqCompositeLitElts(info, lit, fixedLen)
-		if hasOmitted || len(provided) == 0 {
-			return false
-		}
-		for _, idx := range keys {
-			if !elemNonNil(elemType, provided[idx]) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
-}
-
 func newStructElemType(info *types.Info, expr ast.Expr) *types.Struct {
 	call, ok := unwrapParens(expr).(*ast.CallExpr)
 	if !ok || len(call.Args) != 1 || !isBuiltinNewCall(info, call) {
@@ -1795,12 +1811,34 @@ func propagateCompositeLitElements(
 				fpf := facts[fid]
 				fpf.elemsZeroNilEvidence = true
 				facts[fid] = fpf
+			} else {
+				preEq := eqPartitionFromFacts(preAssignFacts)
+				ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, preAssignFacts, preEq), valExpr, fld.Type())
+				sb := evalSliceBasesForRHS(info, ctx.paths, preEq, sliceBasesFromFacts(preAssignFacts), valExpr)
+				if ci.allElemsNonNil || ci.elemsZeroNilEvidence || ci.knownLenPlusOne > 0 || len(sb) > 0 {
+					fid := ctx.paths.intern(fieldPath)
+					fpf := facts[fid]
+					if ci.allElemsNonNil {
+						fpf.allElemsNonNil = true
+					}
+					if ci.elemsZeroNilEvidence {
+						fpf.elemsZeroNilEvidence = true
+						fpf.allElemsNonNil = false
+					}
+					if ci.knownLenPlusOne > 0 {
+						fpf.knownLenPlusOne = ci.knownLenPlusOne
+					}
+					if len(sb) > 0 {
+						fpf.sliceBases = removePathID(sb, fid)
+					}
+					facts[fid] = fpf
+				}
 			}
 		}
 
 	case *types.Map:
 		elemType := u.Elem()
-		allNonNil := len(lit.Elts) > 0 && isPtrOrMapType(elemType)
+		allNonNil := isPtrOrMapType(elemType)
 		for _, elt := range lit.Elts {
 			kv, isKV := elt.(*ast.KeyValueExpr)
 			if !isKV {
@@ -1842,11 +1880,18 @@ func propagateCompositeLitElements(
 				facts[eid] = epf
 			}
 		}
-		if allNonNil && basePath.depth <= maxTrackedPathDepth {
+		if basePath.depth <= maxTrackedPathDepth && (allNonNil || len(lit.Elts) == 0) {
 			id := ctx.paths.intern(basePath)
 			pf := facts[id]
-			pf.allElemsNonNil = true
-			facts[id] = pf
+			if allNonNil {
+				pf.allElemsNonNil = true
+			}
+			if len(lit.Elts) == 0 {
+				pf.knownLenPlusOne = 1
+			}
+			if !pf.isEmpty() {
+				facts[id] = pf
+			}
 		}
 
 	case *types.Slice, *types.Array:
@@ -1859,7 +1904,7 @@ func propagateCompositeLitElements(
 			elemType = u.(*types.Slice).Elem()
 		}
 		provided, keys, totalLen, hasOmitted, badKey := parseSeqCompositeLitElts(info, lit, fixedLen)
-		allNonNil := !hasOmitted && len(provided) > 0 && isPtrOrMapType(elemType)
+		allNonNil := !hasOmitted && isPtrOrMapType(elemType)
 		for _, idx := range keys {
 			valExpr := provided[idx]
 			elemFact := evalCompositeElemFact(ctx, preAssignFacts, elemType, valExpr)
@@ -1913,11 +1958,18 @@ func propagateCompositeLitElements(
 				}
 			}
 		}
-		if allNonNil && basePath.depth <= maxTrackedPathDepth {
+		if basePath.depth <= maxTrackedPathDepth {
 			id := ctx.paths.intern(basePath)
 			pf := facts[id]
-			pf.allElemsNonNil = true
-			facts[id] = pf
+			if allNonNil {
+				pf.allElemsNonNil = true
+			}
+			if !badKey && totalLen >= 0 {
+				pf.knownLenPlusOne = int(totalLen) + 1
+			}
+			if !pf.isEmpty() {
+				facts[id] = pf
+			}
 		}
 	}
 }
@@ -1978,42 +2030,179 @@ func applyRangeValueCompositeLitFacts(
 	}
 }
 
-func classifyRangeSourceFacts(
-	ctx *fileGuardCtx,
-	rangeX ast.Expr,
-	preLoopFacts map[pathID]ptrFacts,
-	loopFacts map[pathID]ptrFacts,
-) (allNonNil, hasNilEv bool) {
-	if rangeX == nil {
-		return false, false
+type containerElemsInfo struct {
+	allElemsNonNil       bool
+	elemsZeroNilEvidence bool
+	knownLenPlusOne      int // 0 = unknown; n+1 = exact compile-time len n >= 0
+}
+
+type containerElemsEnv struct {
+	info               *types.Info
+	paths              *pathTable
+	eq                 eqPartition
+	isElemHardNonNil   func(elemType types.Type, expr ast.Expr) bool
+	isElemLitNonNil    func(elemType types.Type, expr ast.Expr) bool
+	isElemNilEvidence  func(elemType types.Type, expr ast.Expr) bool
+	lookupAllElems     func(pathID) bool
+	lookupElemsZeroNil func(pathID) bool
+	lookupKnownLen     func(pathID) int // returns knownLenPlusOne (0 = unknown)
+}
+
+func containerPtrOrMapElemType(t types.Type) (types.Type, bool) {
+	if t == nil {
+		return nil, false
 	}
-	info := ctx.pkg.TypesInfo
-	if lit := extractCompositeLit(info, rangeX); lit != nil {
-		contentType := compositeLitContentType(info, lit, nil)
-		if contentType == nil {
-			return false, false
+	if ptr, isPtr := t.Underlying().(*types.Pointer); isPtr {
+		t = ptr.Elem()
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Slice:
+		return u.Elem(), isPtrOrMapType(u.Elem())
+	case *types.Array:
+		return u.Elem(), isPtrOrMapType(u.Elem())
+	case *types.Map:
+		return u.Elem(), isPtrOrMapType(u.Elem())
+	default:
+		return nil, false
+	}
+}
+
+func nonNegIntConst(info *types.Info, expr ast.Expr) (int64, bool) {
+	if info == nil || expr == nil {
+		return 0, false
+	}
+	tv, ok := info.Types[unwrapParens(expr)]
+	if !ok || tv.Value == nil {
+		return 0, false
+	}
+	v, exact := constant.Int64Val(constant.ToInt(tv.Value))
+	if !exact || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func exprSameContainerOrEq(env containerElemsEnv, a, b ast.Expr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	pa, sa := decomposePath(env.info, a)
+	pb, sb := decomposePath(env.info, b)
+	if sa != pathOK || sb != pathOK {
+		return false
+	}
+	if pa.equal(pb) {
+		return true
+	}
+	if env.paths == nil || env.eq.isEmpty() {
+		return false
+	}
+	return containsGuardPath(expandContainerAliases(env.paths, env.eq, pa), pb)
+}
+
+func isLenOfBaseExpr(env containerElemsEnv, baseExpr, expr ast.Expr) bool {
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	bName, isBuiltin := resolveBuiltinCallName(env.info, call)
+	if !isBuiltin || bName != "len" {
+		return false
+	}
+	return exprSameContainerOrEq(env, baseExpr, call.Args[0])
+}
+
+func isHighBoundWithinSliceLen(env containerElemsEnv, baseExpr ast.Expr, baseKnownLenPlusOne int, hi ast.Expr) bool {
+	if hi == nil {
+		return true
+	}
+	if hiConst, ok := nonNegIntConst(env.info, hi); ok {
+		if hiConst == 0 {
+			return true
 		}
-		inspectElem := func(elemType types.Type, valExpr ast.Expr) bool {
-			ef := evalCompositeElemFact(ctx, preLoopFacts, elemType, valExpr)
-			if ef.localNilEvidence {
-				hasNilEv = true
+		if baseKnownLenPlusOne > 0 && hiConst <= int64(baseKnownLenPlusOne-1) {
+			return true
+		}
+		return false
+	}
+	if isLenOfBaseExpr(env, baseExpr, hi) {
+		return true
+	}
+	if bin, ok := unwrapParens(hi).(*ast.BinaryExpr); ok && bin.Op == token.SUB {
+		if _, isNonNeg := nonNegIntConst(env.info, bin.Y); isNonNeg && isLenOfBaseExpr(env, baseExpr, bin.X) {
+			return true
+		}
+	}
+	return false
+}
+
+func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType types.Type) containerElemsInfo {
+	if expr == nil || env.info == nil {
+		return containerElemsInfo{}
+	}
+	e := unwrapParens(expr)
+	t := env.info.TypeOf(e)
+	if t == nil {
+		t = expectedType
+	}
+	// Type conversion (e.g., `[]*T(nil)`, `map[K]*V(nil)`, `MySlice(xs)`).
+	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		if tv, isType := env.info.Types[call.Fun]; isType && tv.IsType() {
+			if isExplicitNilExpr(env.info, call.Args[0]) {
+				if _, isPtrElem := containerPtrOrMapElemType(t); isPtrElem {
+					return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+				}
+				return containerElemsInfo{}
 			}
-			return isProvenNonNil(ef)
+			return evalContainerElemsExpr(env, call.Args[0], t)
+		}
+	}
+	// Direct `nil` assigned to slice/map container.
+	if isExplicitNilExpr(env.info, e) {
+		ct := expectedType
+		if ct == nil {
+			ct = t
+		}
+		if _, isPtrElem := containerPtrOrMapElemType(ct); isPtrElem {
+			return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+		}
+		return containerElemsInfo{}
+	}
+	// Composite literal (`[]*T{}`, `[]*T{{}, &T{}}`, `[2]*T{{}, {}}`, `map[K]*V{}`).
+	if lit := extractCompositeLit(env.info, e); lit != nil {
+		contentType := compositeLitContentType(env.info, lit, expectedType)
+		if contentType == nil {
+			return containerElemsInfo{}
+		}
+		litNonNil := env.isElemLitNonNil
+		if litNonNil == nil {
+			litNonNil = env.isElemHardNonNil
 		}
 		switch u := contentType.Underlying().(type) {
 		case *types.Map:
 			elemType := u.Elem()
-			if !isPtrOrMapType(elemType) || len(lit.Elts) == 0 {
-				return false, false
+			if !isPtrOrMapType(elemType) {
+				return containerElemsInfo{}
+			}
+			if len(lit.Elts) == 0 {
+				return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
 			}
 			allOK := true
+			hasNilEv := false
 			for _, elt := range lit.Elts {
 				kv, isKV := elt.(*ast.KeyValueExpr)
-				if !isKV || !inspectElem(elemType, kv.Value) {
+				if !isKV {
+					allOK = false
+					continue
+				}
+				if env.isElemNilEvidence != nil && env.isElemNilEvidence(elemType, kv.Value) {
+					hasNilEv = true
+				}
+				if !litNonNil(elemType, kv.Value) {
 					allOK = false
 				}
 			}
-			return allOK, hasNilEv
+			return containerElemsInfo{allElemsNonNil: allOK, elemsZeroNilEvidence: hasNilEv && !allOK}
 
 		case *types.Slice, *types.Array:
 			var elemType types.Type
@@ -2024,42 +2213,312 @@ func classifyRangeSourceFacts(
 			} else {
 				elemType = u.(*types.Slice).Elem()
 			}
+			provided, keys, totalLen, hasOmitted, badKey := parseSeqCompositeLitElts(env.info, lit, fixedLen)
+			knownLen := 0
+			if !badKey && totalLen >= 0 {
+				knownLen = int(totalLen) + 1
+			}
 			if !isPtrOrMapType(elemType) {
-				return false, false
+				return containerElemsInfo{knownLenPlusOne: knownLen}
 			}
-			provided, keys, _, hasOmitted, _ := parseSeqCompositeLitElts(info, lit, fixedLen)
-			if hasOmitted {
-				hasNilEv = true
+			if !hasOmitted && totalLen == 0 {
+				return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
 			}
-			allOK := !hasOmitted && len(provided) > 0
+			allOK := !hasOmitted
+			hasNilEv := hasOmitted
 			for _, idx := range keys {
-				if !inspectElem(elemType, provided[idx]) {
+				valExpr := provided[idx]
+				if env.isElemNilEvidence != nil && env.isElemNilEvidence(elemType, valExpr) {
+					hasNilEv = true
+				}
+				if !litNonNil(elemType, valExpr) {
 					allOK = false
 				}
 			}
-			return allOK, hasNilEv
+			return containerElemsInfo{
+				allElemsNonNil:       allOK,
+				elemsZeroNilEvidence: hasNilEv && !allOK,
+				knownLenPlusOne:      knownLen,
+			}
 		}
-		return false, false
+		return containerElemsInfo{}
 	}
-
-	if elemType, ok := makeSliceZeroElemType(info, rangeX); ok && isPtrOrMapType(elemType) {
-		return false, true
+	// Builtin `make` / `append`.
+	if call, ok := e.(*ast.CallExpr); ok {
+		if bName, isBuiltin := resolveBuiltinCallName(env.info, call); isBuiltin {
+			switch bName {
+			case "make":
+				ct := env.info.TypeOf(call)
+				if ct == nil {
+					return containerElemsInfo{}
+				}
+				switch u := ct.Underlying().(type) {
+				case *types.Slice:
+					if len(call.Args) >= 2 {
+						if n, isConst := nonNegIntConst(env.info, call.Args[1]); isConst {
+							if n == 0 {
+								return containerElemsInfo{
+									allElemsNonNil:  isPtrOrMapType(u.Elem()),
+									knownLenPlusOne: 1,
+								}
+							}
+							return containerElemsInfo{
+								elemsZeroNilEvidence: isPtrOrMapType(u.Elem()),
+								knownLenPlusOne:      int(n) + 1,
+							}
+						}
+						return containerElemsInfo{elemsZeroNilEvidence: isPtrOrMapType(u.Elem())}
+					}
+				case *types.Map:
+					if isPtrOrMapType(u.Elem()) {
+						return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+					}
+				}
+			case "append":
+				if len(call.Args) >= 1 {
+					ct := env.info.TypeOf(call)
+					if ct == nil {
+						return containerElemsInfo{}
+					}
+					sl, isSlice := ct.Underlying().(*types.Slice)
+					if !isSlice || !isPtrOrMapType(sl.Elem()) {
+						return containerElemsInfo{}
+					}
+					baseInfo := evalContainerElemsExpr(env, call.Args[0], ct)
+					if call.Ellipsis.IsValid() {
+						if len(call.Args) != 2 {
+							return containerElemsInfo{}
+						}
+						otherInfo := evalContainerElemsExpr(env, call.Args[1], ct)
+						knownLen := 0
+						if baseInfo.knownLenPlusOne > 0 && otherInfo.knownLenPlusOne > 0 {
+							knownLen = (baseInfo.knownLenPlusOne - 1) + (otherInfo.knownLenPlusOne - 1) + 1
+						}
+						allOK := baseInfo.allElemsNonNil && otherInfo.allElemsNonNil
+						return containerElemsInfo{
+							allElemsNonNil:       allOK,
+							elemsZeroNilEvidence: !allOK && (baseInfo.elemsZeroNilEvidence || otherInfo.elemsZeroNilEvidence),
+							knownLenPlusOne:      knownLen,
+						}
+					}
+					allOK := baseInfo.allElemsNonNil
+					zeroEv := baseInfo.elemsZeroNilEvidence
+					for _, arg := range call.Args[1:] {
+						if env.isElemHardNonNil == nil || !env.isElemHardNonNil(sl.Elem(), arg) {
+							allOK = false
+						}
+						if isExplicitNilExpr(env.info, arg) || (env.isElemNilEvidence != nil && env.isElemNilEvidence(sl.Elem(), arg)) {
+							zeroEv = true
+						}
+					}
+					knownLen := 0
+					if baseInfo.knownLenPlusOne > 0 {
+						knownLen = (baseInfo.knownLenPlusOne - 1) + (len(call.Args) - 1) + 1
+					}
+					return containerElemsInfo{
+						allElemsNonNil:       allOK,
+						elemsZeroNilEvidence: !allOK && zeroEv,
+						knownLenPlusOne:      knownLen,
+					}
+				}
+			}
+			return containerElemsInfo{}
+		}
 	}
-
-	targetExpr := unwrapParens(rangeX)
+	// Slice expression `s[lo:hi]` / `s[lo:hi:max]`.
+	if sl, ok := e.(*ast.SliceExpr); ok {
+		if _, isPtrElem := containerPtrOrMapElemType(t); !isPtrElem {
+			return containerElemsInfo{}
+		}
+		if hiConst, ok := nonNegIntConst(env.info, sl.High); ok && hiConst == 0 {
+			return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+		}
+		baseExpr := unwrapParens(sl.X)
+		baseType := env.info.TypeOf(baseExpr)
+		baseInfo := evalContainerElemsExpr(env, baseExpr, nil)
+		baseKnownLen := baseInfo.knownLenPlusOne
+		if baseKnownLen == 0 && baseType != nil {
+			bt := baseType
+			if ptr, isPtr := bt.Underlying().(*types.Pointer); isPtr {
+				bt = ptr.Elem()
+			}
+			if arr, isArr := bt.Underlying().(*types.Array); isArr && arr.Len() >= 0 {
+				baseKnownLen = int(arr.Len()) + 1
+			}
+		}
+		safe := isArrayOrArrayPtrType(baseType) || isHighBoundWithinSliceLen(env, baseExpr, baseKnownLen, sl.High)
+		if !safe {
+			// Reslicing past provable len(s) (e.g., xs[:n]) may expose zero-valued
+			// nil capacity slots: clear allElemsNonNil and seed elemsZeroNilEvidence.
+			return containerElemsInfo{allElemsNonNil: false, elemsZeroNilEvidence: true}
+		}
+		outLen := 0
+		loConst, hasLoConst := int64(0), sl.Low == nil
+		if !hasLoConst {
+			loConst, hasLoConst = nonNegIntConst(env.info, sl.Low)
+		}
+		if sl.High == nil || isLenOfBaseExpr(env, baseExpr, sl.High) {
+			if hasLoConst && baseKnownLen > 0 && int64(baseKnownLen-1) >= loConst {
+				outLen = int(int64(baseKnownLen-1)-loConst) + 1
+			}
+		} else if hiConst, hasHiConst := nonNegIntConst(env.info, sl.High); hasHiConst && hasLoConst && hiConst >= loConst {
+			outLen = int(hiConst-loConst) + 1
+		}
+		return containerElemsInfo{
+			allElemsNonNil:       baseInfo.allElemsNonNil,
+			elemsZeroNilEvidence: !baseInfo.allElemsNonNil && baseInfo.elemsZeroNilEvidence,
+			knownLenPlusOne:      outLen,
+		}
+	}
+	// Tracked container path (direct copy `ys := xs`, `&arr`, `m2 := m`, etc.).
+	targetExpr := e
 	if u, ok := targetExpr.(*ast.UnaryExpr); ok && u.Op == token.AND {
 		targetExpr = unwrapParens(u.X)
 	}
-	if gp, st := decomposePath(info, targetExpr); st == pathOK {
-		pf := loopFacts[ctx.paths.intern(gp)]
-		if pf.allElemsNonNil {
-			return true, false
+	if gp, st := decomposePath(env.info, targetExpr); st == pathOK && env.paths != nil {
+		id := env.paths.intern(gp)
+		allOK := env.lookupAllElems != nil && env.lookupAllElems(id)
+		zeroEv := env.lookupElemsZeroNil != nil && env.lookupElemsZeroNil(id)
+		knownLen := 0
+		if env.lookupKnownLen != nil {
+			knownLen = env.lookupKnownLen(id)
 		}
-		if pf.elemsZeroNilEvidence {
-			return false, true
+		if (!allOK || knownLen == 0) && !env.eq.isEmpty() {
+			for _, alias := range expandContainerAliases(env.paths, env.eq, gp) {
+				aid := env.paths.intern(alias)
+				if aid == id {
+					continue
+				}
+				if !allOK && env.lookupAllElems != nil && env.lookupAllElems(aid) {
+					allOK = true
+				}
+				if knownLen == 0 && env.lookupKnownLen != nil {
+					if kl := env.lookupKnownLen(aid); kl > 0 {
+						knownLen = kl
+					}
+				}
+			}
+		}
+		if knownLen == 0 && gp.typ != nil {
+			gt := gp.typ
+			if ptr, isPtr := gt.Underlying().(*types.Pointer); isPtr {
+				gt = ptr.Elem()
+			}
+			if arr, isArr := gt.Underlying().(*types.Array); isArr && arr.Len() >= 0 {
+				knownLen = int(arr.Len()) + 1
+			}
+		}
+		return containerElemsInfo{
+			allElemsNonNil:       allOK,
+			elemsZeroNilEvidence: !allOK && zeroEv,
+			knownLenPlusOne:      knownLen,
 		}
 	}
-	return false, false
+	return containerElemsInfo{}
+}
+
+func factsContainerElemsEnv(ctx *fileGuardCtx, facts map[pathID]ptrFacts, eq eqPartition) containerElemsEnv {
+	info := ctx.pkg.TypesInfo
+	return containerElemsEnv{
+		info:  info,
+		paths: ctx.paths,
+		eq:    eq,
+		isElemHardNonNil: func(elemType types.Type, expr ast.Expr) bool {
+			if isElidedPtrCompositeLit(elemType, expr) || guaranteedNonNilOrigin(info, expr) != "" {
+				return true
+			}
+			ef := evalAssignRHSFact(ctx, facts, expr)
+			return isHardProvenNonNil(ef)
+		},
+		isElemLitNonNil: func(elemType types.Type, expr ast.Expr) bool {
+			ef := evalCompositeElemFact(ctx, facts, elemType, expr)
+			return isProvenNonNil(ef)
+		},
+		isElemNilEvidence: func(elemType types.Type, expr ast.Expr) bool {
+			ef := evalCompositeElemFact(ctx, facts, elemType, expr)
+			return ef.localNilEvidence
+		},
+		lookupAllElems: func(id pathID) bool {
+			return facts[id].allElemsNonNil
+		},
+		lookupElemsZeroNil: func(id pathID) bool {
+			return facts[id].elemsZeroNilEvidence
+		},
+		lookupKnownLen: func(id pathID) int {
+			return facts[id].knownLenPlusOne
+		},
+	}
+}
+
+func appendArgsAllHardNonNilInFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, call *ast.CallExpr) bool {
+	if call == nil || len(call.Args) < 1 {
+		return false
+	}
+	info := ctx.pkg.TypesInfo
+	ct := info.TypeOf(call)
+	if ct == nil {
+		return false
+	}
+	sl, isSlice := ct.Underlying().(*types.Slice)
+	if !isSlice || !isPtrOrMapType(sl.Elem()) {
+		return false
+	}
+	env := factsContainerElemsEnv(ctx, facts, eqPartitionFromFacts(facts))
+	if call.Ellipsis.IsValid() {
+		if len(call.Args) != 2 {
+			return false
+		}
+		return evalContainerElemsExpr(env, call.Args[1], ct).allElemsNonNil
+	}
+	for _, arg := range call.Args[1:] {
+		if !env.isElemHardNonNil(sl.Elem(), arg) {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyRangeSourceFacts(
+	ctx *fileGuardCtx,
+	rangeX ast.Expr,
+	preLoopFacts map[pathID]ptrFacts,
+	loopFacts map[pathID]ptrFacts,
+) (allNonNil, hasNilEv bool) {
+	if rangeX == nil {
+		return false, false
+	}
+	info := ctx.pkg.TypesInfo
+	env := containerElemsEnv{
+		info:  info,
+		paths: ctx.paths,
+		eq:    eqPartitionFromFacts(loopFacts),
+		isElemHardNonNil: func(elemType types.Type, expr ast.Expr) bool {
+			if isElidedPtrCompositeLit(elemType, expr) || guaranteedNonNilOrigin(info, expr) != "" {
+				return true
+			}
+			ef := evalAssignRHSFact(ctx, preLoopFacts, expr)
+			return isHardProvenNonNil(ef)
+		},
+		isElemLitNonNil: func(elemType types.Type, expr ast.Expr) bool {
+			ef := evalCompositeElemFact(ctx, preLoopFacts, elemType, expr)
+			return isProvenNonNil(ef)
+		},
+		isElemNilEvidence: func(elemType types.Type, expr ast.Expr) bool {
+			ef := evalCompositeElemFact(ctx, preLoopFacts, elemType, expr)
+			return ef.localNilEvidence
+		},
+		lookupAllElems: func(id pathID) bool {
+			return loopFacts[id].allElemsNonNil
+		},
+		lookupElemsZeroNil: func(id pathID) bool {
+			return loopFacts[id].elemsZeroNilEvidence
+		},
+		lookupKnownLen: func(id pathID) int {
+			return loopFacts[id].knownLenPlusOne
+		},
+	}
+	res := evalContainerElemsExpr(env, rangeX, nil)
+	return res.allElemsNonNil, res.elemsZeroNilEvidence
 }
 
 func markZeroStructFieldsNilEvidence(

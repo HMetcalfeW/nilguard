@@ -373,6 +373,7 @@ func validateLabelInputs(totalFindings, nonEmptyLOC, defaultSampleSize int, gate
 // docs/policy.md §7. Overall Gate 1 pass requires combining Section 6 fixtures,
 // Gate 5a, and Gate 5b via ComputeGate1Verdict.
 type Gate5Summary struct {
+	FromValidatedReports         bool
 	Seed                         uint64
 	GOOS                         string
 	GOARCH                       string
@@ -394,17 +395,18 @@ type Gate5Summary struct {
 // only factually-wrong == 0 without default-mode acceptance or suppression
 // density budgets.
 type Gate5bSummary struct {
-	Seed               uint64
-	GOOS               string
-	GOARCH             string
-	GoVersion          string
-	TotalFindings      int
-	SampleSize         int
-	NonEmptyLOC        int
-	Counts             map[AuditLabel]int
-	FactuallyWrong     int
-	FactuallyWrongZero bool
-	Gate5bPass         bool
+	FromValidatedReports bool
+	Seed                 uint64
+	GOOS                 string
+	GOARCH               string
+	GoVersion            string
+	TotalFindings        int
+	SampleSize           int
+	NonEmptyLOC          int
+	Counts               map[AuditLabel]int
+	FactuallyWrong       int
+	FactuallyWrongZero   bool
+	Gate5bPass           bool
 }
 
 // Gate1Verdict combines all three Gate 1 verification surfaces defined by
@@ -419,16 +421,37 @@ type Gate1Verdict struct {
 
 // ComputeGate1Verdict computes the overall Gate 1 verdict strictly from all
 // three required surfaces: Section 6 fixtures, Gate 5a (default mode), and
-// Gate 5b (-strict mode). Both Gate 5 summaries must be populated
-// (NonEmptyLOC > 0) and report zero factually-wrong findings.
+// Gate 5b (-strict mode). Both Gate 5 summaries must come from validated
+// manifest-complete report sets (*FromReports) with canonical seeds
+// (DefaultGate5Seed and Gate5bSampleSeed), non-empty matching platform metadata
+// (GOOS, GOARCH, GoVersion) and NonEmptyLOC > 0, and zero factually-wrong
+// findings.
 func ComputeGate1Verdict(fixturesZeroFactuallyWrong bool, gate5a Gate5Summary, gate5b Gate5bSummary) Gate1Verdict {
-	g5a := gate5a.NonEmptyLOC > 0 && gate5a.FactuallyWrongZero && gate5a.FactuallyWrong == 0
-	g5b := gate5b.NonEmptyLOC > 0 && gate5b.FactuallyWrongZero && gate5b.FactuallyWrong == 0
+	g5a := gate5a.FromValidatedReports &&
+		gate5a.Seed == DefaultGate5Seed &&
+		strings.TrimSpace(gate5a.GOOS) != "" &&
+		strings.TrimSpace(gate5a.GOARCH) != "" &&
+		strings.TrimSpace(gate5a.GoVersion) != "" &&
+		gate5a.NonEmptyLOC > 0 &&
+		gate5a.FactuallyWrongZero &&
+		gate5a.FactuallyWrong == 0
+	g5b := gate5b.FromValidatedReports &&
+		gate5b.Seed == Gate5bSampleSeed &&
+		strings.TrimSpace(gate5b.GOOS) != "" &&
+		strings.TrimSpace(gate5b.GOARCH) != "" &&
+		strings.TrimSpace(gate5b.GoVersion) != "" &&
+		gate5b.NonEmptyLOC > 0 &&
+		gate5b.FactuallyWrongZero &&
+		gate5b.FactuallyWrong == 0
+	matched := gate5a.GOOS == gate5b.GOOS &&
+		gate5a.GOARCH == gate5b.GOARCH &&
+		gate5a.GoVersion == gate5b.GoVersion &&
+		gate5a.NonEmptyLOC == gate5b.NonEmptyLOC
 	return Gate1Verdict{
 		FixturesPass: fixturesZeroFactuallyWrong,
 		Gate5aPass:   g5a,
 		Gate5bPass:   g5b,
-		Pass:         fixturesZeroFactuallyWrong && g5a && g5b,
+		Pass:         fixturesZeroFactuallyWrong && g5a && g5b && matched,
 	}
 }
 
@@ -602,6 +625,7 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 	if err != nil {
 		return Gate5Summary{}, err
 	}
+	summary.FromValidatedReports = true
 	summary.Seed = seed
 	summary.GOOS = platform.goos
 	summary.GOARCH = platform.goarch
@@ -626,6 +650,7 @@ func ComputeGate5bSummaryFromReports(reports []*Report, seed uint64, audited []A
 	if err != nil {
 		return Gate5bSummary{}, err
 	}
+	summary.FromValidatedReports = true
 	summary.Seed = seed
 	summary.GOOS = platform.goos
 	summary.GOARCH = platform.goarch

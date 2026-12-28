@@ -1469,12 +1469,18 @@ func scanRangeStmtGuards(
 	var bodyHeadFacts, exitFacts map[pathID]ptrFacts
 	if ctx.funcScope != nil && ctx.funcScope.hasGoto && loopHasGotoTargetLabel(s, ctx.funcScope) {
 		bodyHeadFacts = maps.Clone(preLoopFacts)
+		if isChanOrFuncRange(info, s) {
+			demoteFactsForNonTargetingOp(ctx, bodyHeadFacts)
+		}
 		applyRangeMapEntryNonNil(ctx, s, bodyHeadFacts)
 		invalidateMutatedVars(ctx, bodyHeadFacts, s)
 		applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, bodyHeadFacts)
 		applyRangeBodyEntryEqLink(ctx, s, bodyHeadFacts)
 
 		exitFacts = maps.Clone(preLoopFacts)
+		if isChanOrFuncRange(info, s) {
+			demoteFactsForNonTargetingOp(ctx, exitFacts)
+		}
 		invalidateMutatedVars(ctx, exitFacts, s)
 		if ctx.factsOnly {
 			recordGotoLoopIIFEExitsAndDefers(ctx, s.Body, exitFacts)
@@ -1717,6 +1723,7 @@ func scanCommClauses(
 				ctx.recordExplicitRecoverPrePanic(commFacts)
 			}
 			updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
+			demoteFactsForNonTargetingOp(ctx, commFacts)
 		}
 		if !ctx.factsOnly {
 			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
@@ -1776,7 +1783,8 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 			})
 			return true
 		}
-		if classifyReachableUnsupportedUse(ctx, stmt, trailing, initialAliases) == ineligiblePassOnly {
+		unsupportedReason := classifyReachableUnsupportedUse(ctx, stmt, trailing, initialAliases)
+		if unsupportedReason == ineligiblePassOnly {
 			if preReason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); preReason != "" {
 				ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 					Site:   site,
@@ -1790,7 +1798,17 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 			})
 			return true
 		}
-		return false
+		if unsupportedReason != "" {
+			return false
+		}
+		if len(ctx.syncIIFECallers) > 0 && hasSyncIIFECallerUse(ctx, trailing, initialAliases) {
+			return false
+		}
+		ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+			Site:   site,
+			Reason: ineligibleNoSubsequentUse,
+		})
+		return true
 	}
 
 	if isUnsupportedDeferNamedResult(ctx, targetPath, facts) {

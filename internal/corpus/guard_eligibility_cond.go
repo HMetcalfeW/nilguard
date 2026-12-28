@@ -197,6 +197,7 @@ func boolGuardLinkInvalidatedByAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs, rhsExpr ast.Expr,
 	link *boolGuardLink,
 ) bool {
@@ -206,7 +207,7 @@ func boolGuardLinkInvalidatedByAssignLHSWithEq(
 	star, isStar := unwrapParens(lhs).(*ast.StarExpr)
 	for _, id := range link.referencedPaths {
 		gp := paths.get(id)
-		if lhsInvalidatesPath(info, lhs, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, lhs, nil, false, gp) {
+		if lhsInvalidatesPath(info, lhs, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) {
 			return true
 		}
 	}
@@ -229,7 +230,7 @@ func killBoolNilLinksForAssignLHS(
 	lhs, rhsExpr ast.Expr,
 	links map[*types.Var]*boolGuardLink,
 ) {
-	killBoolNilLinksForAssignLHSWithEq(info, scope, paths, eqPartition{}, lhs, rhsExpr, links)
+	killBoolNilLinksForAssignLHSWithEq(info, scope, paths, eqPartition{}, nil, lhs, rhsExpr, links)
 }
 
 func killBoolNilLinksForAssignLHSWithEq(
@@ -237,6 +238,7 @@ func killBoolNilLinksForAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs, rhsExpr ast.Expr,
 	links map[*types.Var]*boolGuardLink,
 ) {
@@ -254,7 +256,7 @@ func killBoolNilLinksForAssignLHSWithEq(
 			delete(links, v)
 			continue
 		}
-		if boolGuardLinkInvalidatedByAssignLHSWithEq(info, scope, paths, preEq, lhs, rhsExpr, link) {
+		if boolGuardLinkInvalidatedByAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, link) {
 			delete(links, v)
 		}
 	}
@@ -328,13 +330,14 @@ func killBoolNilLinksForContainerMutation(
 	call *ast.CallExpr,
 	links map[*types.Var]*boolGuardLink,
 ) {
-	killBoolNilLinksForContainerMutationWithEq(info, paths, eqPartition{}, call, links)
+	killBoolNilLinksForContainerMutationWithEq(info, paths, eqPartition{}, nil, call, links)
 }
 
 func killBoolNilLinksForContainerMutationWithEq(
 	info *types.Info,
 	paths *pathTable,
 	eq eqPartition,
+	sliceBases map[pathID][]pathID,
 	call *ast.CallExpr,
 	links map[*types.Var]*boolGuardLink,
 ) {
@@ -343,7 +346,7 @@ func killBoolNilLinksForContainerMutationWithEq(
 	}
 	for v, link := range links {
 		for _, id := range link.referencedPaths {
-			if mapMutationCallMayInvalidateTargetWithEq(info, paths, eq, call, paths.get(id)) {
+			if mapMutationCallMayInvalidateTargetWithEq(info, paths, eq, sliceBases, call, paths.get(id)) {
 				delete(links, v)
 				break
 			}
@@ -356,6 +359,7 @@ func killErrLinksForAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs, rhsExpr ast.Expr,
 	errLinks map[pathID]*types.Var,
 ) {
@@ -365,7 +369,7 @@ func killErrLinksForAssignLHSWithEq(
 	star, isStar := unwrapParens(lhs).(*ast.StarExpr)
 	for id, ev := range errLinks {
 		gp := paths.get(id)
-		if lhsInvalidatesPath(info, lhs, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, lhs, nil, false, gp) {
+		if lhsInvalidatesPath(info, lhs, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) {
 			delete(errLinks, id)
 			continue
 		}
@@ -407,6 +411,7 @@ func killErrLinksForContainerMutationWithEq(
 	info *types.Info,
 	paths *pathTable,
 	eq eqPartition,
+	sliceBases map[pathID][]pathID,
 	call *ast.CallExpr,
 	errLinks map[pathID]*types.Var,
 ) {
@@ -414,7 +419,7 @@ func killErrLinksForContainerMutationWithEq(
 		return
 	}
 	for id := range errLinks {
-		if mapMutationCallMayInvalidateTargetWithEq(info, paths, eq, call, paths.get(id)) {
+		if mapMutationCallMayInvalidateTargetWithEq(info, paths, eq, sliceBases, call, paths.get(id)) {
 			delete(errLinks, id)
 		}
 	}
@@ -483,7 +488,7 @@ func assignInvalidatesPendingBoolLink(
 		if j < len(rhs) {
 			rhsExpr = rhs[j]
 		}
-		if boolGuardLinkInvalidatedByAssignLHSWithEq(info, scope, paths, preEq, l, rhsExpr, pending.link) {
+		if boolGuardLinkInvalidatedByAssignLHSWithEq(info, scope, paths, preEq, nil, l, rhsExpr, pending.link) {
 			return true
 		}
 	}
@@ -577,6 +582,7 @@ func updateNonNilPathsForAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs, rhsExpr ast.Expr,
 	rhsNonNil bool,
 	writeTargets []guardPath,
@@ -589,7 +595,7 @@ func updateNonNilPathsForAssignLHSWithEq(
 	for id := range nonNilPaths {
 		gp := paths.get(id)
 		if lhsInvalidatesPath(info, lhs, gp) ||
-			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, lhs, rhsExpr, rhsNonNil, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, rhsNonNil, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) {
 			delete(nonNilPaths, id)
 			continue
@@ -628,26 +634,36 @@ func killAllElemsNonNilForAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs ast.Expr,
 	writeTargets []guardPath,
 	starBases []guardPath,
 	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
 ) {
-	if len(allElemsNonNil) == 0 {
+	if len(allElemsNonNil) == 0 && len(knownSliceLen) == 0 {
 		return
 	}
 	ul := unwrapParens(lhs)
 	var indexedContainers []guardPath
-	var indexedField *types.Var
+	var indexedFields []*types.Var
 	if idx, ok := ul.(*ast.IndexExpr); ok {
-		if base, st := decomposePath(info, idx.X); st == pathOK {
-			indexedContainers = expandContainerAliases(paths, preEq, base)
-			if len(base.segs) > 0 && base.segs[len(base.segs)-1].kind == segField {
-				if !isNonAliasingValueStructPath(scope, base, len(base.segs)) {
-					indexedField = base.segs[len(base.segs)-1].field
+		baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idx.X)
+		if base, st := decomposePath(info, baseExpr); st == pathOK {
+			exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, base, isInlineSlice)
+			indexedContainers = append(exact, mayAlias...)
+			for _, c := range indexedContainers {
+				if len(c.segs) > 0 && c.segs[len(c.segs)-1].kind == segField &&
+					!isNonAliasingValueStructPath(scope, c, len(c.segs)) {
+					if fld := c.segs[len(c.segs)-1].field; fld != nil && !slices.Contains(indexedFields, fld) {
+						indexedFields = append(indexedFields, fld)
+					}
 				}
 			}
 		}
+	} else if lp, st := decomposePath(info, ul); st == pathOK && isArrayType(lp.typ) && len(sliceBases) > 0 {
+		_, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, lp, false)
+		indexedContainers = append(indexedContainers, mayAlias...)
 	}
 	var starExpr *ast.StarExpr
 	if s, ok := ul.(*ast.StarExpr); ok {
@@ -656,7 +672,7 @@ func killAllElemsNonNilForAssignLHSWithEq(
 	for id := range allElemsNonNil {
 		gp := paths.get(id)
 		if lhsInvalidatesPath(info, lhs, gp) ||
-			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, lhs, nil, false, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) {
 			delete(allElemsNonNil, id)
 			continue
@@ -682,8 +698,8 @@ func killAllElemsNonNilForAssignLHSWithEq(
 		if cleared {
 			continue
 		}
-		if indexedField != nil && len(gp.segs) > 0 && gp.segs[len(gp.segs)-1].kind == segField &&
-			gp.segs[len(gp.segs)-1].field == indexedField &&
+		if len(indexedFields) > 0 && len(gp.segs) > 0 && gp.segs[len(gp.segs)-1].kind == segField &&
+			slices.Contains(indexedFields, gp.segs[len(gp.segs)-1].field) &&
 			!isNonAliasingValueStructPath(scope, gp, len(gp.segs)) {
 			delete(allElemsNonNil, id)
 			continue
@@ -692,6 +708,96 @@ func killAllElemsNonNilForAssignLHSWithEq(
 			delete(allElemsNonNil, id)
 		}
 	}
+	for id := range knownSliceLen {
+		gp := paths.get(id)
+		if lhsInvalidatesPath(info, lhs, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) ||
+			pathInvalidatedByWriteTargets(gp, writeTargets) {
+			delete(knownSliceLen, id)
+			continue
+		}
+		for _, sb := range starBases {
+			if gp.hasStrictPrefix(sb) {
+				delete(knownSliceLen, id)
+				break
+			}
+		}
+	}
+}
+
+func postContainerElemsEnv(
+	info *types.Info,
+	paths *pathTable,
+	eq eqPartition,
+	preNonNil map[pathID]bool,
+	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
+) containerElemsEnv {
+	elemNonNil := func(elemType types.Type, valExpr ast.Expr) bool {
+		if isElidedPtrCompositeLit(elemType, valExpr) || guaranteedNonNilOrigin(info, valExpr) != "" {
+			return true
+		}
+		if preNonNil != nil && paths != nil {
+			if gp, st := resolveGuardPath(info, unwrapTransparentPtrConv(info, valExpr)); st == pathOK && preNonNil[paths.intern(gp)] {
+				return true
+			}
+		}
+		return false
+	}
+	return containerElemsEnv{
+		info:             info,
+		paths:            paths,
+		eq:               eq,
+		isElemHardNonNil: elemNonNil,
+		isElemLitNonNil:  elemNonNil,
+		lookupAllElems: func(id pathID) bool {
+			return allElemsNonNil[id]
+		},
+		lookupKnownLen: func(id pathID) int {
+			if knownSliceLen == nil {
+				return 0
+			}
+			if n, ok := knownSliceLen[id]; ok {
+				return n + 1
+			}
+			return 0
+		},
+	}
+}
+
+func postAppendArgsAllNonNil(
+	info *types.Info,
+	paths *pathTable,
+	eq eqPartition,
+	preNonNil map[pathID]bool,
+	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
+	call *ast.CallExpr,
+) bool {
+	if call == nil || len(call.Args) < 1 {
+		return false
+	}
+	ct := info.TypeOf(call)
+	if ct == nil {
+		return false
+	}
+	sl, isSlice := ct.Underlying().(*types.Slice)
+	if !isSlice || !isPtrOrMapType(sl.Elem()) {
+		return false
+	}
+	env := postContainerElemsEnv(info, paths, eq, preNonNil, allElemsNonNil, knownSliceLen)
+	if call.Ellipsis.IsValid() {
+		if len(call.Args) != 2 {
+			return false
+		}
+		return evalContainerElemsExpr(env, call.Args[1], ct).allElemsNonNil
+	}
+	for _, arg := range call.Args[1:] {
+		if !env.isElemHardNonNil(sl.Elem(), arg) {
+			return false
+		}
+	}
+	return true
 }
 
 func updateAllElemsNonNilForAssignLHSWithEq(
@@ -699,16 +805,19 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs, rhsExpr ast.Expr,
 	writeTargets []guardPath,
 	starBases []guardPath,
 	preNonNil map[pathID]bool,
+	rhsContainer containerElemsInfo,
 	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
 ) {
-	if allElemsNonNil == nil {
+	if allElemsNonNil == nil && knownSliceLen == nil {
 		return
 	}
-	killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, lhs, writeTargets, starBases, allElemsNonNil)
+	killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, writeTargets, starBases, allElemsNonNil, knownSliceLen)
 	if lit := extractCompositeLit(info, rhsExpr); lit != nil {
 		var bases []guardPath
 		if len(starBases) > 0 {
@@ -719,7 +828,21 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 			bases = []guardPath{bp}
 		}
 		for _, bp := range bases {
-			markCompositeLitAllElemsNonNil(info, paths, bp, lit, nil, preNonNil, allElemsNonNil)
+			markCompositeLitAllElemsNonNil(info, paths, bp, lit, nil, preNonNil, allElemsNonNil, knownSliceLen)
+		}
+	}
+	if len(writeTargets) > 0 {
+		for _, wt := range writeTargets {
+			if wt.depth > maxTrackedPathDepth {
+				continue
+			}
+			id := paths.intern(wt)
+			if allElemsNonNil != nil && rhsContainer.allElemsNonNil {
+				allElemsNonNil[id] = true
+			}
+			if knownSliceLen != nil && rhsContainer.knownLenPlusOne > 0 {
+				knownSliceLen[id] = rhsContainer.knownLenPlusOne - 1
+			}
 		}
 	}
 }
@@ -1060,6 +1183,10 @@ func condLeafHasPotentialCall(info *types.Info, expr ast.Expr, branchErrorsAs ma
 		if n == nil || found {
 			return false
 		}
+		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+			found = true
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -1300,6 +1427,7 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				closureLits:      pf.closureLits,
 				addrTargets:      pf.addrTargets,
 				methodRecvPaths:  pf.methodRecvPaths,
+				sliceBases:       pf.sliceBases,
 				eqAliases:        pf.eqAliases,
 				eqDiverged:       pf.eqDiverged,
 			}

@@ -1511,8 +1511,8 @@ func TestRunGuardDeletion(t *testing.T) {
 		if rep.Missed > 2 || rep.Detected+rep.Missed != rep.TotalGuards {
 			t.Errorf("Detected=%d Missed=%d Total=%d, want at most 2 allowlisted v0.1.0 misses", rep.Detected, rep.Missed, rep.TotalGuards)
 		}
-		if rep.Ineligible != 40 || len(rep.IneligibleGuards) != 40 {
-			t.Fatalf("Ineligible=%d len=%d, want 40; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
+		if rep.Ineligible != 44 || len(rep.IneligibleGuards) != 44 {
+			t.Fatalf("Ineligible=%d len=%d, want 44; got=%+v", rep.Ineligible, len(rep.IneligibleGuards), rep.IneligibleGuards)
 		}
 
 		reasons := make([]string, 0, len(rep.IneligibleGuards))
@@ -2929,6 +2929,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 	maxIneligibleByRepoReason := map[string]map[string]int{
 		"chi": {},
 		"pgx": {
+			"no-subsequent-use":                          1,
 			"only used in non-panicking operation":       1,
 			"pass-only":                                  2,
 			"pointer from error-checked (T, error) call": 1,
@@ -2946,7 +2947,9 @@ func TestOptInLocalCorpus(t *testing.T) {
 			"pass-only":                            5,
 			"reassigned before dereference":        3,
 		},
-		"cobra": {},
+		"cobra": {
+			"no-subsequent-use": 1,
+		},
 	}
 
 	for _, spec := range specs {
@@ -3016,10 +3019,10 @@ func TestOptInLocalCorpus(t *testing.T) {
 			}
 			maxIneligibleByRepo := map[string]int{
 				"chi":                0,
-				"pgx":                4,
+				"pgx":                5,
 				"connect-go":         8,
 				"controller-runtime": 11,
-				"cobra":              0,
+				"cobra":              1,
 			}
 			allowedReasons, ok := maxUnsupportedByRepoReason[spec.Name]
 			if !ok {

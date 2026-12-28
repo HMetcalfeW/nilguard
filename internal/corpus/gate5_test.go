@@ -1044,21 +1044,95 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 	})
 
 	t.Run("ComputeGate1Verdict requires all three surfaces (fixtures + Gate 5a + Gate 5b)", func(t *testing.T) {
-		pass5a, err := ComputeGate5Summary(100, 10000, makeLabels(80, 20, 0, 0))
+		defaultCounts := map[string]int{
+			"chi":                20,
+			"pgx":                20,
+			"connect-go":         20,
+			"controller-runtime": 20,
+			"cobra":              20,
+		}
+		strictCounts := map[string]int{
+			"chi":                10,
+			"pgx":                10,
+			"connect-go":         10,
+			"controller-runtime": 10,
+			"cobra":              10,
+		}
+		defaultReports := makeStrictManifestReports(defaultCounts, 2000)
+		for _, rep := range defaultReports {
+			rep.Strict = false
+		}
+		strictReports := makeStrictManifestReports(strictCounts, 2000)
+
+		sample5a, err := SampleFindings(defaultReports, DefaultGate5Seed, DefaultGate5SampleSize)
+		if err != nil {
+			t.Fatalf("SampleFindings: %v", err)
+		}
+		audited5aPass := make([]AuditedFinding, len(sample5a))
+		audited5aFail := make([]AuditedFinding, len(sample5a))
+		for i, sf := range sample5a {
+			lbl := AuditAccepted
+			if i >= 80 {
+				lbl = AuditPolicyNoise
+			}
+			audited5aPass[i] = AuditedFinding{Index: i, Finding: sf, Label: lbl}
+			failLbl := AuditAccepted
+			if i == 0 {
+				failLbl = AuditFactuallyWrong
+			}
+			audited5aFail[i] = AuditedFinding{Index: i, Finding: sf, Label: failLbl}
+		}
+
+		sample5b, err := SampleStrictFindings(strictReports, Gate5bSampleSeed, Gate5bSampleSize)
+		if err != nil {
+			t.Fatalf("SampleStrictFindings: %v", err)
+		}
+		audited5bPass := make([]AuditedFinding, len(sample5b))
+		audited5bFail := make([]AuditedFinding, len(sample5b))
+		for i, sf := range sample5b {
+			lbl := AuditAccepted
+			if i >= 40 {
+				lbl = AuditKnownLimitation
+			} else if i >= 20 {
+				lbl = AuditPolicyNoise
+			}
+			audited5bPass[i] = AuditedFinding{Index: i, Finding: sf, Label: lbl}
+			failLbl := AuditAccepted
+			if i == 0 {
+				failLbl = AuditFactuallyWrong
+			}
+			audited5bFail[i] = AuditedFinding{Index: i, Finding: sf, Label: failLbl}
+		}
+
+		pass5a, err := ComputeGate5SummaryFromReports(defaultReports, DefaultGate5Seed, audited5aPass)
 		if err != nil {
 			t.Fatalf("pass5a: %v", err)
 		}
-		fail5a, err := ComputeGate5Summary(100, 10000, makeLabels(99, 0, 0, 1))
+		if !pass5a.FromValidatedReports {
+			t.Fatalf("pass5a.FromValidatedReports = false, want true")
+		}
+		fail5a, err := ComputeGate5SummaryFromReports(defaultReports, DefaultGate5Seed, audited5aFail)
 		if err != nil {
 			t.Fatalf("fail5a: %v", err)
 		}
-		pass5b, err := ComputeGate5bSummary(50, 10000, makeLabels(20, 20, 10, 0))
+		pass5b, err := ComputeGate5bSummaryFromReports(strictReports, Gate5bSampleSeed, audited5bPass)
 		if err != nil {
 			t.Fatalf("pass5b: %v", err)
 		}
-		fail5b, err := ComputeGate5bSummary(50, 10000, makeLabels(49, 0, 0, 1))
+		if !pass5b.FromValidatedReports {
+			t.Fatalf("pass5b.FromValidatedReports = false, want true")
+		}
+		fail5b, err := ComputeGate5bSummaryFromReports(strictReports, Gate5bSampleSeed, audited5bFail)
 		if err != nil {
 			t.Fatalf("fail5b: %v", err)
+		}
+		raw5a, err := ComputeGate5Summary(100, 10000, makeLabels(80, 20, 0, 0))
+		if err != nil {
+			t.Fatalf("raw5a: %v", err)
+		}
+		raw5b, err := ComputeGate5bSummary(50, 10000, makeLabels(20, 20, 10, 0))
+		if err != nil {
+			t.Fatalf("raw5b: %v", err)
 		}
 
 		allPass := ComputeGate1Verdict(true, pass5a, pass5b)
@@ -1069,7 +1143,39 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 			t.Errorf("FormatGate1Verdict(allPass) = %q", got)
 		}
 
-		// Failing any single surface fails Gate 1.
+		wrongSeed5a := pass5a
+		wrongSeed5a.Seed = Gate5bSampleSeed
+		wrongSeed5b := pass5b
+		wrongSeed5b.Seed = DefaultGate5Seed
+
+		emptyGOOS5a := pass5a
+		emptyGOOS5a.GOOS = "  "
+		emptyGOARCH5a := pass5a
+		emptyGOARCH5a.GOARCH = ""
+		emptyGoVer5a := pass5a
+		emptyGoVer5a.GoVersion = ""
+		zeroLOC5a := pass5a
+		zeroLOC5a.NonEmptyLOC = 0
+
+		emptyGOOS5b := pass5b
+		emptyGOOS5b.GOOS = ""
+		emptyGOARCH5b := pass5b
+		emptyGOARCH5b.GOARCH = " "
+		emptyGoVer5b := pass5b
+		emptyGoVer5b.GoVersion = ""
+		zeroLOC5b := pass5b
+		zeroLOC5b.NonEmptyLOC = 0
+
+		mismatchGOOS5b := pass5b
+		mismatchGOOS5b.GOOS = "darwin"
+		mismatchGOARCH5b := pass5b
+		mismatchGOARCH5b.GOARCH = "arm64"
+		mismatchGoVer5b := pass5b
+		mismatchGoVer5b.GoVersion = "go1.26.0"
+		mismatchLOC5b := pass5b
+		mismatchLOC5b.NonEmptyLOC = pass5a.NonEmptyLOC + 1
+
+		// Failing any single surface, metadata check, or cross-surface match fails Gate 1.
 		for _, tc := range []struct {
 			name     string
 			fixtures bool
@@ -1082,6 +1188,22 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 			{"gate5b fail", true, pass5a, fail5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
 			{"uninitialized gate5a rejected", true, Gate5Summary{FactuallyWrongZero: true}, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
 			{"uninitialized gate5b rejected", true, pass5a, Gate5bSummary{FactuallyWrongZero: true}, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"unvalidated raw gate5a rejected", true, raw5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"unvalidated raw gate5b rejected", true, pass5a, raw5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"wrong seed gate5a rejected", true, wrongSeed5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"wrong seed gate5b rejected", true, pass5a, wrongSeed5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"empty GOOS gate5a rejected", true, emptyGOOS5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"empty GOARCH gate5a rejected", true, emptyGOARCH5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"empty GoVersion gate5a rejected", true, emptyGoVer5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"zero NonEmptyLOC gate5a rejected", true, zeroLOC5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
+			{"empty GOOS gate5b rejected", true, pass5a, emptyGOOS5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"empty GOARCH gate5b rejected", true, pass5a, emptyGOARCH5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"empty GoVersion gate5b rejected", true, pass5a, emptyGoVer5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"zero NonEmptyLOC gate5b rejected", true, pass5a, zeroLOC5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
+			{"mismatched GOOS rejected", true, pass5a, mismatchGOOS5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
+			{"mismatched GOARCH rejected", true, pass5a, mismatchGOARCH5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
+			{"mismatched GoVersion rejected", true, pass5a, mismatchGoVer5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
+			{"mismatched NonEmptyLOC rejected", true, pass5a, mismatchLOC5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				v := ComputeGate1Verdict(tc.fixtures, tc.g5a, tc.g5b)

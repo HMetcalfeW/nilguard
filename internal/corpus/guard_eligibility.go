@@ -23,7 +23,9 @@ const (
 	unsupportedNonInheritableClosureOnlyDeref = "non-inheritable-closure-only-deref"
 	unsupportedUnclassifiedUse                = "unclassified-use"
 	unsupportedSyncIIFECallerUse              = "sync-iife-caller-use"
+	unsupportedTypeParameterGuard             = "type-parameter-guard"
 	ineligiblePassOnly                        = "pass-only"
+	ineligibleNoSubsequentUse                 = "no-subsequent-use"
 )
 
 func classifyPreGuardIneligibility(
@@ -1324,7 +1326,7 @@ func assignLHSMayInvalidateTarget(
 	rhsNonNil bool,
 	target guardPath,
 ) bool {
-	return assignLHSMayInvalidateTargetWithEq(info, scope, nil, eqPartition{}, lhs, rhsExpr, rhsNonNil, target)
+	return assignLHSMayInvalidateTargetWithEq(info, scope, nil, eqPartition{}, nil, lhs, rhsExpr, rhsNonNil, target)
 }
 
 func assignLHSMayInvalidateTargetWithEq(
@@ -1332,6 +1334,7 @@ func assignLHSMayInvalidateTargetWithEq(
 	scope *funcScopeInfo,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhs ast.Expr,
 	rhsExpr ast.Expr,
 	rhsNonNil bool,
@@ -1341,10 +1344,19 @@ func assignLHSMayInvalidateTargetWithEq(
 	switch ul := unwrapParens(lhs).(type) {
 	case *ast.SelectorExpr:
 		if sel, ok := info.Selections[ul]; ok && sel.Kind() == types.FieldVal {
-			return fieldWriteMayInvalidatePath(info, scope, ul, rhsExpr, rhsNonNil, target)
+			if fieldWriteMayInvalidatePath(info, scope, ul, rhsExpr, rhsNonNil, target) {
+				return true
+			}
 		}
+		if lp, st := decomposePath(info, ul); st == pathOK && isArrayType(lp.typ) && len(sliceBases) > 0 {
+			_, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, lp, false)
+			if pathInvalidatedByIndexedContainerAliases(target, mayAlias, "", false) {
+				return true
+			}
+		}
+		return false
 	case *ast.IndexExpr:
-		if indexWriteMayInvalidatePathWithEq(info, paths, preEq, ul, rhsExpr, rhsNonNil, target) {
+		if indexWriteMayInvalidatePathWithEq(info, paths, preEq, sliceBases, ul, rhsExpr, rhsNonNil, target) {
 			return true
 		}
 		if lhsInvalidatesPath(info, lhs, target) {
@@ -1356,6 +1368,13 @@ func assignLHSMayInvalidateTargetWithEq(
 		return false
 	case *ast.StarExpr:
 		return starWriteMayInvalidatePath(info, scope, ul, rhsExpr, rhsNonNil, target)
+	default:
+		if lp, st := decomposePath(info, ul); st == pathOK && isArrayType(lp.typ) && len(sliceBases) > 0 {
+			_, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, lp, false)
+			if pathInvalidatedByIndexedContainerAliases(target, mayAlias, "", false) {
+				return true
+			}
+		}
 	}
 	return lhsInvalidatesPath(info, lhs, target)
 }
@@ -1364,6 +1383,7 @@ func indexWriteMayInvalidatePathWithEq(
 	info *types.Info,
 	paths *pathTable,
 	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
 	lhsIdx *ast.IndexExpr,
 	rhsExpr ast.Expr,
 	rhsNonNil bool,
@@ -1375,33 +1395,38 @@ func indexWriteMayInvalidatePathWithEq(
 	if indexWriteMayInvalidatePath(info, lhsIdx, rhsExpr, rhsNonNil, target) {
 		return true
 	}
-	if paths == nil || preEq.isEmpty() {
+	if paths == nil || (preEq.isEmpty() && len(sliceBases) == 0) {
 		return false
 	}
-	container, st := decomposePath(info, lhsIdx.X)
+	baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, lhsIdx.X)
+	container, st := decomposePath(info, baseExpr)
 	if st != pathOK {
 		return false
 	}
 	writtenKey, hasConstKey := constantIndexKey(info, lhsIdx.Index)
 	rhsIsNonNil := rhsNonNil || (rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != "")
-	for _, c := range expandContainerAliases(paths, preEq, container) {
-		if c.equal(container) || !target.hasStrictPrefix(c) {
-			continue
+	exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, container, isInlineSlice)
+	checkList := func(list []guardPath, useConstKey bool) bool {
+		for _, c := range list {
+			if !target.hasStrictPrefix(c) {
+				continue
+			}
+			nextSeg := target.segs[len(c.segs)]
+			if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
+				continue
+			}
+			if useConstKey && hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenKey {
+				continue
+			}
+			isElementLevel := len(target.segs) == len(c.segs)+1
+			if isElementLevel && rhsIsNonNil {
+				continue
+			}
+			return true
 		}
-		nextSeg := target.segs[len(c.segs)]
-		if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
-			continue
-		}
-		if hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenKey {
-			continue
-		}
-		isElementLevel := len(target.segs) == len(c.segs)+1
-		if isElementLevel && rhsIsNonNil {
-			continue
-		}
-		return true
+		return false
 	}
-	return false
+	return checkList(exact, !isInlineSlice) || checkList(mayAlias, false)
 }
 
 // mapMutationCallMayInvalidateTarget reports whether a builtin `delete(m, k)`,
@@ -1409,13 +1434,14 @@ func indexWriteMayInvalidatePathWithEq(
 // indexed elements and deeper paths under the cleared/deleted container, never
 // the container header itself).
 func mapMutationCallMayInvalidateTarget(info *types.Info, call *ast.CallExpr, target guardPath) bool {
-	return mapMutationCallMayInvalidateTargetWithEq(info, nil, eqPartition{}, call, target)
+	return mapMutationCallMayInvalidateTargetWithEq(info, nil, eqPartition{}, nil, call, target)
 }
 
 func mapMutationCallMayInvalidateTargetWithEq(
 	info *types.Info,
 	paths *pathTable,
 	eq eqPartition,
+	sliceBases map[pathID][]pathID,
 	call *ast.CallExpr,
 	target guardPath,
 ) bool {
@@ -1423,23 +1449,27 @@ func mapMutationCallMayInvalidateTargetWithEq(
 	if !ok {
 		return false
 	}
-	containers := expandContainerAliases(paths, eq, container)
-	for _, c := range containers {
-		if !target.hasStrictPrefix(c) {
-			continue
-		}
-		nextSeg := target.segs[len(c.segs)]
-		if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
-			continue
-		}
-		if op == "delete" && len(call.Args) >= 2 && nextSeg.kind == segIndexConst {
-			if writtenKey, hasConstKey := constantIndexKey(info, call.Args[1]); hasConstKey && nextSeg.indexKey != writtenKey {
+	_, isInlineSlice := unwrapSliceBaseExpr(info, call.Args[0])
+	exact, mayAlias := expandSliceStorageAliases(paths, eq, sliceBases, container, isInlineSlice)
+	checkList := func(list []guardPath, useConstKey bool) bool {
+		for _, c := range list {
+			if !target.hasStrictPrefix(c) {
 				continue
 			}
+			nextSeg := target.segs[len(c.segs)]
+			if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
+				continue
+			}
+			if useConstKey && op == "delete" && len(call.Args) >= 2 && nextSeg.kind == segIndexConst {
+				if writtenKey, hasConstKey := constantIndexKey(info, call.Args[1]); hasConstKey && nextSeg.indexKey != writtenKey {
+					continue
+				}
+			}
+			return true
 		}
-		return true
+		return false
 	}
-	return false
+	return checkList(exact, true) || checkList(mayAlias, false)
 }
 
 func nodeMentionsPathOrPrefixExcluding(info *types.Info, node ast.Node, target guardPath, exclude ast.Node) bool {
@@ -2045,9 +2075,22 @@ func classifyUnsupportedGuard(
 		return "path-too-deep"
 	case pathNonStable:
 		return "non-stable-path"
+	case pathNotPtrOrMap:
+		if isPtrOrMapTypeParam(info.TypeOf(lhs)) {
+			return unsupportedTypeParameterGuard
+		}
+		return "complex-condition"
 	default:
 		return "complex-condition"
 	}
+}
+
+func isPtrOrMapTypeParam(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	tp, ok := types.Unalias(t).(*types.TypeParam)
+	return ok && constraintMatchesType(tp.Constraint(), isPtrOrMapType)
 }
 
 func condHasNilEql(info *types.Info, expr ast.Expr) bool {
@@ -2058,9 +2101,12 @@ func condHasNilEql(info *types.Info, expr ast.Expr) bool {
 		}
 		if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.EQL {
 			other := otherSideOfNil(info, bin)
-			if other != nil && isPtrOrMapType(info.TypeOf(other)) {
-				found = true
-				return false
+			if other != nil {
+				ot := info.TypeOf(other)
+				if isPtrOrMapType(ot) || isPtrOrMapTypeParam(ot) {
+					found = true
+					return false
+				}
 			}
 		}
 		return true
