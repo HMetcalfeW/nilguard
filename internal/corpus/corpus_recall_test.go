@@ -18027,3 +18027,639 @@ func TestGotoFailUntrackedControlFlowNotMaskedAsIneligible(t *testing.T) {
 		t.Errorf("gotofail unsupported[non-return-exit] = %d, want 1 (all=%v)", got, unsupported)
 	}
 }
+
+func TestConvergingPostGuardEnclosingPathsOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/convergepaths\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package convergepaths`,
+		``,
+		`type S struct {`,
+		`	X int`,
+		`}`,
+		`func lookup() *S { return nil }`,
+		`func mutate(pp **S) { *pp = nil }`,
+		``,
+		// 1. Switch: reassign+break converges with clean fallthrough -> single invalidated postUse -> baseline Ineligible.
+		`func SwitchReassignBreakConverge(k int, a bool, p *S) int {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // B:sw-reassign-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			p = lookup()`,
+		`			break`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X // U:sw-reassign-break`,
+		`}`,
+		``,
+		// 2. Switch: mutate(&p)+break converges with clean fallthrough -> single invalidated postUse (no duplicate!) -> baseline Ineligible.
+		`func SwitchMutateBreakConverge(k int, a bool, p *S) int {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // B:sw-mutate-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			mutate(&p)`,
+		`			break`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X // U:sw-mutate-break`,
+		`}`,
+		``,
+		// 3. Select: reassign+break converges with clean fallthrough -> single invalidated postUse -> baseline Ineligible.
+		`func SelectReassignBreakConverge(ch <-chan struct{}, a bool, p *S) int {`,
+		`	select {`,
+		`	case <-ch:`,
+		`		if p == nil { // B:sel-reassign-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			p = lookup()`,
+		`			break`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X // U:sel-reassign-break`,
+		`}`,
+		``,
+		// 4. Select: mutate(&p)+break converges with clean fallthrough -> single invalidated postUse -> baseline Ineligible.
+		`func SelectMutateBreakConverge(ch <-chan struct{}, a bool, p *S) int {`,
+		`	select {`,
+		`	case <-ch:`,
+		`		if p == nil { // B:sel-mutate-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			mutate(&p)`,
+		`			break`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X // U:sel-mutate-break`,
+		`}`,
+		``,
+		// 5. Loop breaks: reassign+break converges with clean break -> single invalidated postUse -> baseline Ineligible.
+		`func LoopBreakReassignConverge(a bool, p *S) int {`,
+		`	for {`,
+		`		if p == nil { // B:loop-reassign-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			p = lookup()`,
+		`			break`,
+		`		}`,
+		`		break`,
+		`	}`,
+		`	return p.X // U:loop-reassign-break`,
+		`}`,
+		``,
+		// 6. Loop breaks: mutate(&p)+break converges with clean break -> single invalidated postUse -> baseline Ineligible.
+		`func LoopBreakMutateConverge(a bool, p *S) int {`,
+		`	for {`,
+		`		if p == nil { // B:loop-mutate-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			mutate(&p)`,
+		`			break`,
+		`		}`,
+		`		break`,
+		`	}`,
+		`	return p.X // U:loop-mutate-break`,
+		`}`,
+		``,
+		// 7. Loop back-edge: reassign+continue converges with clean fallthrough -> single invalidated postUse -> baseline Ineligible.
+		`func LoopBackEdgeContinueReassignConverge(a bool, p *S) {`,
+		`	if p == nil { // B:loop-cont-reassign-pre`,
+		`		return`,
+		`	}`,
+		`	for {`,
+		`		_ = p.X // U:loop-cont-reassign`,
+		`		p = lookup()`,
+		`		if p == nil { // B:loop-cont-reassign-tail`,
+		`			return`,
+		`		}`,
+		`		if a {`,
+		`			p = lookup()`,
+		`			continue`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		// 8. Loop back-edge: mutate(&p)+continue converges with clean fallthrough -> single invalidated postUse -> baseline Ineligible.
+		`func LoopBackEdgeContinueMutateConverge(a bool, p *S) {`,
+		`	if p == nil { // B:loop-cont-mutate-pre`,
+		`		return`,
+		`	}`,
+		`	for {`,
+		`		_ = p.X // U:loop-cont-mutate`,
+		`		p = lookup()`,
+		`		if p == nil { // B:loop-cont-mutate-tail`,
+		`			return`,
+		`		}`,
+		`		if a {`,
+		`			mutate(&p)`,
+		`			continue`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		// 9. Conditioned loop: normal loop exit converges with reassign+break at post-loop continuation -> single invalidated postUse.
+		`func ConditionedLoopExitAndBreakReassignConverge(cond, a bool, p *S) int {`,
+		`	if p == nil { // B:condloop-break-pre`,
+		`		return 0`,
+		`	}`,
+		`	for cond {`,
+		`		p = lookup()`,
+		`		if p == nil { // B:condloop-break-tail`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			p = lookup()`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return p.X // U:condloop-break`,
+		`}`,
+		``,
+		// 10. Positive control: reassign to guaranteed non-nil `&S{}` + break converges with clean fallthrough -> Eligible & Detected!
+		`func SwitchReassignNonNilBreakRemainsEligible(k int, a bool, p *S) int {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // G:sw-nonnil-break`,
+		`			return 0`,
+		`		}`,
+		`		if a {`,
+		`			p = &S{X: 1}`,
+		`			break`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X // D:sw-nonnil-break`,
+		`}`,
+		``,
+		// 11. Control: stopped-by-guard escaping break where else exits -> Ineligible ("subsequent dereference independently nil-guarded").
+		`func SwitchGuardedBreakIndependentlyGuarded(k int, p *S) int {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // I:sw-guarded-break`,
+		`			return 0`,
+		`		}`,
+		`		if p != nil {`,
+		`			break`,
+		`		} else {`,
+		`			return 0`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "convergepaths.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+	colOf := func(line int, tok string) int {
+		idx := strings.Index(srcLines[line-1], tok)
+		if idx < 0 {
+			t.Fatalf("token %q not found on line %d (%q)", tok, line, srcLines[line-1])
+		}
+		return idx + 1
+	}
+
+	// Step 1: Inspect raw findGuardTargets to verify each converging guard records
+	// EXACTLY ONE postUse at the continuation with the expected invalidated flag.
+	targets, rawInelig, rawUnsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(convergepaths): %v", err)
+	}
+	if len(rawUnsupported) != 0 {
+		t.Fatalf("convergepaths rawUnsupported = %v, want empty", rawUnsupported)
+	}
+	targetByLine := make(map[int]guardTarget, len(targets))
+	for _, tgt := range targets {
+		targetByLine[tgt.site.Line] = tgt
+	}
+	expectPostUse := []struct {
+		guardMarker string
+		useMarker   string
+		wantInval   bool
+	}{
+		{"B:sw-reassign-break", "U:sw-reassign-break", true},
+		{"B:sw-mutate-break", "U:sw-mutate-break", true},
+		{"B:sel-reassign-break", "U:sel-reassign-break", true},
+		{"B:sel-mutate-break", "U:sel-mutate-break", true},
+		{"B:loop-reassign-break", "U:loop-reassign-break", true},
+		{"B:loop-mutate-break", "U:loop-mutate-break", true},
+		{"B:loop-cont-reassign-pre", "U:loop-cont-reassign", true},
+		{"B:loop-cont-reassign-tail", "U:loop-cont-reassign", true},
+		{"B:loop-cont-mutate-pre", "U:loop-cont-mutate", true},
+		{"B:loop-cont-mutate-tail", "U:loop-cont-mutate", true},
+		{"B:condloop-break-pre", "U:condloop-break", true},
+		{"B:condloop-break-tail", "U:condloop-break", true},
+		{"G:sw-nonnil-break", "D:sw-nonnil-break", false},
+	}
+	for _, tc := range expectPostUse {
+		gl := lineOf(tc.guardMarker)
+		ul := lineOf(tc.useMarker)
+		tgt, ok := targetByLine[gl]
+		if !ok {
+			t.Fatalf("guard %s (line %d) missing from findGuardTargets (ineligible=%+v)", tc.guardMarker, gl, rawInelig)
+		}
+		if len(tgt.postUses) != 1 {
+			t.Fatalf("guard %s (line %d) postUses len = %d (%+v), want 1 (must join converging paths without duplicates)",
+				tc.guardMarker, gl, len(tgt.postUses), tgt.postUses)
+		}
+		if tgt.postUses[0].line != ul || tgt.postUses[0].invalidated != tc.wantInval {
+			t.Errorf("guard %s (line %d) postUses[0] = (line=%d, invalidated=%v), want (line=%d, invalidated=%v)",
+				tc.guardMarker, gl, tgt.postUses[0].line, tgt.postUses[0].invalidated, ul, tc.wantInval)
+		}
+	}
+
+	// Step 2: Run full guard deletion with an independent -strict [R-JOIN] oracle
+	// that reports every baseline-invalidated continuation deref AND reports the
+	// positive control only when its guard is deleted.
+	baselineUseMarkers := []string{
+		"U:sw-reassign-break",
+		"U:sw-mutate-break",
+		"U:sel-reassign-break",
+		"U:sel-mutate-break",
+		"U:loop-reassign-break",
+		"U:loop-mutate-break",
+		"U:loop-cont-reassign",
+		"U:loop-cont-mutate",
+		"U:condloop-break",
+	}
+	posGuardLine := lineOf("G:sw-nonnil-break")
+	posUseLine := lineOf("D:sw-nonnil-break")
+	posUseCol := colOf(posUseLine, "p.X")
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "converging_enclosing_oracle",
+			Doc:  "reports baseline [R-JOIN] invalidated continuation derefs and deleted non-nil control",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, um := range baselineUseMarkers {
+						ul := lineOf(um)
+						uc := colOf(ul, "p.X")
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(ul) + token.Pos(uc-1),
+							Category: nilguard.CategoryUnguardedPointer,
+							Message:  `unguarded use of pointer "p"`,
+						})
+					}
+					if mutatedLines[posGuardLine] {
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(posUseLine) + token.Pos(posUseCol-1),
+							Category: nilguard.CategoryUnguardedPointer,
+							Message:  `unguarded use of pointer "p"`,
+						})
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	oracleRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(oracle): %v", err)
+	}
+	if oracleRep.TotalGuards != 1 || oracleRep.Detected != 1 || oracleRep.Missed != 0 ||
+		oracleRep.BaselineConflicts != 0 || oracleRep.Errors != 0 || oracleRep.RecallRate != 1.0 {
+		t.Fatalf("convergepaths oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v ineligible=%+v",
+			oracleRep.TotalGuards, oracleRep.Detected, oracleRep.Missed, oracleRep.BaselineConflicts, oracleRep.Errors, oracleRep.RecallRate,
+			oracleRep.Results, oracleRep.IneligibleGuards)
+	}
+	if oracleRep.Results[0].Site.Line != posGuardLine {
+		t.Errorf("eligible guard line = %d, want %d", oracleRep.Results[0].Site.Line, posGuardLine)
+	}
+	ineligByLine := make(map[int]string, len(oracleRep.IneligibleGuards))
+	for _, ig := range oracleRep.IneligibleGuards {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	for _, tc := range expectPostUse {
+		if !tc.wantInval {
+			continue
+		}
+		gl := lineOf(tc.guardMarker)
+		if got := ineligByLine[gl]; got != "already reported in baseline" {
+			t.Errorf("guard %s (line %d) ineligible reason = %q, want %q", tc.guardMarker, gl, got, "already reported in baseline")
+		}
+	}
+	if got := ineligByLine[lineOf("I:sw-guarded-break")]; got != "subsequent dereference independently nil-guarded" {
+		t.Errorf("I:sw-guarded-break reason = %q, want %q", got, "subsequent dereference independently nil-guarded")
+	}
+
+	// Step 3: Also verify against the real analyzer that there are zero errors or
+	// baseline conflicts and that the single-guard non-nil control is detected.
+	realRep, err := RunGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("RunGuardDeletionPackages(real): %v", err)
+	}
+	if realRep.BaselineConflicts != 0 || realRep.Errors != 0 {
+		t.Fatalf("RunGuardDeletionPackages(real) = Conflicts:%d Errors:%d; results=%+v",
+			realRep.BaselineConflicts, realRep.Errors, realRep.Results)
+	}
+	foundPosDetected := false
+	for _, r := range realRep.Results {
+		if r.Site.Line == posGuardLine && r.Detected {
+			foundPosDetected = true
+			break
+		}
+	}
+	if !foundPosDetected {
+		t.Errorf("RunGuardDeletionPackages(real) did not detect positive control at line %d; results=%+v", posGuardLine, realRep.Results)
+	}
+}
+
+func TestClassifyUnsupportedGuardEnclosingAndGotoAccounting(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/unsupportedacct\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package unsupportedacct`,
+		``,
+		`type User struct {`,
+		`	X    int`,
+		`	Name string`,
+		`}`,
+		`type Box struct {`,
+		`	U *User`,
+		`}`,
+		``,
+		// 1. Exact regression snippet 1: guard inside `if c` escaping via `goto use` where `use:` derefs p.X -> Unsupported[untracked-control-flow].
+		`func GotoEnclosingTarget(c bool, p *User) int {`,
+		`	if c {`,
+		`		if p == nil { // U:goto-enclosing`,
+		`			return 0`,
+		`		}`,
+		`		goto use`,
+		`	}`,
+		`	return 0`,
+		`use:`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 2. Exact regression snippet 2: guard inside `if c` followed by enclosing continuation `b := Box{U: p}; return b.U.Name` -> Unsupported[untracked-subsequent-use].
+		`func BoxEnclosingContinuation(c bool, p *User) string {`,
+		`	if c {`,
+		`		if p == nil { // U:box-enclosing`,
+		`			return ""`,
+		`		}`,
+		`	} else {`,
+		`		return ""`,
+		`	}`,
+		`	b := Box{U: p}`,
+		`	return b.U.Name`,
+		`}`,
+		``,
+		// 3. Enclosing continuation itself escapes via `goto use` where `use:` derefs p.X -> Unsupported[untracked-control-flow].
+		`func EnclosingContinuationGoto(a, b bool, p *User) int {`,
+		`	if a {`,
+		`		if b {`,
+		`			if p == nil { // U:cont-goto`,
+		`				return 0`,
+		`			}`,
+		`		} else {`,
+		`			return 0`,
+		`		}`,
+		`		goto use`,
+		`	}`,
+		`	return 0`,
+		`use:`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 4. Chained goto (`goto step1` -> `step1: goto step2` -> `step2: return p.X`) -> Unsupported[untracked-control-flow].
+		`func ChainedGotoTarget(c bool, p *User) int {`,
+		`	if c {`,
+		`		if p == nil { // U:chained-goto`,
+		`			return 0`,
+		`		}`,
+		`		goto step1`,
+		`	}`,
+		`	return 0`,
+		`step1:`,
+		`	goto step2`,
+		`step2:`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 5. Backward goto to earlier label mentioning p -> Unsupported[untracked-control-flow].
+		`func BackwardGotoTarget(c, flag bool, p *User) int {`,
+		`retry:`,
+		`	if flag {`,
+		`		return p.X`,
+		`	}`,
+		`	if c {`,
+		`		if p == nil { // U:backward-goto`,
+		`			return 0`,
+		`		}`,
+		`		goto retry`,
+		`	}`,
+		`	return 0`,
+		`}`,
+		``,
+		// 6. Loop enclosing continuation mentioning p in composite literal -> Unsupported[untracked-subsequent-use].
+		`func LoopEnclosingBoxMention(items []int, p *User) Box {`,
+		`	for _, x := range items {`,
+		`		_ = x`,
+		`		if p == nil { // U:loop-box`,
+		`			return Box{}`,
+		`		}`,
+		`	}`,
+		`	return Box{U: p}`,
+		`}`,
+		``,
+		// 7. Negative control: goto target `done: return 1` never references p (even though p was checked earlier).
+		`func GotoDoneNoMentionNegative(c bool, p *User) int {`,
+		`	if c {`,
+		`		if p == nil { // N:goto-no-mention`,
+		`			return 0`,
+		`		}`,
+		`		goto done`,
+		`	}`,
+		`	return 0`,
+		`done:`,
+		`	return 1`,
+		`}`,
+		``,
+		// 8. Negative control: local `goto cleanup` exits early inside `if c`, never reaching outer `return p.X`.
+		`func LocalGotoExitsBeforeOuterUseNegative(c bool, p *User) int {`,
+		`	if c {`,
+		`		if p == nil { // N:local-goto-exit`,
+		`			return 0`,
+		`		}`,
+		`		goto cleanup`,
+		`	cleanup:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 9. Negative control: infinite loop with only the guard itself (must not self-match guardStmt).
+		`func InfiniteLoopSelfGuardOnlyNegative(p *User) {`,
+		`	for {`,
+		`		if p == nil { // N:loop-self-only`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		// 10. Negative control: loop-body-local variable checked and never used afterward (cobra/flag_groups.go:114 shape).
+		`func LoopLocalExistenceCheckOnlyNegative(items []int, lookup func(int) *User) bool {`,
+		`	for _, x := range items {`,
+		`		f := lookup(x)`,
+		`		if f == nil { // N:loop-local-only`,
+		`			return false`,
+		`		}`,
+		`	}`,
+		`	return true`,
+		`}`,
+		``,
+		// 11. Negative control: loop-body-local map index key dies on back-edge.
+		`func LoopLocalIndexKeyOnlyNegative(items []int, m map[int]*User) bool {`,
+		`	for _, x := range items {`,
+		`		k := x + 1`,
+		`		if m[k] == nil { // N:loop-local-key`,
+		`			return false`,
+		`		}`,
+		`	}`,
+		`	return true`,
+		`}`,
+		``,
+		// 12. Switch fallthrough and break reaching enclosing Box{U: p} -> Unsupported[untracked-subsequent-use].
+		`func SwitchFallthroughAndBreakBoxMention(k int, flag bool, p *User) Box {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // U:switch-fallthrough-box`,
+		`			return Box{}`,
+		`		}`,
+		`		if flag {`,
+		`			break`,
+		`		}`,
+		`		fallthrough`,
+		`	case 2:`,
+		`		_ = 1`,
+		`	default:`,
+		`		return Box{}`,
+		`	}`,
+		`	return Box{U: p}`,
+		`}`,
+		``,
+		// 13. For-loop back-edge continue reaching pre-guard Box{U: p} -> Unsupported[untracked-subsequent-use].
+		`func ForLoopContinueBackEdgeBoxMention(flag bool, p *User) {`,
+		`	for true {`,
+		`		if flag {`,
+		`			_ = Box{U: p}`,
+		`		}`,
+		`		if p == nil { // U:for-cont-box`,
+		`			return`,
+		`		}`,
+		`		continue`,
+		`	}`,
+		`}`,
+		``,
+		// 14. Goto into label nested across block/else/switch/type-switch/select/for/range falling out to return p.X -> Unsupported[untracked-control-flow].
+		`func GotoNestedBlockFallsThroughToUse(c, d bool, k int, anyV any, ch <-chan int, p *User) int {`,
+		`	if c {`,
+		`		if p == nil { // U:goto-nested-fallthrough`,
+		`			return 0`,
+		`		}`,
+		`		goto resume`,
+		`	} else if d {`,
+		`		switch k {`,
+		`		case 1:`,
+		`			_ = 1`,
+		`		}`,
+		`		switch anyV.(type) {`,
+		`		case int:`,
+		`			_ = 1`,
+		`		}`,
+		`		select {`,
+		`		case <-ch:`,
+		`			_ = 1`,
+		`		default:`,
+		`			_ = 2`,
+		`		}`,
+		`		for i := 0; i < 1; i++ {`,
+		`			_ = i`,
+		`		}`,
+		`		for range []int{1} {`,
+		`			_ = 1`,
+		`		}`,
+		`	} else {`,
+		`		{`,
+		`			_ = 1`,
+		`		}`,
+		`	}`,
+		`resume:`,
+		`	_ = 1`,
+		`	return p.X`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "unsupportedacct.go"), src)
+
+	targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(unsupportedacct): %v", err)
+	}
+	if len(targets) != 0 {
+		t.Fatalf("unsupportedacct targets = %+v, want empty", targets)
+	}
+	if len(ineligible) != 0 {
+		t.Fatalf("unsupportedacct ineligible = %+v, want empty", ineligible)
+	}
+	// 5 goto guards (U:goto-enclosing, U:cont-goto, U:chained-goto, U:backward-goto, U:goto-nested-fallthrough)
+	if got := unsupported[unsupportedUntrackedControlFlow]; got != 5 {
+		t.Errorf("unsupported[untracked-control-flow] = %d, want 5 (all=%v)", got, unsupported)
+	}
+	// 4 enclosing-continuation untracked-subsequent-use guards (U:box-enclosing, U:loop-box, U:switch-fallthrough-box, U:for-cont-box)
+	if got := unsupported["untracked-subsequent-use"]; got != 4 {
+		t.Errorf("unsupported[untracked-subsequent-use] = %d, want 4 (all=%v)", got, unsupported)
+	}
+	totalUnsupported := 0
+	for _, n := range unsupported {
+		totalUnsupported += n
+	}
+	if totalUnsupported != 9 {
+		t.Errorf("total unsupported = %d (%v), want 9 (5 negative controls must remain excluded)", totalUnsupported, unsupported)
+	}
+}

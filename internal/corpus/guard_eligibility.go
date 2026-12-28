@@ -5260,6 +5260,7 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		if s.Body != nil {
 			if thenState.allStopped() {
 				c.recordSkippedUseReason(s.Body.List, thenState)
+				c.recordStoppedEscapingBranches(s.Body.List, thenState)
 			} else {
 				c.collectStmtList(s.Body.List, false, thenState)
 			}
@@ -5269,6 +5270,7 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		if s.Else != nil {
 			if elseState.allStopped() {
 				c.recordSkippedUseReason([]ast.Stmt{s.Else}, elseState)
+				c.recordStoppedEscapingBranches([]ast.Stmt{s.Else}, elseState)
 			} else {
 				c.collectStmt(s.Else, false, elseState)
 			}
@@ -15647,47 +15649,349 @@ func mapMutationCallMayInvalidateTargetWithEq(
 	return false
 }
 
-func stmtListMentionsPathOrPrefix(info *types.Info, stmts []ast.Stmt, target guardPath) bool {
-	if target.root == nil {
+func nodeMentionsPathOrPrefixExcluding(info *types.Info, node ast.Node, target guardPath, exclude ast.Node) bool {
+	if node == nil || target.root == nil {
 		return false
 	}
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		if exclude != nil && n == exclude {
+			return false
+		}
+		expr, ok := n.(ast.Expr)
+		if !ok {
+			return true
+		}
+		if id, isIdent := expr.(*ast.Ident); isIdent && info.Defs[id] != nil {
+			return true
+		}
+		if gp, st := decomposePath(info, expr); st == pathOK && target.hasPrefix(gp) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func isVarDeclaredInsideNode(v *types.Var, node ast.Node) bool {
+	if v == nil || node == nil || !v.Pos().IsValid() || !node.Pos().IsValid() || !node.End().IsValid() {
+		return false
+	}
+	return v.Pos() >= node.Pos() && v.Pos() < node.End()
+}
+
+func pathSurvivesLoopBackEdge(p guardPath, loopBody *ast.BlockStmt) bool {
+	if loopBody == nil {
+		return true
+	}
+	if isVarDeclaredInsideNode(p.root, loopBody) {
+		return false
+	}
+	for _, seg := range p.segs {
+		if (seg.kind == segIndexVar || seg.kind == segIndexPath) && isVarDeclaredInsideNode(seg.indexVar, loopBody) {
+			return false
+		}
+	}
+	return true
+}
+
+func stmtListMentionsAnyPathOrPrefixExcluding(info *types.Info, stmts []ast.Stmt, aliases []guardPath, exclude ast.Node) bool {
 	for _, stmt := range stmts {
-		found := false
-		ast.Inspect(stmt, func(n ast.Node) bool {
-			if n == nil || found {
-				return false
-			}
-			expr, ok := n.(ast.Expr)
-			if !ok {
+		for _, target := range aliases {
+			if nodeMentionsPathOrPrefixExcluding(info, stmt, target, exclude) {
 				return true
 			}
-			if gp, st := decomposePath(info, expr); st == pathOK && target.hasPrefix(gp) {
-				found = true
-				return false
-			}
-			return true
-		})
-		if found {
-			return true
 		}
 	}
 	return false
 }
 
-func stmtListMentionsAnyPathOrPrefix(info *types.Info, stmts []ast.Stmt, aliases []guardPath) bool {
-	for _, target := range aliases {
-		if stmtListMentionsPathOrPrefix(info, stmts, target) {
-			return true
+func loopBackEdgeMentionsAnyPathExcluding(info *types.Info, loop ast.Node, aliases []guardPath, exclude ast.Node) bool {
+	checkNode := func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		for _, target := range aliases {
+			if nodeMentionsPathOrPrefixExcluding(info, n, target, exclude) {
+				return true
+			}
+		}
+		return false
+	}
+	switch s := loop.(type) {
+	case *ast.ForStmt:
+		return checkNode(s.Cond) || checkNode(s.Post) || checkNode(s.Body)
+	case *ast.RangeStmt:
+		return checkNode(s.Key) || checkNode(s.Value) || checkNode(s.Body)
+	}
+	return false
+}
+
+func collectLabelSuffixChains(body *ast.BlockStmt) map[string][][]ast.Stmt {
+	chains := make(map[string][][]ast.Stmt)
+	var walkList func(list []ast.Stmt, outer [][]ast.Stmt)
+	walkList = func(list []ast.Stmt, outer [][]ast.Stmt) {
+		for i, stmt := range list {
+			cur := stmt
+			for {
+				ls, ok := cur.(*ast.LabeledStmt)
+				if !ok {
+					break
+				}
+				if ls.Label != nil && ls.Label.Name != "" {
+					chain := make([][]ast.Stmt, 0, 1+len(outer))
+					chain = append(chain, list[i:])
+					chain = append(chain, outer...)
+					chains[ls.Label.Name] = chain
+				}
+				cur = ls.Stmt
+			}
+			nextOuter := outer
+			if i+1 < len(list) {
+				nextOuter = make([][]ast.Stmt, 0, 1+len(outer))
+				nextOuter = append(nextOuter, list[i+1:])
+				nextOuter = append(nextOuter, outer...)
+			}
+			walkBlock := func(b *ast.BlockStmt) {
+				if b != nil {
+					walkList(b.List, nextOuter)
+				}
+			}
+			walkClauses := func(b *ast.BlockStmt) {
+				if b == nil {
+					return
+				}
+				for _, item := range b.List {
+					switch cc := item.(type) {
+					case *ast.CaseClause:
+						walkList(cc.Body, nextOuter)
+					case *ast.CommClause:
+						walkList(cc.Body, nextOuter)
+					}
+				}
+			}
+			switch s := cur.(type) {
+			case *ast.BlockStmt:
+				walkBlock(s)
+			case *ast.IfStmt:
+				walkBlock(s.Body)
+				if s.Else != nil {
+					if eb, ok := s.Else.(*ast.BlockStmt); ok {
+						walkBlock(eb)
+					} else {
+						walkList([]ast.Stmt{s.Else}, nextOuter)
+					}
+				}
+			case *ast.ForStmt:
+				walkBlock(s.Body)
+			case *ast.RangeStmt:
+				walkBlock(s.Body)
+			case *ast.SwitchStmt:
+				walkClauses(s.Body)
+			case *ast.TypeSwitchStmt:
+				walkClauses(s.Body)
+			case *ast.SelectStmt:
+				walkClauses(s.Body)
+			}
+		}
+	}
+	if body != nil {
+		walkList(body.List, nil)
+	}
+	return chains
+}
+
+func gotoTargetsMentionAnyPath(ctx *fileGuardCtx, guardStmt *ast.IfStmt, startLabels []string, aliases []guardPath) bool {
+	if ctx == nil || ctx.funcScope == nil || ctx.funcScope.body == nil || len(startLabels) == 0 || len(aliases) == 0 {
+		return false
+	}
+	info := ctx.pkg.TypesInfo
+	labelChains := collectLabelSuffixChains(ctx.funcScope.body)
+	visited := make(map[string]bool, len(startLabels))
+	queue := make([]string, 0, len(startLabels))
+	enqueue := func(lbl string) {
+		if lbl != "" && !visited[lbl] {
+			visited[lbl] = true
+			queue = append(queue, lbl)
+		}
+	}
+	for _, lbl := range startLabels {
+		enqueue(lbl)
+	}
+	for len(queue) > 0 {
+		lbl := queue[0]
+		queue = queue[1:]
+		for _, suffix := range labelChains[lbl] {
+			if stmtListMentionsAnyPathOrPrefixExcluding(info, suffix, aliases, guardStmt) {
+				return true
+			}
+			for _, nextLbl := range collectEscapingBranchTargetsExcluding(suffix, guardStmt).gotos {
+				enqueue(nextLbl)
+			}
+			if stmtListExitsEarly(info, suffix) {
+				break
+			}
 		}
 	}
 	return false
+}
+
+func classifyReachableUnsupportedUse(
+	ctx *fileGuardCtx,
+	guardStmt *ast.IfStmt,
+	trailing []ast.Stmt,
+	initialAliases []guardPath,
+) string {
+	info := ctx.pkg.TypesInfo
+	frames := ctx.enclosingFrames
+	aliases := collectTrailingDerivedAliases(info, trailing, initialAliases)
+	sawMention := stmtListMentionsAnyPathOrPrefixExcluding(info, trailing, aliases, nil)
+
+	var gotos []string
+	addGotos := func(labels []string) {
+		for _, lbl := range labels {
+			if lbl != "" && !slices.Contains(gotos, lbl) {
+				gotos = append(gotos, lbl)
+			}
+		}
+	}
+
+	type probeTask struct {
+		frameIdx int
+		isBreak  bool
+		isCont   bool
+	}
+	var queue []probeTask
+	visited := make(map[probeTask]bool)
+	enqueue := func(t probeTask) {
+		if t.frameIdx < 0 || t.frameIdx >= len(frames) || visited[t] {
+			return
+		}
+		visited[t] = true
+		queue = append(queue, t)
+	}
+
+	enqueueBranches := func(brs escapingBranchTargets, originIdx int) {
+		addGotos(brs.gotos)
+		if len(frames) == 0 {
+			return
+		}
+		for _, lbl := range brs.breaks {
+			if idx := resolveEnclosingBreakFrame(frames, originIdx, lbl); idx >= 0 {
+				enqueue(probeTask{frameIdx: idx, isBreak: true})
+			}
+		}
+		for _, lbl := range brs.continues {
+			if idx := resolveEnclosingContinueFrame(frames, originIdx, lbl); idx >= 0 {
+				enqueue(probeTask{frameIdx: idx, isCont: true})
+			}
+		}
+	}
+
+	enqueueBranches(collectEscapingBranchTargets(trailing), len(frames)-1)
+	if len(frames) > 0 && !stmtListExitsEarly(info, trailing) {
+		enqueue(probeTask{frameIdx: len(frames) - 1})
+	}
+
+	scanStmtsWithAliases := func(stmts []ast.Stmt, originIdx int, exclude ast.Node, scanAliases []guardPath) {
+		if len(scanAliases) > 0 {
+			aliases = collectTrailingDerivedAliases(info, stmts, aliases)
+			if !sawMention && stmtListMentionsAnyPathOrPrefixExcluding(info, stmts, scanAliases, exclude) {
+				sawMention = true
+			}
+		}
+		enqueueBranches(collectEscapingBranchTargetsExcluding(stmts, exclude), originIdx)
+	}
+
+	for len(queue) > 0 {
+		task := queue[0]
+		queue = queue[1:]
+		f := frames[task.frameIdx]
+		if task.isBreak {
+			enqueue(probeTask{frameIdx: task.frameIdx - 1})
+			continue
+		}
+		if task.isCont || f.kind == frameLoop {
+			var loopBody *ast.BlockStmt
+			switch s := f.loopNode.(type) {
+			case *ast.ForStmt:
+				loopBody = s.Body
+			case *ast.RangeStmt:
+				loopBody = s.Body
+			}
+			var survivingAliases []guardPath
+			for _, a := range aliases {
+				if pathSurvivesLoopBackEdge(a, loopBody) {
+					survivingAliases = append(survivingAliases, a)
+				}
+			}
+			if len(survivingAliases) > 0 && !sawMention && loopBackEdgeMentionsAnyPathExcluding(info, f.loopNode, survivingAliases, guardStmt) {
+				sawMention = true
+			}
+			if loopBody != nil {
+				scanStmtsWithAliases(loopBody.List, task.frameIdx, guardStmt, survivingAliases)
+			}
+			canExitLoop := true
+			if fs, ok := f.loopNode.(*ast.ForStmt); ok {
+				if fs.Cond == nil {
+					canExitLoop = false
+				} else if val, isConst := boolConstValue(info, fs.Cond); isConst && val {
+					canExitLoop = false
+				}
+			}
+			if canExitLoop {
+				enqueue(probeTask{frameIdx: task.frameIdx - 1})
+			}
+			continue
+		}
+		switch f.kind {
+		case frameTrailing:
+			aliases = collectTrailingDerivedAliases(info, f.stmts, aliases)
+			scanStmtsWithAliases(f.stmts, task.frameIdx-1, nil, aliases)
+			if !stmtListExitsEarly(info, f.stmts) {
+				enqueue(probeTask{frameIdx: task.frameIdx - 1})
+			}
+		case frameIfBranch, frameSwitchCase, frameSelectCase:
+			enqueue(probeTask{frameIdx: task.frameIdx - 1})
+		case frameFallthrough:
+			for idx := f.caseIdx; idx < len(f.caseClauses); idx++ {
+				cc, ok := f.caseClauses[idx].(*ast.CaseClause)
+				if !ok {
+					break
+				}
+				aliases = collectTrailingDerivedAliases(info, cc.Body, aliases)
+				scanStmtsWithAliases(cc.Body, task.frameIdx-1, nil, aliases)
+				if stmtListExitsEarly(info, cc.Body) {
+					break
+				}
+				if caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(f.caseClauses) {
+					continue
+				}
+				enqueue(probeTask{frameIdx: task.frameIdx - 1})
+				break
+			}
+		}
+	}
+
+	if len(gotos) > 0 && gotoTargetsMentionAnyPath(ctx, guardStmt, gotos, aliases) {
+		return unsupportedUntrackedControlFlow
+	}
+	if sawMention {
+		return "untracked-subsequent-use"
+	}
+	return ""
 }
 
 // classifyUnsupportedGuard categorizes out-of-scope nil-equality guards so
 // RecallReport transparently reports skipped guards alongside recall metrics.
 // Catch-all invariant: any early-exiting nil-comparison guard (`x == nil` /
 // `nil == x`) not admitted by inspectGuardIf that has a subsequent reference
-// to x (or any live must-equal copy alias of x, or a complex nil-comparison
+// to x (or any live must-equal copy alias of x, including across reachable
+// enclosing continuations or goto targets, or a complex nil-comparison
 // condition) is ALWAYS classified under an explicit Unsupported reason rather
 // than silently dropped.
 func classifyUnsupportedGuard(
@@ -15733,10 +16037,7 @@ func classifyUnsupportedGuard(
 			return "non-return-exit"
 		}
 		aliases := eqAliasPaths(ctx, gp, facts)
-		if stmtListMentionsAnyPathOrPrefix(info, trailing, aliases) {
-			return "untracked-subsequent-use"
-		}
-		return ""
+		return classifyReachableUnsupportedUse(ctx, stmt, trailing, aliases)
 	case pathTooDeep:
 		return "path-too-deep"
 	case pathNonStable:
@@ -15800,9 +16101,14 @@ func collectTrailingDerivedAliases(info *types.Info, stmts []ast.Stmt, initial [
 type escapingBranchTargets struct {
 	breaks    []string // "" means unlabeled
 	continues []string // "" means unlabeled
+	gotos     []string
 }
 
 func collectEscapingBranchTargets(stmts []ast.Stmt) escapingBranchTargets {
+	return collectEscapingBranchTargetsExcluding(stmts, nil)
+}
+
+func collectEscapingBranchTargetsExcluding(stmts []ast.Stmt, exclude ast.Node) escapingBranchTargets {
 	var out escapingBranchTargets
 	addUnique := func(dst *[]string, lbl string) {
 		if !slices.Contains(*dst, lbl) {
@@ -15811,7 +16117,7 @@ func collectEscapingBranchTargets(stmts []ast.Stmt) escapingBranchTargets {
 	}
 	var walk func(n ast.Node, breakDepth, contDepth int, localLabels map[string]bool)
 	walk = func(n ast.Node, breakDepth, contDepth int, localLabels map[string]bool) {
-		if n == nil {
+		if n == nil || (exclude != nil && n == exclude) {
 			return
 		}
 		switch x := n.(type) {
@@ -15873,6 +16179,10 @@ func collectEscapingBranchTargets(stmts []ast.Stmt) escapingBranchTargets {
 					}
 				} else if !localLabels[lbl] {
 					addUnique(&out.continues, lbl)
+				}
+			case token.GOTO:
+				if lbl != "" {
+					addUnique(&out.gotos, lbl)
 				}
 			}
 		}
@@ -16109,21 +16419,6 @@ func hasReachableEnclosingUse(
 	return hasDirect, !hasDirect && hasClosure
 }
 
-type enclosingTaskKind uint8
-
-const (
-	enclosingTaskFallthrough enclosingTaskKind = iota
-	enclosingTaskBreak
-	enclosingTaskContinue
-)
-
-type enclosingTask struct {
-	kind         enclosingTaskKind
-	frameIdx     int
-	state        *postFlowState
-	visitedLoops map[ast.Node]bool
-}
-
 func (c *postUseCollector) collectStmtListAtFrame(stmts []ast.Stmt, dominates bool, state *postFlowState, frameIdx int) bool {
 	saved := c.currentFrameIdx
 	c.currentFrameIdx = frameIdx
@@ -16135,152 +16430,131 @@ func (c *postUseCollector) collectStmtListAtFrame(stmts []ast.Stmt, dominates bo
 func (c *postUseCollector) propagateEnclosingFrames(guardStmt *ast.IfStmt, trailing []ast.Stmt, state *postFlowState) {
 	info := c.ctx.pkg.TypesInfo
 	frames := c.ctx.enclosingFrames
-	var worklist []enclosingTask
+	fallthroughStates := make([][]*postFlowState, len(frames))
+	breakStates := make([][]*postFlowState, len(frames))
+	continueStates := make([][]*postFlowState, len(frames))
 
-	drainEscaping := func(visitedLoops map[ast.Node]bool) {
+	drainEscaping := func(maxBreakIdx, maxContIdx int) {
 		for _, br := range c.escapingBreaks {
-			if idx := resolveEnclosingBreakFrame(frames, br.originFrameIdx, br.label); idx >= 0 {
-				worklist = append(worklist, enclosingTask{
-					kind:         enclosingTaskBreak,
-					frameIdx:     idx,
-					state:        br.state,
-					visitedLoops: maps.Clone(visitedLoops),
-				})
+			if idx := resolveEnclosingBreakFrame(frames, br.originFrameIdx, br.label); idx >= 0 && idx <= maxBreakIdx && stateCanContinueEnclosing(br.state) {
+				breakStates[idx] = append(breakStates[idx], br.state)
 			}
 		}
 		c.escapingBreaks = nil
 		for _, ct := range c.escapingContinues {
-			if idx := resolveEnclosingContinueFrame(frames, ct.originFrameIdx, ct.label); idx >= 0 {
-				worklist = append(worklist, enclosingTask{
-					kind:         enclosingTaskContinue,
-					frameIdx:     idx,
-					state:        ct.state,
-					visitedLoops: maps.Clone(visitedLoops),
-				})
+			if idx := resolveEnclosingContinueFrame(frames, ct.originFrameIdx, ct.label); idx >= 0 && idx <= maxContIdx && stateCanContinueEnclosing(ct.state) {
+				continueStates[idx] = append(continueStates[idx], ct.state)
 			}
 		}
 		c.escapingContinues = nil
 	}
 
 	if stateCanContinueEnclosing(state) && !stmtListExitsEarly(info, trailing) {
-		worklist = append(worklist, enclosingTask{
-			kind:     enclosingTaskFallthrough,
-			frameIdx: len(frames) - 1,
-			state:    state.clone(),
-		})
+		fallthroughStates[len(frames)-1] = append(fallthroughStates[len(frames)-1], state.clone())
 	}
-	drainEscaping(nil)
+	drainEscaping(len(frames)-1, len(frames)-1)
 
-	for len(worklist) > 0 {
-		task := worklist[0]
-		worklist = worklist[1:]
-		if task.frameIdx < 0 || task.frameIdx >= len(frames) || !stateCanContinueEnclosing(task.state) {
-			continue
-		}
-		f := frames[task.frameIdx]
-		switch task.kind {
-		case enclosingTaskBreak:
-			var siblings []map[pathID]ptrFacts
-			switch f.kind {
-			case frameSwitchCase:
-				siblings = evalOtherSwitchExits(c.ctx, f, guardStmt)
-			case frameSelectCase:
-				siblings = evalOtherSelectExits(c.ctx, f, guardStmt)
-			case frameLoop:
-				siblings = evalOtherLoopBreakExits(c.ctx, f, guardStmt)
+	// Walk enclosing frames strictly from innermost to outermost so every
+	// post-guard path arriving at the same continuation frame (fallthrough,
+	// escaping break, or escaping continue) is joined via joinPostFlowStates
+	// before walking that frame's statements or propagating outward.
+	for frameIdx := len(frames) - 1; frameIdx >= 0; frameIdx-- {
+		f := frames[frameIdx]
+		switch f.kind {
+		case frameTrailing:
+			if len(fallthroughStates[frameIdx]) == 0 {
+				continue
 			}
-			c.mergeStateWithSiblingFacts(task.state, siblings)
-			if stateCanContinueEnclosing(task.state) {
-				worklist = append(worklist, enclosingTask{
-					kind:         enclosingTaskFallthrough,
-					frameIdx:     task.frameIdx - 1,
-					state:        task.state,
-					visitedLoops: task.visitedLoops,
-				})
+			merged := joinPostFlowStates(c.ctx.paths, fallthroughStates[frameIdx])
+			c.collectStmtListAtFrame(f.stmts, false, merged, frameIdx-1)
+			drainEscaping(frameIdx-1, frameIdx-1)
+			if frameIdx > 0 && stateCanContinueEnclosing(merged) && !stmtListExitsEarly(info, f.stmts) {
+				fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], merged)
 			}
 
-		case enclosingTaskContinue:
-			nextVisited := c.propagateLoopBackEdge(guardStmt, task.state, task.frameIdx, task.visitedLoops, &worklist)
-			drainEscaping(nextVisited)
+		case frameIfBranch:
+			if len(fallthroughStates[frameIdx]) == 0 {
+				continue
+			}
+			merged := joinPostFlowStates(c.ctx.paths, fallthroughStates[frameIdx])
+			siblings := evalOtherIfExits(c.ctx, f, guardStmt)
+			c.mergeStateWithSiblingFacts(merged, siblings)
+			if frameIdx > 0 && stateCanContinueEnclosing(merged) {
+				fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], merged)
+			}
 
-		case enclosingTaskFallthrough:
-			switch f.kind {
-			case frameTrailing:
-				c.collectStmtListAtFrame(f.stmts, false, task.state, task.frameIdx-1)
-				drainEscaping(task.visitedLoops)
-				if stateCanContinueEnclosing(task.state) && !stmtListExitsEarly(info, f.stmts) {
-					worklist = append(worklist, enclosingTask{
-						kind:         enclosingTaskFallthrough,
-						frameIdx:     task.frameIdx - 1,
-						state:        task.state,
-						visitedLoops: task.visitedLoops,
-					})
-				}
+		case frameSwitchCase:
+			incoming := slices.Concat(fallthroughStates[frameIdx], breakStates[frameIdx])
+			if len(incoming) == 0 {
+				continue
+			}
+			merged := joinPostFlowStates(c.ctx.paths, incoming)
+			siblings := evalOtherSwitchExits(c.ctx, f, guardStmt)
+			c.mergeStateWithSiblingFacts(merged, siblings)
+			if frameIdx > 0 && stateCanContinueEnclosing(merged) {
+				fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], merged)
+			}
 
-			case frameIfBranch:
-				siblings := evalOtherIfExits(c.ctx, f, guardStmt)
-				c.mergeStateWithSiblingFacts(task.state, siblings)
-				if stateCanContinueEnclosing(task.state) {
-					worklist = append(worklist, enclosingTask{
-						kind:         enclosingTaskFallthrough,
-						frameIdx:     task.frameIdx - 1,
-						state:        task.state,
-						visitedLoops: task.visitedLoops,
-					})
-				}
+		case frameSelectCase:
+			incoming := slices.Concat(fallthroughStates[frameIdx], breakStates[frameIdx])
+			if len(incoming) == 0 {
+				continue
+			}
+			merged := joinPostFlowStates(c.ctx.paths, incoming)
+			siblings := evalOtherSelectExits(c.ctx, f, guardStmt)
+			c.mergeStateWithSiblingFacts(merged, siblings)
+			if frameIdx > 0 && stateCanContinueEnclosing(merged) {
+				fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], merged)
+			}
 
-			case frameSwitchCase:
-				siblings := evalOtherSwitchExits(c.ctx, f, guardStmt)
-				c.mergeStateWithSiblingFacts(task.state, siblings)
-				if stateCanContinueEnclosing(task.state) {
-					worklist = append(worklist, enclosingTask{
-						kind:         enclosingTaskFallthrough,
-						frameIdx:     task.frameIdx - 1,
-						state:        task.state,
-						visitedLoops: task.visitedLoops,
-					})
-				}
-
-			case frameSelectCase:
-				siblings := evalOtherSelectExits(c.ctx, f, guardStmt)
-				c.mergeStateWithSiblingFacts(task.state, siblings)
-				if stateCanContinueEnclosing(task.state) {
-					worklist = append(worklist, enclosingTask{
-						kind:         enclosingTaskFallthrough,
-						frameIdx:     task.frameIdx - 1,
-						state:        task.state,
-						visitedLoops: task.visitedLoops,
-					})
-				}
-
-			case frameFallthrough:
-				for idx := f.caseIdx; idx < len(f.caseClauses); idx++ {
-					cc, ok := f.caseClauses[idx].(*ast.CaseClause)
-					if !ok {
-						break
-					}
-					directEntry := evalFallthroughDirectEntry(f, idx)
-					c.mergeStateWithSiblingFacts(task.state, []map[pathID]ptrFacts{directEntry})
-					c.collectStmtListAtFrame(cc.Body, false, task.state, task.frameIdx-1)
-					drainEscaping(task.visitedLoops)
-					if !stateCanContinueEnclosing(task.state) || stmtListExitsEarly(info, cc.Body) {
-						break
-					}
-					if caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(f.caseClauses) {
-						continue
-					}
-					worklist = append(worklist, enclosingTask{
-						kind:         enclosingTaskFallthrough,
-						frameIdx:     task.frameIdx - 1,
-						state:        task.state,
-						visitedLoops: task.visitedLoops,
-					})
+		case frameFallthrough:
+			if len(fallthroughStates[frameIdx]) == 0 {
+				continue
+			}
+			merged := joinPostFlowStates(c.ctx.paths, fallthroughStates[frameIdx])
+			for idx := f.caseIdx; idx < len(f.caseClauses); idx++ {
+				cc, ok := f.caseClauses[idx].(*ast.CaseClause)
+				if !ok {
 					break
 				}
+				directEntry := evalFallthroughDirectEntry(f, idx)
+				c.mergeStateWithSiblingFacts(merged, []map[pathID]ptrFacts{directEntry})
+				c.collectStmtListAtFrame(cc.Body, false, merged, frameIdx-1)
+				drainEscaping(frameIdx-1, frameIdx-1)
+				if !stateCanContinueEnclosing(merged) || stmtListExitsEarly(info, cc.Body) {
+					break
+				}
+				if caseClauseEndsWithFallthrough(cc.Body) && idx+1 < len(f.caseClauses) {
+					continue
+				}
+				if frameIdx > 0 {
+					fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], merged)
+				}
+				break
+			}
 
-			case frameLoop:
-				nextVisited := c.propagateLoopBackEdge(guardStmt, task.state, task.frameIdx, task.visitedLoops, &worklist)
-				drainEscaping(nextVisited)
+		case frameLoop:
+			// Phase A: join all back-edge paths (fallthrough + continue) and walk
+			// the loop back-edge once before processing breaks out of this loop.
+			backEdges := slices.Concat(fallthroughStates[frameIdx], continueStates[frameIdx])
+			if len(backEdges) > 0 {
+				backState := joinPostFlowStates(c.ctx.paths, backEdges)
+				if exitState := c.propagateLoopBackEdge(guardStmt, backState, frameIdx); exitState != nil && frameIdx > 0 {
+					fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], exitState)
+				}
+				// Allow breaks discovered on the back-edge to join into breakStates[frameIdx];
+				// continues to frameIdx are dropped since this loop's back-edge already ran.
+				drainEscaping(frameIdx, frameIdx-1)
+			}
+			// Phase B: join all break paths targeting this loop (including any
+			// emitted during Phase A's back-edge walk) before forwarding outward.
+			if len(breakStates[frameIdx]) > 0 {
+				breakState := joinPostFlowStates(c.ctx.paths, breakStates[frameIdx])
+				siblings := evalOtherLoopBreakExits(c.ctx, f, guardStmt)
+				c.mergeStateWithSiblingFacts(breakState, siblings)
+				if frameIdx > 0 && stateCanContinueEnclosing(breakState) {
+					fallthroughStates[frameIdx-1] = append(fallthroughStates[frameIdx-1], breakState)
+				}
 			}
 		}
 	}
@@ -16311,22 +16585,11 @@ func (c *postUseCollector) propagateLoopBackEdge(
 	guardStmt *ast.IfStmt,
 	state *postFlowState,
 	frameIdx int,
-	visitedLoops map[ast.Node]bool,
-	worklist *[]enclosingTask,
-) map[ast.Node]bool {
+) *postFlowState {
 	f := c.ctx.enclosingFrames[frameIdx]
-	if visitedLoops[f.loopNode] {
-		return visitedLoops
-	}
-	nextVisited := maps.Clone(visitedLoops)
-	if nextVisited == nil {
-		nextVisited = make(map[ast.Node]bool)
-	}
-	nextVisited[f.loopNode] = true
-
 	if c.curScope != nil && c.curScope.hasGoto && loopHasGotoLabel(f.loopNode) {
 		c.sawUntrackedControlFlow = true
-		return nextVisited
+		return nil
 	}
 
 	info := c.ctx.pkg.TypesInfo
@@ -16339,6 +16602,7 @@ func (c *postUseCollector) propagateLoopBackEdge(
 		c.stopAtStmt = savedStop
 	}()
 
+	var postLoopExit *postFlowState
 	switch s := f.loopNode.(type) {
 	case *ast.ForStmt:
 		if s.Post != nil {
@@ -16351,7 +16615,7 @@ func (c *postUseCollector) propagateLoopBackEdge(
 			}
 			c.inLoopBackEdge = savedBackEdge
 			if !stateCanContinueEnclosing(state) {
-				return nextVisited
+				return nil
 			}
 		}
 
@@ -16383,12 +16647,7 @@ func (c *postUseCollector) propagateLoopBackEdge(
 			}
 			c.mergeStateWithSiblingFacts(exitState, otherBreaks)
 			if stateCanContinueEnclosing(exitState) {
-				*worklist = append(*worklist, enclosingTask{
-					kind:         enclosingTaskFallthrough,
-					frameIdx:     frameIdx - 1,
-					state:        exitState,
-					visitedLoops: nextVisited,
-				})
+				postLoopExit = exitState
 			}
 		}
 
@@ -16409,12 +16668,7 @@ func (c *postUseCollector) propagateLoopBackEdge(
 		exitSiblings = append(exitSiblings, otherBreaks...)
 		c.mergeStateWithSiblingFacts(exitState, exitSiblings)
 		if stateCanContinueEnclosing(exitState) {
-			*worklist = append(*worklist, enclosingTask{
-				kind:         enclosingTaskFallthrough,
-				frameIdx:     frameIdx - 1,
-				state:        exitState,
-				visitedLoops: nextVisited,
-			})
+			postLoopExit = exitState
 		}
 
 		rangeValAllNonNil := c.isRangeSourceAllElemsNonNil(s.X, state.nonNilPaths, state.allElemsNonNil)
@@ -16466,7 +16720,7 @@ func (c *postUseCollector) propagateLoopBackEdge(
 			c.collectStmtListAtFrame(s.Body.List, false, state, frameIdx)
 		}
 	}
-	return nextVisited
+	return postLoopExit
 }
 
 func (c *postUseCollector) mergeStateWithSiblingFacts(state *postFlowState, siblingEdges []map[pathID]ptrFacts) {

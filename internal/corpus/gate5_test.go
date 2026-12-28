@@ -44,6 +44,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			Repo:         "chi",
 			Target:       "/machine-a/checkout/chi",
 			ExcludeTests: true,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
 			Findings: []Finding{
 				{File: "mux.go", Line: 42, Col: 10, Category: "NG001", Message: "msg-z"},
 				{File: "mux.go", Line: 42, Col: 10, Category: "NG001", Message: "msg-a"},
@@ -56,6 +59,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		repB := &Report{
 			Target:       "cobra", // Repo omitted: falls back to Target
 			ExcludeTests: true,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
 			Findings: []Finding{
 				{File: "command.go", Line: 20, Col: 4, Category: "NG001", Message: "cobra-2"},
 				{File: "command.go", Line: 10, Col: 4, Category: "NG004", Message: "cobra-1"},
@@ -75,9 +81,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			t.Fatalf("SampleFindings mutated input reports")
 		}
 
-		repARev := &Report{Repo: "chi", Target: "/machine-b/ci/chi", ExcludeTests: true, Findings: slices.Clone(repA.Findings)}
+		repARev := &Report{Repo: "chi", Target: "/machine-b/ci/chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: slices.Clone(repA.Findings)}
 		slices.Reverse(repARev.Findings)
-		repBRev := &Report{Target: repB.Target, ExcludeTests: true, Findings: slices.Clone(repB.Findings)}
+		repBRev := &Report{Target: repB.Target, ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: slices.Clone(repB.Findings)}
 		slices.Reverse(repBRev.Findings)
 
 		sample2, err := SampleFindings([]*Report{repBRev, repARev}, DefaultGate5Seed, 5)
@@ -148,6 +154,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			Repo:         "pgx",
 			Target:       "/tmp/pgx",
 			ExcludeTests: true,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
 			Findings:     make([]Finding, 150),
 		}
 		for i := range rep.Findings {
@@ -190,6 +199,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			Repo:         "pgx",
 			Strict:       true,
 			ExcludeTests: true,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
 			Findings:     []Finding{{File: "conn.go", Line: 1, Col: 5, Category: "NG001", Message: "strict-finding"}},
 		}
 		if _, err := SampleReportFindings(strictRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "strict-mode") {
@@ -198,6 +210,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		withTestsRep := &Report{
 			Repo:         "pgx",
 			ExcludeTests: false,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
 			Findings:     []Finding{{File: "conn.go", Line: 1}},
 		}
 		if _, err := SampleReportFindings(withTestsRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "ExcludeTests=true") {
@@ -207,6 +222,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			Repo:             "pgx",
 			ExcludeTests:     true,
 			IncludeGenerated: true,
+			GOOS:             "linux",
+			GOARCH:           "amd64",
+			GoVersion:        "go1.25.0",
 			Findings:         []Finding{{File: "conn.go", Line: 1}},
 		}
 		if _, err := SampleReportFindings(withGenRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "IncludeGenerated=false") {
@@ -216,6 +234,9 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			Repo:          "pgx",
 			ExcludeTests:  true,
 			DisableNoLint: true,
+			GOOS:          "linux",
+			GOARCH:        "amd64",
+			GoVersion:     "go1.25.0",
 			Findings:      []Finding{{File: "conn.go", Line: 1}},
 		}
 		if _, err := SampleReportFindings(disableNoLintRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "DisableNoLint=false") {
@@ -225,10 +246,43 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 			Repo:         "pgx",
 			ExcludeTests: true,
 			TrustedTypes: []string{"*example.com/pkg.T"},
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
 			Findings:     []Finding{{File: "conn.go", Line: 1}},
 		}
 		if _, err := SampleReportFindings(trustedTypesRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "default TrustedTypes") {
 			t.Fatalf("SampleReportFindings(custom TrustedTypes) err = %v, want default TrustedTypes error", err)
+		}
+		emptyGOOSRep := &Report{
+			Repo:         "pgx",
+			ExcludeTests: true,
+			GOARCH:       "amd64",
+			GoVersion:    "go1.25.0",
+			Findings:     []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(emptyGOOSRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "non-empty GOOS") {
+			t.Fatalf("SampleReportFindings(empty GOOS) err = %v, want non-empty GOOS error", err)
+		}
+		emptyGOARCHRep := &Report{
+			Repo:         "pgx",
+			ExcludeTests: true,
+			GOOS:         "linux",
+			GoVersion:    "go1.25.0",
+			Findings:     []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(emptyGOARCHRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "non-empty GOARCH") {
+			t.Fatalf("SampleReportFindings(empty GOARCH) err = %v, want non-empty GOARCH error", err)
+		}
+		emptyGoVerRep := &Report{
+			Repo:         "pgx",
+			ExcludeTests: true,
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			Findings:     []Finding{{File: "conn.go", Line: 1}},
+		}
+		if _, err := SampleReportFindings(emptyGoVerRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "non-empty GoVersion") {
+			t.Fatalf("SampleReportFindings(empty GoVersion) err = %v, want non-empty GoVersion error", err)
 		}
 	})
 
@@ -236,11 +290,11 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if got, err := SampleFindings(nil, DefaultGate5Seed, 10); err != nil || len(got) != 0 {
 			t.Errorf("SampleFindings(nil) = (%v, %v), want (nil, nil)", got, err)
 		}
-		emptyRep := &Report{Target: "empty", ExcludeTests: true}
+		emptyRep := &Report{Target: "empty", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if got, err := SampleFindings([]*Report{emptyRep}, DefaultGate5Seed, 10); err != nil || len(got) != 0 {
 			t.Errorf("SampleFindings(emptyRep) = (%v, %v), want (nil, nil)", got, err)
 		}
-		nonEmptyRep := &Report{Target: "chi", ExcludeTests: true, Findings: []Finding{{File: "a.go", Line: 1}}}
+		nonEmptyRep := &Report{Target: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: []Finding{{File: "a.go", Line: 1}}}
 		if got, err := SampleFindings([]*Report{nonEmptyRep}, DefaultGate5Seed, 0); err != nil || len(got) != 0 {
 			t.Errorf("SampleFindings(sampleSize=0) = (%v, %v), want (nil, nil)", got, err)
 		}
@@ -250,42 +304,54 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if _, err := SampleFindings([]*Report{nonEmptyRep, nil}, DefaultGate5Seed, 5); err == nil {
 			t.Errorf("SampleFindings(nil element) = nil error, want error")
 		}
-		emptyIDRep := &Report{ExcludeTests: true}
+		emptyIDRep := &Report{ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if _, err := SampleFindings([]*Report{emptyIDRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "non-empty Repo or Target") {
 			t.Errorf("SampleFindings(empty repo/target) err = %v, want non-empty Repo or Target error", err)
 		}
-		dupRepoA := &Report{Repo: "chi", ExcludeTests: true, Findings: []Finding{{File: "a.go", Line: 1}}}
-		dupRepoB := &Report{Repo: " chi ", ExcludeTests: true, Findings: []Finding{{File: "b.go", Line: 2}}}
+		dupRepoA := &Report{Repo: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: []Finding{{File: "a.go", Line: 1}}}
+		dupRepoB := &Report{Repo: " chi ", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: []Finding{{File: "b.go", Line: 2}}}
 		if _, err := SampleFindings([]*Report{dupRepoA, dupRepoB}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "duplicate repo identity") {
 			t.Errorf("SampleFindings(duplicate Repo) err = %v, want duplicate repo identity error", err)
 		}
-		dupTargetFallback := &Report{Target: "chi", ExcludeTests: true, Findings: []Finding{{File: "c.go", Line: 3}}}
+		dupTargetFallback := &Report{Target: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: []Finding{{File: "c.go", Line: 3}}}
 		if _, err := SampleFindings([]*Report{dupRepoA, dupTargetFallback}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "duplicate repo identity") {
 			t.Errorf("SampleFindings(duplicate Repo/Target) err = %v, want duplicate repo identity error", err)
 		}
-		strictEmptyRep := &Report{Target: "strict-empty", Strict: true, ExcludeTests: true}
+		strictEmptyRep := &Report{Target: "strict-empty", Strict: true, ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if _, err := SampleFindings([]*Report{strictEmptyRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
 			t.Errorf("SampleFindings(strict empty) err = %v, want strict-mode error", err)
 		}
-		strictMixedRep := &Report{Target: "strict-cobra", Strict: true, ExcludeTests: true, Findings: []Finding{{File: "cmd.go", Line: 1}}}
+		strictMixedRep := &Report{Target: "strict-cobra", Strict: true, ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Findings: []Finding{{File: "cmd.go", Line: 1}}}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, strictMixedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
 			t.Errorf("SampleFindings(mixed default+strict) err = %v, want strict-mode error", err)
 		}
-		testsIncludedRep := &Report{Target: "with-tests", ExcludeTests: false}
+		testsIncludedRep := &Report{Target: "with-tests", ExcludeTests: false, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, testsIncludedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "ExcludeTests=true") {
 			t.Errorf("SampleFindings(ExcludeTests=false) err = %v, want ExcludeTests=true error", err)
 		}
-		genIncludedRep := &Report{Target: "with-gen", ExcludeTests: true, IncludeGenerated: true}
+		genIncludedRep := &Report{Target: "with-gen", ExcludeTests: true, IncludeGenerated: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, genIncludedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "IncludeGenerated=false") {
 			t.Errorf("SampleFindings(IncludeGenerated=true) err = %v, want IncludeGenerated=false error", err)
 		}
-		noLintDisabledRep := &Report{Target: "no-nolint", ExcludeTests: true, DisableNoLint: true}
+		noLintDisabledRep := &Report{Target: "no-nolint", ExcludeTests: true, DisableNoLint: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, noLintDisabledRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "DisableNoLint=false") {
 			t.Errorf("SampleFindings(DisableNoLint=true) err = %v, want DisableNoLint=false error", err)
 		}
-		customTrustedRep := &Report{Target: "custom-trusted", ExcludeTests: true, TrustedTypes: []string{"*example.com/p.T"}}
+		customTrustedRep := &Report{Target: "custom-trusted", ExcludeTests: true, TrustedTypes: []string{"*example.com/p.T"}, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0"}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, customTrustedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "default TrustedTypes") {
 			t.Errorf("SampleFindings(custom TrustedTypes) err = %v, want default TrustedTypes error", err)
+		}
+		diffGOOSRep := &Report{Target: "cobra", ExcludeTests: true, GOOS: "darwin", GOARCH: "amd64", GoVersion: "go1.25.0"}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, diffGOOSRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Errorf("SampleFindings(mismatched GOOS) err = %v, want platform mismatch error", err)
+		}
+		diffGOARCHRep := &Report{Target: "cobra", ExcludeTests: true, GOOS: "linux", GOARCH: "arm64", GoVersion: "go1.25.0"}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, diffGOARCHRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Errorf("SampleFindings(mismatched GOARCH) err = %v, want platform mismatch error", err)
+		}
+		diffGoVerRep := &Report{Target: "cobra", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.24.0"}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, diffGoVerRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Errorf("SampleFindings(mismatched GoVersion) err = %v, want platform mismatch error", err)
 		}
 	})
 }
@@ -449,10 +515,11 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"zero nonEmptyLOC", 10, 0, makeLabels(10, 0, 0, 0), "nonEmptyLOC"},
 			{"negative nonEmptyLOC", 10, -5, makeLabels(10, 0, 0, 0), "nonEmptyLOC"},
 			{"more labels than findings", 5, 1000, makeLabels(6, 0, 0, 0), "exceeds totalFindings"},
-			{"empty labels with positive findings", 5, 1000, nil, "minimum required Gate 5 sample size"},
-			{"undersized 1-label sample for 5000 findings", 5000, 1000000, []AuditLabel{AuditAccepted}, "minimum required Gate 5 sample size"},
-			{"undersized 99-label sample for 5000 findings", 5000, 1000000, makeLabels(99, 0, 0, 0), "minimum required Gate 5 sample size"},
-			{"undersized 29-label sample for 30 findings", 30, 5000, makeLabels(29, 0, 0, 0), "minimum required Gate 5 sample size"},
+			{"empty labels with positive findings", 5, 1000, nil, "must equal Gate 5 sample size"},
+			{"undersized 1-label sample for 5000 findings", 5000, 1000000, []AuditLabel{AuditAccepted}, "must equal Gate 5 sample size"},
+			{"undersized 99-label sample for 5000 findings", 5000, 1000000, makeLabels(99, 0, 0, 0), "must equal Gate 5 sample size"},
+			{"intermediate 101-label sample for 200 findings", 200, 30000, makeLabels(101, 0, 0, 0), "must equal Gate 5 sample size (100) or full population (200)"},
+			{"undersized 29-label sample for 30 findings", 30, 5000, makeLabels(29, 0, 0, 0), "must equal Gate 5 sample size"},
 			{"invalid label value", 2, 1000, []AuditLabel{AuditAccepted, AuditLabel("bogus")}, "invalid Gate 5 audit label"},
 		}
 		for _, tc := range errCases {
@@ -504,6 +571,9 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 				out = append(out, &Report{
 					Repo:         spec.Name,
 					ExcludeTests: true,
+					GOOS:         "linux",
+					GOARCH:       "amd64",
+					GoVersion:    "go1.25.0",
 					NonEmptyLOC:  locPerRepo,
 					Findings:     makeFindings(spec.Name+".go", counts[spec.Name]),
 				})
@@ -536,15 +606,46 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		if s.TotalFindings != 200 || s.NonEmptyLOC != 30000 || s.SampleSize != 100 || !s.Gate1Pass || !s.Gate5Pass {
 			t.Fatalf("ComputeGate5SummaryFromReports summary = %+v, want 200 findings / 30000 LOC / PASS", s)
 		}
+		if s.Seed != DefaultGate5Seed || s.GOOS != "linux" || s.GOARCH != "amd64" || s.GoVersion != "go1.25.0" {
+			t.Fatalf("ComputeGate5SummaryFromReports inputs = (%d, %s/%s, %s), want (%d, linux/amd64, go1.25.0)",
+				s.Seed, s.GOOS, s.GOARCH, s.GoVersion, DefaultGate5Seed)
+		}
+		formattedWithInputs := FormatGate5Summary(s)
+		if want := fmt.Sprintf("Audit inputs: seed=%d | platform=linux/amd64 (go1.25.0)", DefaultGate5Seed); !strings.Contains(formattedWithInputs, want) {
+			t.Errorf("FormatGate5Summary missing %q:\n%s", want, formattedWithInputs)
+		}
 
-		// Zero findings across all 5 manifest repos passes cleanly.
+		// Full population audit (all 200 findings) also passes cleanly.
+		fullSample, err := SampleFindings(reports, DefaultGate5Seed, 200)
+		if err != nil {
+			t.Fatalf("SampleFindings(full 200): %v", err)
+		}
+		fullAudited := make([]AuditedFinding, len(fullSample))
+		for i, sf := range fullSample {
+			lbl := AuditAccepted
+			if i >= 160 {
+				lbl = AuditPolicyNoise
+			}
+			fullAudited[i] = AuditedFinding{Index: i, Finding: sf, Label: lbl}
+		}
+		fullSummary, err := ComputeGate5SummaryFromReports(reports, DefaultGate5Seed, fullAudited)
+		if err != nil {
+			t.Fatalf("ComputeGate5SummaryFromReports(full 200): %v", err)
+		}
+		if fullSummary.SampleSize != 200 || fullSummary.TotalFindings != 200 || !fullSummary.Gate1Pass || !fullSummary.Gate5Pass ||
+			fullSummary.Seed != DefaultGate5Seed || fullSummary.GOOS != "linux" || fullSummary.GOARCH != "amd64" || fullSummary.GoVersion != "go1.25.0" {
+			t.Errorf("fullSummary = %+v, want 200/200 PASS with seed & platform", fullSummary)
+		}
+
+		// Zero findings across all 5 manifest repos passes cleanly and records seed/platform.
 		zeroReports := makeManifestReports(nil, 1000)
 		zeroSummary, err := ComputeGate5SummaryFromReports(zeroReports, DefaultGate5Seed, nil)
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports(zero): %v", err)
 		}
-		if !zeroSummary.Gate1Pass || !zeroSummary.Gate5Pass || zeroSummary.NonEmptyLOC != 5000 {
-			t.Errorf("zeroSummary = %+v, want PASS with 5000 LOC", zeroSummary)
+		if !zeroSummary.Gate1Pass || !zeroSummary.Gate5Pass || zeroSummary.NonEmptyLOC != 5000 ||
+			zeroSummary.Seed != DefaultGate5Seed || zeroSummary.GOOS != "linux" || zeroSummary.GOARCH != "amd64" || zeroSummary.GoVersion != "go1.25.0" {
+			t.Errorf("zeroSummary = %+v, want PASS with 5000 LOC and seed/platform", zeroSummary)
 		}
 
 		// Reordered entries (swapped findings with sequential indices) must fail.
@@ -562,6 +663,10 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		// Mismatched finding metadata (e.g., Col changed) must fail.
 		mutatedCol := slices.Clone(audited)
 		mutatedCol[0].Finding.Finding.Col++
+
+		// Invalid label inside audited slice must fail.
+		badLabel := slices.Clone(audited)
+		badLabel[0].Label = AuditLabel("bogus")
 
 		// Sample drawn with a different seed must fail when verified against DefaultGate5Seed.
 		wrongSeedSample, err := SampleFindings(reports, DefaultGate5Seed+1, DefaultGate5SampleSize)
@@ -592,46 +697,76 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		missingManifestRepo := reports[:len(reports)-1]
 
 		// Extra/unknown non-manifest repo alongside all 5 manifest repos must fail.
-		extraUnknownRepo := append(slices.Clone(zeroReports), &Report{Repo: "unknown-repo", ExcludeTests: true, NonEmptyLOC: 1000})
+		extraUnknownRepo := append(slices.Clone(zeroReports), &Report{Repo: "unknown-repo", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000})
 
-		// Non-default DisableNoLint or TrustedTypes on any report must fail.
+		// Non-default DisableNoLint, TrustedTypes, or empty/mismatched platform fields must fail.
 		disableNoLintReports := makeManifestReports(nil, 1000)
 		disableNoLintReports[0].DisableNoLint = true
 
 		customTrustedReports := makeManifestReports(nil, 1000)
 		customTrustedReports[0].TrustedTypes = []string{"*example.com/pkg.T"}
 
+		emptyGOOSReports := makeManifestReports(nil, 1000)
+		emptyGOOSReports[0].GOOS = ""
+
+		emptyGOARCHReports := makeManifestReports(nil, 1000)
+		emptyGOARCHReports[0].GOARCH = ""
+
+		emptyGoVerReports := makeManifestReports(nil, 1000)
+		emptyGoVerReports[0].GoVersion = ""
+
+		mixedGOOSReports := makeManifestReports(nil, 1000)
+		mixedGOOSReports[1].GOOS = "darwin"
+
+		mixedGOARCHReports := makeManifestReports(nil, 1000)
+		mixedGOARCHReports[1].GOARCH = "arm64"
+
+		mixedGoVerReports := makeManifestReports(nil, 1000)
+		mixedGoVerReports[1].GoVersion = "go1.24.0"
+
 		errCases := []struct {
 			name       string
 			reports    []*Report
+			seed       uint64
 			audited    []AuditedFinding
 			wantSubstr string
 		}{
-			{"empty reports", nil, nil, "must not be empty"},
-			{"nil report entry", []*Report{zeroReports[0], nil}, nil, "must not be nil"},
-			{"empty repo identity rejected", []*Report{{ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "non-empty Repo or Target"},
-			{"duplicate repo identity rejected", []*Report{reports[0], {Repo: "chi", ExcludeTests: true, NonEmptyLOC: 1000}}, audited, "duplicate repo identity"},
-			{"strict report rejected", []*Report{{Repo: "chi", Strict: true, ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "strict-mode"},
-			{"tests-included report rejected", []*Report{{Repo: "chi", ExcludeTests: false, NonEmptyLOC: 1000}}, nil, "ExcludeTests=true"},
-			{"generated-included report rejected", []*Report{{Repo: "chi", ExcludeTests: true, IncludeGenerated: true, NonEmptyLOC: 1000}}, nil, "IncludeGenerated=false"},
-			{"DisableNoLint=true report rejected", disableNoLintReports, nil, "DisableNoLint=false"},
-			{"non-empty TrustedTypes report rejected", customTrustedReports, nil, "default TrustedTypes"},
-			{"missing manifest repo rejected", missingManifestRepo, audited, "missing required corpus manifest repo(s): cobra"},
-			{"extra unknown repo rejected", extraUnknownRepo, nil, "unknown non-manifest repo(s): unknown-repo"},
-			{"negative NonEmptyLOC rejected", []*Report{{Repo: "chi", ExcludeTests: true, NonEmptyLOC: -1}}, nil, "negative NonEmptyLOC"},
-			{"zero summed NonEmptyLOC rejected", zeroLOCReports, nil, "nonEmptyLOC"},
-			{"audited entries supplied for zero findings rejected", zeroReports, audited[:1], "exceeds totalFindings (0)"},
-			{"audited entries exceeding totalFindings rejected", smallReports, tooManySmall, "exceeds totalFindings"},
-			{"partial sample rejected", reports, audited[:99], "minimum required Gate 5 sample size"},
-			{"reordered sample rejected", reports, reordered, "finding mismatch"},
-			{"mismatched Index rejected", reports, badIndex, "has Index=99, want 3"},
-			{"duplicate sample entry rejected", reports, duplicated, "finding mismatch"},
-			{"mutated finding field rejected", reports, mutatedCol, "finding mismatch"},
-			{"different seed sample rejected", reports, wrongSeedAudited, "finding mismatch"},
+			{"non-default seed rejected", reports, DefaultGate5Seed + 1, audited, "must equal DefaultGate5Seed"},
+			{"zero seed rejected", reports, 0, audited, "must equal DefaultGate5Seed"},
+			{"empty reports", nil, DefaultGate5Seed, nil, "must not be empty"},
+			{"nil report entry", []*Report{zeroReports[0], nil}, DefaultGate5Seed, nil, "must not be nil"},
+			{"empty repo identity rejected", []*Report{{ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000}}, DefaultGate5Seed, nil, "non-empty Repo or Target"},
+			{"duplicate repo identity rejected", []*Report{reports[0], {Repo: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000}}, DefaultGate5Seed, audited, "duplicate repo identity"},
+			{"strict report rejected", []*Report{{Repo: "chi", Strict: true, ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000}}, DefaultGate5Seed, nil, "strict-mode"},
+			{"tests-included report rejected", []*Report{{Repo: "chi", ExcludeTests: false, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000}}, DefaultGate5Seed, nil, "ExcludeTests=true"},
+			{"generated-included report rejected", []*Report{{Repo: "chi", ExcludeTests: true, IncludeGenerated: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000}}, DefaultGate5Seed, nil, "IncludeGenerated=false"},
+			{"DisableNoLint=true report rejected", disableNoLintReports, DefaultGate5Seed, nil, "DisableNoLint=false"},
+			{"non-empty TrustedTypes report rejected", customTrustedReports, DefaultGate5Seed, nil, "default TrustedTypes"},
+			{"empty GOOS rejected", emptyGOOSReports, DefaultGate5Seed, nil, "non-empty GOOS"},
+			{"empty GOARCH rejected", emptyGOARCHReports, DefaultGate5Seed, nil, "non-empty GOARCH"},
+			{"empty GoVersion rejected", emptyGoVerReports, DefaultGate5Seed, nil, "non-empty GoVersion"},
+			{"mismatched GOOS rejected", mixedGOOSReports, DefaultGate5Seed, nil, "does not match"},
+			{"mismatched GOARCH rejected", mixedGOARCHReports, DefaultGate5Seed, nil, "does not match"},
+			{"mismatched GoVersion rejected", mixedGoVerReports, DefaultGate5Seed, nil, "does not match"},
+			{"missing manifest repo rejected", missingManifestRepo, DefaultGate5Seed, audited, "missing required corpus manifest repo(s): cobra"},
+			{"extra unknown repo rejected", extraUnknownRepo, DefaultGate5Seed, nil, "unknown non-manifest repo(s): unknown-repo"},
+			{"negative NonEmptyLOC rejected", []*Report{{Repo: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: -1}}, DefaultGate5Seed, nil, "negative NonEmptyLOC"},
+			{"zero summed NonEmptyLOC rejected", zeroLOCReports, DefaultGate5Seed, nil, "nonEmptyLOC"},
+			{"audited entries supplied for zero findings rejected", zeroReports, DefaultGate5Seed, audited[:1], "exceeds totalFindings (0)"},
+			{"audited entries exceeding totalFindings rejected", smallReports, DefaultGate5Seed, tooManySmall, "exceeds totalFindings"},
+			{"undersized 99-item sample rejected", reports, DefaultGate5Seed, audited[:99], "must equal Gate 5 sample size (100) or full population (200)"},
+			{"intermediate 101-item sample rejected", reports, DefaultGate5Seed, fullAudited[:101], "must equal Gate 5 sample size (100) or full population (200)"},
+			{"intermediate 199-item sample rejected", reports, DefaultGate5Seed, fullAudited[:199], "must equal Gate 5 sample size (100) or full population (200)"},
+			{"reordered sample rejected", reports, DefaultGate5Seed, reordered, "finding mismatch"},
+			{"mismatched Index rejected", reports, DefaultGate5Seed, badIndex, "has Index=99, want 3"},
+			{"duplicate sample entry rejected", reports, DefaultGate5Seed, duplicated, "finding mismatch"},
+			{"mutated finding field rejected", reports, DefaultGate5Seed, mutatedCol, "finding mismatch"},
+			{"different seed sample rejected", reports, DefaultGate5Seed, wrongSeedAudited, "finding mismatch"},
+			{"invalid audit label rejected", reports, DefaultGate5Seed, badLabel, "invalid Gate 5 audit label"},
 		}
 		for _, tc := range errCases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := ComputeGate5SummaryFromReports(tc.reports, DefaultGate5Seed, tc.audited)
+				_, err := ComputeGate5SummaryFromReports(tc.reports, tc.seed, tc.audited)
 				if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
 					t.Errorf("ComputeGate5SummaryFromReports() err = %v, want substring %q", err, tc.wantSubstr)
 				}

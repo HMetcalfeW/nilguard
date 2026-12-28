@@ -97,7 +97,13 @@ func reportRepoName(rep *Report) string {
 	return strings.TrimSpace(rep.Target)
 }
 
-func validateGate5Report(i int, rep *Report, seenRepos map[string]int) error {
+type gate5Platform struct {
+	goos      string
+	goarch    string
+	goVersion string
+}
+
+func validateGate5Report(i int, rep *Report, seenRepos map[string]int, platform *gate5Platform) error {
 	if rep == nil {
 		return fmt.Errorf("reports[%d] must not be nil", i)
 	}
@@ -123,6 +129,26 @@ func validateGate5Report(i int, rep *Report, seenRepos map[string]int) error {
 	}
 	if len(rep.TrustedTypes) > 0 {
 		return fmt.Errorf("reports[%d] (%q) configured custom TrustedTypes (%v); Gate 5 requires default TrustedTypes", i, name, rep.TrustedTypes)
+	}
+	goos := strings.TrimSpace(rep.GOOS)
+	if goos == "" {
+		return fmt.Errorf("reports[%d] (%q) must have a non-empty GOOS", i, name)
+	}
+	goarch := strings.TrimSpace(rep.GOARCH)
+	if goarch == "" {
+		return fmt.Errorf("reports[%d] (%q) must have a non-empty GOARCH", i, name)
+	}
+	goVersion := strings.TrimSpace(rep.GoVersion)
+	if goVersion == "" {
+		return fmt.Errorf("reports[%d] (%q) must have a non-empty GoVersion", i, name)
+	}
+	if platform.goos == "" {
+		platform.goos = goos
+		platform.goarch = goarch
+		platform.goVersion = goVersion
+	} else if goos != platform.goos || goarch != platform.goarch || goVersion != platform.goVersion {
+		return fmt.Errorf("reports[%d] (%q) platform/GoVersion %s/%s (%s) does not match %s/%s (%s)",
+			i, name, goos, goarch, goVersion, platform.goos, platform.goarch, platform.goVersion)
 	}
 	return nil
 }
@@ -160,8 +186,9 @@ func validateGate5ManifestCoverage(seenRepos map[string]int) error {
 //
 // Determinism & PRNG algorithm (docs/policy.md §7 Gate 5):
 //  1. Validate every report is Gate-5-conforming (default mode, ExcludeTests=true,
-//     IncludeGenerated=false, DisableNoLint=false, empty TrustedTypes) and has a
-//     unique non-empty repository identity.
+//     IncludeGenerated=false, DisableNoLint=false, empty TrustedTypes), has a
+//     unique non-empty repository identity, and records consistent non-empty
+//     GOOS, GOARCH, and GoVersion across all reports.
 //  2. Collect all findings across reports as SampledFinding{Repo: repo, Finding: f},
 //     using rep.Repo when non-empty and falling back to rep.Target.
 //  3. Sort canonically by (Repo, File, Line, Col, Category, Message).
@@ -175,8 +202,9 @@ func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFi
 	}
 	total := 0
 	seenRepos := make(map[string]int, len(reports))
+	var platform gate5Platform
 	for i, rep := range reports {
-		if err := validateGate5Report(i, rep, seenRepos); err != nil {
+		if err := validateGate5Report(i, rep, seenRepos, &platform); err != nil {
 			return nil, err
 		}
 		total += len(rep.Findings)
@@ -243,9 +271,13 @@ func sortSampledFindings(items []SampledFinding) {
 }
 
 // Gate5Summary summarizes the audited label distribution, acceptance rate,
-// estimated suppression density per KLOC, and Gate 1 / Gate 5 verdicts defined
-// by docs/policy.md §7.
+// estimated suppression density per KLOC, audit inputs (seed, platform, Go
+// version), and Gate 1 / Gate 5 verdicts defined by docs/policy.md §7.
 type Gate5Summary struct {
+	Seed                         uint64
+	GOOS                         string
+	GOARCH                       string
+	GoVersion                    string
 	TotalFindings                int
 	SampleSize                   int
 	NonEmptyLOC                  int
@@ -282,8 +314,8 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 	}
 	if totalFindings > 0 {
 		required := min(DefaultGate5SampleSize, totalFindings)
-		if len(labels) < required {
-			return Gate5Summary{}, fmt.Errorf("label count (%d) is below minimum required Gate 5 sample size (%d for totalFindings=%d)",
+		if len(labels) != required && len(labels) != totalFindings {
+			return Gate5Summary{}, fmt.Errorf("label count (%d) must equal Gate 5 sample size (%d) or full population (%d)",
 				len(labels), required, totalFindings)
 		}
 	}
@@ -346,23 +378,29 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 	}, nil
 }
 
-// ComputeGate5SummaryFromReports validates that every report in reports is a
-// Gate-5-conforming default-mode, non-test, non-generated Report (with default
-// DisableNoLint=false and empty TrustedTypes), that the report set covers every
-// repository in DefaultManifest() exactly (no missing or unknown repos), draws
-// the deterministic seeded sample for seed, verifies that audited matches the
-// expected sample 1-to-1 in exact seeded order (Index, Repo, File, Line, Col,
-// Category, Message), and delegates to ComputeGate5Summary using the totals
-// summed directly from reports.
+// ComputeGate5SummaryFromReports validates that seed equals DefaultGate5Seed,
+// that every report in reports is a Gate-5-conforming default-mode, non-test,
+// non-generated Report (with default DisableNoLint=false, empty TrustedTypes,
+// and consistent non-empty GOOS/GOARCH/GoVersion), that the report set covers
+// every repository in DefaultManifest() exactly (no missing or unknown repos),
+// that audited covers strictly either min(DefaultGate5SampleSize, total) or the
+// full population total, verifies that audited matches the expected sample
+// 1-to-1 in exact seeded order (Index, Repo, File, Line, Col, Category,
+// Message), and delegates to ComputeGate5Summary using the totals summed
+// directly from reports while recording Seed, GOOS, GOARCH, and GoVersion.
 func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []AuditedFinding) (Gate5Summary, error) {
+	if seed != DefaultGate5Seed {
+		return Gate5Summary{}, fmt.Errorf("seed (%d) must equal DefaultGate5Seed (%d)", seed, DefaultGate5Seed)
+	}
 	if len(reports) == 0 {
 		return Gate5Summary{}, fmt.Errorf("reports must not be empty")
 	}
 	totalFindings := 0
 	totalLOC := 0
 	seenRepos := make(map[string]int, len(reports))
+	var platform gate5Platform
 	for i, rep := range reports {
-		if err := validateGate5Report(i, rep, seenRepos); err != nil {
+		if err := validateGate5Report(i, rep, seenRepos, &platform); err != nil {
 			return Gate5Summary{}, err
 		}
 		if rep.NonEmptyLOC < 0 {
@@ -378,14 +416,22 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 		if len(audited) > 0 {
 			return Gate5Summary{}, fmt.Errorf("audited count (%d) exceeds totalFindings (0)", len(audited))
 		}
-		return ComputeGate5Summary(0, totalLOC, nil)
+		summary, err := ComputeGate5Summary(0, totalLOC, nil)
+		if err != nil {
+			return Gate5Summary{}, err
+		}
+		summary.Seed = seed
+		summary.GOOS = platform.goos
+		summary.GOARCH = platform.goarch
+		summary.GoVersion = platform.goVersion
+		return summary, nil
 	}
 	if len(audited) > totalFindings {
 		return Gate5Summary{}, fmt.Errorf("audited count (%d) exceeds totalFindings (%d)", len(audited), totalFindings)
 	}
 	required := min(DefaultGate5SampleSize, totalFindings)
-	if len(audited) < required {
-		return Gate5Summary{}, fmt.Errorf("audited count (%d) is below minimum required Gate 5 sample size (%d for totalFindings=%d)",
+	if len(audited) != required && len(audited) != totalFindings {
+		return Gate5Summary{}, fmt.Errorf("audited count (%d) must equal Gate 5 sample size (%d) or full population (%d)",
 			len(audited), required, totalFindings)
 	}
 
@@ -401,7 +447,15 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 		}
 		labels[i] = af.Label
 	}
-	return ComputeGate5Summary(totalFindings, totalLOC, labels)
+	summary, err := ComputeGate5Summary(totalFindings, totalLOC, labels)
+	if err != nil {
+		return Gate5Summary{}, err
+	}
+	summary.Seed = seed
+	summary.GOOS = platform.goos
+	summary.GOARCH = platform.goarch
+	summary.GoVersion = platform.goVersion
+	return summary, nil
 }
 
 // FormatGate5Summary renders a concise, deterministic text summary of s.
@@ -416,6 +470,10 @@ func FormatGate5Summary(s Gate5Summary) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Gate 5 Audit Summary: sampled=%d / total=%d findings | Non-empty LOC=%d (%.2f KLOC)\n",
 		s.SampleSize, s.TotalFindings, s.NonEmptyLOC, float64(s.NonEmptyLOC)/1000.0)
+	if s.Seed != 0 || s.GOOS != "" || s.GOARCH != "" || s.GoVersion != "" {
+		fmt.Fprintf(&b, "Audit inputs: seed=%d | platform=%s/%s (%s)\n",
+			s.Seed, s.GOOS, s.GOARCH, s.GoVersion)
+	}
 	fmt.Fprintf(&b, "Labels: accepted=%d, policy-noise=%d, known-limitation=%d, factually-wrong=%d\n",
 		s.Counts[AuditAccepted],
 		s.Counts[AuditPolicyNoise],
