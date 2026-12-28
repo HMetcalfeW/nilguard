@@ -2926,6 +2926,26 @@ func TestOptInLocalCorpus(t *testing.T) {
 		},
 	}
 
+	maxIneligibleByRepoReason := map[string]map[string]int{
+		"chi": {},
+		"pgx": {
+			"only used in non-panicking operation":       1,
+			"pointer from error-checked (T, error) call": 1,
+		},
+		"connect-go": {
+			"non-dominating branch guard: sibling path reaches use unguarded": 1,
+			"only used in non-panicking operation":                            1,
+			"outer pointer prefix d is unguarded":                             1,
+			"pointer from error-checked (T, error) call":                      1,
+		},
+		"controller-runtime": {
+			"outer pointer prefix c is unguarded":  2,
+			"outer pointer prefix te is unguarded": 1,
+			"reassigned before dereference":        3,
+		},
+		"cobra": {},
+	}
+
 	for _, spec := range specs {
 		repoDir := filepath.Join(corpusRoot, spec.Name)
 		info, err := os.Stat(repoDir)
@@ -2969,8 +2989,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunGuardDeletionPackages(%s, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
-			t.Logf("guard-deletion recall (%s): total=%d detected=%d missed=%d conflicts=%d errors=%d ineligible=%d unsupported=%d (%v) rate=%.2f",
-				spec.Name, recallRep.TotalGuards, recallRep.Detected, recallRep.Missed, recallRep.BaselineConflicts, recallRep.Errors, recallRep.Ineligible, recallRep.Unsupported, recallRep.UnsupportedByReason, recallRep.RecallRate)
+			t.Logf("guard-deletion recall (%s): %s", spec.Name, strings.TrimSpace(FormatRecallReport(recallRep)))
 			if n := recallRep.UnsupportedByReason[unsupportedUnclassifiedUse]; n != 0 {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d unclassified-use unsupported guard(s), want 0 (all=%v)",
 					spec.Name, n, recallRep.UnsupportedByReason)
@@ -3026,12 +3045,26 @@ func TestOptInLocalCorpus(t *testing.T) {
 			if maxInelig, ok := maxIneligibleByRepo[spec.Name]; !ok {
 				t.Errorf("RunGuardDeletionPackages(%s) missing maxIneligibleByRepo pin", spec.Name)
 			} else if recallRep.Ineligible > maxInelig {
-				ineligByReason := make(map[string]int)
-				for _, ig := range recallRep.IneligibleGuards {
-					ineligByReason[ig.Reason]++
-				}
 				t.Errorf("RunGuardDeletionPackages(%s) ineligible=%d exceeds upper bound %d (%v)",
-					spec.Name, recallRep.Ineligible, maxInelig, ineligByReason)
+					spec.Name, recallRep.Ineligible, maxInelig, recallRep.IneligibleByReason)
+			}
+			allowedIneligReasons, ok := maxIneligibleByRepoReason[spec.Name]
+			if !ok {
+				t.Errorf("RunGuardDeletionPackages(%s) missing maxIneligibleByRepoReason pin", spec.Name)
+			} else {
+				for reason, count := range recallRep.IneligibleByReason {
+					if count == 0 {
+						continue
+					}
+					maxAllowed, allowlisted := allowedIneligReasons[reason]
+					if !allowlisted {
+						t.Errorf("RunGuardDeletionPackages(%s) observed non-allowlisted ineligible reason %q=%d (all=%v)",
+							spec.Name, reason, count, recallRep.IneligibleByReason)
+					} else if count > maxAllowed {
+						t.Errorf("RunGuardDeletionPackages(%s) ineligible reason %q=%d exceeds upper bound %d (all=%v)",
+							spec.Name, reason, count, maxAllowed, recallRep.IneligibleByReason)
+					}
+				}
 			}
 			if minTotal, ok := minTotalGuardsByRepo[spec.Name]; !ok {
 				t.Errorf("RunGuardDeletionPackages(%s) missing minTotalGuardsByRepo pin", spec.Name)

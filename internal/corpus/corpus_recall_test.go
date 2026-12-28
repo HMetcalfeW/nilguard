@@ -10862,7 +10862,7 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 			`func callFn(fn func()) { fn() }`,        // 116
 			`func sinkAny(v any) { _ = v }`,          // 117
 			``,                                       // 118
-			`func IIFEKillEqPartitionEdgeBranches(xs []*User, i int, h Holder, ch chan **User, p1, p2, p3, p4, p5, p6 *User) int {`, // 119
+			`func IIFEKillEqPartitionEdgeBranches(xs []*User, i int, h Holder, ch chan **User, p1, p2, p3, p4, p5, p5b, p6 *User) int {`, // 119
 			`	e0 := xs[i]`,                      // 120
 			`	func() { i++ }()`,                 // 121: IncDecStmt invalidates index var i -> breaks e0 == xs[i]
 			`	if e0 == nil { return 0 }`,        // 122
@@ -10905,7 +10905,7 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 			`	}`,                                // 159
 			`	q4 := p4`,                         // 160
 			`	func() {`,                         // 161
-			`		sinkAny(Holder{Ptr: &p4})`,       // 162: CompositeLit escaping &p4 breaks q4 == p4
+			`		sinkAny(Holder{Ptr: &p4})`,       // 162: direct call receiving CompositeLit with &p4 breaks q4 == p4
 			`	}()`,                              // 163
 			`	if q4 == nil { return 0 }`,        // 164
 			`	if p4 == nil {`,                   // 165: Eligible
@@ -10913,22 +10913,31 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 			`	}`,                                // 167
 			`	q5 := p5`,                         // 168
 			`	func() {`,                         // 169
-			`		ch <- &p5`,                       // 170: SendStmt escaping &p5 breaks q5 == p5
+			`		ch <- &p5`,                       // 170: escape-by-storage alone preserves q5 == p5
 			`	}()`,                              // 171
 			`	if q5 == nil { return 0 }`,        // 172
-			`	if p5 == nil {`,                   // 173: Eligible
+			`	if p5 == nil {`,                   // 173: Ineligible (already guarded via preserved q5 == p5!)
 			`		return 0`,                        // 174
 			`	}`,                                // 175
-			`	q6 := p6`,                         // 176
-			`	_ = func() **User {`,              // 177
-			`		return &p6`,                      // 178: ReturnStmt escaping &p6 breaks q6 == p6
-			`	}()`,                              // 179
-			`	if q6 == nil { return 0 }`,        // 180
-			`	if p6 == nil {`,                   // 181: Eligible
-			`		return 0`,                        // 182
-			`	}`,                                // 183
-			`	return xs[i].X + p1.X + h.U.X + p2.X + p3.X + p4.X + p5.X + p6.X`, // 184
-			`}`, // 185
+			`	q5b := p5b`,                       // 176
+			`	func() {`,                         // 177
+			`		ch <- &p5b`,                      // 178: SendStmt records p5b on ch
+			`		sinkAny(ch)`,                     // 179: subsequent call using ch breaks q5b == p5b
+			`	}()`,                              // 180
+			`	if q5b == nil { return 0 }`,       // 181
+			`	if p5b == nil {`,                  // 182: Eligible
+			`		return 0`,                        // 183
+			`	}`,                                // 184
+			`	q6 := p6`,                         // 185
+			`	_ = func() **User {`,              // 186
+			`		return &p6`,                      // 187: ReturnStmt escaping &p6 breaks q6 == p6
+			`	}()`,                              // 188
+			`	if q6 == nil { return 0 }`,        // 189
+			`	if p6 == nil {`,                   // 190: Eligible
+			`		return 0`,                        // 191
+			`	}`,                                // 192
+			`	return xs[i].X + p1.X + h.U.X + p2.X + p3.X + p4.X + p5.X + p5b.X + p6.X`, // 193
+			`}`, // 194
 		}, "\n") + "\n"
 		writeTestFile(t, filepath.Join(tmp, "f2iife.go"), src)
 
@@ -10944,10 +10953,13 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 		for _, ig := range ineligible {
 			ineligByLine[ig.Site.Line] = ig.Reason
 		}
-		for _, line := range []int{17, 45, 59, 66, 76, 86, 104, 123, 131, 139, 148, 157, 165, 173, 181} {
+		for _, line := range []int{17, 45, 59, 66, 76, 86, 104, 123, 131, 139, 148, 157, 165, 182, 190} {
 			if !eligByLine[line] {
 				t.Errorf("f2iife line %d expected Eligible; ineligible=%q", line, ineligByLine[line])
 			}
+		}
+		if ineligByLine[173] != "already guarded by dominating nil check" {
+			t.Errorf("f2iife line 173 reason = %q, want already guarded by dominating nil check", ineligByLine[173])
 		}
 		if ineligByLine[28] != "subsequent dereference independently nil-guarded" {
 			t.Errorf("f2iife line 28 reason = %q, want independently nil-guarded", ineligByLine[28])
@@ -22679,6 +22691,1201 @@ func False(t TestingT, v bool, args ...any) {}
 		}
 		if got := unsupported["non-return-exit"]; got != 1 {
 			t.Errorf("unsupported[non-return-exit] = %d, want 1 (all=%v)", got, unsupported)
+		}
+	})
+}
+
+func TestOptimisticCopyAndEscapeByStorageOracle(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/copyescape\n\ngo 1.25\n")
+
+	lines := []string{
+		`package copyescape`,
+		``,
+		`import "net/http"`,
+		``,
+		`type User struct{ X int }`,
+		`type Holder struct {`,
+		`	Ptr    **User`,
+		`	ReqPtr **http.Request`,
+		`	Any    any`,
+		`}`,
+		`type OuterHolder struct{ H Holder }`,
+		`func (h Holder) UseVal() { _ = h }`,
+		`func useHolder(h Holder) { _ = h }`,
+		`func useHolderPtr(h *Holder) { _ = h }`,
+		`func usePtrPtr(p **User) { _ = p }`,
+		`func useSlice(s []**User) { _ = s }`,
+		`func useMap(m map[string]**User) { _ = m }`,
+		`func drainChan(ch chan **User) { _ = ch }`,
+		`func sinkAny(v any) { _ = v }`,
+		`func getKey() string { return "k" }`,
+		``,
+		// 1. copy(dst, src) retains proven non-nil optimistically: second guard is Ineligible!
+		`func CopyRetainsNonNilSecondGuardIneligible(items, src []*User) {`,
+		`	if items[0] == nil { // I:copy-first`,
+		`		return`,
+		`	}`,
+		`	copy(items, src)`,
+		`	if items[0] == nil { // I:copy-second`,
+		`		return`,
+		`	}`,
+		`	_ = items[0].X`,
+		`}`,
+		``,
+		// 2. copy(dst, src) keeps post-use invalidated=false (Eligible, faulty baseline -> BaselineConflict).
+		`func CopyPostGuardNotInvalidated(items, src []*User) {`,
+		`	if items[0] == nil { // E:copy-post`,
+		`		return`,
+		`	}`,
+		`	copy(items, src)`,
+		`	_ = items[0].X // U:copy-post`,
+		`}`,
+		``,
+		// 3. append on non-fresh slice keeps proven non-nil on elements optimistically.
+		`func AppendRetainsNonNil(items []*User) {`,
+		`	if items[0] == nil { // I:append-first`,
+		`		return`,
+		`	}`,
+		`	_ = append(items[:0], &User{})`,
+		`	if items[0] == nil { // I:append-second`,
+		`		return`,
+		`	}`,
+		`	_ = items[0].X`,
+		`}`,
+		``,
+		// 4. copy(items, src) clears knownNil & localNilEvidence on trusted elements.
+		`func CopyClearsZeroNilEvidence(src []*http.Request, n int) {`,
+		`	items := make([]*http.Request, n)`,
+		`	copy(items, src)`,
+		`	if items[0] == nil { // I:copy-clears-zero`,
+		`		return`,
+		`	}`,
+		`	_ = items[0].Method`,
+		`	litItems := []*http.Request{nil}`,
+		`	copy(litItems, src)`,
+		`	if litItems[0] == nil { // I:copy-clears-known-nil`,
+		`		return`,
+		`	}`,
+		`	_ = litItems[0].Method`,
+		`}`,
+		``,
+		// 4b. copy(dst, src) propagates addrTargets from src to dst so useSlice(dst) invalidates!
+		`func CopyPropagatesAddrHolders(u *User, dst []**User) {`,
+		`	if u == nil { // E:copy-addr-prop`,
+		`		return`,
+		`	}`,
+		`	src := []**User{&u}`,
+		`	copy(dst, src)`,
+		`	useSlice(dst)`,
+		`	_ = u.X`,
+		`}`,
+		``,
+		// 4c. Map, slice, and nested-struct composite literal field/element addrs.
+		`func CompositeLitMapSliceNestedAddrs(u1, u2, u3 *User) {`,
+		`	if u1 == nil { // E:comp-map-elem`,
+		`		return`,
+		`	}`,
+		`	mp := map[string]**User{"k": &u1}`,
+		`	usePtrPtr(mp["k"])`,
+		`	_ = u1.X`,
+		`	if u2 == nil { // E:comp-slice-elem`,
+		`		return`,
+		`	}`,
+		`	sl := []**User{&u2}`,
+		`	usePtrPtr(sl[0])`,
+		`	_ = u2.X`,
+		`	if u3 == nil { // E:comp-nested-struct`,
+		`		return`,
+		`	}`,
+		`	oh := OuterHolder{H: Holder{Ptr: &u3}}`,
+		`	usePtrPtr(oh.H.Ptr)`,
+		`	_ = u3.X`,
+		`}`,
+		``,
+		// 5. Contrast: clear(items) STILL invalidates proven non-nil facts.
+		`func ClearStillInvalidates(items []*User) {`,
+		`	if items[0] == nil { // E:clear-first`,
+		`		return`,
+		`	}`,
+		`	clear(items)`,
+		`	_ = items[0].X`,
+		`}`,
+		``,
+		// 6. Escape-by-storage (h.Ptr = &u, Holder{Ptr: &u}, ch <- &u, ptrs[0] = &u, m[k] = &u, append, any(&u)):
+		//    keeps non-nil facts AND invalidated=false!
+		`func EscapeByStorageFieldNoCall(u *User, h Holder) {`,
+		`	if u == nil { // E:esc-field`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u`,
+		`	_ = u.X // U:esc-field`,
+		`}`,
+		``,
+		`func EscapeByStorageFieldSecondGuardIneligible(u *User, h Holder) {`,
+		`	if u == nil { // I:esc-field-first`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u`,
+		`	if u == nil { // I:esc-field-second`,
+		`		return`,
+		`	}`,
+		`	_ = u.X`,
+		`}`,
+		``,
+		`func EscapeByStorageCompositeAndChanAndSliceAndMap(u1, u2, u3, u4, u5, u6 *User, ch chan **User, ptrs []**User, m map[string]**User, h Holder) {`,
+		`	if u1 == nil { // E:esc-comp`,
+		`		return`,
+		`	}`,
+		`	h1 := Holder{Ptr: &u1}`,
+		`	_ = h1`,
+		`	_ = u1.X // U:esc-comp`,
+		`	if u2 == nil { // E:esc-chan`,
+		`		return`,
+		`	}`,
+		`	ch <- &u2`,
+		`	_ = u2.X // U:esc-chan`,
+		`	if u3 == nil { // E:esc-slice`,
+		`		return`,
+		`	}`,
+		`	ptrs[0] = &u3`,
+		`	_ = u3.X // U:esc-slice`,
+		`	if u4 == nil { // E:esc-map`,
+		`		return`,
+		`	}`,
+		`	m[getKey()] = &u4`,
+		`	_ = u4.X // U:esc-map`,
+		`	if u5 == nil { // E:esc-append`,
+		`		return`,
+		`	}`,
+		`	ptrs = append(ptrs, &u5)`,
+		`	_ = u5.X // U:esc-append`,
+		`	if u6 == nil { // E:esc-typeconv`,
+		`		return`,
+		`	}`,
+		`	h.Any = any(&u6)`,
+		`	_ = u6.X // U:esc-typeconv`,
+		`}`,
+		``,
+		// 7. [R-DOWNGRADE] item 5: escape-by-storage clears zero-value localNilEvidence on trusted type.
+		`func EscapeByStorageDowngradesTrustedNilEvidence(h Holder, ch chan **http.Request) {`,
+		`	var r1 *http.Request`,
+		`	h.ReqPtr = &r1`,
+		`	if r1 == nil { // I:downgrade-field`,
+		`		return`,
+		`	}`,
+		`	_ = r1.Method`,
+		`	var r2 *http.Request`,
+		`	_ = Holder{ReqPtr: &r2}`,
+		`	if r2 == nil { // I:downgrade-comp`,
+		`		return`,
+		`	}`,
+		`	_ = r2.Method`,
+		`	var r3 *http.Request`,
+		`	ch <- &r3`,
+		`	if r3 == nil { // I:downgrade-chan`,
+		`		return`,
+		`	}`,
+		`	_ = r3.Method`,
+		`}`,
+		``,
+		// 8. Contrasts: subsequent call use(h), use(&h), h.UseVal(), *h.Ptr = nil,
+		//    h := Holder{Ptr: &u}; use(h)/use(h.Ptr), sink(Holder{Ptr: &u}),
+		//    mutate(&u), useSlice(ptrs), useMap(m), drainChan(ch) ALL invalidate u!
+		`func EscapeThenCallInvalidates(u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11 *User, h Holder, ptrs []**User, m map[string]**User, ch chan **User) {`,
+		`	if u1 == nil { // E:call-use-h`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u1`,
+		`	useHolder(h)`,
+		`	_ = u1.X`,
+		`	if u2 == nil { // E:call-use-addr-h`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u2`,
+		`	useHolderPtr(&h)`,
+		`	_ = u2.X`,
+		`	if u3 == nil { // E:call-val-method`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u3`,
+		`	h.UseVal()`,
+		`	_ = u3.X`,
+		`	if u4 == nil { // E:star-write`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u4`,
+		`	*h.Ptr = nil`,
+		`	_ = u4.X`,
+		`	if u5 == nil { // E:comp-then-use-h`,
+		`		return`,
+		`	}`,
+		`	h5 := Holder{Ptr: &u5}`,
+		`	useHolder(h5)`,
+		`	_ = u5.X`,
+		`	if u6 == nil { // E:comp-then-use-field`,
+		`		return`,
+		`	}`,
+		`	h6 := Holder{Ptr: &u6}`,
+		`	usePtrPtr(h6.Ptr)`,
+		`	_ = u6.X`,
+		`	if u7 == nil { // E:direct-sink-comp`,
+		`		return`,
+		`	}`,
+		`	sinkAny(Holder{Ptr: &u7})`,
+		`	_ = u7.X`,
+		`	if u8 == nil { // E:direct-mutate`,
+		`		return`,
+		`	}`,
+		`	usePtrPtr(&u8)`,
+		`	_ = u8.X`,
+		`	if u9 == nil { // E:slice-then-call`,
+		`		return`,
+		`	}`,
+		`	ptrs[0] = &u9`,
+		`	useSlice(ptrs)`,
+		`	_ = u9.X`,
+		`	if u10 == nil { // E:map-then-call`,
+		`		return`,
+		`	}`,
+		`	m[getKey()] = &u10`,
+		`	useMap(m)`,
+		`	_ = u10.X`,
+		`	if u11 == nil { // E:chan-then-call`,
+		`		return`,
+		`	}`,
+		`	ch <- &u11`,
+		`	drainChan(ch)`,
+		`	_ = u11.X`,
+		`}`,
+		``,
+		// 9. Forward pass: second guard after h.Ptr = &u; use(h) IS Eligible!
+		`func ForwardPassEscapeThenCallSecondGuardEligible(u *User, h Holder) {`,
+		`	if u == nil { // I:fwd-use-first`,
+		`		return`,
+		`	}`,
+		`	h.Ptr = &u`,
+		`	useHolder(h)`,
+		`	if u == nil { // E:fwd-use-second`,
+		`		return`,
+		`	}`,
+		`	_ = u.X`,
+		`}`,
+		``,
+		// 10. Loop pass: h.Ptr = &u alone preserves non-nil; h.Ptr = &u; useHolder(h) invalidates!
+		`func LoopEscapeStorageVsCall(u1, u2 *User, h Holder, cond bool) {`,
+		`	if u1 == nil { // E:loop-esc-only`,
+		`		return`,
+		`	}`,
+		`	for cond {`,
+		`		h.Ptr = &u1`,
+		`		_ = u1.X`,
+		`	}`,
+		`	if u2 == nil { // E:loop-esc-call`,
+		`		return`,
+		`	}`,
+		`	for cond {`,
+		`		h.Ptr = &u2`,
+		`		useHolder(h)`,
+		`		_ = u2.X`,
+		`	}`,
+		`}`,
+	}
+	src := strings.Join(lines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(dir, "copyescape.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, l := range lines {
+			if strings.Contains(l, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets: %v", err)
+	}
+	byLine := make(map[int]guardTarget, len(targets))
+	for _, gt := range targets {
+		byLine[gt.site.Line] = gt
+	}
+	ineligByLine := make(map[int]string, len(inelig))
+	for _, ig := range inelig {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+
+	// Verify copy/append/escape-by-storage second guards are Ineligible ("already guarded by dominating nil check").
+	for _, m := range []string{"I:copy-second", "I:append-second", "I:esc-field-second"} {
+		ln := lineOf(m)
+		if got := ineligByLine[ln]; got != "already guarded by dominating nil check" {
+			t.Errorf("%s (line %d) reason = %q, want %q", m, ln, got, "already guarded by dominating nil check")
+		}
+	}
+	// Verify copy & escape-by-storage clear zero-value localNilEvidence on trusted *http.Request.
+	for _, m := range []string{"I:copy-clears-zero", "I:copy-clears-known-nil", "I:downgrade-field", "I:downgrade-comp", "I:downgrade-chan"} {
+		ln := lineOf(m)
+		if got := ineligByLine[ln]; got != "trusted type *net/http.Request" {
+			t.Errorf("%s (line %d) reason = %q, want %q", m, ln, got, "trusted type *net/http.Request")
+		}
+	}
+	// Verify escape-by-storage & copy guards stay Eligible with invalidated=false.
+	for _, m := range []string{
+		"E:copy-post", "E:esc-field", "E:esc-comp", "E:esc-chan",
+		"E:esc-slice", "E:esc-map", "E:esc-append", "E:esc-typeconv", "E:loop-esc-only",
+	} {
+		ln := lineOf(m)
+		gt, ok := byLine[ln]
+		if !ok {
+			t.Errorf("%s (line %d) expected Eligible; inelig=%q", m, ln, ineligByLine[ln])
+			continue
+		}
+		if gt.allPostUsesInvalidated() {
+			t.Errorf("%s (line %d) expected invalidated=false, got true (uses=%+v)", m, ln, gt.postUses)
+		}
+	}
+	// Verify clear & direct/holder-call contrasts set invalidated=true!
+	for _, m := range []string{
+		"E:clear-first", "E:copy-addr-prop", "E:comp-map-elem", "E:comp-slice-elem", "E:comp-nested-struct",
+		"E:call-use-h", "E:call-use-addr-h", "E:call-val-method",
+		"E:star-write", "E:comp-then-use-h", "E:comp-then-use-field",
+		"E:direct-sink-comp", "E:direct-mutate", "E:slice-then-call",
+		"E:map-then-call", "E:chan-then-call", "E:loop-esc-call",
+	} {
+		ln := lineOf(m)
+		gt, ok := byLine[ln]
+		if !ok {
+			t.Errorf("%s (line %d) expected Eligible; inelig=%q", m, ln, ineligByLine[ln])
+			continue
+		}
+		if !gt.allPostUsesInvalidated() {
+			t.Errorf("%s (line %d) expected invalidated=true, got false (uses=%+v)", m, ln, gt.postUses)
+		}
+	}
+	// Verify forward pass second guard after h.Ptr = &u; useHolder(h) IS Eligible!
+	if _, ok := byLine[lineOf("E:fwd-use-second")]; !ok {
+		t.Errorf("E:fwd-use-second expected Eligible; inelig=%q", ineligByLine[lineOf("E:fwd-use-second")])
+	}
+
+	// End-to-end BaselineConflict verification: a faulty analyzer that wrongly reports
+	// `u.X` in `EscapeByStorageFieldNoCall` (line U:esc-field) on the unmodified baseline
+	// MUST produce a BaselineConflict (NOT hide the guard as "already reported in baseline")!
+	// By contrast, a baseline report on `u1.X` in `EscapeThenCallInvalidates` (after useHolder(h))
+	// IS explained by invalidation -> "already reported in baseline", NOT BaselineConflict.
+	t.Run("faulty baseline on escape-by-storage produces BaselineConflict", func(t *testing.T) {
+		escDir := t.TempDir()
+		writeTestFile(t, filepath.Join(escDir, "go.mod"), "module example.com/escconflict\n\ngo 1.25\n")
+		escSrc := strings.Join([]string{
+			`package escconflict`,
+			``,
+			`type User struct{ X int }`,
+			`type Holder struct{ Ptr **User }`,
+			`func useHolder(h Holder) { _ = h }`,
+			``,
+			`func FaultyBaselineStorage(u *User, h Holder) int {`,
+			`	if u == nil {`, // line 8: Eligible, invalidated=false -> BaselineConflict!
+			`		return 0`,
+			`	}`,
+			`	h.Ptr = &u`,
+			`	return u.X`, // line 12: faulty baseline reports here
+			`}`,
+			``,
+			`func ConformingBaselineAfterUse(u *User, h Holder) int {`,
+			`	if u == nil {`, // line 16: invalidated=true -> "already reported in baseline" (NO conflict)
+			`		return 0`,
+			`	}`,
+			`	h.Ptr = &u`,
+			`	useHolder(h)`,
+			`	return u.X`, // line 21: conforming baseline reports here
+			`}`,
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(escDir, "esc.go"), escSrc)
+
+		faultyFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "faulty_storage_oracle",
+				Doc:  "reports u.X on line 12 and line 21 even in unmodified baseline",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						ast.Inspect(f, func(n ast.Node) bool {
+							sel, ok := n.(*ast.SelectorExpr)
+							if !ok || sel.Sel.Name != "X" {
+								return true
+							}
+							line := pass.Fset.Position(sel.Pos()).Line
+							if line == 12 || line == 21 {
+								pass.Report(analysis.Diagnostic{
+									Pos:      sel.Pos(),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `pointer "u" may be nil`,
+								})
+							}
+							return true
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+
+		rep, err := runGuardDeletionPackages(escDir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, faultyFactory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages: %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.BaselineConflicts != 1 {
+			t.Fatalf("TotalGuards=%d BaselineConflicts=%d, want 1, 1 (results=%+v inelig=%+v)",
+				rep.TotalGuards, rep.BaselineConflicts, rep.Results, rep.IneligibleGuards)
+		}
+		if rep.Results[0].Site.Line != 8 || !rep.Results[0].BaselineConflict {
+			t.Errorf("Results[0] = %+v, want Line=8 BaselineConflict=true", rep.Results[0])
+		}
+		if rep.Ineligible != 1 || rep.IneligibleByReason["already reported in baseline"] != 1 {
+			t.Errorf("Ineligible=%d IneligibleByReason=%v, want 1 already reported in baseline",
+				rep.Ineligible, rep.IneligibleByReason)
+		}
+	})
+}
+
+func TestRangeDefiniteAssignAndMakeSliceZeroNilEvidence(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/rangemake\n\ngo 1.25\n")
+
+	lines := []string{
+		`package rangemake`,
+		``,
+		`import "net/http"`,
+		``,
+		`type ReqHolder struct{ Req *http.Request }`,
+		`type ReqSliceHolder struct{ Items []*http.Request }`,
+		`func populateReqs(xs []*http.Request) { _ = xs }`,
+		``,
+		// 1. Range-header definite overwrite resets stale localNilEvidence on bare var, field, and index!
+		`func RangeHeaderResetsVarNilEvidence(reqs []*http.Request) {`,
+		`	var r *http.Request`,
+		`	for _, r = range reqs {`,
+		`		if r == nil { // I:range-var-trusted`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`	}`,
+		`}`,
+		``,
+		`func RangeHeaderResetsFieldAndIndexNilEvidence(reqs []*http.Request) {`,
+		`	h := ReqHolder{}`,
+		`	for _, h.Req = range reqs {`,
+		`		if h.Req == nil { // I:range-field-trusted`,
+		`			return`,
+		`		}`,
+		`		_ = h.Req.Method`,
+		`	}`,
+		`	var arr [2]*http.Request`,
+		`	for _, arr[0] = range reqs {`,
+		`		if arr[0] == nil { // I:range-idx-trusted`,
+		`			return`,
+		`		}`,
+		`		_ = arr[0].Method`,
+		`	}`,
+		`}`,
+		``,
+		// 2. Contrast: 0-iteration exit preserves pre-loop var nil-evidence!
+		`func RangeZeroIterExitPreservesPreLoopNilEvidence(reqs []*http.Request) {`,
+		`	var r *http.Request`,
+		`	for _, r = range reqs {`,
+		`		_ = r`,
+		`	}`,
+		`	if r == nil { // E:range-zero-exit`,
+		`		return`,
+		`	}`,
+		`	_ = r.Method`,
+		`}`,
+		``,
+		// 3. Contrast: range over nil-containing literal still seeds localNilEvidence!
+		`func RangeOverNilLitSeedsNilEvidence() {`,
+		`	var r *http.Request`,
+		`	for _, r = range []*http.Request{nil} {`,
+		`		if r == nil { // E:range-nil-lit`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`	}`,
+		`}`,
+		``,
+		// 4. make([]*http.Request, n) / make([]*http.Request, n, cap) / make([]*http.Request, 3)
+		//    seeds zero-value element localNilEvidence!
+		`func MakeSliceSeedsZeroNilEvidence(n, capN, i int, req *http.Request) {`,
+		`	items := make([]*http.Request, n)`,
+		`	if items[0] == nil { // E:make-n-idx0`,
+		`		return`,
+		`	}`,
+		`	_ = items[0].Method`,
+		`	itemsCap := make([]*http.Request, n, capN)`,
+		`	if itemsCap[i] == nil { // E:make-ncap-idxi`,
+		`		return`,
+		`	}`,
+		`	_ = itemsCap[i].Method`,
+		`	itemsConst := make([]*http.Request, 3)`,
+		`	if itemsConst[1] == nil { // E:make-const3`,
+		`		return`,
+		`	}`,
+		`	_ = itemsConst[1].Method`,
+		`	itemsCopy := make([]*http.Request, n)`,
+		`	rCopy := itemsCopy[0]`,
+		`	if rCopy == nil { // E:make-copy-r`,
+		`		return`,
+		`	}`,
+		`	_ = rCopy.Method`,
+		`	itemsRange := make([]*http.Request, n)`,
+		`	for _, r := range itemsRange {`,
+		`		if r == nil { // E:make-range`,
+		`			return`,
+		`		}`,
+		`		_ = r.Method`,
+		`	}`,
+		`	itemsStruct := make([]ReqHolder, n)`,
+		`	if itemsStruct[0].Req == nil { // E:make-struct-elem`,
+		`		return`,
+		`	}`,
+		`	_ = itemsStruct[0].Req.Method`,
+		`	itemsArr := make([][2]*http.Request, n)`,
+		`	if itemsArr[0][0] == nil { // E:make-arr-elem`,
+		`		return`,
+		`	}`,
+		`	_ = itemsArr[0][0].Method`,
+		`	_ = make([][0]*http.Request, n)`,
+		`	_ = make([]int, n)`,
+		`	itemsLen := make([]*http.Request, n)`,
+		`	if len(itemsLen) == 0 {`,
+		`		return`,
+		`	}`,
+		`	if itemsLen[0] == nil { // E:make-after-len`,
+		`		return`,
+		`	}`,
+		`	_ = itemsLen[0].Method`,
+		`	itemsComp := ReqSliceHolder{Items: make([]*http.Request, n)}`,
+		`	if itemsComp.Items[0] == nil { // E:make-in-comp`,
+		`		return`,
+		`	}`,
+		`	_ = itemsComp.Items[0].Method`,
+		`	itemsOverwrite := make([]*http.Request, n)`,
+		`	itemsOverwrite[0] = req`,
+		`	if itemsOverwrite[0] == nil { // I:make-overwritten-0`,
+		`		return`,
+		`	}`,
+		`	_ = itemsOverwrite[0].Method`,
+		`	if itemsOverwrite[1] == nil { // E:make-unwritten-1`,
+		`		return`,
+		`	}`,
+		`	_ = itemsOverwrite[1].Method`,
+		`	itemsZero := make([]*http.Request, 0, n)`,
+		`	if itemsZero[0] == nil { // I:make-len0`,
+		`		return`,
+		`	}`,
+		`	_ = itemsZero[0].Method`,
+		`	itemsPop := make([]*http.Request, n)`,
+		`	populateReqs(itemsPop)`,
+		`	if itemsPop[0] == nil { // I:make-populated`,
+		`		return`,
+		`	}`,
+		`	_ = itemsPop[0].Method`,
+		`}`,
+	}
+	src := strings.Join(lines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(dir, "rangemake.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, l := range lines {
+			if strings.Contains(l, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+		category    string
+	}
+	rules := []oracleRule{
+		{"E:range-zero-exit", 3, "r", nilguard.CategoryUnguardedPointer},
+		{"E:range-nil-lit", 3, "r", nilguard.CategoryUnguardedPointer},
+		{"E:make-n-idx0", 3, "items[0]", nilguard.CategoryUnguardedPath},
+		{"E:make-ncap-idxi", 3, "itemsCap[i]", nilguard.CategoryUnguardedPath},
+		{"E:make-const3", 3, "itemsConst[1]", nilguard.CategoryUnguardedPath},
+		{"E:make-copy-r", 3, "rCopy", nilguard.CategoryUnguardedPointer},
+		{"E:make-range", 3, "r", nilguard.CategoryUnguardedPointer},
+		{"E:make-struct-elem", 3, "itemsStruct[0].Req", nilguard.CategoryUnguardedPath},
+		{"E:make-arr-elem", 3, "itemsArr[0][0]", nilguard.CategoryUnguardedPath},
+		{"E:make-after-len", 3, "itemsLen[0]", nilguard.CategoryUnguardedPath},
+		{"E:make-in-comp", 3, "itemsComp.Items[0]", nilguard.CategoryUnguardedPath},
+		{"E:make-unwritten-1", 3, "itemsOverwrite[1]", nilguard.CategoryUnguardedPath},
+	}
+
+	// Build an independent oracle analyzer that reports each rule's deref iff its guard was mutated to `if false`.
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "rangemake_oracle",
+			Doc:  "independent oracle for range-header and make([]*T, n) tests",
+			Run: func(pass *analysis.Pass) (any, error) {
+				deleted := make(map[int]bool)
+				for _, f := range pass.Files {
+					ast.Inspect(f, func(n ast.Node) bool {
+						ifStmt, ok := n.(*ast.IfStmt)
+						if !ok {
+							return true
+						}
+						if id, isID := unwrapParens(ifStmt.Cond).(*ast.Ident); isID && id.Name == "false" {
+							deleted[pass.Fset.Position(ifStmt.Pos()).Line] = true
+						}
+						return true
+					})
+				}
+				for _, r := range rules {
+					gl := lineOf(r.guardMarker)
+					if !deleted[gl] {
+						continue
+					}
+					dl := gl + r.diagOffset
+					for _, f := range pass.Files {
+						ast.Inspect(f, func(n ast.Node) bool {
+							sel, ok := n.(*ast.SelectorExpr)
+							if !ok || sel.Sel.Name != "Method" {
+								return true
+							}
+							if pass.Fset.Position(sel.Pos()).Line == dl {
+								pass.Report(analysis.Diagnostic{
+									Pos:      sel.Pos(),
+									Category: r.category,
+									Message:  fmt.Sprintf("pointer %q may be nil", r.target),
+								})
+							}
+							return true
+						})
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(rangemake): %v", err)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 {
+		t.Fatalf("rangemake recall: total=%d detected=%d missed=%d conflicts=%d errors=%d (want total=%d detected=%d); inelig=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, len(rules), len(rules), rep.IneligibleGuards)
+	}
+	ineligByLine := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	for _, m := range []string{
+		"I:range-var-trusted", "I:range-field-trusted", "I:range-idx-trusted",
+		"I:make-overwritten-0", "I:make-len0", "I:make-populated",
+	} {
+		ln := lineOf(m)
+		if got := ineligByLine[ln]; got != "trusted type *net/http.Request" {
+			t.Errorf("%s (line %d) reason = %q, want %q", m, ln, got, "trusted type *net/http.Request")
+		}
+	}
+}
+
+func TestExprMayPanicShiftsAndInterfaceEquality(t *testing.T) {
+	t.Run("direct exprMayPanic and simpleStmtMayPanic cases", func(t *testing.T) {
+		src := `package panicexpr
+
+type Box struct {
+	V any
+}
+type SafeBox struct {
+	X int
+	P *Box
+}
+type SignedInt interface{ ~int | ~int64 }
+type UnsignedInt interface{ ~uint | ~uint64 }
+
+func checks[S SignedInt, U UnsignedInt, C comparable](
+	x int,
+	n int,
+	u uint,
+	s S,
+	ug U,
+	a, b any,
+	box1, box2 Box,
+	sb1, sb2 SafeBox,
+	arr1, arr2 [2]any,
+	empty1, empty2 [0]any,
+	c1, c2 C,
+	mb map[Box]int,
+) {
+	// Panicking shifts & compound shifts & generic division
+	_ = x << n         // P:shl-signed
+	_ = x >> n         // P:shr-signed
+	_ = x << s         // P:shl-generic-signed
+	_ = s / s          // P:quo-generic-int
+	x <<= n            // PS:shl-assign-signed
+	x >>= n            // PS:shr-assign-signed
+	x /= n             // PS:quo-assign-int
+	x %= n             // PS:rem-assign-int
+	// Non-panicking shifts & generic comparable union equality
+	_ = x << 2         // NP:shl-const
+	_ = x >> 0         // NP:shr-const
+	_ = x << u         // NP:shl-uint
+	_ = x >> ug        // NP:shr-generic-uint
+	_ = s == s         // NP:eql-generic-int
+	x <<= u            // NPS:shl-assign-uint
+	x /= 2             // NPS:quo-assign-nonzero
+	// Panicking interface/struct/array/type-param equalities and map ops
+	_ = a == b         // P:eql-any
+	_ = a != b         // P:neq-any
+	_ = a == 1         // P:eql-any-int
+	_ = box1 == box2   // P:eql-box-iface
+	_ = arr1 == arr2   // P:eql-arr-iface
+	_ = c1 == c2       // P:eql-comparable-tp
+	_ = mb[box1]       // P:map-idx-box-iface
+	delete(mb, box1)   // P:map-del-box-iface
+	// Non-panicking equalities
+	_ = a == nil       // NP:eql-any-nil
+	_ = nil != a       // NP:neq-nil-any
+	_ = x == n         // NP:eql-int
+	_ = sb1 == sb2     // NP:eql-safebox-ptr
+	_ = empty1 == empty2 // NP:eql-empty-arr
+}
+`
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "panicexpr.go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("ParseFile: %v", err)
+		}
+		info := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		}
+		tcfg := &types.Config{}
+		if _, err := tcfg.Check("panicexpr", fset, []*ast.File{f}, info); err != nil {
+			t.Fatalf("types.Config.Check: %v", err)
+		}
+
+		srcLines := strings.Split(src, "\n")
+		markerAtLine := make(map[int]string)
+		for i, l := range srcLines {
+			if _, after, ok := strings.Cut(l, "// "); ok {
+				markerAtLine[i+1] = strings.TrimSpace(after)
+			}
+		}
+
+		var fnBody *ast.BlockStmt
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "checks" {
+				fnBody = fd.Body
+			}
+		}
+		if fnBody == nil {
+			t.Fatalf("checks body not found")
+		}
+
+		checked := 0
+		for _, stmt := range fnBody.List {
+			ln := fset.Position(stmt.Pos()).Line
+			marker := markerAtLine[ln]
+			if marker == "" {
+				continue
+			}
+			checked++
+			switch {
+			case strings.HasPrefix(marker, "P:"):
+				var expr ast.Expr
+				switch s := stmt.(type) {
+				case *ast.AssignStmt:
+					expr = s.Rhs[0]
+				case *ast.ExprStmt:
+					expr = s.X
+				}
+				if !exprMayPanic(info, expr) {
+					t.Errorf("%s (line %d): exprMayPanic = false, want true", marker, ln)
+				}
+			case strings.HasPrefix(marker, "NP:"):
+				assign := stmt.(*ast.AssignStmt)
+				if exprMayPanic(info, assign.Rhs[0]) {
+					t.Errorf("%s (line %d): exprMayPanic = true, want false", marker, ln)
+				}
+			case strings.HasPrefix(marker, "PS:"):
+				if !simpleStmtMayPanic(info, stmt) {
+					t.Errorf("%s (line %d): simpleStmtMayPanic = false, want true", marker, ln)
+				}
+			case strings.HasPrefix(marker, "NPS:"):
+				if simpleStmtMayPanic(info, stmt) {
+					t.Errorf("%s (line %d): simpleStmtMayPanic = true, want false", marker, ln)
+				}
+			}
+		}
+		if checked != 28 {
+			t.Fatalf("checked %d marked statements, want 28", checked)
+		}
+	})
+
+	t.Run("sync IIFE recover preserves pre-panic state on signed shifts and interface equality", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/iifepanic\n\ngo 1.25\n")
+		lines := []string{
+			`package iifepanic`,
+			``,
+			`type User struct{ X int }`,
+			`type Box struct{ V any }`,
+			``,
+			`func SignedShiftRecoverForward(p *User, n int) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = 1 << n`,
+			`		p = &User{X: 1}`,
+			`	}()`,
+			`	if p == nil { // E:shift-signed-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func UnsignedShiftRecoverForward(p *User, u uint) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = 1 << u`,
+			`		p = &User{X: 1}`,
+			`	}()`,
+			`	if p == nil { // I:shift-uint-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func InterfaceEqRecoverForward(p *User, a, b any) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a == b`,
+			`		p = &User{X: 1}`,
+			`	}()`,
+			`	if p == nil { // E:iface-eq-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func BoxInterfaceEqRecoverForward(p *User, b1, b2 Box) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = b1 == b2`,
+			`		p = &User{X: 1}`,
+			`	}()`,
+			`	if p == nil { // E:box-eq-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func InterfaceNilEqRecoverForward(p *User, a any) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a == nil`,
+			`		p = &User{X: 1}`,
+			`	}()`,
+			`	if p == nil { // I:iface-nil-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func SignedShiftAndIfaceEqRecoverPostGuard(p1, p2 *User, n int, a, b any) int {`,
+			`	if p1 == nil { // E:shift-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = 1 << n`,
+			`		p1 = &User{X: 1}`,
+			`	}()`,
+			`	if p2 == nil { // E:iface-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a != b`,
+			`		p2 = &User{X: 2}`,
+			`	}()`,
+			`	return p1.X + p2.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "iifepanic.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			byLine[gt.site.Line] = gt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, m := range []string{"E:shift-signed-fwd", "E:iface-eq-fwd", "E:box-eq-fwd", "E:shift-post", "E:iface-post"} {
+			ln := lineOf(m)
+			if _, ok := byLine[ln]; !ok {
+				t.Errorf("%s (line %d) expected Eligible; inelig=%q", m, ln, ineligByLine[ln])
+			}
+		}
+		for _, m := range []string{"I:shift-uint-fwd", "I:iface-nil-fwd"} {
+			ln := lineOf(m)
+			if got := ineligByLine[ln]; got == "" {
+				t.Errorf("%s (line %d) expected Ineligible, got Eligible", m, ln)
+			}
+		}
+	})
+}
+
+func TestIneligibleByReasonAndDeletionSiteBaselineConflict(t *testing.T) {
+	t.Run("FormatRecallReport renders sorted IneligibleByReason and UnsupportedByReason", func(t *testing.T) {
+		rep := RecallReport{
+			TotalGuards:       4,
+			Detected:          3,
+			Missed:            1,
+			BaselineConflicts: 1,
+			Errors:            0,
+			Ineligible:        3,
+			Unsupported:       2,
+			RecallRate:        0.75,
+			IneligibleByReason: map[string]int{
+				"reassigned before dereference":        2,
+				"only used in non-panicking operation": 1,
+				"zero-count-ignored":                   0,
+			},
+			UnsupportedByReason: map[string]int{
+				"untracked-subsequent-use": 1,
+				"compound-condition":       1,
+			},
+		}
+		got := FormatRecallReport(rep)
+		want := "Guard-deletion recall: total=4 detected=3 missed=1 conflicts=1 errors=0 ineligible=3 unsupported=2 rate=0.75\n" +
+			"Ineligible by reason: only used in non-panicking operation=1, reassigned before dereference=2\n" +
+			"Unsupported by reason: compound-condition=1, untracked-subsequent-use=1\n"
+		if got != want {
+			t.Errorf("FormatRecallReport() =\n%q\nwant:\n%q", got, want)
+		}
+
+		empty := FormatRecallReport(RecallReport{IneligibleByReason: map[string]int{"none": 0}})
+		wantEmpty := "Guard-deletion recall: total=0 detected=0 missed=0 conflicts=0 errors=0 ineligible=0 unsupported=0 rate=0.00\n"
+		if empty != wantEmpty {
+			t.Errorf("FormatRecallReport(empty) = %q, want %q", empty, wantEmpty)
+		}
+	})
+
+	t.Run("deletion-site BaselineConflict detects guarded pointer and alias while ignoring unrelated receiver", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/delsite\n\ngo 1.25\n")
+		srcLines := []string{
+			`package delsite`,
+			``,
+			`type User struct{ X int }`,
+			`type Svc struct{ def int }`,
+			``,
+			`func UnrelatedReceiverInGuardBody(s *Svc, p *User) int {`,
+			`	if p == nil {`, // line 7: Eligible, BaselineConflict MUST be false!
+			`		return s.def`, // line 8: baseline reports unrelated "s" here
+			`	}`,
+			`	return p.X`, // line 10
+			`}`,
+			``,
+			`func ConflictOnGuardedPointerAtDeletionSite(p *User) int {`,
+			`	if p == nil {`, // line 14: Eligible, BaselineConflict MUST be true!
+			`		return 0`,
+			`	}`,
+			`	return p.X`, // line 17
+			`}`,
+			``,
+			`func ConflictOnLiveAliasInsideGuardBody(p *User) int {`,
+			`	q := p`,
+			`	if p == nil {`, // line 22: Eligible, BaselineConflict MUST be true (q == p)!
+			`		return q.X`,   // line 23: baseline reports live alias "q" inside guard body
+			`	}`,
+			`	return p.X`, // line 25
+			`}`,
+			``,
+			`func CleanGuardWithNoBaselineFindings(p *User) int {`,
+			`	if p == nil {`, // line 29: clean, no baseline finding
+			`		return 0`,
+			`	}`,
+			`	return p.X`, // line 32
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "delsite.go"), strings.Join(srcLines, "\n")+"\n")
+
+		factory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "delsite_oracle",
+				Doc:  "emits baseline findings on line 8 (s), line 14 (p), line 23 (q) and post-use findings when guards deleted",
+				Run: func(pass *analysis.Pass) (any, error) {
+					deleted := make(map[int]bool)
+					for _, f := range pass.Files {
+						ast.Inspect(f, func(n ast.Node) bool {
+							if ifStmt, ok := n.(*ast.IfStmt); ok {
+								if id, isID := unwrapParens(ifStmt.Cond).(*ast.Ident); isID && id.Name == "false" {
+									deleted[pass.Fset.Position(ifStmt.Pos()).Line] = true
+								}
+							}
+							return true
+						})
+					}
+					for _, f := range pass.Files {
+						ast.Inspect(f, func(n ast.Node) bool {
+							switch x := n.(type) {
+							case *ast.SelectorExpr:
+								pos := pass.Fset.Position(x.Pos())
+								switch pos.Line {
+								case 8:
+									if x.Sel.Name == "def" {
+										pass.Report(analysis.Diagnostic{
+											Pos:      x.Pos(),
+											Category: nilguard.CategoryUnguardedPointer,
+											Message:  `pointer "s" is used in this function but never nil-checked`,
+										})
+									}
+								case 23:
+									if x.Sel.Name == "X" {
+										pass.Report(analysis.Diagnostic{
+											Pos:      x.Pos(),
+											Category: nilguard.CategoryUnguardedPointer,
+											Message:  `pointer "q" is dereferenced while known nil`,
+										})
+									}
+								case 10:
+									if deleted[7] && x.Sel.Name == "X" {
+										pass.Report(analysis.Diagnostic{
+											Pos:      x.Pos(),
+											Category: nilguard.CategoryUnguardedPointer,
+											Message:  `pointer "p" may be nil`,
+										})
+									}
+								case 17:
+									if deleted[14] && x.Sel.Name == "X" {
+										pass.Report(analysis.Diagnostic{
+											Pos:      x.Pos(),
+											Category: nilguard.CategoryUnguardedPointer,
+											Message:  `pointer "p" may be nil`,
+										})
+									}
+								case 25:
+									if deleted[22] && x.Sel.Name == "X" {
+										pass.Report(analysis.Diagnostic{
+											Pos:      x.Pos(),
+											Category: nilguard.CategoryUnguardedPointer,
+											Message:  `pointer "p" may be nil`,
+										})
+									}
+								case 32:
+									if deleted[29] && x.Sel.Name == "X" {
+										pass.Report(analysis.Diagnostic{
+											Pos:      x.Pos(),
+											Category: nilguard.CategoryUnguardedPointer,
+											Message:  `pointer "p" may be nil`,
+										})
+									}
+								}
+							case *ast.IfStmt:
+								pos := pass.Fset.Position(x.Pos())
+								if pos.Line == 14 && !deleted[14] {
+									pass.Report(analysis.Diagnostic{
+										Pos:      x.Cond.Pos(),
+										Category: nilguard.CategoryUnguardedPointer,
+										Message:  `pointer "p" may be nil`,
+									})
+								}
+							}
+							return true
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+
+		rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, factory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(delsite): %v", err)
+		}
+		if rep.TotalGuards != 4 || rep.Detected != 4 || rep.Missed != 0 || rep.Errors != 0 {
+			t.Fatalf("delsite recall: total=%d detected=%d missed=%d errors=%d, want 4,4,0,0 (results=%+v)",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Results)
+		}
+		if rep.BaselineConflicts != 2 {
+			t.Fatalf("delsite BaselineConflicts = %d, want 2 (results=%+v)", rep.BaselineConflicts, rep.Results)
+		}
+		conflictByLine := make(map[int]bool, len(rep.Results))
+		for _, res := range rep.Results {
+			conflictByLine[res.Site.Line] = res.BaselineConflict
+		}
+		if conflictByLine[7] {
+			t.Errorf("line 7 (unrelated s.def) BaselineConflict = true, want false")
+		}
+		if !conflictByLine[14] {
+			t.Errorf("line 14 (deletion-site p) BaselineConflict = false, want true")
+		}
+		if !conflictByLine[22] {
+			t.Errorf("line 22 (deletion-site live alias q) BaselineConflict = false, want true")
+		}
+		if conflictByLine[29] {
+			t.Errorf("line 29 (clean guard) BaselineConflict = true, want false")
+		}
+
+		// Direct unit check on classifyBaselinePostUses edge cases: col=0 fallback, empty postUses,
+		// column outside guardSpan on the same line, and zero guardSpan line fallback.
+		target := guardTarget{
+			site:              GuardSite{File: "a.go", Line: 10, Pointer: "p"},
+			guardSpan:         posSpan{startLine: 10, startCol: 2, endLine: 12, endCol: 3},
+			guardMatchTargets: []string{"p", "q"},
+			matchTargets:      []string{"p"},
+		}
+		allRep, anyUnexp := classifyBaselinePostUses(Report{
+			Findings: []Finding{{File: "a.go", Line: 11, Col: 0, Message: `pointer "q" is nil`}},
+		}, target)
+		if allRep || !anyUnexp {
+			t.Errorf("classifyBaselinePostUses(col=0 alias inside span) = (%v, %v), want (false, true)", allRep, anyUnexp)
+		}
+		allRep, anyUnexp = classifyBaselinePostUses(Report{
+			Findings: []Finding{{File: "a.go", Line: 11, Col: 5, Message: `pointer "s" is nil`}},
+		}, target)
+		if allRep || anyUnexp {
+			t.Errorf("classifyBaselinePostUses(unrelated s inside span) = (%v, %v), want (false, false)", allRep, anyUnexp)
+		}
+		allRep, anyUnexp = classifyBaselinePostUses(Report{
+			Findings: []Finding{{File: "a.go", Line: 12, Col: 10, Message: `pointer "p" is nil`}},
+		}, target)
+		if allRep || anyUnexp {
+			t.Errorf("classifyBaselinePostUses(col after guardSpan end) = (%v, %v), want (false, false)", allRep, anyUnexp)
+		}
+		fallbackTarget := guardTarget{
+			site: GuardSite{File: "a.go", Line: 10, Pointer: "p"},
+		}
+		allRep, anyUnexp = classifyBaselinePostUses(Report{
+			Findings: []Finding{{File: "a.go", Line: 10, Col: 5, Message: `pointer "p" is nil`}},
+		}, fallbackTarget)
+		if allRep || !anyUnexp {
+			t.Errorf("classifyBaselinePostUses(zero guardSpan line match) = (%v, %v), want (false, true)", allRep, anyUnexp)
 		}
 	})
 }

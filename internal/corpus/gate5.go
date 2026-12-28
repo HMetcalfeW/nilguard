@@ -221,7 +221,7 @@ func validateGate5ManifestCoverage(reports []*Report, seenRepos map[string]int) 
 //  2. Collect all findings across reports as SampledFinding{Repo: repo, Finding: f},
 //     using rep.Repo when non-empty and falling back to rep.Target.
 //  3. Sort canonically by (Repo, File, Line, Col, Category, Message).
-//  4. Run a descending Fisher-Yates shuffle using math/rand/v2 PCG-XSL-RR
+//  4. Run a descending Fisher-Yates shuffle using math/rand/v2 PCG-DXSM
 //     (rand.New(rand.NewPCG(seed, 0))), swapping items[i] with
 //     items[rng.IntN(i+1)] for i = len(items)-1 down to 1.
 //  5. Return the first min(sampleSize, len(items)) elements.

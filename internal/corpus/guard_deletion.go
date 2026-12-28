@@ -60,6 +60,7 @@ type RecallReport struct {
 	RecallRate          float64
 	Results             []DeletionResult
 	IneligibleGuards    []IneligibleGuard
+	IneligibleByReason  map[string]int
 	UnsupportedByReason map[string]int
 }
 
@@ -91,21 +92,23 @@ func (s posSpan) strictlyInside(outer posSpan) bool {
 }
 
 type guardTarget struct {
-	site             GuardSite
-	matchTargets     []string
-	prefixTargets    []string
-	postUses         []guardUseLoc
-	basePkg          *packages.Package
-	absFile          string
-	baseFile         string
-	pkgDir           string
-	funcEndLine      int
-	nestedLitSpans   []posSpan
-	allowedLitSpans  []posSpan
-	condStart        int
-	condEnd          int
-	bodyLbraceOffset int
-	keepAliveVars    []string
+	site              GuardSite
+	guardSpan         posSpan
+	guardMatchTargets []string
+	matchTargets      []string
+	prefixTargets     []string
+	postUses          []guardUseLoc
+	basePkg           *packages.Package
+	absFile           string
+	baseFile          string
+	pkgDir            string
+	funcEndLine       int
+	nestedLitSpans    []posSpan
+	allowedLitSpans   []posSpan
+	condStart         int
+	condEnd           int
+	bodyLbraceOffset  int
+	keepAliveVars     []string
 }
 
 func (t guardTarget) allPostUsesInvalidated() bool {
@@ -128,6 +131,23 @@ func (t guardTarget) matchesDiagTarget(diagTarget string) bool {
 		return slices.Contains(t.matchTargets, diagTarget)
 	}
 	return diagTarget == t.site.Pointer
+}
+
+func (t guardTarget) matchesGuardSiteTarget(diagTarget string) bool {
+	if len(t.guardMatchTargets) > 0 {
+		return diagTarget != "" && slices.Contains(t.guardMatchTargets, diagTarget)
+	}
+	return t.matchesDiagTarget(diagTarget)
+}
+
+func (t guardTarget) inGuardSpan(line, col int) bool {
+	if t.guardSpan.startLine > 0 {
+		if col > 0 {
+			return t.guardSpan.contains(line, col)
+		}
+		return line >= t.guardSpan.startLine && line <= t.guardSpan.endLine
+	}
+	return t.site.Line > 0 && line == t.site.Line
 }
 
 type loopBreakCollector struct {
@@ -343,6 +363,10 @@ func runGuardDeletionPackages(
 		})
 	}
 	sortIneligibleGuards(ineligible)
+	ineligibleByReason := make(map[string]int)
+	for _, ig := range ineligible {
+		ineligibleByReason[ig.Reason]++
+	}
 
 	report := RecallReport{
 		TotalGuards:         len(eligibleTargets),
@@ -351,6 +375,7 @@ func runGuardDeletionPackages(
 		Unsupported:         unsupportedTotal,
 		Results:             make([]DeletionResult, 0, len(eligibleTargets)),
 		IneligibleGuards:    ineligible,
+		IneligibleByReason:  ineligibleByReason,
 		UnsupportedByReason: unsupportedByReason,
 	}
 
@@ -379,6 +404,42 @@ func runGuardDeletionPackages(
 		report.RecallRate = float64(report.Detected) / float64(report.TotalGuards)
 	}
 	return report, nil
+}
+
+// FormatRecallReport renders a concise, deterministic text summary of r,
+// including sorted per-reason breakdowns of ineligible and unsupported guards.
+func FormatRecallReport(r RecallReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Guard-deletion recall: total=%d detected=%d missed=%d conflicts=%d errors=%d ineligible=%d unsupported=%d rate=%.2f\n",
+		r.TotalGuards, r.Detected, r.Missed, r.BaselineConflicts, r.Errors, r.Ineligible, r.Unsupported, r.RecallRate)
+	if formatted := formatReasonCounts(r.IneligibleByReason); formatted != "" {
+		fmt.Fprintf(&b, "Ineligible by reason: %s\n", formatted)
+	}
+	if formatted := formatReasonCounts(r.UnsupportedByReason); formatted != "" {
+		fmt.Fprintf(&b, "Unsupported by reason: %s\n", formatted)
+	}
+	return b.String()
+}
+
+func formatReasonCounts(counts map[string]int) string {
+	if len(counts) == 0 {
+		return ""
+	}
+	reasons := make([]string, 0, len(counts))
+	for reason, n := range counts {
+		if n > 0 {
+			reasons = append(reasons, reason)
+		}
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	slices.Sort(reasons)
+	parts := make([]string, len(reasons))
+	for i, reason := range reasons {
+		parts[i] = fmt.Sprintf("%s=%d", reason, counts[reason])
+	}
+	return strings.Join(parts, ", ")
 }
 
 func loadBaseline(
@@ -438,14 +499,18 @@ func allPostUsesReportedInBaseline(baseline Report, target guardTarget) bool {
 	return allReported
 }
 
-// classifyBaselinePostUses inspects baseline diagnostics against target.postUses:
+// classifyBaselinePostUses inspects baseline diagnostics against target.postUses
+// and the deleted guard statement itself:
 //   - allReported is true iff every use in target.postUses is covered by a
 //     matching baseline diagnostic (on target/alias or an outer pointer prefix).
-//   - anyUnexplained is true iff at least one baseline-reported use is NOT
+//   - anyUnexplained is true iff at least one baseline-reported post-use is NOT
 //     explained by per-use post-guard invalidation (or outer-prefix masking on
-//     a masked use), signaling a BaselineConflict on a faulty analyzer.
+//     a masked use), OR a baseline diagnostic falls inside the deleted guard
+//     statement on the guarded pointer/map (or a live must-equal alias),
+//     signaling a BaselineConflict on a faulty analyzer. Unrelated baseline
+//     findings on other expressions inside the guard statement are ignored.
 func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported, anyUnexplained bool) {
-	if len(target.postUses) == 0 || len(baseline.Findings) == 0 {
+	if len(baseline.Findings) == 0 {
 		return false, false
 	}
 	type lineCol struct {
@@ -454,6 +519,7 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 	}
 	targetCovered := make(map[lineCol]bool)
 	prefixCovered := make(map[lineCol]bool)
+	deletionSiteConflict := false
 	for _, bf := range baseline.Findings {
 		if _, ok := normalizeTargetFile(bf.File, target); !ok {
 			continue
@@ -465,9 +531,12 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		} else if slices.Contains(target.prefixTargets, diagTarget) {
 			prefixCovered[lc] = true
 		}
+		if !deletionSiteConflict && target.inGuardSpan(bf.Line, bf.Col) && target.matchesGuardSiteTarget(diagTarget) {
+			deletionSiteConflict = true
+		}
 	}
-	if len(targetCovered) == 0 && len(prefixCovered) == 0 {
-		return false, false
+	if len(target.postUses) == 0 || (len(targetCovered) == 0 && len(prefixCovered) == 0) {
+		return false, deletionSiteConflict
 	}
 	allReported = true
 	for _, use := range target.postUses {
@@ -487,7 +556,7 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		}
 		anyUnexplained = true
 	}
-	return allReported, anyUnexplained
+	return allReported, anyUnexplained || deletionSiteConflict
 }
 
 func findGuardTargets(
@@ -1069,7 +1138,7 @@ func scanSwitchStmtGuards(
 	scanExprFuncLits(ctx, s.Tag, swFacts)
 	recordUnconditionalDerefs(ctx, swFacts, s.Tag)
 	applyClosureCallsInExpr(ctx, swFacts, s.Tag, callSiteNormal)
-	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
+	invalidateAddrTakenVars(ctx, swFacts, s.Tag, addrEscapeNone)
 
 	if s.Body == nil {
 		return swFacts, false
@@ -1089,7 +1158,7 @@ func scanSwitchStmtGuards(
 		}
 		recordUnconditionalDerefs(ctx, facts, s.Tag)
 		applyClosureCallsInExpr(ctx, facts, s.Tag, callSiteNormal)
-		invalidateAddrTakenVars(ctx, facts, s.Tag, false)
+		invalidateAddrTakenVars(ctx, facts, s.Tag, addrEscapeNone)
 		invalidateMutatedVars(ctx, facts, s.Body)
 		return facts, false
 	}
@@ -1305,7 +1374,7 @@ func scanForStmtGuards(
 		}
 		recordUnconditionalDerefs(ctx, exitFacts, s.Cond)
 		applyClosureCallsInExpr(ctx, exitFacts, s.Cond, callSiteNormal)
-		invalidateAddrTakenVars(ctx, exitFacts, s.Cond, false)
+		invalidateAddrTakenVars(ctx, exitFacts, s.Cond, addrEscapeNone)
 		invalidateMutatedVars(ctx, exitFacts, s.Cond)
 		invalidateMutatedVars(ctx, exitFacts, s.Post)
 		invalidateMutatedVars(ctx, exitFacts, s.Body)
@@ -1389,7 +1458,7 @@ func scanRangeStmtGuards(
 		}
 		recordUnconditionalDerefs(ctx, preLoopFacts, s.X)
 		applyClosureCallsInExpr(ctx, preLoopFacts, s.X, callSiteNormal)
-		invalidateAddrTakenVars(ctx, preLoopFacts, s.X, false)
+		invalidateAddrTakenVars(ctx, preLoopFacts, s.X, addrEscapeNone)
 		if isArrRange && !hadUnsafePrefix {
 			if !ctx.isPosNoLintSuppressed(s.Pos()) && !ctx.isPosNoLintSuppressed(s.X.Pos()) {
 				markPathDereferenced(ctx, preLoopFacts, arrRangePath, s.Pos())
@@ -1441,12 +1510,12 @@ func recordTypeSwitchAssignDerefs(ctx *fileGuardCtx, facts map[pathID]ptrFacts, 
 	case *ast.ExprStmt:
 		recordUnconditionalDerefs(ctx, facts, a.X)
 		applyClosureCallsInExpr(ctx, facts, a.X, callSiteNormal)
-		invalidateAddrTakenVars(ctx, facts, a.X, false)
+		invalidateAddrTakenVars(ctx, facts, a.X, addrEscapeNone)
 	case *ast.AssignStmt:
 		for _, rhs := range a.Rhs {
 			recordUnconditionalDerefs(ctx, facts, rhs)
 			applyClosureCallsInExpr(ctx, facts, rhs, callSiteNormal)
-			invalidateAddrTakenVars(ctx, facts, rhs, false)
+			invalidateAddrTakenVars(ctx, facts, rhs, addrEscapeNone)
 		}
 	}
 }
@@ -1489,7 +1558,7 @@ func scanCaseClauses(
 				}
 				recordUnconditionalDerefs(ctx, remaining, expr)
 				applyClosureCallsInExpr(ctx, remaining, expr, callSiteNormal)
-				invalidateAddrTakenVars(ctx, remaining, expr, false)
+				invalidateAddrTakenVars(ctx, remaining, expr, addrEscapeNone)
 
 				matchFacts := maps.Clone(remaining)
 				cond := switchCaseCondExpr(tag, expr)
@@ -1533,7 +1602,7 @@ func scanCaseClauses(
 			for _, expr := range cc.List {
 				scanExprFuncLits(ctx, expr, entryFacts)
 				applyClosureCallsInExpr(ctx, entryFacts, expr, callSiteNormal)
-				invalidateAddrTakenVars(ctx, entryFacts, expr, false)
+				invalidateAddrTakenVars(ctx, entryFacts, expr, addrEscapeNone)
 			}
 		}
 
@@ -1737,22 +1806,33 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		}
 	}
 
+	var guardMatchTargets []string
+	for _, ap := range initialAliases {
+		for _, mt := range ap.matchTargets() {
+			if !slices.Contains(guardMatchTargets, mt) {
+				guardMatchTargets = append(guardMatchTargets, mt)
+			}
+		}
+	}
+
 	ctx.targets = append(ctx.targets, guardTarget{
-		site:             site,
-		matchTargets:     postRes.matchTargets,
-		prefixTargets:    postRes.prefixTargets,
-		postUses:         postRes.postUses,
-		basePkg:          ctx.pkg,
-		absFile:          ctx.absFile,
-		baseFile:         ctx.baseFile,
-		pkgDir:           ctx.pkgDir,
-		funcEndLine:      ctx.funcEndLine,
-		nestedLitSpans:   slices.Clone(ctx.nestedLitSpans),
-		allowedLitSpans:  postRes.allowedLitSpans,
-		condStart:        ctx.tf.Offset(stmt.Cond.Pos()),
-		condEnd:          ctx.tf.Offset(stmt.Cond.End()),
-		bodyLbraceOffset: bodyLbraceOffset,
-		keepAliveVars:    keepAliveVars,
+		site:              site,
+		guardSpan:         nodePosSpan(ctx.tf, stmt),
+		guardMatchTargets: guardMatchTargets,
+		matchTargets:      postRes.matchTargets,
+		prefixTargets:     postRes.prefixTargets,
+		postUses:          postRes.postUses,
+		basePkg:           ctx.pkg,
+		absFile:           ctx.absFile,
+		baseFile:          ctx.baseFile,
+		pkgDir:            ctx.pkgDir,
+		funcEndLine:       ctx.funcEndLine,
+		nestedLitSpans:    slices.Clone(ctx.nestedLitSpans),
+		allowedLitSpans:   postRes.allowedLitSpans,
+		condStart:         ctx.tf.Offset(stmt.Cond.Pos()),
+		condEnd:           ctx.tf.Offset(stmt.Cond.End()),
+		bodyLbraceOffset:  bodyLbraceOffset,
+		keepAliveVars:     keepAliveVars,
 	})
 	return true
 }
