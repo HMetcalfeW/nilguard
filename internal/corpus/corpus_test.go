@@ -2907,6 +2907,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 			"non-return-exit":    2,
 		},
 		"pgx": {
+			"compound-condition":       1,
 			"if-else":                  1,
 			"untracked-subsequent-use": 2,
 		},

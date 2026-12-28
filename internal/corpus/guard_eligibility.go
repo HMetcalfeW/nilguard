@@ -75,6 +75,36 @@ var (
 		"Skipf":   true,
 		"SkipNow": true,
 	}
+
+	nonRecoveringStdlibPkgs = map[string]bool{
+		"archive/tar":    true,
+		"archive/zip":    true,
+		"bufio":          true,
+		"bytes":          true,
+		"compress/flate": true,
+		"compress/gzip":  true,
+		"compress/lzw":   true,
+		"compress/zlib":  true,
+		"context":        true,
+		"database/sql":   true,
+		"encoding/csv":   true,
+		"fmt":            true,
+		"io":             true,
+		"log":            true,
+		"log/slog":       true,
+		"mime/multipart": true,
+		"net":            true,
+		"net/http":       true,
+		"os":             true,
+		"runtime/pprof":  true,
+		"runtime/trace":  true,
+		"strings":        true,
+		"sync":           true,
+		"sync/atomic":    true,
+		"syscall":        true,
+		"text/tabwriter": true,
+		"time":           true,
+	}
 )
 
 // boolBranchFacts records the pointer/map/error/errors.As facts implied when a
@@ -3586,29 +3616,37 @@ func (sim *loopBackEdgeSim) walkNestedForStmt(s *ast.ForStmt, stmtLabel string, 
 		breakEdge:  newLoopDirtyState(sim.base, loopHeadState{}),
 		breakStack: append(slices.Clone(sim.breakStack), loopBreakTarget{label: stmtLabel, collector: innerBreakCol}),
 	}
-	cur := d.clone()
-	cur.nonNilPaths = maps.Clone(innerHead.nonNilPaths)
-	cur.indepNonNil = maps.Clone(innerHead.indepNonNil)
-	cur.knownNilPaths = maps.Clone(innerHead.knownNilPaths)
-	cur.allElemsNonNil = maps.Clone(innerHead.allElemsNonNil)
-	cur.boolNilLinks = maps.Clone(innerHead.boolNilLinks)
-	cur.errLinks = maps.Clone(innerHead.errLinks)
-	cur.eqAliases = innerHead.eqAliases.clone()
+	entry := d.clone()
+	entry.nonNilPaths = maps.Clone(innerHead.nonNilPaths)
+	entry.indepNonNil = maps.Clone(innerHead.indepNonNil)
+	entry.knownNilPaths = maps.Clone(innerHead.knownNilPaths)
+	entry.allElemsNonNil = maps.Clone(innerHead.allElemsNonNil)
+	entry.boolNilLinks = maps.Clone(innerHead.boolNilLinks)
+	entry.errLinks = maps.Clone(innerHead.errLinks)
+	entry.eqAliases = innerHead.eqAliases.clone()
 
-	if s.Cond != nil {
-		branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
-		innerSim.applyNodeDirtyWithSkip(s.Cond, cur, branchErrorsAs)
-		innerSim.applyCondDirty(s.Cond, true, cur)
-	}
-	exited := false
-	if s.Body != nil {
-		exited = innerSim.walkStmtList(s.Body.List, cur)
-	}
-	if !exited {
-		if s.Post != nil {
-			innerSim.walkStmt(s.Post, cur)
+	const maxNestedLoopDirtyPasses = 4
+	passInput := entry.clone()
+	for pass := 0; pass < maxNestedLoopDirtyPasses; pass++ {
+		cur := passInput.clone()
+		if s.Cond != nil {
+			branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
+			innerSim.applyNodeDirtyWithSkip(s.Cond, cur, branchErrorsAs)
+			innerSim.applyCondDirty(s.Cond, true, cur)
 		}
-		innerSim.backEdge.mergeDirtyOr(cur)
+		exited := false
+		if s.Body != nil {
+			exited = innerSim.walkStmtList(s.Body.List, cur)
+		}
+		if !exited {
+			if s.Post != nil {
+				innerSim.walkStmt(s.Post, cur)
+			}
+			innerSim.backEdge.mergeDirtyOr(cur)
+		}
+		if !passInput.mergeDirtyOrChanged(innerSim.backEdge) {
+			break
+		}
 	}
 
 	alwaysEnters := s.Cond == nil
@@ -3674,38 +3712,46 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 		breakEdge:  newLoopDirtyState(sim.base, loopHeadState{}),
 		breakStack: append(slices.Clone(sim.breakStack), loopBreakTarget{label: stmtLabel, collector: innerBreakCol}),
 	}
-	cur := d.clone()
-	cur.nonNilPaths = maps.Clone(bodyHead.nonNilPaths)
-	cur.indepNonNil = maps.Clone(bodyHead.indepNonNil)
-	cur.knownNilPaths = maps.Clone(bodyHead.knownNilPaths)
-	cur.allElemsNonNil = maps.Clone(bodyHead.allElemsNonNil)
-	cur.boolNilLinks = maps.Clone(bodyHead.boolNilLinks)
-	cur.errLinks = maps.Clone(bodyHead.errLinks)
-	cur.eqAliases = bodyHead.eqAliases.clone()
+	entry := d.clone()
+	entry.nonNilPaths = maps.Clone(bodyHead.nonNilPaths)
+	entry.indepNonNil = maps.Clone(bodyHead.indepNonNil)
+	entry.knownNilPaths = maps.Clone(bodyHead.knownNilPaths)
+	entry.allElemsNonNil = maps.Clone(bodyHead.allElemsNonNil)
+	entry.boolNilLinks = maps.Clone(bodyHead.boolNilLinks)
+	entry.errLinks = maps.Clone(bodyHead.errLinks)
+	entry.eqAliases = bodyHead.eqAliases.clone()
 
+	const maxNestedRangeDirtyPasses = 4
 	rangeValAllNonNil := sim.c.isRangeSourceAllElemsNonNil(s.X, bodyHead.nonNilPaths, bodyHead.allElemsNonNil)
-	innerSim.probeInto(cur, func(probe *postFlowState) {
-		sim.c.applyRangeHeaderInvalidation(s, probe, rangeValAllNonNil)
-	})
-	if rangeValAllNonNil && s.Value != nil {
-		if vp, st := resolveGuardPath(sim.c.ctx.pkg.TypesInfo, s.Value); st == pathOK {
-			vid := sim.c.ctx.paths.intern(vp)
-			cur.nonNilPaths[vid] = true
-			cur.indepNonNil[vid] = true
-			delete(cur.knownNilPaths, vid)
-			for k, a := range sim.base.aliases {
-				if (!a.stopped || a.isLiveStoppedForJoin()) && a.path.equal(vp) {
-					cur.aliasDirty[k] = false
+	passInput := entry.clone()
+	for pass := 0; pass < maxNestedRangeDirtyPasses; pass++ {
+		cur := passInput.clone()
+		innerSim.probeInto(cur, func(probe *postFlowState) {
+			sim.c.applyRangeHeaderInvalidation(s, probe, rangeValAllNonNil)
+		})
+		if rangeValAllNonNil && s.Value != nil {
+			if vp, st := resolveGuardPath(sim.c.ctx.pkg.TypesInfo, s.Value); st == pathOK {
+				vid := sim.c.ctx.paths.intern(vp)
+				cur.nonNilPaths[vid] = true
+				cur.indepNonNil[vid] = true
+				delete(cur.knownNilPaths, vid)
+				for k, a := range sim.base.aliases {
+					if (!a.stopped || a.isLiveStoppedForJoin()) && a.path.equal(vp) {
+						cur.aliasDirty[k] = false
+					}
 				}
 			}
 		}
-	}
-	exited := false
-	if s.Body != nil {
-		exited = innerSim.walkStmtList(s.Body.List, cur)
-	}
-	if !exited {
-		innerSim.backEdge.mergeDirtyOr(cur)
+		exited := false
+		if s.Body != nil {
+			exited = innerSim.walkStmtList(s.Body.List, cur)
+		}
+		if !exited {
+			innerSim.backEdge.mergeDirtyOr(cur)
+		}
+		if !passInput.mergeDirtyOrChanged(innerSim.backEdge) {
+			break
+		}
 	}
 
 	merged := d.clone()
@@ -6164,7 +6210,7 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 		stopped := c.collectExpr(s.Call, true, dominates, state, true)
 		if c.iifeDeferCalls != nil && s.Call != nil {
 			*c.iifeDeferCalls = append(*c.iifeDeferCalls, s.Call)
-			if deferCallMayRecover(info, s.Call) {
+			if deferCallMayRecover(c.ctx, c.curScope, s.Call) {
 				c.iifeHasRecoverDefer = true
 			}
 		}
@@ -7236,28 +7282,240 @@ func isRecoverablePanicCall(info *types.Info, expr ast.Expr) bool {
 	}
 }
 
-func deferCallMayRecover(info *types.Info, call *ast.CallExpr) bool {
-	if call == nil {
+func collectPkgFuncRecovers(pkg *packages.Package) map[*types.Func]bool {
+	if pkg == nil || pkg.TypesInfo == nil {
+		return nil
+	}
+	info := pkg.TypesInfo
+	out := make(map[*types.Func]bool)
+	for _, f := range pkg.Syntax {
+		if f == nil {
+			continue
+		}
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Name == nil || fd.Body == nil {
+				continue
+			}
+			fn, ok := info.Defs[fd.Name].(*types.Func)
+			if !ok || fn == nil {
+				continue
+			}
+			out[fn.Origin()] = blockDirectlyCallsRecover(info, fd.Body)
+		}
+	}
+	return out
+}
+
+func (c *fileGuardCtx) samePkgFuncRecovers(fn *types.Func) (recovers, known bool) {
+	if c == nil || c.pkg == nil || c.pkg.Types == nil || fn == nil || fn.Pkg() != c.pkg.Types {
+		return false, false
+	}
+	if c.pkgFuncRecovers == nil {
+		c.pkgFuncRecovers = collectPkgFuncRecovers(c.pkg)
+	}
+	recovers, known = c.pkgFuncRecovers[fn.Origin()]
+	return recovers, known
+}
+
+func isContextCancelFuncType(t types.Type) bool {
+	if t == nil {
 		return false
 	}
-	fun := unwrapParens(call.Fun)
-	if lit, ok := fun.(*ast.FuncLit); ok {
-		return funcLitDirectlyCallsRecover(info, lit)
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != "context" {
+		return false
+	}
+	return obj.Name() == "CancelFunc" || obj.Name() == "CancelCauseFunc"
+}
+
+func isInterfaceMethodFunc(fn *types.Func) bool {
+	if fn == nil {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	return ok && sig.Recv() != nil && types.IsInterface(sig.Recv().Type())
+}
+
+func isConcreteNonRecoveringStdlibFunc(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || isInterfaceMethodFunc(fn) {
+		return false
+	}
+	return nonRecoveringStdlibPkgs[fn.Pkg().Path()]
+}
+
+func findLocalNonParamDeclScope(scope *funcScopeInfo, v *types.Var) *funcScopeInfo {
+	if scope == nil || v == nil || isPackageScopeVar(v) || !v.Pos().IsValid() {
+		return nil
+	}
+	for s := scope; s != nil; s = s.parent {
+		if s.body == nil {
+			continue
+		}
+		if s.lit != nil {
+			if s.lit.Pos() <= v.Pos() && v.Pos() < s.lit.End() {
+				if v.Pos() < s.body.Pos() {
+					return nil
+				}
+				return s
+			}
+			continue
+		}
+		if s.body.Pos() <= v.Pos() && v.Pos() < s.body.End() {
+			return s
+		}
+		return nil
+	}
+	return nil
+}
+
+func deferFuncVarMayRecover(
+	ctx *fileGuardCtx,
+	scope *funcScopeInfo,
+	v *types.Var,
+	visited map[*types.Var]bool,
+) bool {
+	if visited[v] {
+		return false
+	}
+	declScope := findLocalNonParamDeclScope(scope, v)
+	if declScope == nil || declScope.addrTaken[v] {
+		return true
+	}
+	visited[v] = true
+
+	info := ctx.pkg.TypesInfo
+	var rhsExprs []ast.Expr
+	unknownWrite := false
+	ast.Inspect(declScope.body, func(n ast.Node) bool {
+		if n == nil || unknownWrite {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			isDirect := (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs)
+			for i, lhs := range x.Lhs {
+				id, ok := unwrapParens(lhs).(*ast.Ident)
+				if !ok || info.ObjectOf(id) != v {
+					continue
+				}
+				if !isDirect {
+					unknownWrite = true
+					return false
+				}
+				rhsExprs = append(rhsExprs, x.Rhs[i])
+			}
+		case *ast.ValueSpec:
+			for i, name := range x.Names {
+				if info.ObjectOf(name) != v {
+					continue
+				}
+				if len(x.Values) == 0 {
+					continue
+				}
+				if len(x.Names) != len(x.Values) {
+					unknownWrite = true
+					return false
+				}
+				rhsExprs = append(rhsExprs, x.Values[i])
+			}
+		case *ast.RangeStmt:
+			for _, target := range []ast.Expr{x.Key, x.Value} {
+				if id, ok := unwrapParens(target).(*ast.Ident); ok && info.ObjectOf(id) == v {
+					unknownWrite = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	if unknownWrite {
+		return true
+	}
+	for _, rhs := range rhsExprs {
+		if deferFuncExprMayRecover(ctx, scope, rhs, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func deferFuncExprMayRecover(
+	ctx *fileGuardCtx,
+	scope *funcScopeInfo,
+	expr ast.Expr,
+	visited map[*types.Var]bool,
+) bool {
+	if expr == nil || ctx == nil || ctx.pkg == nil || ctx.pkg.TypesInfo == nil {
+		return true
+	}
+	info := ctx.pkg.TypesInfo
+	fun := unwrapParens(expr)
+	for {
+		conv, ok := fun.(*ast.CallExpr)
+		if !ok || len(conv.Args) != 1 {
+			break
+		}
+		tv, ok := info.Types[conv.Fun]
+		if !ok || !tv.IsType() {
+			break
+		}
+		fun = unwrapParens(conv.Args[0])
+	}
+	if isExplicitNilExpr(info, fun) {
+		return false
 	}
 	if id, ok := fun.(*ast.Ident); ok {
 		if _, isBuiltin := info.ObjectOf(id).(*types.Builtin); isBuiltin {
 			return false
 		}
 	}
+	if lit, ok := fun.(*ast.FuncLit); ok {
+		return blockDirectlyCallsRecover(info, lit.Body)
+	}
+	if isContextCancelFuncType(info.TypeOf(fun)) {
+		return false
+	}
+	if fn := calledFunc(info, fun); fn != nil {
+		if isInterfaceMethodFunc(fn) {
+			return true
+		}
+		if isConcreteNonRecoveringStdlibFunc(fn) {
+			return false
+		}
+		if recovers, known := ctx.samePkgFuncRecovers(fn); known {
+			return recovers
+		}
+		return true
+	}
+	if id, ok := fun.(*ast.Ident); ok {
+		if v, ok := info.ObjectOf(id).(*types.Var); ok {
+			if visited == nil {
+				visited = make(map[*types.Var]bool)
+			}
+			return deferFuncVarMayRecover(ctx, scope, v, visited)
+		}
+	}
 	return true
 }
 
-func funcLitDirectlyCallsRecover(info *types.Info, lit *ast.FuncLit) bool {
-	if lit == nil || lit.Body == nil {
+func deferCallMayRecover(ctx *fileGuardCtx, scope *funcScopeInfo, call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	return deferFuncExprMayRecover(ctx, scope, call.Fun, nil)
+}
+
+func blockDirectlyCallsRecover(info *types.Info, body *ast.BlockStmt) bool {
+	if body == nil || info == nil {
 		return false
 	}
 	found := false
-	ast.Inspect(lit.Body, func(n ast.Node) bool {
+	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil || found {
 			return false
 		}
@@ -8356,16 +8614,24 @@ func (d *loopDirtyState) clone() *loopDirtyState {
 }
 
 func (d *loopDirtyState) mergeDirtyOr(other *loopDirtyState) {
+	_ = d.mergeDirtyOrChanged(other)
+}
+
+func (d *loopDirtyState) mergeDirtyOrChanged(other *loopDirtyState) bool {
+	changed := false
 	for i := range d.aliasDirty {
-		if i < len(other.aliasDirty) && other.aliasDirty[i] {
+		if i < len(other.aliasDirty) && other.aliasDirty[i] && !d.aliasDirty[i] {
 			d.aliasDirty[i] = true
+			changed = true
 		}
 		for j := range d.prefixDirty[i] {
-			if i < len(other.prefixDirty) && j < len(other.prefixDirty[i]) && other.prefixDirty[i][j] {
+			if i < len(other.prefixDirty) && j < len(other.prefixDirty[i]) && other.prefixDirty[i][j] && !d.prefixDirty[i][j] {
 				d.prefixDirty[i][j] = true
+				changed = true
 			}
 		}
 	}
+	return changed
 }
 
 func (d *loopDirtyState) mergeOr(paths *pathTable, other *loopDirtyState) {
@@ -9080,10 +9346,90 @@ func stmtExitsEarlyFlags(info *types.Info, stmt ast.Stmt, countGoto bool) bool {
 		return switchBodyExitsEarlyFlags(info, s.Body, countGoto)
 	case *ast.TypeSwitchStmt:
 		return switchBodyExitsEarlyFlags(info, s.Body, countGoto)
+	case *ast.SelectStmt:
+		return selectBodyExitsEarlyFlags(info, s.Body, "", countGoto)
+	case *ast.ForStmt:
+		return forStmtNeverFallsThrough(info, s, "", countGoto)
 	case *ast.LabeledStmt:
-		return stmtExitsEarlyFlags(info, s.Stmt, countGoto)
+		lbl := ""
+		if s.Label != nil {
+			lbl = s.Label.Name
+		}
+		switch inner := s.Stmt.(type) {
+		case *ast.SelectStmt:
+			return selectBodyExitsEarlyFlags(info, inner.Body, lbl, countGoto)
+		case *ast.ForStmt:
+			return forStmtNeverFallsThrough(info, inner, lbl, countGoto)
+		default:
+			return stmtExitsEarlyFlags(info, s.Stmt, countGoto)
+		}
 	}
 	return false
+}
+
+func selectHasLocalBreak(body *ast.BlockStmt, label string) bool {
+	if body == nil {
+		return false
+	}
+	for _, item := range body.List {
+		cc, ok := item.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		esc := collectEscapingBranchTargets(cc.Body)
+		if slices.Contains(esc.breaks, "") || (label != "" && slices.Contains(esc.breaks, label)) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectBodyExitsEarlyFlags(info *types.Info, body *ast.BlockStmt, label string, countGoto bool) bool {
+	if body == nil {
+		return false
+	}
+	if len(body.List) == 0 {
+		return true
+	}
+	if selectHasLocalBreak(body, label) {
+		return false
+	}
+	for _, item := range body.List {
+		cc, ok := item.(*ast.CommClause)
+		if !ok {
+			return false
+		}
+		if !stmtListExitsEarlyFlags(info, cc.Body, countGoto) {
+			return false
+		}
+	}
+	return true
+}
+
+func forStmtNeverFallsThrough(info *types.Info, s *ast.ForStmt, label string, countGoto bool) bool {
+	if s == nil {
+		return false
+	}
+	alwaysEnters := s.Cond == nil
+	if !alwaysEnters {
+		if val, isConst := boolConstValue(info, s.Cond); isConst && val {
+			alwaysEnters = true
+		}
+	}
+	if !alwaysEnters {
+		return false
+	}
+	if s.Body == nil {
+		return true
+	}
+	esc := collectEscapingBranchTargets(s.Body.List)
+	if slices.Contains(esc.breaks, "") || (label != "" && slices.Contains(esc.breaks, label)) {
+		return false
+	}
+	if !countGoto && hasEscapingGotoTarget(s.Body.List, esc.gotos) {
+		return false
+	}
+	return true
 }
 
 func switchBodyExitsEarlyFlags(info *types.Info, body *ast.BlockStmt, countGoto bool) bool {

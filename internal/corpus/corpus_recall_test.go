@@ -10998,9 +10998,9 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 			`	if r == nil {`,              // 51: Eligible (r was overwritten)
 			`		return 0`,                  // 52
 			`	}`,                          // 53
-			`	return p.X + q.X + r.X`,     // 54
-			`}`,                           // 55
-			``,                            // 56
+			`	return p.X + q.X + r.X // U:dead-then-uses`, // 54
+			`}`, // 55
+			``,  // 56
 			// Form 2: bad := p == nil || p.Closed
 			`func CompoundOrPositiveAndNegatives(p, q, r *User, flag bool) int {`, // 57
 			`	bad := p == nil || p.Closed`,                                        // 58
@@ -11026,9 +11026,9 @@ func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 			`	if r == nil {`,                                                      // 78: Eligible (r overwritten)
 			`		return 0`,                                                          // 79
 			`	}`,                                                                  // 80
-			`	return p.X + q.X + r.X`,                                             // 81
-			`}`,                                                                   // 82
-			``,                                                                    // 83
+			`	return p.X + q.X + r.X // U:dead-then-uses`, // 81
+			`}`, // 82
+			``,  // 83
 			// Form 3: ok := err == nil (positive forward, post-guard, loop back-edge, and negatives)
 			`func ErrNilBoolPositiveAndNegatives(flag bool, otherErr error) int {`, // 84
 			`	val, err := loadPair()`,   // 85
@@ -20186,7 +20186,7 @@ func TestShortCircuitCondSyncIIFEAndMixedExitOracle(t *testing.T) {
 			`}`,
 			`type myErr struct{ Msg string }`,
 			`func (e *myErr) Error() string { return e.Msg }`,
-			`func helperRecover() {}`,
+			`func helperRecover() { _ = recover() }`,
 			`func loadPair() (*T, error) { return nil, nil }`,
 			``,
 			// Literal short-circuit folding in both forward conds and post-guard collector.
@@ -20465,6 +20465,849 @@ func TestShortCircuitCondSyncIIFEAndMixedExitOracle(t *testing.T) {
 		}
 		if _, ok := eTargetByLine[edgeLineOf("NRE:escaping-goto")]; ok {
 			t.Errorf("NRE:escaping-goto must NOT be in targets")
+		}
+	})
+}
+
+func TestNestedLoopFixpointDeferRecoverAndSelectExitOracle(t *testing.T) {
+	t.Run("nested infinite and range loop back-edge fixpoint", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/nestedfix\n\ngo 1.24\n")
+		lines := []string{
+			`package nestedfix`,
+			``,
+			`type T struct {`,
+			`	X int`,
+			`}`,
+			`func done() bool { return false }`,
+			`func lookup() *T { return nil }`,
+			`func next() *T { return nil }`,
+			``,
+			`func NestedInfiniteBreakDirty(n int, p *T) int {`,
+			`	if p == nil { // G:nested-for-break-dirty`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for i := 0; i < n; i++ {`,
+			`		sum += p.X // U:nested-for-break-dirty`,
+			`		for {`,
+			`			if done() {`,
+			`				break`,
+			`			}`,
+			`			p = lookup()`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func NestedInfiniteContinueOuterDirty(n int, p *T) int {`,
+			`	if p == nil { // G:nested-for-cont-dirty`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`outer:`,
+			`	for i := 0; i < n; i++ {`,
+			`		sum += p.X // U:nested-for-cont-dirty`,
+			`		for {`,
+			`			if done() {`,
+			`				continue outer`,
+			`			}`,
+			`			p = lookup()`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func NestedRangeContinueOuterDirty(n int, items []int, p *T) int {`,
+			`	if p == nil { // G:nested-range-cont-dirty`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`outer:`,
+			`	for i := 0; i < n; i++ {`,
+			`		sum += p.X // U:nested-range-cont-dirty`,
+			`		for range items {`,
+			`			if done() {`,
+			`				continue outer`,
+			`			}`,
+			`			p = lookup()`,
+			`		}`,
+			`		return sum`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func NestedInfiniteGuardedBreakClean(n int, p *T) int {`,
+			`	if p == nil { // G:nested-for-guarded-clean`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for i := 0; i < n; i++ {`,
+			`		sum += p.X // U:nested-for-guarded-clean`,
+			`		for {`,
+			`			p = next()`,
+			`			if p != nil {`,
+			`				break`,
+			`			}`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "nested.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, line := range lines {
+				if strings.Contains(line, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			targetByLine[tgt.site.Line] = tgt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, m := range []string{
+			"G:nested-for-break-dirty",
+			"G:nested-for-cont-dirty",
+			"G:nested-range-cont-dirty",
+		} {
+			ln := lineOf(m)
+			tgt, ok := targetByLine[ln]
+			if !ok {
+				t.Fatalf("expected %s (line %d) in targets; inelig=%q", m, ln, ineligByLine[ln])
+			}
+			if !tgt.allPostUsesInvalidated() {
+				t.Errorf("expected %s (line %d) post-use p.X to be marked invalidated", m, ln)
+			}
+		}
+
+		cleanLine := lineOf("G:nested-for-guarded-clean")
+		cleanTgt, ok := targetByLine[cleanLine]
+		if !ok {
+			t.Fatalf("expected G:nested-for-guarded-clean (line %d) in targets; inelig=%q", cleanLine, ineligByLine[cleanLine])
+		}
+		if cleanTgt.allPostUsesInvalidated() {
+			t.Errorf("G:nested-for-guarded-clean (line %d) must NOT mark guarded break path invalidated", cleanLine)
+		}
+
+		colOf := func(line int, tok string) int {
+			idx := strings.Index(lines[line-1], tok)
+			if idx < 0 {
+				t.Fatalf("token %q not found on line %d", tok, line)
+			}
+			return idx + 1
+		}
+		makeNestedOracle := func(faultyCleanBaseline bool) func(nilguard.Config) (*analysis.Analyzer, error) {
+			return func(nilguard.Config) (*analysis.Analyzer, error) {
+				return &analysis.Analyzer{
+					Name: "nested_fixpoint_oracle",
+					Doc:  "conforming strict analyzer for nested loop fixpoint test",
+					Run: func(pass *analysis.Pass) (any, error) {
+						for _, f := range pass.Files {
+							tf := pass.Fset.File(f.Pos())
+							if tf == nil || filepath.Base(tf.Name()) != "nested.go" {
+								continue
+							}
+							mutatedLines := make(map[int]bool)
+							ast.Inspect(f, func(n ast.Node) bool {
+								if ifStmt, ok := n.(*ast.IfStmt); ok {
+									if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+										mutatedLines[tf.Line(ifStmt.Pos())] = true
+									}
+								}
+								return true
+							})
+							report := func(line int) {
+								col := colOf(line, "p.X")
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(line) + token.Pos(col-1),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `unguarded use of pointer "p"`,
+								})
+							}
+							for _, um := range []string{
+								"U:nested-for-break-dirty",
+								"U:nested-for-cont-dirty",
+								"U:nested-range-cont-dirty",
+							} {
+								report(lineOf(um))
+							}
+							if faultyCleanBaseline || mutatedLines[cleanLine] {
+								report(lineOf("U:nested-for-guarded-clean"))
+							}
+						}
+						return nil, nil
+					},
+				}, nil
+			}
+		}
+
+		rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeNestedOracle(false))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(conforming): %v", err)
+		}
+		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.Ineligible != 3 {
+			t.Errorf("conforming oracle = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Inelig:%d",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.Ineligible)
+		}
+
+		faultyRep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeNestedOracle(true))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(faulty): %v", err)
+		}
+		if faultyRep.BaselineConflicts != 1 || faultyRep.Missed != 1 {
+			t.Errorf("faulty oracle must flag clean guarded break as BaselineConflict+Missed; got Conflicts:%d Missed:%d",
+				faultyRep.BaselineConflicts, faultyRep.Missed)
+		}
+	})
+
+	t.Run("deferCallMayRecover closed partition under R-CLOSURE", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/deferrec\n\ngo 1.24\n")
+		if err := os.MkdirAll(filepath.Join(dir, "ext"), 0o755); err != nil {
+			t.Fatalf("mkdir ext: %v", err)
+		}
+		writeTestFile(t, filepath.Join(dir, "ext", "ext.go"), strings.Join([]string{
+			`package ext`,
+			``,
+			`func Hook() {}`,
+		}, "\n")+"\n")
+		lines := []string{
+			`package deferrec`,
+			``,
+			`import (`,
+			`	"context"`,
+			`	"io"`,
+			`	"os"`,
+			`	"sync"`,
+			``,
+			`	"example.com/deferrec/ext"`,
+			`)`,
+			``,
+			`type T struct {`,
+			`	X int`,
+			`}`,
+			`type helper struct{}`,
+			`func (h *helper) close() {}`,
+			`type myFn func()`,
+			`type cancelAlias = context.CancelFunc`,
+			``,
+			`var pkgCleanup = func() {}`,
+			`func samePkgCleanup() {}`,
+			`func samePkgRecover() { _ = recover() }`,
+			`func unknownFn() func() { return nil }`,
+			`func pairFn() (func(), int) { return nil, 0 }`,
+			``,
+			`func DeferMutexUnlockPost(mu *sync.Mutex, p *T) int {`,
+			`	if p == nil { // I:defer-mutex-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		mu.Lock()`,
+			`		defer mu.Unlock()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func DeferMutexUnlockForward(mu *sync.Mutex, p *T) int {`,
+			`	func() {`,
+			`		mu.Lock()`,
+			`		defer mu.Unlock()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // I:defer-mutex-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func DeferFileCloseAndCancel(ctx context.Context, f *os.File, p, q, r *T) int {`,
+			`	if p == nil { // I:defer-file-close`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer f.Close()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if q == nil { // I:defer-cancel`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		var cancel cancelAlias`,
+			`		_, cancel = context.WithCancel(ctx)`,
+			`		defer cancel()`,
+			`		if q == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if r == nil { // I:defer-cancel-cause`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		_, cancel := context.WithCancelCause(ctx)`,
+			`		defer cancel(nil)`,
+			`		if r == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X + q.X + r.X // U:dead-then-uses`,
+			`}`,
+			``,
+			`func DeferSamePkgHelpers(h *helper, p, q, r *T) int {`,
+			`	if p == nil { // I:defer-same-pkg-clean`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer samePkgCleanup()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if q == nil { // I:defer-same-pkg-method`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer h.close()`,
+			`		if q == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if r == nil { // G:defer-same-pkg-recover`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer samePkgRecover()`,
+			`		if r == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X + q.X + r.X // U:dead-then-uses`,
+			`}`,
+			``,
+			`func DeferInterfaceCloser(c io.Closer, p, q *T) int {`,
+			`	if p == nil { // G:defer-interface-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer c.Close()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	func() {`,
+			`		defer c.Close()`,
+			`		if q == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if q == nil { // G:defer-interface-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X + q.X`,
+			`}`,
+			``,
+			`func DeferLocalVarsAndBoundaryCases(cond bool, cb func(), fns []func(), mu *sync.Mutex, p1, p2, p3, p4, p5, p6, p7, p8, p9 *T) int {`,
+			`	if p1 == nil { // I:defer-local-clean`,
+			`		return 0`,
+			`	}`,
+			`	outerClean := myFn(samePkgCleanup)`,
+			`	func() {`,
+			`		var fn func()`,
+			`		var a, b func()`,
+			`		a = b`,
+			`		b = a`,
+			`		_ = a`,
+			`		if cond {`,
+			`			fn = mu.Unlock`,
+			`		} else {`,
+			`			fn = outerClean`,
+			`		}`,
+			`		defer fn()`,
+			`		defer b()`,
+			`		if p1 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p2 == nil { // G:defer-local-recover-branch`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		var fn func()`,
+			`		if cond {`,
+			`			fn = samePkgCleanup`,
+			`		} else {`,
+			`			fn = samePkgRecover`,
+			`		}`,
+			`		defer fn()`,
+			`		if p2 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p3 == nil { // G:defer-param-cb`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer cb()`,
+			`		if p3 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p4 == nil { // G:defer-addr-taken-local`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		fn := samePkgCleanup`,
+			`		_ = &fn`,
+			`		defer fn()`,
+			`		if p4 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p5 == nil { // G:defer-pkg-var`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer pkgCleanup()`,
+			`		if p5 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p6 == nil { // G:defer-ext-pkg`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer ext.Hook()`,
+			`		if p6 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p7 == nil { // G:defer-multi-return-local`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		fn, _ := pairFn()`,
+			`		defer fn()`,
+			`		if p7 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p8 == nil { // G:defer-range-local`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		var fn func()`,
+			`		for _, fn = range fns {`,
+			`			_ = fn`,
+			`		}`,
+			`		defer fn()`,
+			`		if p8 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p9 == nil { // G:defer-unknown-call-local`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		var fn = unknownFn()`,
+			`		defer fn()`,
+			`		if p9 == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p1.X + p2.X + p3.X + p4.X + p5.X + p6.X + p7.X + p8.X + p9.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "deferrec.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, line := range lines {
+				if strings.Contains(line, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			targetByLine[tgt.site.Line] = tgt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, tc := range []struct {
+			marker string
+			want   string
+		}{
+			{"I:defer-mutex-post", "subsequent dereference independently nil-guarded"},
+			{"I:defer-mutex-fwd", "already guarded by dominating nil check"},
+			{"I:defer-file-close", "subsequent dereference independently nil-guarded"},
+			{"I:defer-cancel", "subsequent dereference independently nil-guarded"},
+			{"I:defer-cancel-cause", "subsequent dereference independently nil-guarded"},
+			{"I:defer-same-pkg-clean", "subsequent dereference independently nil-guarded"},
+			{"I:defer-same-pkg-method", "subsequent dereference independently nil-guarded"},
+			{"I:defer-local-clean", "subsequent dereference independently nil-guarded"},
+		} {
+			ln := lineOf(tc.marker)
+			if got := ineligByLine[ln]; got != tc.want {
+				t.Errorf("%s (line %d) inelig reason = %q, want %q", tc.marker, ln, got, tc.want)
+			}
+			if _, ok := targetByLine[ln]; ok {
+				t.Errorf("%s (line %d) must NOT be in eligible targets", tc.marker, ln)
+			}
+		}
+
+		for _, m := range []string{
+			"G:defer-same-pkg-recover",
+			"G:defer-interface-post",
+			"G:defer-interface-fwd",
+			"G:defer-local-recover-branch",
+			"G:defer-param-cb",
+			"G:defer-addr-taken-local",
+			"G:defer-pkg-var",
+			"G:defer-ext-pkg",
+			"G:defer-multi-return-local",
+			"G:defer-range-local",
+			"G:defer-unknown-call-local",
+		} {
+			ln := lineOf(m)
+			if _, ok := targetByLine[ln]; !ok {
+				t.Errorf("expected %s (line %d) to be eligible; inelig=%q", m, ln, ineligByLine[ln])
+			}
+		}
+	})
+
+	t.Run("select and break-less infinite loops in early exit and guard accounting", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/selexit\n\ngo 1.24\n")
+		lines := []string{
+			`package selexit`,
+			``,
+			`type T struct {`,
+			`	X int`,
+			`}`,
+			`func lookup() *T { return nil }`,
+			`func done() bool { return false }`,
+			``,
+			`func DeadThenSelectAndInfiniteFor(c bool, a, b <-chan struct{}, p, q, r *T) int {`,
+			`	if p == nil { // G:dead-then-select`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		p = lookup()`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 1`,
+			`		case <-b:`,
+			`			return 2`,
+			`		}`,
+			`	}`,
+			`	if q == nil { // G:dead-then-empty-select`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		q = lookup()`,
+			`		select {}`,
+			`	}`,
+			`	if r == nil { // G:dead-then-inf-for`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		r = lookup()`,
+			`		for true {`,
+			`		}`,
+			`	}`,
+			`	return p.X + q.X + r.X // U:dead-then-uses`,
+			`}`,
+			``,
+			`func FallthroughSelectAndForWithBreak(c bool, a, b <-chan struct{}, p, q, r, s *T) int {`,
+			`	if p == nil { // G:select-break-dirty`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		p = lookup()`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 1`,
+			`		case <-b:`,
+			`			break`,
+			`		}`,
+			`	}`,
+			`	if q == nil { // G:labeled-select-break-dirty`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		q = lookup()`,
+			`	sel:`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 1`,
+			`		case <-b:`,
+			`			for {`,
+			`				break sel`,
+			`			}`,
+			`		}`,
+			`	}`,
+			`	if r == nil { // G:for-break-dirty`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		r = lookup()`,
+			`		for {`,
+			`			if done() {`,
+			`				break`,
+			`			}`,
+			`		}`,
+			`	}`,
+			`	if s == nil { // G:labeled-for-break-dirty`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		s = lookup()`,
+			`	loop:`,
+			`		for {`,
+			`			if done() {`,
+			`				break loop`,
+			`			}`,
+			`		}`,
+			`	}`,
+			`	return p.X + q.X + r.X + s.X // U:fallthrough-uses`,
+			`}`,
+			``,
+			`func GuardBodiesWithSelectAndInfiniteLoop(a, b <-chan struct{}, p, q, r, s, u, v, w *T) int {`,
+			`	if p == nil { // NRE:guard-empty-select`,
+			`		select {}`,
+			`	}`,
+			`	_ = p.X`,
+			`	if q == nil { // NRE:guard-inf-for`,
+			`		for {`,
+			`		}`,
+			`	}`,
+			`	_ = q.X`,
+			`	if r == nil { // NRE:guard-inf-for-true`,
+			`		for true {`,
+			`		}`,
+			`	}`,
+			`	_ = r.X`,
+			`	if s == nil { // NRE:guard-select-mixed-block`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 0`,
+			`		case <-b:`,
+			`			select {}`,
+			`		}`,
+			`	}`,
+			`	_ = s.X`,
+			`	if u == nil { // G:guard-select-return`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 0`,
+			`		case <-b:`,
+			`			return 1`,
+			`		}`,
+			`	}`,
+			`	if v == nil { // G:guard-select-return-panic`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 0`,
+			`		case <-b:`,
+			`			panic("nil")`,
+			`		}`,
+			`	}`,
+			`	if w == nil { // NOTGUARD:select-break`,
+			`		select {`,
+			`		case <-a:`,
+			`			return 0`,
+			`		case <-b:`,
+			`			break`,
+			`		}`,
+			`	}`,
+			`	return u.X + v.X + w.X // U:guard-select-uses`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "selexit.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, line := range lines {
+				if strings.Contains(line, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			targetByLine[tgt.site.Line] = tgt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, m := range []string{
+			"G:dead-then-select",
+			"G:dead-then-empty-select",
+			"G:dead-then-inf-for",
+			"G:guard-select-return",
+			"G:guard-select-return-panic",
+		} {
+			ln := lineOf(m)
+			tgt, ok := targetByLine[ln]
+			if !ok {
+				t.Fatalf("expected %s (line %d) to be eligible; inelig=%q", m, ln, ineligByLine[ln])
+			}
+			if tgt.allPostUsesInvalidated() {
+				t.Errorf("%s (line %d) must have invalidated=false", m, ln)
+			}
+		}
+
+		for _, m := range []string{
+			"G:select-break-dirty",
+			"G:labeled-select-break-dirty",
+			"G:for-break-dirty",
+			"G:labeled-for-break-dirty",
+		} {
+			ln := lineOf(m)
+			tgt, ok := targetByLine[ln]
+			if !ok {
+				t.Fatalf("expected %s (line %d) in targets; inelig=%q", m, ln, ineligByLine[ln])
+			}
+			if !tgt.allPostUsesInvalidated() {
+				t.Errorf("%s (line %d) must have invalidated=true (branch can fall through via break)", m, ln)
+			}
+		}
+
+		for _, m := range []string{
+			"NRE:guard-empty-select",
+			"NRE:guard-inf-for",
+			"NRE:guard-inf-for-true",
+			"NRE:guard-select-mixed-block",
+			"NOTGUARD:select-break",
+		} {
+			ln := lineOf(m)
+			if _, ok := targetByLine[ln]; ok {
+				t.Errorf("%s (line %d) must NOT be in eligible targets", m, ln)
+			}
+		}
+
+		if got := unsupported["non-return-exit"]; got != 4 {
+			t.Errorf("unsupported[non-return-exit] = %d, want 4 (all=%v)", got, unsupported)
+		}
+
+		colOf := func(line int, tok string) int {
+			idx := strings.Index(lines[line-1], tok)
+			if idx < 0 {
+				t.Fatalf("token %q not found on line %d", tok, line)
+			}
+			return idx + 1
+		}
+		type oracleSpec struct {
+			guardMarker string
+			useMarker   string
+			tok         string
+			ptrName     string
+		}
+		cleanOracles := []oracleSpec{
+			{"G:dead-then-select", "U:dead-then-uses", "p.X", "p"},
+			{"G:dead-then-empty-select", "U:dead-then-uses", "q.X", "q"},
+			{"G:dead-then-inf-for", "U:dead-then-uses", "r.X", "r"},
+			{"G:guard-select-return", "U:guard-select-uses", "u.X", "u"},
+			{"G:guard-select-return-panic", "U:guard-select-uses", "v.X", "v"},
+		}
+		dirtyBaseline := []oracleSpec{
+			{"", "U:fallthrough-uses", "p.X", "p"},
+			{"", "U:fallthrough-uses", "q.X", "q"},
+			{"", "U:fallthrough-uses", "r.X", "r"},
+			{"", "U:fallthrough-uses", "s.X", "s"},
+		}
+		makeSelectOracle := func(faultyDeadThen bool) func(nilguard.Config) (*analysis.Analyzer, error) {
+			return func(nilguard.Config) (*analysis.Analyzer, error) {
+				return &analysis.Analyzer{
+					Name: "select_exit_oracle",
+					Doc:  "conforming strict analyzer for select/infinite-loop exit test",
+					Run: func(pass *analysis.Pass) (any, error) {
+						for _, f := range pass.Files {
+							tf := pass.Fset.File(f.Pos())
+							if tf == nil || filepath.Base(tf.Name()) != "selexit.go" {
+								continue
+							}
+							mutatedLines := make(map[int]bool)
+							ast.Inspect(f, func(n ast.Node) bool {
+								if ifStmt, ok := n.(*ast.IfStmt); ok {
+									if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+										mutatedLines[tf.Line(ifStmt.Pos())] = true
+									}
+								}
+								return true
+							})
+							report := func(line int, tok, ptr string) {
+								col := colOf(line, tok)
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(line) + token.Pos(col-1),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  fmt.Sprintf(`unguarded use of pointer %q`, ptr),
+								})
+							}
+							for _, b := range dirtyBaseline {
+								report(lineOf(b.useMarker), b.tok, b.ptrName)
+							}
+							for i, g := range cleanOracles {
+								if (faultyDeadThen && i == 0) || mutatedLines[lineOf(g.guardMarker)] {
+									report(lineOf(g.useMarker), g.tok, g.ptrName)
+								}
+							}
+						}
+						return nil, nil
+					},
+				}, nil
+			}
+		}
+
+		rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeSelectOracle(false))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(conforming): %v", err)
+		}
+		if rep.TotalGuards != 5 || rep.Detected != 5 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.Ineligible != 4 {
+			t.Errorf("conforming oracle = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Inelig:%d",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.Ineligible)
+		}
+		faultyRep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeSelectOracle(true))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(faulty): %v", err)
+		}
+		if faultyRep.BaselineConflicts != 1 || faultyRep.Missed != 1 {
+			t.Errorf("faulty oracle reporting dead-then select p.X must trigger BaselineConflict+Missed; got Conflicts:%d Missed:%d",
+				faultyRep.BaselineConflicts, faultyRep.Missed)
 		}
 	})
 }

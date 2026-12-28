@@ -184,6 +184,7 @@ type fileGuardCtx struct {
 	trustedTypes        map[string]bool
 	pkgNonNilVars       map[*types.Var]string
 	pkgNilEvidenceVars  map[*types.Var]bool
+	pkgFuncRecovers     map[*types.Func]bool
 	disableNoLint       bool
 	noLint              *fileNoLintTracker
 	paths               *pathTable
@@ -512,6 +513,7 @@ func findGuardTargets(
 		}
 		pkgNonNilVars := collectPkgNonNilVars(pkg)
 		pkgNilEvidenceVars := collectPkgNilEvidenceVars(pkg)
+		pkgFuncRecovers := collectPkgFuncRecovers(pkg)
 		for _, f := range pkg.Syntax {
 			if f == nil || (!cfg.IncludeGenerated && ast.IsGenerated(f)) {
 				continue
@@ -526,7 +528,7 @@ func findGuardTargets(
 			}
 			seenFiles[path] = true
 			fileTargets, fileIneligible, fileUnsupported := scanFileGuards(
-				pkg, f, tf, rootDir, trusted, pkgNonNilVars, pkgNilEvidenceVars, cfg.DisableNoLint,
+				pkg, f, tf, rootDir, trusted, pkgNonNilVars, pkgNilEvidenceVars, pkgFuncRecovers, cfg.DisableNoLint,
 			)
 			targets = append(targets, fileTargets...)
 			ineligible = append(ineligible, fileIneligible...)
@@ -549,6 +551,7 @@ func scanFileGuards(
 	trusted map[string]bool,
 	pkgNonNilVars map[*types.Var]string,
 	pkgNilEvidenceVars map[*types.Var]bool,
+	pkgFuncRecovers map[*types.Func]bool,
 	disableNoLint bool,
 ) ([]guardTarget, []IneligibleGuard, map[string]int) {
 	absFile := tf.Name()
@@ -563,6 +566,7 @@ func scanFileGuards(
 		trustedTypes:        trusted,
 		pkgNonNilVars:       pkgNonNilVars,
 		pkgNilEvidenceVars:  pkgNilEvidenceVars,
+		pkgFuncRecovers:     pkgFuncRecovers,
 		disableNoLint:       disableNoLint,
 		noLint:              buildFileNoLintTracker(tf, f),
 		paths:               newPathTable(),
@@ -902,7 +906,7 @@ func scanNestedStmtGuardsWithLabel(
 		updateFactsForSimpleStmt(ctx, facts, s)
 		if ctx.iifeDeferCalls != nil && !unreachable && s.Call != nil {
 			*ctx.iifeDeferCalls = append(*ctx.iifeDeferCalls, s.Call)
-			if deferCallMayRecover(info, s.Call) {
+			if deferCallMayRecover(ctx, ctx.funcScope, s.Call) {
 				ctx.iifeHasRecoverDefer = true
 			}
 		}
@@ -1792,10 +1796,42 @@ func stmtGuardExitKind(info *types.Info, stmt ast.Stmt) string {
 		return switchBodyGuardExitKind(info, s.Body)
 	case *ast.TypeSwitchStmt:
 		return switchBodyGuardExitKind(info, s.Body)
+	case *ast.SelectStmt:
+		return selectBodyGuardExitKind(info, s.Body, "")
 	case *ast.LabeledStmt:
+		if ss, ok := s.Stmt.(*ast.SelectStmt); ok {
+			lbl := ""
+			if s.Label != nil {
+				lbl = s.Label.Name
+			}
+			return selectBodyGuardExitKind(info, ss.Body, lbl)
+		}
 		return stmtGuardExitKind(info, s.Stmt)
 	}
 	return ""
+}
+
+func selectBodyGuardExitKind(info *types.Info, body *ast.BlockStmt, label string) string {
+	if body == nil || len(body.List) == 0 || selectHasLocalBreak(body, label) {
+		return ""
+	}
+	kind := ""
+	for _, item := range body.List {
+		cc, ok := item.(*ast.CommClause)
+		if !ok {
+			return ""
+		}
+		k := stmtListGuardExitKindInner(info, cc.Body)
+		if k == "" {
+			return ""
+		}
+		if kind == "" {
+			kind = k
+		} else {
+			kind = mergeGuardExitKinds(kind, k)
+		}
+	}
+	return kind
 }
 
 func switchBodyGuardExitKind(info *types.Info, body *ast.BlockStmt) string {
