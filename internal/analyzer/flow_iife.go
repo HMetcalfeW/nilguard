@@ -90,6 +90,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for _, obj := range f.paths.objs {
 		sub.paths.internVar(obj)
 	}
+	sub.buildPkgAndAddrTakenKnownNilTargets()
 	if len(sub.taggedSwitches) > 0 || len(sub.directFuncLits) > 0 || len(deferStmts) > 0 {
 		sub.mayFlowTaint, _ = sub.computeFlowInsensitiveHolders(lit.Body, &enclosingKillSummary{
 			mutVars:            f.mutVars,
@@ -514,6 +515,9 @@ func (f *funcFlow) applyIIFEDefers(
 			taint.union(f.callTaint(dc, f.mayFlowTaint))
 		}
 		f.applyInvokedTaint(taint, exit, recorded)
+		if isRealCall(f.info, dc) {
+			f.clearEscapedKnownNil(exit)
+		}
 	}
 }
 

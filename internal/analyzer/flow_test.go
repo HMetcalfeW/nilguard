@@ -1711,3 +1711,41 @@ func unsafePointerNilCompareAndSafePointerCopyWork(p *S) {
 	}
 	runFlowPackageBothModes(t, files, "unsafecopy")
 }
+
+func TestF109ErrorsAsCopyIsolation(t *testing.T) {
+	files := map[string]string{
+		"f109copy/f109copy.go": `package f109copy
+
+import "errors"
+
+type E struct {
+	X int
+}
+
+func (e *E) Error() string {
+	if e == nil {
+		return ""
+	}
+	return "e"
+}
+
+func copyIsolationBad(err error) {
+	var t *E
+	old := t
+	if errors.As(err, &t) {
+		_ = old.X // want "pointer \"old\" is used in this function but never nil-checked"
+	}
+}
+
+func targetItselfSafe(err error) {
+	var t *E
+	old := t
+	_ = old
+	if errors.As(err, &t) {
+		_ = t.X
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "f109copy")
+}

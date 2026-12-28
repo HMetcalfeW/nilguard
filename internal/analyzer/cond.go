@@ -439,6 +439,9 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool, reco
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
 		f.evalExpr(e.X, state, emit, recorded)
+		if e.Op == token.ARROW {
+			f.clearEscapedKnownNil(state)
+		}
 
 	case *ast.ParenExpr:
 		f.evalExpr(e.X, state, emit, recorded)

@@ -1315,6 +1315,42 @@ func bareAssertExcludedFromNilChecks(t *testing.T, p1, p2, p3, p4, p5, p6, p7, p
 	runFlowPackageBothModes(t, files, "iifepanic")
 }
 
+func TestF118RecoveringAndNonRecoveringIIFEGuard(t *testing.T) {
+	files := map[string]string{
+		"f118guard/f118guard.go": `package f118guard
+
+import "sync"
+
+type S struct {
+	X int
+}
+
+func recoveringGuard(p *S) {
+	func() {
+		defer func() { _ = recover() }()
+		if p == nil {
+			panic("nil p")
+		}
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func nonRecoveringCounterpart(p *S) {
+	var mu sync.Mutex
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if p == nil {
+			panic("nil p")
+		}
+	}()
+	_ = p.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "f118guard")
+}
+
 func BenchmarkFlowNestedIIFEAndClosures(b *testing.B) {
 	const src = `package benchpkg
 

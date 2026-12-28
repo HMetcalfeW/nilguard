@@ -1914,3 +1914,28 @@ func deferCleanupClosureSafe(c2 *S) {
 	defer cleanup2()
 	_ = c2.X
 }
+
+// --- F1-18: non-recovering panic guard inside direct IIFE ---
+
+func f118NonRecoveringGuardIIFE(p *S) {
+	var mu sync.Mutex
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if p == nil {
+			panic("nil p")
+		}
+	}()
+	_ = p.X
+}
+
+// --- Positive control: unescaped bare local retains knownNil across calls ---
+
+func unescapedLocalRetainsKnownNilAcrossCall(p, q *S) {
+	if p == nil {
+		log.Print("x")
+		if q != p {
+			_ = q.X
+		}
+	}
+}

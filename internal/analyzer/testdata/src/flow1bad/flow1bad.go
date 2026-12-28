@@ -1563,3 +1563,63 @@ func loopCarriedPrevF115(xs []int) {
 		}
 	}
 }
+
+// --- F1-09: errors.As copy isolation (NG001) ---
+
+type E struct {
+	X int
+}
+
+func (e *E) Error() string {
+	if e == nil {
+		return ""
+	}
+	return "e"
+}
+
+func f109ErrorsAsCopyIsolation(err error) {
+	var t *E
+	old := t
+	if errors.As(err, &t) {
+		_ = old.X // want "pointer \"old\" is used in this function but never nil-checked"
+	}
+}
+
+// --- F1-18: recovering guard inside direct IIFE (NG004) ---
+
+func f118RecoveringGuardIIFE(p *S) {
+	func() {
+		defer func() { _ = recover() }()
+		if p == nil {
+			panic("nil p")
+		}
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Escaped knownNil cleared on real calls (package var & addr-taken local) ---
+
+var curPkgPtr *S
+
+func initCurPkgPtr() { curPkgPtr = &S{X: 1} }
+func saveAddr(_ **S) {}
+func initSavedAddr() {}
+
+func pkgVarKnownNilClearedOnCall(q *S) {
+	if curPkgPtr == nil {
+		initCurPkgPtr()
+		if q != curPkgPtr {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func addrTakenLocalKnownNilClearedOnCall(p, q *S) {
+	saveAddr(&p)
+	if p == nil {
+		initSavedAddr()
+		if q != p {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}

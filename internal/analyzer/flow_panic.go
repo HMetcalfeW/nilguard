@@ -691,9 +691,7 @@ func (f *funcFlow) applyNodePanicCallKills(n ast.Node, state *flowState) {
 			if isUnrecoverableTerminatorCall(f.info, call) {
 				continue
 			}
-			f.taintMethodReceiver(call, state)
-			f.killCallAddrEffects(call, state, nil)
-			f.applyInvokedTaint(f.callTaint(call, *state), state, nil)
+			f.applyCallEffects(call, state, nil)
 		}
 	})
 }

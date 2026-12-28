@@ -1,0 +1,371 @@
+package analyzer
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+)
+
+const (
+	testifyRequirePkg = "github.com/stretchr/testify/require"
+	testifyAssertPkg  = "github.com/stretchr/testify/assert"
+)
+
+// testifyGuardKind classifies testify require/assert nil and error guards.
+type testifyGuardKind uint8
+
+const (
+	testifyGuardNone testifyGuardKind = iota
+	testifyRequireNotNil
+	testifyRequireNil
+	testifyRequireNoError
+	testifyRequireTrue
+	testifyRequireFalse
+	testifyAssertNotNil
+	testifyAssertNil
+	testifyAssertNoError
+	testifyAssertTrue
+	testifyAssertFalse
+)
+
+// classifyTestifyCall recognizes github.com/stretchr/testify/require and
+// github.com/stretchr/testify/assert NotNil/NotNilf/NoError/NoErrorf/True/
+// Truef/False/Falsef calls, both as package functions and as (*Assertions)
+// methods, returning the guard kind and the checked target expression.
+func classifyTestifyCall(info *types.Info, call *ast.CallExpr) (testifyGuardKind, ast.Expr) {
+	if info == nil || call == nil {
+		return testifyGuardNone, nil
+	}
+	fn, sel := calleeFunc(info, call)
+	if fn == nil || fn.Pkg() == nil {
+		return testifyGuardNone, nil
+	}
+
+	pkgPath := stripVendor(fn.Pkg().Path())
+	isRequire := pkgPath == testifyRequirePkg
+	isAssert := pkgPath == testifyAssertPkg
+	if !isRequire && !isAssert {
+		return testifyGuardNone, nil
+	}
+
+	sig, _ := fn.Type().(*types.Signature)
+	hasRecv := sig != nil && sig.Recv() != nil
+	argIdx := 1
+	if hasRecv {
+		if !hasNamedType(sig.Recv().Type(), pkgPath, "Assertions") {
+			return testifyGuardNone, nil
+		}
+		if sel != nil && sel.Kind() == types.MethodVal {
+			// Method call (req.NotNil(p)): checked target is Args[0].
+			// Method expression ((*Assertions).NotNil(req, p)): target is Args[1].
+			argIdx = 0
+		}
+	}
+	if len(call.Args) <= argIdx {
+		return testifyGuardNone, nil
+	}
+
+	kind := matchTestifyMethodKind(isRequire, fn.Name())
+	if kind == testifyGuardNone {
+		return testifyGuardNone, nil
+	}
+	return kind, call.Args[argIdx]
+}
+
+func matchTestifyMethodKind(isRequire bool, name string) testifyGuardKind {
+	switch name {
+	case "NotNil", "NotNilf":
+		if isRequire {
+			return testifyRequireNotNil
+		}
+		return testifyAssertNotNil
+	case "Nil", "Nilf":
+		if isRequire {
+			return testifyRequireNil
+		}
+		return testifyAssertNil
+	case "NoError", "NoErrorf":
+		if isRequire {
+			return testifyRequireNoError
+		}
+		return testifyAssertNoError
+	case "True", "Truef":
+		if isRequire {
+			return testifyRequireTrue
+		}
+		return testifyAssertTrue
+	case "False", "Falsef":
+		if isRequire {
+			return testifyRequireFalse
+		}
+		return testifyAssertFalse
+	default:
+		return testifyGuardNone
+	}
+}
+
+// isTestifyNewCall reports whether call invokes require.New or assert.New,
+// which always allocate and return a non-nil *Assertions pointer.
+func isTestifyNewCall(info *types.Info, call *ast.CallExpr) bool {
+	fn, _ := calleeFunc(info, call)
+	return isPkgFunc(fn, testifyRequirePkg, "New") || isPkgFunc(fn, testifyAssertPkg, "New")
+}
+
+// isTestifyAssertCall reports whether call invokes any function or
+// (*Assertions) method from github.com/stretchr/testify/assert.
+func isTestifyAssertCall(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil {
+		return false
+	}
+	fn, _ := calleeFunc(info, call)
+	if fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	if stripVendor(fn.Pkg().Path()) != testifyAssertPkg {
+		return false
+	}
+	sig, _ := fn.Type().(*types.Signature)
+	if sig != nil && sig.Recv() != nil {
+		return hasNamedType(sig.Recv().Type(), testifyAssertPkg, "Assertions")
+	}
+	return true
+}
+
+// bareTestifyAssertCall returns the call expression if n is a bare
+// statement-level testify assert.* call (*ast.ExprStmt), or nil otherwise.
+func bareTestifyAssertCall(info *types.Info, n ast.Node) *ast.CallExpr {
+	es, ok := n.(*ast.ExprStmt)
+	if !ok {
+		return nil
+	}
+	call, ok := unwrapParen(es.X).(*ast.CallExpr)
+	if !ok || !isTestifyAssertCall(info, call) {
+		return nil
+	}
+	return call
+}
+
+func (f *funcFlow) splitTestifyTargetArg(call *ast.CallExpr, targetArg ast.Expr) (headArgs, postArgs []ast.Expr, found bool) {
+	for i, arg := range call.Args {
+		if arg == targetArg {
+			return call.Args[:i], call.Args[i+1:], true
+		}
+	}
+	return nil, nil, false
+}
+
+func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
+	preArgs, postArgs, found := f.splitTestifyTargetArg(call, targetArg)
+	if !found {
+		cur := in.clone()
+		f.evalExpr(call, &cur, emit, recorded)
+		return cur, cur.clone()
+	}
+	cur := in.clone()
+	f.evalCallCalleeAndArgs(call, preArgs, &cur, emit, recorded)
+	if !cur.reachable {
+		return flowState{}, flowState{}
+	}
+	if len(postArgs) == 0 {
+		return f.cond(targetArg, cur, emit, recorded)
+	}
+	preCond := cur.clone()
+	condMut := make(map[types.Object]bool)
+	whenTrue, whenFalse := f.cond(targetArg, cur, emit, condMut)
+	if recorded != nil {
+		for obj := range condMut {
+			recorded[obj] = true
+		}
+	}
+	// Go evaluates all call arguments before require/assert executes: evaluate
+	// trailing message args ONCE on the pre-refinement post-target state so
+	// PolicyTrusted pointers are not falsely flagged on whenFalse while
+	// unguarded derefs in message args still report accurately.
+	postTarget := meetFlowState(whenTrue, whenFalse)
+	if !postTarget.reachable {
+		return flowState{}, flowState{}
+	}
+	if !preCond.policyTrusted.isEmpty() {
+		f.restoreUnmutatedPolicyTrusted(preCond, &postTarget, condMut)
+	}
+	postMut := make(map[types.Object]bool)
+	f.evalUnsequencedExprs(postArgs, &postTarget, emit, postMut)
+	if recorded != nil {
+		for obj := range postMut {
+			recorded[obj] = true
+		}
+	}
+	if !postTarget.reachable {
+		return flowState{}, flowState{}
+	}
+	// If targetArg has no sequenced ops (calls/receives) and postArgs killed
+	// a pointer that was non-nil before targetArg, re-check unsequenced derefs
+	// in targetArg against those kills (Go does not sequence plain derefs in
+	// targetArg before sibling calls in postArgs).
+	if (emit || f.trackPanicDerefs) && !f.exprHasSequencedOp(targetArg) && len(postMut) > 0 {
+		var killedPre flowState
+		hasKilled := false
+		for obj := range postMut {
+			if pid, ok := f.paths.lookupVar(obj); ok && preCond.nonNil.has(pid) && !postTarget.nonNil.has(pid) {
+				if !hasKilled {
+					killedPre = preCond.clone()
+					hasKilled = true
+				}
+				f.killVar(&killedPre, obj)
+			}
+		}
+		if hasKilled {
+			f.cond(targetArg, killedPre, emit, nil)
+		}
+	}
+	applyPostToBranch := func(branch *flowState) {
+		if !branch.reachable {
+			return
+		}
+		prevRecord := f.recordPhaseADiags
+		f.recordPhaseADiags = false
+		branchMut := make(map[types.Object]bool)
+		f.evalUnsequencedExprs(postArgs, branch, false, branchMut)
+		f.recordPhaseADiags = prevRecord
+		if !branch.reachable {
+			return
+		}
+		f.revokeTestifyPostArgRefinements(branch, preCond, targetArg, branchMut)
+	}
+	applyPostToBranch(&whenTrue)
+	applyPostToBranch(&whenFalse)
+	return whenTrue, whenFalse
+}
+
+func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKind, targetArg ast.Expr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
+	if _, _, found := f.splitTestifyTargetArg(call, targetArg); !found {
+		cur := in.clone()
+		f.evalExpr(call, &cur, emit, recorded)
+		return cur, cur.clone()
+	}
+	// Evaluate callee and ALL arguments (pre-target, target, and trailing
+	// message args) ONCE on the pre-refinement state following Go's real
+	// argument evaluation order, skipping target/link refinement if any
+	// argument may mutate the target variable.
+	cur := in.clone()
+	argMut := make(map[types.Object]bool)
+	f.evalCallCalleeAndArgs(call, call.Args, &cur, emit, argMut)
+	if recorded != nil {
+		for obj := range argMut {
+			recorded[obj] = true
+		}
+	}
+	if !cur.reachable {
+		return flowState{}, flowState{}
+	}
+	whenTrue, whenFalse := cur.clone(), cur.clone()
+	switch kind {
+	case testifyRequireNotNil, testifyAssertNotNil:
+		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
+			if obj := f.info.ObjectOf(id); obj != nil {
+				if pid, ok := f.paths.lookupVar(obj); ok {
+					if !f.suppressPriorNilCheck {
+						whenTrue.priorNilCheck.set(pid)
+						whenFalse.priorNilCheck.set(pid)
+					}
+					if !argMut[obj] {
+						whenTrue.setProvenNonNil(pid)
+						whenFalse.revokeAndMarkKnownNil(pid)
+					}
+				}
+			}
+		}
+	case testifyRequireNil, testifyAssertNil:
+		if id := baseIdentOf(targetArg); id != nil {
+			if obj := f.info.ObjectOf(id); obj != nil {
+				if isPointerIdent(f.info, id) {
+					if pid, ok := f.paths.lookupVar(obj); ok {
+						if !f.suppressPriorNilCheck {
+							whenTrue.priorNilCheck.set(pid)
+							whenFalse.priorNilCheck.set(pid)
+						}
+						if !argMut[obj] {
+							whenFalse.setProvenNonNil(pid)
+							whenTrue.revokeAndMarkKnownNil(pid)
+						}
+					}
+				}
+				if !argMut[obj] {
+					whenTrue.promoteErrLink(obj)
+				}
+			}
+		}
+	case testifyRequireNoError, testifyAssertNoError:
+		if id := baseIdentOf(targetArg); id != nil {
+			if obj := f.info.ObjectOf(id); obj != nil && !argMut[obj] {
+				whenTrue.promoteErrLink(obj)
+			}
+		}
+	}
+	return whenTrue, whenFalse
+}
+
+func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond flowState, targetArg ast.Expr, mut map[types.Object]bool) {
+	if !branch.reachable || len(mut) == 0 {
+		return
+	}
+	revokeMap := func(m map[types.Object]bitSet, obj types.Object, proven bool) {
+		if bs, ok := m[obj]; ok {
+			bs.forEach(func(pid pathID) {
+				if !preCond.nonNil.has(pid) {
+					if proven {
+						branch.nonNil.clear(pid)
+						branch.policyTrusted.clear(pid)
+					} else {
+						branch.revokePolicyTrusted(pid)
+					}
+				}
+			})
+		}
+	}
+	for obj := range mut {
+		revokeMap(preCond.errLinks, obj, false)
+		revokeMap(preCond.okLinks, obj, false)
+		revokeMap(preCond.falseOkLinks, obj, false)
+		revokeMap(preCond.provenOkLinks, obj, true)
+		revokeMap(preCond.provenFalseOkLinks, obj, true)
+	}
+	// If targetArg is unsequenced with postArgs and refines a pointer via
+	// pointer equality `p == q` / `p != q` where one side was mutated by
+	// postArgs, revoke any newly gained nonNil on the other side.
+	if targetArg != nil && !f.exprHasSequencedOp(targetArg) {
+		ast.Inspect(targetArg, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if _, isLit := n.(*ast.FuncLit); isLit {
+				return false
+			}
+			bin, ok := n.(*ast.BinaryExpr)
+			if !ok || (bin.Op != token.EQL && bin.Op != token.NEQ) {
+				return true
+			}
+			lhsID, rhsID := unwrapPtrIdent(f.info, bin.X), unwrapPtrIdent(f.info, bin.Y)
+			if lhsID == nil || rhsID == nil {
+				return true
+			}
+			lhsObj, rhsObj := f.info.ObjectOf(lhsID), f.info.ObjectOf(rhsID)
+			if lhsObj == nil || rhsObj == nil {
+				return true
+			}
+			revokeIfNew := func(obj types.Object) {
+				if pid, ok := f.paths.lookupVar(obj); ok && !preCond.nonNil.has(pid) {
+					branch.nonNil.clear(pid)
+					branch.policyTrusted.clear(pid)
+				}
+			}
+			if mut[rhsObj] {
+				revokeIfNew(lhsObj)
+			}
+			if mut[lhsObj] {
+				revokeIfNew(rhsObj)
+			}
+			return true
+		})
+	}
+}

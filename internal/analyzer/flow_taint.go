@@ -292,36 +292,40 @@ func (f *funcFlow) summarizeFuncLit(
 				return false
 			}
 			if isRealCall(f.info, x) {
-				if _, targetID := errorsAsAddrAndTarget(f.info, x); targetID != nil {
-					if obj := f.info.ObjectOf(targetID); obj != nil && isPointerType(obj.Type()) {
-						nonNilWritten[obj] = true
-					}
-				}
-				if obj := f.implicitPtrRecvAddrObj(x.Fun); obj != nil {
-					mutated[obj] = true
-				}
-				if len(f.addrTakenObjs) > 0 {
-					f.forEachCallAddrArg(x, func(arg ast.Expr) {
+				f.visitCallAddrInputs(x, callAddrInputVisitor{
+					onImplicitPtrRecv: func(obj types.Object) bool {
+						mutated[obj] = true
+						return true
+					},
+					onErrorsAsTarget: func(targetID *ast.Ident) bool {
+						if obj := f.info.ObjectOf(targetID); obj != nil && isPointerType(obj.Type()) {
+							nonNilWritten[obj] = true
+						}
+						return true
+					},
+					onMethodRecv: func(recvExpr ast.Expr, key holderKey, _ types.Type, _ []ast.Expr, hasPath, isPtrRecv bool) bool {
+						if len(f.addrTakenObjs) == 0 {
+							return true
+						}
+						callAddrArgs = append(callAddrArgs, recvExpr)
+						s.collectWidenedLocalAddrs(recvExpr, &widenedLocalAddrs)
+						if isPtrRecv && hasPath && s.rootLocalDefs[key.root] && s.typeMayContainAnyOuterAddrTaken(f.info.TypeOf(recvExpr)) {
+							if widenedLocalAddrs == nil {
+								widenedLocalAddrs = make(map[types.Object]bool)
+							}
+							widenedLocalAddrs[key.root] = true
+						}
+						return true
+					},
+					onArg: func(arg ast.Expr) bool {
+						if len(f.addrTakenObjs) == 0 {
+							return true
+						}
 						callAddrArgs = append(callAddrArgs, arg)
 						s.collectWidenedLocalAddrs(arg, &widenedLocalAddrs)
-					})
-					if selExpr, ok := unwrapCallTarget(x.Fun).(*ast.SelectorExpr); ok {
-						if sel := f.info.Selections[selExpr]; sel != nil && sel.Kind() == types.MethodVal {
-							if fn, ok := sel.Obj().(*types.Func); ok {
-								if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isPointerType(sig.Recv().Type()) {
-									if key, _, _, hasKey := f.holderPathOf(selExpr.X); hasKey && s.rootLocalDefs[key.root] {
-										if s.typeMayContainAnyOuterAddrTaken(f.info.TypeOf(selExpr.X)) {
-											if widenedLocalAddrs == nil {
-												widenedLocalAddrs = make(map[types.Object]bool)
-											}
-											widenedLocalAddrs[key.root] = true
-										}
-									}
-								}
-							}
-						}
-					}
-				}
+						return true
+					},
+				})
 				if f.isMethodCallFun(x.Fun) {
 					callArgExprs = append(callArgExprs, x.Fun)
 				} else {
@@ -1876,6 +1880,18 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 	})
 }
 
+func selectionHasPtrRecv(sel *types.Selection) bool {
+	if sel == nil {
+		return false
+	}
+	fn, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	return ok && sig.Recv() != nil && isPointerType(sig.Recv().Type())
+}
+
 // implicitPtrRecvAddrObj reports the addressable non-pointer tracked variable
 // whose address Go implicitly takes when evaluating a pointer-receiver method
 // value or call (e.g. `ok.Set()`, `fn := ok.Set`, `errs.Reset()`).
@@ -1888,15 +1904,7 @@ func (f *funcFlow) implicitPtrRecvAddrObj(expr ast.Expr) types.Object {
 		return nil
 	}
 	sel := f.info.Selections[selExpr]
-	if sel == nil || sel.Kind() != types.MethodVal {
-		return nil
-	}
-	fn, ok := sel.Obj().(*types.Func)
-	if !ok {
-		return nil
-	}
-	sig, ok := fn.Type().(*types.Signature)
-	if !ok || sig.Recv() == nil || !isPointerType(sig.Recv().Type()) {
+	if sel == nil || sel.Kind() != types.MethodVal || !selectionHasPtrRecv(sel) {
 		return nil
 	}
 	id := baseIdentOf(selExpr.X)
@@ -1913,22 +1921,145 @@ func (f *funcFlow) implicitPtrRecvAddrObj(expr ast.Expr) types.Object {
 	return v
 }
 
-func (f *funcFlow) forEachCallAddrArg(call *ast.CallExpr, fn func(arg ast.Expr)) {
+// callAddrInputVisitor decomposes the receiver and argument inputs of a real
+// call that can mutate variables via explicit or implicit addresses. Returning
+// false from any callback stops visiting early.
+type callAddrInputVisitor struct {
+	onImplicitPtrRecv func(obj types.Object) bool
+	onErrorsAsTarget  func(targetID *ast.Ident) bool
+	onMethodRecv      func(recvExpr ast.Expr, key holderKey, recvType types.Type, idxExprs []ast.Expr, hasPath, isPtrRecv bool) bool
+	onArg             func(arg ast.Expr) bool
+}
+
+// visitCallAddrInputs visits the method-value receiver (including implicit
+// pointer-receiver address-taking), errors.As target argument, and remaining
+// call arguments of call in one authoritative place.
+func (f *funcFlow) visitCallAddrInputs(call *ast.CallExpr, v callAddrInputVisitor) bool {
 	if call == nil {
-		return
+		return true
 	}
 	if selExpr, ok := unwrapCallTarget(call.Fun).(*ast.SelectorExpr); ok {
 		if sel := f.info.Selections[selExpr]; sel != nil && sel.Kind() == types.MethodVal {
-			fn(selExpr.X)
+			if obj := f.implicitPtrRecvAddrObj(selExpr); obj != nil && v.onImplicitPtrRecv != nil {
+				if !v.onImplicitPtrRecv(obj) {
+					return false
+				}
+			}
+			if v.onMethodRecv != nil {
+				key, recvType, idxExprs, hasPath := f.methodValReceiverPath(selExpr)
+				if !v.onMethodRecv(selExpr.X, key, recvType, idxExprs, hasPath, selectionHasPtrRecv(sel)) {
+					return false
+				}
+			} else if v.onArg != nil {
+				if !v.onArg(selExpr.X) {
+					return false
+				}
+			}
 		}
 	}
-	errorsAsAddr, _ := errorsAsAddrAndTarget(f.info, call)
+	errorsAsAddr, errorsAsTargetID := errorsAsAddrAndTarget(f.info, call)
 	for _, arg := range call.Args {
 		if errorsAsAddr != nil && unwrapParen(arg) == errorsAsAddr {
+			if errorsAsTargetID != nil && v.onErrorsAsTarget != nil {
+				if !v.onErrorsAsTarget(errorsAsTargetID) {
+					return false
+				}
+			}
 			continue
 		}
-		fn(arg)
+		if v.onArg != nil && !v.onArg(arg) {
+			return false
+		}
 	}
+	return true
+}
+
+// callMutationVisitor receives every variable, held-address set, and
+// type-fallback target that a real call may mutate via its receiver or
+// arguments. Returning false from any callback stops visiting early.
+type callMutationVisitor struct {
+	state            *flowState
+	onDirectObj      func(obj types.Object) bool
+	onErrorsAsTarget func(targetID *ast.Ident) bool
+	onHeldSet        func(held bitSet) bool
+	onFallbackType   func(t types.Type) bool
+}
+
+// visitCallMutationTargets visits all address-mediated mutation targets of a
+// real call (direct &x args, implicit pointer-receiver &x, receiver/arg
+// addr-holders, and addrTakenObjs type-fallback) through one shared path.
+func (f *funcFlow) visitCallMutationTargets(call *ast.CallExpr, v callMutationVisitor) bool {
+	hasState := v.state != nil && v.state.reachable
+	emitDirect := func(expr ast.Expr) bool {
+		if v.onDirectObj == nil {
+			return true
+		}
+		stopped := false
+		f.walkExprDirectAddrs(expr, func(obj types.Object) {
+			if !stopped && !v.onDirectObj(obj) {
+				stopped = true
+			}
+		})
+		return !stopped
+	}
+	emitHeldAndFallback := func(held bitSet, t types.Type) bool {
+		if !held.isEmpty() && v.onHeldSet != nil {
+			if !v.onHeldSet(held) {
+				return false
+			}
+		}
+		if len(f.addrTakenObjs) > 0 && v.onFallbackType != nil {
+			if !hasState || f.hasUnknownAddr(held) || isDirectUnsafePointer(t) {
+				if !v.onFallbackType(t) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	handleExpr := func(expr ast.Expr) bool {
+		if !emitDirect(expr) {
+			return false
+		}
+		var held bitSet
+		if hasState {
+			held = f.exprAddrHolders(expr, *v.state)
+		}
+		return emitHeldAndFallback(held, f.info.TypeOf(expr))
+	}
+
+	return f.visitCallAddrInputs(call, callAddrInputVisitor{
+		onImplicitPtrRecv: v.onDirectObj,
+		onErrorsAsTarget:  v.onErrorsAsTarget,
+		onMethodRecv: func(recvExpr ast.Expr, key holderKey, recvType types.Type, idxExprs []ast.Expr, hasPath, _ bool) bool {
+			if !hasPath {
+				return handleExpr(recvExpr)
+			}
+			if !emitDirect(recvExpr) {
+				return false
+			}
+			if f.canHoldAddr(recvType) {
+				var held bitSet
+				if hasState {
+					f.collectAliasedAddrHolders(*v.state, key, &held)
+				}
+				if !emitHeldAndFallback(held, recvType) {
+					return false
+				}
+			}
+			for _, idx := range idxExprs {
+				var held bitSet
+				if hasState {
+					held = f.exprAddrHolders(idx, *v.state)
+				}
+				if !emitHeldAndFallback(held, f.info.TypeOf(idx)) {
+					return false
+				}
+			}
+			return true
+		},
+		onArg: handleExpr,
+	})
 }
 
 func (f *funcFlow) walkExprDirectAddrs(expr ast.Expr, fn func(types.Object)) {
@@ -1973,93 +2104,38 @@ func (f *funcFlow) walkExprDirectAddrs(expr ast.Expr, fn func(types.Object)) {
 
 func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, recorded map[types.Object]bool) {
 	curPkg := f.curPkg()
-	killMatchingAddrTaken := func(t types.Type) {
-		if len(f.addrTakenObjs) == 0 || t == nil {
-			return
+	killObj := func(obj types.Object) bool {
+		f.killVar(state, obj)
+		if recorded != nil {
+			recorded[obj] = true
 		}
-		for _, obj := range f.addrTakenObjs {
-			if typeMayContainPtrTo(t, obj.Type(), curPkg) {
-				f.killVar(state, obj)
-				if recorded != nil {
-					recorded[obj] = true
-				}
-			}
-		}
+		return true
 	}
-	handleArg := func(arg ast.Expr) {
-		f.walkExprDirectAddrs(arg, func(obj types.Object) {
-			f.killVar(state, obj)
-			if recorded != nil {
-				recorded[obj] = true
+	f.visitCallMutationTargets(call, callMutationVisitor{
+		state:       state,
+		onDirectObj: killObj,
+		onErrorsAsTarget: func(targetID *ast.Ident) bool {
+			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(targetID)); ok {
+				state.clearKnownNilOnPossibleNonNilWrite(pid)
 			}
-		})
-		held := f.exprAddrHolders(arg, *state)
-		if !held.isEmpty() {
+			return true
+		},
+		onHeldSet: func(held bitSet) bool {
 			f.killMutatedSet(held, state, recorded)
-		}
-		if len(f.addrTakenObjs) > 0 {
-			argType := f.info.TypeOf(arg)
-			if f.hasUnknownAddr(held) || isDirectUnsafePointer(argType) {
-				killMatchingAddrTaken(argType)
+			return true
+		},
+		onFallbackType: func(t types.Type) bool {
+			if t == nil {
+				return true
 			}
-		}
-	}
-
-	if selExpr, ok := unwrapCallTarget(call.Fun).(*ast.SelectorExpr); ok {
-		if sel := f.info.Selections[selExpr]; sel != nil && sel.Kind() == types.MethodVal {
-			if obj := f.implicitPtrRecvAddrObj(selExpr); obj != nil {
-				f.killVar(state, obj)
-				if recorded != nil {
-					recorded[obj] = true
+			for _, obj := range f.addrTakenObjs {
+				if typeMayContainPtrTo(t, obj.Type(), curPkg) {
+					killObj(obj)
 				}
 			}
-			if key, recvType, idxExprs, hasPath := f.methodValReceiverPath(selExpr); hasPath {
-				f.walkExprDirectAddrs(selExpr.X, func(obj types.Object) {
-					f.killVar(state, obj)
-					if recorded != nil {
-						recorded[obj] = true
-					}
-				})
-				if f.canHoldAddr(recvType) {
-					var held bitSet
-					f.collectAliasedAddrHolders(*state, key, &held)
-					if !held.isEmpty() {
-						f.killMutatedSet(held, state, recorded)
-					}
-					if len(f.addrTakenObjs) > 0 && (f.hasUnknownAddr(held) || isDirectUnsafePointer(recvType)) {
-						killMatchingAddrTaken(recvType)
-					}
-				}
-				for _, idx := range idxExprs {
-					held := f.exprAddrHolders(idx, *state)
-					if !held.isEmpty() {
-						f.killMutatedSet(held, state, recorded)
-					}
-					if len(f.addrTakenObjs) > 0 {
-						idxType := f.info.TypeOf(idx)
-						if f.hasUnknownAddr(held) || isDirectUnsafePointer(idxType) {
-							killMatchingAddrTaken(idxType)
-						}
-					}
-				}
-			} else {
-				handleArg(selExpr.X)
-			}
-		}
-	}
-
-	errorsAsAddr, errorsAsTargetID := errorsAsAddrAndTarget(f.info, call)
-	for _, arg := range call.Args {
-		if errorsAsAddr != nil && unwrapParen(arg) == errorsAsAddr {
-			if errorsAsTargetID != nil {
-				if pid, ok := f.paths.lookupVar(f.info.ObjectOf(errorsAsTargetID)); ok {
-					state.clearKnownNilOnPossibleNonNilWrite(pid)
-				}
-			}
-			continue
-		}
-		handleArg(arg)
-	}
+			return true
+		},
+	})
 	f.widenCallMutableAddrHolders(call, state)
 }
 
@@ -2130,75 +2206,54 @@ func (f *funcFlow) widenCallMutableAddrHolders(call *ast.CallExpr, state *flowSt
 		})
 	}
 
-	if selExpr, ok := unwrapCallTarget(call.Fun).(*ast.SelectorExpr); ok {
-		if sel := f.info.Selections[selExpr]; sel != nil && sel.Kind() == types.MethodVal {
-			if key, recvType, _, hasPath := f.methodValReceiverPath(selExpr); hasPath {
-				widen := f.hasMutableAddrContainer(recvType)
-				if !widen && f.canHoldAddr(recvType) {
-					if fn, ok := sel.Obj().(*types.Func); ok {
-						if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isPointerType(sig.Recv().Type()) {
-							widen = true
-						}
-					}
-				}
-				if widen {
-					widenKey(key)
-				}
-			} else {
-				widenExpr(selExpr.X)
+	f.visitCallAddrInputs(call, callAddrInputVisitor{
+		onMethodRecv: func(recvExpr ast.Expr, key holderKey, recvType types.Type, _ []ast.Expr, hasPath, isPtrRecv bool) bool {
+			if !hasPath {
+				widenExpr(recvExpr)
+				return true
 			}
-		}
-	}
-
-	errorsAsAddr, _ := errorsAsAddrAndTarget(f.info, call)
-	for _, arg := range call.Args {
-		if errorsAsAddr != nil && unwrapParen(arg) == errorsAsAddr {
-			continue
-		}
-		widenExpr(arg)
-	}
+			if f.hasMutableAddrContainer(recvType) || (isPtrRecv && f.canHoldAddr(recvType)) {
+				widenKey(key)
+			}
+			return true
+		},
+		onArg: func(arg ast.Expr) bool {
+			widenExpr(arg)
+			return true
+		},
+	})
 }
 
 func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map[types.Object]bool) bool {
-	if obj := f.implicitPtrRecvAddrObj(call.Fun); obj != nil && targets[obj] {
-		return true
-	}
 	curPkg := f.curPkg()
 	found := false
-	f.forEachCallAddrArg(call, func(arg ast.Expr) {
-		if found {
-			return
-		}
-		f.walkExprDirectAddrs(arg, func(obj types.Object) {
+	f.visitCallMutationTargets(call, callMutationVisitor{
+		state: &f.mayFlowTaint,
+		onDirectObj: func(obj types.Object) bool {
 			if targets[obj] {
 				found = true
+				return false
 			}
-		})
-		if found {
-			return
-		}
-		var held bitSet
-		if f.mayFlowTaint.reachable {
-			held = f.exprAddrHolders(arg, f.mayFlowTaint)
-			if !held.isEmpty() {
-				for obj := range targets {
-					if id, ok := f.mutVars.lookupVar(obj); ok && held.has(id) {
-						found = true
-						return
-					}
+			return true
+		},
+		onHeldSet: func(held bitSet) bool {
+			for obj := range targets {
+				if id, ok := f.mutVars.lookupVar(obj); ok && held.has(id) {
+					found = true
+					return false
 				}
 			}
-		}
-		argType := f.info.TypeOf(arg)
-		if f.mayFlowTaint.reachable && !f.hasUnknownAddr(held) && !isDirectUnsafePointer(argType) {
-			return
-		}
-		for obj := range targets {
-			if f.addrTakenSet[obj] && typeMayContainPtrTo(argType, obj.Type(), curPkg) {
-				found = true
-				return
+			return true
+		},
+		onFallbackType: func(t types.Type) bool {
+			for obj := range targets {
+				if f.addrTakenSet[obj] && typeMayContainPtrTo(t, obj.Type(), curPkg) {
+					found = true
+					return false
+				}
 			}
-		}
+			return true
+		},
 	})
 	return found
 }

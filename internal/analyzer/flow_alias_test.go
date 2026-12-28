@@ -2376,3 +2376,108 @@ func f118DeferCleanupSafe(c2 *S) {
 	}
 	runFlowPackageBothModes(t, files, "implicitrecv")
 }
+
+func TestEscapedKnownNilClearedOnCalls(t *testing.T) {
+	files := map[string]string{
+		"escknownnil/escknownnil.go": `package escknownnil
+
+import "log"
+
+type S struct {
+	X int
+}
+
+var cur *S
+
+func initCur()      { cur = &S{X: 1} }
+func saveAddr(_ **S) {}
+func initSaved()    {}
+
+func pkgVarClearedAfterRealCall(q *S) {
+	if cur == nil {
+		initCur()
+		if q != cur {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func addrTakenLocalClearedAfterRealCall(p, q *S) {
+	saveAddr(&p)
+	if p == nil {
+		initSaved()
+		if q != p {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func pkgVarClearedAfterGoAndChanAndIIFE(q1, q2, q3, q4, q5, q6 *S, ch chan struct{}) {
+	if cur == nil {
+		go initCur()
+		if q1 != cur {
+			_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+		}
+	}
+	if cur == nil {
+		<-ch
+		if q2 != cur {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+	if cur == nil {
+		ch <- struct{}{}
+		if q3 != cur {
+			_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
+		}
+	}
+	if cur == nil {
+		func() {
+			initCur()
+		}()
+		if q4 != cur {
+			_ = q4.X // want "pointer \"q4\" is used in this function but never nil-checked"
+		}
+	}
+	if cur == nil {
+		func() {
+			defer initCur()
+		}()
+		if q5 != cur {
+			_ = q5.X // want "pointer \"q5\" is used in this function but never nil-checked"
+		}
+	}
+	isNil := cur == nil
+	initCur()
+	if isNil {
+		if q6 != cur {
+			_ = q6.X // want "pointer \"q6\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func pkgVarAndLocalPositiveControls(p, q, r *S, xs []int) {
+	if p == nil {
+		log.Print("x")
+		if q != p {
+			_ = q.X
+		}
+	}
+	if cur == nil {
+		_ = len(xs)
+		if r != cur {
+			_ = r.X
+		}
+	}
+}
+
+func unescapedLocalStillFlagsDirectDeref(p *S) {
+	if p == nil {
+		log.Print("x")
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "escknownnil")
+}
