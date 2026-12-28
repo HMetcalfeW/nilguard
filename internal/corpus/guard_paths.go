@@ -475,6 +475,9 @@ func resolveStableIndex(info *types.Info, idxExpr ast.Expr) (seg pathSeg, srcIdx
 	}
 	if id, isID := idxExpr.(*ast.Ident); isID {
 		if v, isVar := info.ObjectOf(id).(*types.Var); isVar {
+			if isPackageScopeVar(v) {
+				return pathSeg{}, "", "", false
+			}
 			return pathSeg{kind: segIndexVar, indexVar: v}, id.Name, id.Name, true
 		}
 	}

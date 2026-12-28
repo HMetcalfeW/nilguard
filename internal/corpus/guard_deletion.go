@@ -105,7 +105,7 @@ type guardTarget struct {
 	condStart        int
 	condEnd          int
 	bodyLbraceOffset int
-	keepAliveVar     string
+	keepAliveVars    []string
 }
 
 func (t guardTarget) allPostUsesInvalidated() bool {
@@ -788,25 +788,13 @@ func scanNestedStmtGuardsWithLabel(
 		return facts, false
 
 	case *ast.SwitchStmt:
-		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
-		out, exits := scanSwitchStmtGuards(ctx, s, facts)
-		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
-		return out, exits
+		return scanSwitchStmtGuards(ctx, s, facts, label)
 
 	case *ast.TypeSwitchStmt:
-		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
-		out, exits := scanTypeSwitchStmtGuards(ctx, s, facts)
-		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
-		return out, exits
+		return scanTypeSwitchStmtGuards(ctx, s, facts, label)
 
 	case *ast.SelectStmt:
-		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
-		if s.Body != nil {
-			scanCommClauses(ctx, s.Body.List, facts)
-		}
-		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
-		invalidateMutatedVars(ctx, facts, s.Body)
-		return facts, false
+		return scanSelectStmtGuards(ctx, s, facts, label)
 
 	case *ast.LabeledStmt:
 		// Do not delete a labeled IfStmt directly to avoid leaving a dangling label.
@@ -912,6 +900,7 @@ func scanSwitchStmtGuards(
 	ctx *fileGuardCtx,
 	s *ast.SwitchStmt,
 	facts map[pathID]ptrFacts,
+	label string,
 ) (map[pathID]ptrFacts, bool) {
 	swFacts := maps.Clone(facts)
 	if s.Init != nil {
@@ -922,27 +911,35 @@ func scanSwitchStmtGuards(
 	applyClosureCallsInExpr(ctx, swFacts, s.Tag, callSiteNormal)
 	invalidateAddrTakenVars(ctx, swFacts, s.Tag, false)
 
-	if s.Body != nil {
-		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true)
-		if !hasSwitchBreak(s.Body) {
-			return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
-		}
+	if s.Body == nil {
+		return swFacts, false
 	}
 
-	if s.Init != nil {
-		invalidateMutatedVars(ctx, facts, s.Init)
+	col := &loopBreakCollector{}
+	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true)
+	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
+
+	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
+		if s.Init != nil {
+			invalidateMutatedVars(ctx, facts, s.Init)
+		}
+		recordUnconditionalDerefs(ctx, facts, s.Tag)
+		applyClosureCallsInExpr(ctx, facts, s.Tag, callSiteNormal)
+		invalidateAddrTakenVars(ctx, facts, s.Tag, false)
+		invalidateMutatedVars(ctx, facts, s.Body)
+		return facts, false
 	}
-	recordUnconditionalDerefs(ctx, facts, s.Tag)
-	applyClosureCallsInExpr(ctx, facts, s.Tag, callSiteNormal)
-	invalidateAddrTakenVars(ctx, facts, s.Tag, false)
-	invalidateMutatedVars(ctx, facts, s.Body)
-	return facts, false
+
+	exits = append(exits, col.breakFacts...)
+	return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
 }
 
 func scanTypeSwitchStmtGuards(
 	ctx *fileGuardCtx,
 	s *ast.TypeSwitchStmt,
 	facts map[pathID]ptrFacts,
+	label string,
 ) (map[pathID]ptrFacts, bool) {
 	swFacts := maps.Clone(facts)
 	if s.Init != nil {
@@ -952,23 +949,64 @@ func scanTypeSwitchStmtGuards(
 		updateFactsForSimpleStmt(ctx, swFacts, s.Assign)
 	}
 
-	if s.Body != nil {
-		canMerge := !hasSwitchBreak(s.Body)
-		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
-		if canMerge {
-			return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
-		}
+	if s.Body == nil {
+		return swFacts, false
 	}
 
-	if s.Init != nil {
-		invalidateMutatedVars(ctx, facts, s.Init)
+	col := &loopBreakCollector{}
+	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
+	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
+
+	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
+		if s.Init != nil {
+			invalidateMutatedVars(ctx, facts, s.Init)
+		}
+		if s.Assign != nil {
+			recordTypeSwitchAssignDerefs(ctx, facts, s.Assign)
+			invalidateMutatedVars(ctx, facts, s.Assign)
+		}
+		invalidateMutatedVars(ctx, facts, s.Body)
+		return facts, false
 	}
-	if s.Assign != nil {
-		recordTypeSwitchAssignDerefs(ctx, facts, s.Assign)
-		invalidateMutatedVars(ctx, facts, s.Assign)
+
+	exits = append(exits, col.breakFacts...)
+	return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
+}
+
+func scanSelectStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.SelectStmt,
+	facts map[pathID]ptrFacts,
+	label string,
+) (map[pathID]ptrFacts, bool) {
+	if s.Body == nil {
+		return facts, false
 	}
-	invalidateMutatedVars(ctx, facts, s.Body)
-	return facts, false
+	if len(s.Body.List) == 0 {
+		// Empty `select {}` blocks forever.
+		return facts, true
+	}
+
+	col := &loopBreakCollector{}
+	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: col})
+	exits := scanCommClauses(ctx, s.Body.List, facts)
+	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
+
+	if ctx.funcScope != nil && ctx.funcScope.hasGoto && hasSwitchBreak(s.Body) {
+		invalidateMutatedVars(ctx, facts, s.Body)
+		return facts, false
+	}
+
+	exits = append(exits, col.breakFacts...)
+	if len(exits) == 0 {
+		return facts, true
+	}
+	merged := exits[0]
+	for _, next := range exits[1:] {
+		merged = joinFacts(ctx.paths, merged, next)
+	}
+	return merged, false
 }
 
 func mergeSwitchCaseExits(
@@ -1168,7 +1206,7 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 	// until m itself is reassigned or invalidated (including on a back-edge).
 	if mapPath, st := resolveGuardPath(info, s.X); st == pathOK && mapPath.isMap {
 		if len(mapPath.segs) == 0 || effectivePathDepth(ctx, mapPath, loopFacts) <= maxTrackedPathDepth {
-			for _, memberID := range eqClassMembers(loopFacts, ctx.paths.intern(mapPath)) {
+			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, loopFacts, ctx.paths.intern(mapPath)) {
 				pf := loopFacts[memberID]
 				if !isProvenNonNil(pf) {
 					pf.nonNilOrigin = "map range body entry"
@@ -1327,16 +1365,23 @@ func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
 	return &ast.BinaryExpr{X: tag, Op: token.EQL, Y: caseExpr}
 }
 
-func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) {
+func scanCommClauses(ctx *fileGuardCtx, stmts []ast.Stmt, baseFacts map[pathID]ptrFacts) []map[pathID]ptrFacts {
+	var nonExiting []map[pathID]ptrFacts
 	for _, stmt := range stmts {
-		if cc, ok := stmt.(*ast.CommClause); ok {
-			commFacts := maps.Clone(baseFacts)
-			if cc.Comm != nil {
-				updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
-			}
-			scanStmtListGuards(ctx, cc.Body, commFacts)
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		commFacts := maps.Clone(baseFacts)
+		if cc.Comm != nil {
+			updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
+		}
+		exitFacts, exited := scanStmtListGuards(ctx, cc.Body, commFacts)
+		if !exited {
+			nonExiting = append(nonExiting, exitFacts)
 		}
 	}
+	return nonExiting
 }
 
 func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, facts map[pathID]ptrFacts) bool {
@@ -1391,12 +1436,28 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		return true
 	}
 
-	keepAliveVar := ""
+	var keepAliveVars []string
 	bodyLbraceOffset := -1
-	if len(targetPath.segs) == 0 && targetPath.root != nil && !isPackageScopeVar(targetPath.root) &&
-		stmt.Body != nil && stmt.Body.Lbrace.IsValid() {
-		keepAliveVar = targetPath.root.Name()
-		bodyLbraceOffset = ctx.tf.Offset(stmt.Body.Lbrace)
+	if stmt.Body != nil && stmt.Body.Lbrace.IsValid() {
+		addKeepAlive := func(v *types.Var) {
+			if v == nil || isPackageScopeVar(v) {
+				return
+			}
+			name := v.Name()
+			if name == "" || name == "_" || slices.Contains(keepAliveVars, name) {
+				return
+			}
+			keepAliveVars = append(keepAliveVars, name)
+		}
+		addKeepAlive(targetPath.root)
+		for _, seg := range targetPath.segs {
+			if seg.kind == segIndexVar || seg.kind == segIndexPath {
+				addKeepAlive(seg.indexVar)
+			}
+		}
+		if len(keepAliveVars) > 0 {
+			bodyLbraceOffset = ctx.tf.Offset(stmt.Body.Lbrace)
+		}
 	}
 
 	ctx.targets = append(ctx.targets, guardTarget{
@@ -1414,7 +1475,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		condStart:        ctx.tf.Offset(stmt.Cond.Pos()),
 		condEnd:          ctx.tf.Offset(stmt.Cond.End()),
 		bodyLbraceOffset: bodyLbraceOffset,
-		keepAliveVar:     keepAliveVar,
+		keepAliveVars:    keepAliveVars,
 	})
 	return true
 }
@@ -2003,21 +2064,28 @@ func goVersionForPkg(pkg *packages.Package) string {
 	return v
 }
 
-// mutateGuardCond replaces the guard condition with `false` and, for bare local
-// variables, inserts `_ = <var>; ` inside the dead `if false { ... }` body so
-// copy-alias guards (`q := p; if q == nil { return }; _ = p.X`) never fail
-// type-checking with "declared and not used" while preserving all line numbers
-// and all subsequent line/column offsets.
+// mutateGuardCond replaces the guard condition with `false` and inserts
+// `_ = <var>; ` for local variables referenced by the guard path inside the
+// dead `if false { ... }` body so copy-alias and sub-path guards
+// (`q := p; if q == nil { return }; _ = p.X`, `r := req; if r.User == nil {
+// return }; _ = req.User.Name`) never fail type-checking with "declared and
+// not used" while preserving all line numbers and all subsequent offsets.
 func mutateGuardCond(src []byte, target guardTarget) []byte {
 	mutated := replaceCondWithFalse(src, target.condStart, target.condEnd)
-	if target.keepAliveVar == "" || target.bodyLbraceOffset < 0 {
+	if len(target.keepAliveVars) == 0 || target.bodyLbraceOffset < 0 {
 		return mutated
 	}
 	ins := target.bodyLbraceOffset + 1 + (len(mutated) - len(src))
 	if ins <= 0 || ins > len(mutated) {
 		return mutated
 	}
-	keep := "_ = " + target.keepAliveVar + "; "
+	var kb strings.Builder
+	for _, v := range target.keepAliveVars {
+		kb.WriteString("_ = ")
+		kb.WriteString(v)
+		kb.WriteString("; ")
+	}
+	keep := kb.String()
 	out := make([]byte, 0, len(mutated)+len(keep))
 	out = append(out, mutated[:ins]...)
 	out = append(out, keep...)
