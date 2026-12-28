@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -20,6 +21,16 @@ type emittedKey struct {
 type emittedLineKey struct {
 	line lineKey
 	id   pathID
+}
+
+type phaseAUse struct {
+	blk          *cfg.Block
+	nodeIdx      int
+	pos          token.Pos
+	obj          types.Object
+	pid          pathID
+	priorNil     bool
+	suppressProp bool
 }
 
 // funcFlow holds per-function analysis context and pre-indexed AST metadata
@@ -83,6 +94,9 @@ type funcFlow struct {
 	recordedMut           map[types.Object]bool
 	curBlock              *cfg.Block
 	curNodeIdx            int
+	recordPhaseADiags     bool
+	phaseASeen            map[emittedKey]int
+	phaseAUses            []phaseAUse
 	emitted               map[emittedKey]bool
 	emittedPluginLine     map[emittedLineKey]bool
 	diags                 []pendingDiagnostic
@@ -272,7 +286,9 @@ func checkFuncWithCache(
 		f.preds = f.buildPredecessors(g, rpo)
 		f.buildLoopReassigned(g, rpo)
 	}
+	f.recordPhaseADiags = true
 	inStates := f.solveFixpoint(g, rpo, entryState)
+	f.recordPhaseADiags = false
 
 	// Phase B: emit diagnostics at exact dereference sites on converged states.
 	for _, blk := range rpo {
@@ -281,6 +297,9 @@ func checkFuncWithCache(
 			continue
 		}
 		_ = f.transferBlock(blk, in, true)
+	}
+	if len(f.phaseAUses) > 0 {
+		f.emitPhaseAOnlyUses(inStates)
 	}
 	return funcFlowResult{
 		diags:      f.diags,
@@ -296,6 +315,7 @@ func checkFuncWithCache(
 func (f *funcFlow) prescan(body *ast.BlockStmt) {
 	var funcLits []*ast.FuncLit
 	skipNilCompare := make(map[*ast.BinaryExpr]bool)
+	skipAssertCall := make(map[*ast.CallExpr]bool)
 	fv := newFuncVarTracker(f)
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
@@ -318,6 +338,11 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			}
 			if addr, _ := errorsAsAddrAndTarget(f.info, x); addr != nil {
 				f.errorsAsAddrExprs[addr] = true
+			}
+			if !skipAssertCall[x] {
+				if kind, targetArg := classifyTestifyCall(f.info, x); kind == testifyAssertNotNil || kind == testifyAssertNil {
+					f.recordNilCheckIdent(baseIdentOf(targetArg))
+				}
 			}
 			if selExpr, ok := unwrapParen(x.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
 				f.prescanDerefBase(selExpr.X)
@@ -371,17 +396,17 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 					if _, isLit := inner.(*ast.FuncLit); isLit {
 						return false
 					}
-					if bin, ok := inner.(*ast.BinaryExpr); ok {
-						skipNilCompare[bin] = true
+					switch node := inner.(type) {
+					case *ast.BinaryExpr:
+						skipNilCompare[node] = true
+					case *ast.CallExpr:
+						skipAssertCall[node] = true
 					}
 					return true
 				})
 			}
 			f.prescanExprStmt(x)
-		case *ast.IfStmt:
-			f.prescanCondChecks(x.Cond)
 		case *ast.ForStmt:
-			f.prescanCondChecks(x.Cond)
 			if forLoopEntersFirstIter(f.info, x) {
 				f.guaranteedForStmts[x] = true
 			}
@@ -557,31 +582,7 @@ func (f *funcFlow) prescanExprStmt(s *ast.ExprStmt) {
 	switch kind {
 	case testifyRequireNotNil, testifyRequireNil:
 		f.recordNilCheckIdent(baseIdentOf(targetArg))
-	case testifyRequireTrue, testifyRequireFalse:
-		f.prescanCondChecks(targetArg)
 	}
-}
-
-// prescanCondChecks records conditional nil checks from assert.NotNil* and
-// assert.Nil* that appear inside a condition expression (not bare ExprStmts).
-func (f *funcFlow) prescanCondChecks(expr ast.Expr) {
-	if expr == nil {
-		return
-	}
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if _, isLit := n.(*ast.FuncLit); isLit {
-			return false
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		kind, targetArg := classifyTestifyCall(f.info, call)
-		if kind == testifyAssertNotNil || kind == testifyAssertNil {
-			f.recordNilCheckIdent(baseIdentOf(targetArg))
-		}
-		return true
-	})
 }
 
 func (f *funcFlow) prescanSwitchStmt(s *ast.SwitchStmt) {
@@ -591,7 +592,6 @@ func (f *funcFlow) prescanSwitchStmt(s *ast.SwitchStmt) {
 	_, tagIsBoolConst := boolConstVal(f.info, s.Tag)
 	if s.Tag != nil && !tagIsBoolConst {
 		f.taggedSwitches = append(f.taggedSwitches, s)
-		f.prescanCondChecks(s.Tag)
 	}
 	tagID := nilCompareIdent(f.info, s.Tag)
 	for _, stmt := range s.Body.List {
@@ -602,7 +602,6 @@ func (f *funcFlow) prescanSwitchStmt(s *ast.SwitchStmt) {
 		f.caseToSwitch[cc] = s
 		for _, expr := range cc.List {
 			if s.Tag == nil || tagIsBoolConst {
-				f.prescanCondChecks(expr)
 				continue
 			}
 			if tagID != nil && isNilForCompare(f.info, tagID, expr) {
@@ -1725,8 +1724,11 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 		if !branch.reachable {
 			return
 		}
+		prevRecord := f.recordPhaseADiags
+		f.recordPhaseADiags = false
 		branchMut := make(map[types.Object]bool)
 		f.evalUnsequencedExprs(postArgs, branch, false, branchMut)
+		f.recordPhaseADiags = prevRecord
 		if !branch.reachable {
 			return
 		}
@@ -2377,7 +2379,7 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 		out.knownNil.set(lhsPID)
 		return
 	}
-	srcID := unwrapPtrIdent(f.info, rhs)
+	srcID := unwrapPtrIdentForCopy(f.info, rhs)
 	if srcID == nil {
 		return
 	}
@@ -2709,6 +2711,9 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 		state.setProvenNonNil(pid)
 	}
 	if !emit {
+		if f.recordPhaseADiags {
+			f.recordPhaseAUse(obj, pid, pos, state, suppressProp)
+		}
 		return
 	}
 
@@ -2729,9 +2734,13 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	}
 	f.emitted[key] = true
 
+	f.appendDiagnostic(obj, pos, f.hasIncompleteNilCheck(obj, pid, pos, state))
+}
+
+func (f *funcFlow) appendDiagnostic(obj types.Object, pos token.Pos, incomplete bool) {
 	category := CategoryUnguardedPointer
 	message := fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name())
-	if f.hasIncompleteNilCheck(obj, pid, pos, state) {
+	if incomplete {
 		category = CategoryIncompleteGuard
 		message = fmt.Sprintf("pointer %q has a nil check that may not cover this use", obj.Name())
 	}
@@ -2745,6 +2754,76 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 		category: category,
 		message:  message,
 	})
+}
+
+func (f *funcFlow) recordPhaseAUse(obj types.Object, pid pathID, pos token.Pos, state *flowState, suppressProp bool) {
+	key := emittedKey{pos: pos, id: pid}
+	priorNil := state.priorNilCheck.has(pid)
+	if idx, seen := f.phaseASeen[key]; seen {
+		if priorNil {
+			f.phaseAUses[idx].priorNil = true
+		}
+		return
+	}
+	if f.phaseASeen == nil {
+		f.phaseASeen = make(map[emittedKey]int)
+	}
+	f.phaseASeen[key] = len(f.phaseAUses)
+	f.phaseAUses = append(f.phaseAUses, phaseAUse{
+		blk:          f.curBlock,
+		nodeIdx:      f.curNodeIdx,
+		pos:          pos,
+		obj:          obj,
+		pid:          pid,
+		priorNil:     priorNil,
+		suppressProp: suppressProp,
+	})
+}
+
+// emitPhaseAOnlyUses unions unguarded dereferences observed during Phase A that
+// were not emitted in Phase B (for example, loop-entry knownNil blocking err/ok
+// link promotion on iteration 1 before a back-edge drops knownNil at the loop
+// header). Because solveFixpoint traverses blocks in Reverse Postorder, acyclic
+// diamond merges (such as `if res != nil { defer res.Close() }; if err == nil`)
+// converge before the join block is visited, so Phase-A recording does not
+// introduce false positives on those patterns.
+func (f *funcFlow) emitPhaseAOnlyUses(inStates []flowState) {
+	slices.SortFunc(f.phaseAUses, func(a, b phaseAUse) int {
+		if c := cmp.Compare(a.pos, b.pos); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pid, b.pid)
+	})
+	emittedAny := false
+	for _, u := range f.phaseAUses {
+		key := emittedKey{pos: u.pos, id: u.pid}
+		if f.emitted[key] {
+			continue
+		}
+		if u.suppressProp {
+			lk := emittedLineKey{line: positionKey(f.pass.Fset, u.pos), id: u.pid}
+			if f.emittedPluginLine[lk] {
+				continue
+			}
+			f.emittedPluginLine[lk] = true
+		}
+		f.emitted[key] = true
+
+		f.curBlock = u.blk
+		f.curNodeIdx = u.nodeIdx
+		hasIncomplete := u.priorNil
+		if !hasIncomplete && u.blk != nil && int(u.blk.Index) < len(inStates) && inStates[u.blk.Index].priorNilCheck.has(u.pid) {
+			hasIncomplete = true
+		}
+		if !hasIncomplete && f.hasNilCheck[u.obj] {
+			hasIncomplete = f.hasReachableSameValueNilCheck(u.blk, u.nodeIdx, u.pos, u.obj)
+		}
+		f.appendDiagnostic(u.obj, u.pos, hasIncomplete)
+		emittedAny = true
+	}
+	if emittedAny {
+		sortDiagnostics(f.diags)
+	}
 }
 
 func (f *funcFlow) hasIncompleteNilCheck(obj types.Object, pid pathID, usePos token.Pos, state *flowState) bool {
@@ -3141,7 +3220,39 @@ func (f *funcFlow) nodeHasNilCheck(blk *cfg.Block, nodeIdx int, obj types.Object
 			}
 		}
 	}
+	if has, handled := f.assignNodeHasNilCheck(n, obj, token.NoPos); handled {
+		return has
+	}
 	return f.nodeContainsNilCheck(n, obj, false, token.NoPos)
+}
+
+func (f *funcFlow) assignNodeHasNilCheck(n ast.Node, obj types.Object, afterPos token.Pos) (has, handled bool) {
+	switch s := n.(type) {
+	case *ast.AssignStmt:
+		if (s.Tok == token.ASSIGN || s.Tok == token.DEFINE) && len(s.Lhs) == len(s.Rhs) {
+			for i := range s.Rhs {
+				if f.nodeContainsNilCheck(s.Rhs[i], obj, f.isRefinableBoolAssignSlot(s.Lhs[i], s.Rhs[i]), afterPos) {
+					return true, true
+				}
+			}
+			for _, l := range s.Lhs {
+				if f.nodeContainsNilCheck(l, obj, false, afterPos) {
+					return true, true
+				}
+			}
+			return false, true
+		}
+	case *ast.ValueSpec:
+		if len(s.Names) == len(s.Values) {
+			for i := range s.Values {
+				if f.nodeContainsNilCheck(s.Values[i], obj, f.isRefinableBoolAssignSlot(s.Names[i], s.Values[i]), afterPos) {
+					return true, true
+				}
+			}
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (f *funcFlow) nodeHasNilCheckAfter(blk *cfg.Block, nodeIdx int, usePos token.Pos, obj types.Object) bool {
@@ -3150,6 +3261,9 @@ func (f *funcFlow) nodeHasNilCheckAfter(blk *cfg.Block, nodeIdx int, usePos toke
 	}
 	if bareTestifyAssertCall(f.info, blk.Nodes[nodeIdx]) != nil {
 		return false
+	}
+	if has, handled := f.assignNodeHasNilCheck(blk.Nodes[nodeIdx], obj, usePos); handled {
+		return has
 	}
 	inCond := nodeIdx == len(blk.Nodes)-1 && (f.classifyBranch(blk) == branchCond || f.classifyBranch(blk) == branchSwitch)
 	return f.nodeContainsNilCheck(blk.Nodes[nodeIdx], obj, inCond, usePos)
@@ -3161,47 +3275,59 @@ func (f *funcFlow) nodeContainsNilCheck(node ast.Node, obj types.Object, inCond 
 	}
 	found := false
 	stopped := false
-	ast.Inspect(node, func(n ast.Node) bool {
+	var walk func(n ast.Node, condCtx bool)
+	walk = func(n ast.Node, condCtx bool) {
 		if n == nil || found || stopped {
-			return false
+			return
 		}
-		switch x := n.(type) {
-		case *ast.FuncLit:
-			return f.inCgoFile && isCgoSynthesizedFuncLit(x)
-		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(f.info, x) {
+		ast.Inspect(n, func(cur ast.Node) bool {
+			if cur == nil || found || stopped {
 				return false
 			}
-			if !afterPos.IsValid() || x.End() > afterPos {
-				kind, targetArg := classifyTestifyCall(f.info, x)
-				isQualifying := kind == testifyRequireNotNil || kind == testifyRequireNil ||
-					(inCond && (kind == testifyAssertNotNil || kind == testifyAssertNil))
-				if isQualifying {
-					if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) && f.info.ObjectOf(id) == obj {
+			switch x := cur.(type) {
+			case *ast.FuncLit:
+				return f.inCgoFile && isCgoSynthesizedFuncLit(x)
+			case *ast.CallExpr:
+				if isUnsafeNoEvalCall(f.info, x) {
+					return false
+				}
+				if !afterPos.IsValid() || x.End() > afterPos {
+					kind, targetArg := classifyTestifyCall(f.info, x)
+					isQualifying := kind == testifyRequireNotNil || kind == testifyRequireNil ||
+						(condCtx && (kind == testifyAssertNotNil || kind == testifyAssertNil))
+					if isQualifying {
+						if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) && f.info.ObjectOf(id) == obj {
+							found = true
+							return false
+						}
+					}
+				}
+				if afterPos.IsValid() && x.Pos() > afterPos && isRealCall(f.info, x) && f.callCanMutateObj(x, obj) {
+					stopped = true
+					return false
+				}
+			case *ast.BinaryExpr:
+				if !condCtx && (x.Op == token.LAND || x.Op == token.LOR) {
+					walk(x.X, true)
+					walk(x.Y, true)
+					return false
+				}
+				if (x.Op == token.EQL || x.Op == token.NEQ) && (!afterPos.IsValid() || x.Pos() > afterPos) {
+					var id *ast.Ident
+					if isNilExpr(f.info, x.Y) {
+						id = unwrapPtrIdent(f.info, x.X)
+					} else if isNilExpr(f.info, x.X) {
+						id = unwrapPtrIdent(f.info, x.Y)
+					}
+					if id != nil && f.info.ObjectOf(id) == obj {
 						found = true
 						return false
 					}
 				}
 			}
-			if afterPos.IsValid() && x.Pos() > afterPos && isRealCall(f.info, x) && f.callCanMutateObj(x, obj) {
-				stopped = true
-				return false
-			}
-		case *ast.BinaryExpr:
-			if (x.Op == token.EQL || x.Op == token.NEQ) && (!afterPos.IsValid() || x.Pos() > afterPos) {
-				var id *ast.Ident
-				if isNilExpr(f.info, x.Y) {
-					id = unwrapPtrIdent(f.info, x.X)
-				} else if isNilExpr(f.info, x.X) {
-					id = unwrapPtrIdent(f.info, x.Y)
-				}
-				if id != nil && f.info.ObjectOf(id) == obj {
-					found = true
-					return false
-				}
-			}
-		}
-		return true
-	})
+			return true
+		})
+	}
+	walk(node, inCond)
 	return found
 }

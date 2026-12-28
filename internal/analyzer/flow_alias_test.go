@@ -1,0 +1,2154 @@
+package analyzer
+
+import (
+	"testing"
+
+	"golang.org/x/tools/go/analysis/analysistest"
+)
+
+func TestClosureWriteInvalidation(t *testing.T) {
+	src := `package closurekills
+
+type S struct{ X int }
+type Req struct {
+	A int
+	B int
+	C int
+}
+type Server struct{ h func() }
+
+func (srv *Server) Serve() {
+	if srv != nil && srv.h != nil {
+		srv.h()
+	}
+}
+
+func newServer(h func()) (*Server, error) { return &Server{h: h}, nil }
+func open() (*S, error)                   { return &S{}, nil }
+func otherErr() error                     { return nil }
+func run(fn func())                       { fn() }
+func serveReq(h func(*Req))               { h(&Req{A: 1, B: 2, C: 3}) }
+func checkInt(_ int)                      {}
+func resetPtr(_ **S)                      {}
+
+func storedClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func immediateClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	func() { p = nil }()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func goroutineClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	go func() { p = nil }()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func callbackClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	run(func() { p = nil })
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func passedClosureVarKillsTarget() {
+	got := &Req{A: 1}
+	h := func(r *Req) { got = r }
+	serveReq(h)
+	_ = got.A // want "pointer \"got\" is used in this function but never nil-checked"
+}
+
+func serverHoldingClosureKillsOnServe(p *S) {
+	if p == nil {
+		return
+	}
+	h := func() { p = nil }
+	srv, err := newServer(h)
+	if err != nil {
+		return
+	}
+	srv.Serve()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func structFieldHoldingClosureKillsOnServe(p *S) {
+	if p == nil {
+		return
+	}
+	var srv Server
+	srv.h = func() { p = nil }
+	srv.Serve()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func nestedClosureReset(p *S) {
+	if p == nil {
+		return
+	}
+	makeReset := func() func() {
+		return func() { p = nil }
+	}
+	fn := makeReset()
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func closureAddrTakenReset(p *S) {
+	if p == nil {
+		return
+	}
+	fn := func() { resetPtr(&p) }
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func closureMutatesErrLink() {
+	res, err := open()
+	clear := func() { err = otherErr() }
+	clear()
+	if err != nil {
+		return
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+}
+
+func closureMutatesSwitchTag(p *S) {
+	clobber := func() *S {
+		p = nil
+		return nil
+	}
+	switch p {
+	case clobber():
+		return
+	case nil:
+		return
+	default:
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func directCallsAfterClosureCaptureSafe() {
+	var got *Req
+	h := func(r *Req) { got = r }
+	serveReq(h)
+	if got == nil {
+		return
+	}
+	checkInt(got.A)
+	checkInt(got.B)
+	checkInt(got.C)
+}
+
+func readOnlyClosureSafe(p *S) {
+	if p == nil {
+		return
+	}
+	fn := func() { _ = 1 }
+	fn()
+	_ = p.X
+}
+
+func shadowedLocalClosureSafe(p *S, x any) {
+	if p == nil {
+		return
+	}
+	fn := func() {
+		p := &S{}
+		p = nil
+		_ = p
+		switch v := x.(type) {
+		case *S:
+			v = nil
+			_ = v
+		}
+	}
+	fn()
+	_ = p.X
+}
+
+func deferredClosureDoesNotKillBeforeReturn(p *S) {
+	if p == nil {
+		return
+	}
+	defer func() { p = nil }()
+	defer run(func() { p = nil })
+	_ = p.X
+}
+
+func deferEvaluatesArgsAndCalleeNow(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	getFn := func() func() {
+		reset()
+		return func() {}
+	}
+	defer getFn()()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func closureRangeAssignsOuter(p *S, items []*S) {
+	if p == nil {
+		return
+	}
+	clobber := func() {
+		for _, p = range items {
+		}
+	}
+	clobber()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func builtinCallDoesNotInvokeClosure(p *S, items []int) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	_ = len(items)
+	_ = p.X
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+`
+	runFlowPackage(t, map[string]string{"closurekills/closure.go": src}, "closurekills", DefaultConfig())
+}
+
+func TestTypeAwareClosureHoldersRangeAndConstConds(t *testing.T) {
+	src := `package flowfixes
+
+import (
+	"context"
+	"net/http"
+	"testing"
+)
+
+type S struct{ X int }
+
+type Holder struct {
+	Code int
+	Fn   func()
+}
+
+type Resetter struct {
+	onReset func()
+}
+
+func (r *Resetter) OnReset(fn func()) {
+	if r != nil {
+		r.onReset = fn
+	}
+}
+
+func (r *Resetter) OnResetChain(fn func()) *Resetter {
+	if r != nil {
+		r.onReset = fn
+	}
+	return r
+}
+
+func (r *Resetter) Reset() {
+	if r != nil && r.onReset != nil {
+		r.onReset()
+	}
+}
+
+func (r *Resetter) Iter(yield func() bool) {
+	if r != nil && r.onReset != nil {
+		r.onReset()
+	}
+	yield()
+}
+
+func doWithServer(_ *Resetter) *http.Response { return &http.Response{StatusCode: 200} }
+func serveCode(fn func()) int                 { fn(); return 200 }
+func checkInt(_ int)                          {}
+func checkErr(_ error)                        {}
+func open() (*S, error)                       { return &S{}, nil }
+func runErr(fn func() error) error            { return fn() }
+
+func respStatusCodeFromTaintedRespSafe() {
+	var got *S
+	srv := &Resetter{}
+	srv.OnReset(func() { got = &S{X: 1} })
+	resp := doWithServer(srv)
+	if got == nil || resp == nil {
+		return
+	}
+	checkInt(resp.StatusCode)
+	reader := func() int {
+		if resp == nil {
+			return 0
+		}
+		return resp.StatusCode
+	}
+	checkInt(reader())
+	_ = got.X
+}
+
+func basicFieldAssignDoesNotTaintHolder() {
+	var got *S
+	var h Holder
+	h.Code = serveCode(func() { got = &S{X: 1} })
+	if got == nil {
+		return
+	}
+	checkInt(h.Code)
+	_ = got.X
+}
+
+func singleErrAssignDoesNotTaintErr() {
+	var got *S
+	err := runErr(func() error {
+		got = &S{X: 1}
+		return nil
+	})
+	if err != nil || got == nil {
+		return
+	}
+	checkErr(err)
+	_ = got.X
+}
+
+func cancelDoesNotKillClosureTarget(ctx context.Context) {
+	var got *S
+	_ = serveCode(func() { got = &S{X: 1} })
+	_, cancel := context.WithCancel(ctx)
+	if got == nil {
+		return
+	}
+	cancel()
+	_ = got.X
+}
+
+func testingCleanupDoesNotTaintT(t *testing.T) {
+	var got *S
+	t.Cleanup(func() { got = nil })
+	got = &S{X: 1}
+	t.Log("checked")
+	_ = got.X
+}
+
+func structFieldClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	var h Holder
+	h.Fn = func() { p = nil }
+	h.Fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func mapClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	m := map[string]func(){}
+	m["k"] = func() { p = nil }
+	m["k"]()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func conditionalClosureAssignKills(p *S, cond bool) {
+	if p == nil {
+		return
+	}
+	var fn func()
+	if cond {
+		fn = func() { p = nil }
+	}
+	if fn != nil {
+		fn()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func methodExprReceiverTaintKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &Resetter{}
+	(*Resetter).OnReset(srv, func() { p = nil })
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func chainedMethodReceiverTaintKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &Resetter{}
+	srv.OnResetChain(func() { p = nil }).Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func wrapperCallingIntClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	resetInt := func() int {
+		p = nil
+		return 0
+	}
+	wrapper := func() {
+		checkInt(resetInt())
+	}
+	wrapper()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func wrapperReturningClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	makeGetter := func() func() { return reset }
+	fn := makeGetter()
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func wrapperRangingOverFuncKills(p *S) {
+	if p == nil {
+		return
+	}
+	seq := func(yield func() bool) {
+		p = nil
+		yield()
+	}
+	ranger := func() {
+		for range seq {
+		}
+	}
+	ranger()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func rangeOverFuncBreakAfterAssignKills() {
+	var p *S
+	seq := func(yield func() bool) {
+		yield()
+		p = nil
+	}
+	for range seq {
+		p = &S{}
+		break
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func rangeOverMethodIterKills(p *S) {
+	if p == nil {
+		return
+	}
+	srv := &Resetter{}
+	srv.OnReset(func() { p = nil })
+	p = &S{}
+	for range srv.Iter {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func constCondDeadBranchesSafe(p *S) {
+	if false {
+		_ = p.X
+	}
+	for false {
+		_ = p.X
+	}
+	if true {
+		p = &S{}
+	}
+	_ = p.X
+}
+
+func forTrueWithAbortBreakUnsafe(abort bool) {
+	var p *S
+	var err error
+	for true {
+		p, err = open()
+		if err == nil {
+			break
+		}
+		if abort {
+			break
+		}
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+`
+	runFlowPackage(t, map[string]string{"flowfixes/flowfixes.go": src}, "flowfixes", DefaultConfig())
+}
+
+func TestIndirectAliasDeferredClosuresAndMethodReturnTaint(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func Nil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"taint/taint.go": `package taint
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+type S struct{ X int }
+
+type Builder struct {
+	fn func()
+}
+
+func (b *Builder) OnReset(fn func()) *Builder {
+	if b != nil {
+		b.fn = fn
+	}
+	return b
+}
+
+func (b *Builder) WithTimeout(_ int) *Builder { return b }
+func (b *Builder) Handler() func() {
+	if b == nil {
+		return nil
+	}
+	return b.fn
+}
+func (b *Builder) Reset() {
+	if b != nil && b.fn != nil {
+		b.fn()
+	}
+}
+
+func open() (*S, error) { return &S{}, nil }
+
+func builderChainAndFuncReturnStillKill(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	b := (&Builder{}).OnReset(func() { p = nil }).WithTimeout(5)
+	if b == nil {
+		return
+	}
+	p = &S{}
+	b.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	b2 := (&Builder{}).OnReset(func() { q = nil })
+	if b2 == nil {
+		return
+	}
+	h := b2.Handler()
+	q = &S{}
+	h()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func multiHopDeferredAndCycleSafe(p *S) {
+	if p == nil {
+		return
+	}
+	var a, b func()
+	run := func() { a() }
+	a = func() { b() }
+	b = func() { p = nil }
+	p = &S{}
+	run()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Cyclic closure refs must converge cleanly without infinite recursion.
+	var c1, c2 func()
+	c1 = func() { c2() }
+	c2 = func() { c1() }
+	q := &S{}
+	c1()
+	_ = q.X
+}
+
+func closureWritingClosureVarPropagates(p *S) {
+	if p == nil {
+		return
+	}
+	var reset func()
+	install := func() { reset = func() { p = nil } }
+	install()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func snapshotReturnedClosureSurvivesLaterClear(p *S) {
+	if p == nil {
+		return
+	}
+	reset := func() { p = nil }
+	makeGetter := func() func() { return reset }
+	fn := makeGetter()
+	reset = func() {}
+	p = &S{}
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func bareAndNegatedAssertNilErrDoNotGuard(t *testing.T) {
+	res, err := open()
+	assert.Nil(t, err)
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+
+	res2, err2 := open()
+	if !assert.Nil(t, err2) {
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+}
+
+func useBeforeIndirectNilWriteThenCheckIsNG001(p *S) {
+	pp := &p
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	*pp = nil
+	if p == nil {
+		return
+	}
+}
+
+func methodExprBuilderAndRangeIndirectTarget(p, q *S, items []*S) {
+	if p == nil || q == nil {
+		return
+	}
+	b := (*Builder).OnReset(&Builder{}, func() { p = nil })
+	b = (*Builder).WithTimeout(b, 5)
+	if b == nil {
+		return
+	}
+	p = &S{}
+	b.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	qq := &q
+	for _, *qq = range items {
+		_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "taint")
+}
+
+func TestPerWriteTaintAddrPrecisionAndPolicyRevocation(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func Nil(_ TestingT, _ any, _ ...any)    {}
+func NotNil(_ TestingT, _ any, _ ...any) {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func Nil(_ TestingT, _ any, _ ...any) bool    { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"rev/rev.go": `package rev
+
+import (
+	"errors"
+	"net/http"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+func (s *S) Method() {}
+
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type HolderPP struct{ PP **S }
+func (h *HolderPP) Clear() {}
+
+type Server struct{ fn func() }
+func (s *Server) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+func (s *Server) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+func open() (*S, error)       { return &S{}, nil }
+func newClient() *http.Client { return &http.Client{} }
+func mutatePP(_ **S)          {}
+func resetBoolPP(_ **S) bool  { return false }
+func mutateHolder(_ HolderPP) {}
+func mutateAny(_ any)         {}
+func useInt(_ int)            {}
+func getFnPair(fn func()) (func(), error) {
+	return fn, nil
+}
+
+func perWriteIsolatesClientFromReset(p *S) {
+	if p == nil {
+		return
+	}
+	var once sync.Once
+	var client *http.Client
+	var reset func()
+	once.Do(func() {
+		client = newClient()
+		reset = func() { p = nil }
+	})
+	if client == nil {
+		return
+	}
+	_, _ = client.Get("a")
+	_, _ = client.Get("b")
+
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func perWriteLocalVarAndOuterRefPropagation(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	var reset func()
+	installLocal := func() {
+		fn := func() { p = nil }
+		reset = fn
+	}
+	installLocal()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	var otherFn func()
+	wrapperLocal := func() {
+		fn := otherFn
+		fn()
+	}
+	otherFn = func() { q = nil }
+	q = &S{}
+	wrapperLocal()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func perWriteNestedFuncLitRefAndMethodExprReceiver(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	var helper, reset func()
+	install := func() {
+		reset = func() { helper() }
+	}
+	install()
+	helper = func() { p = nil }
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	srv := &Server{}
+	installSrv := func() {
+		fn := func() { q = nil }
+		(*Server).OnReset(srv, fn)
+	}
+	installSrv()
+	q = &S{}
+	srv.Reset()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func addrTakenCompositeAndOrderIndependentClosureKills(p, q, r, s *S) {
+	if p == nil || q == nil || r == nil || s == nil {
+		return
+	}
+	// Taking &p without passing it keeps guard even across p.Method().
+	pp := &p
+	p.Method()
+	_ = p.X
+	// Passing struct holding &p kills p.
+	mutateHolder(HolderPP{PP: pp})
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Receiver holding &q kills q.
+	h := &HolderPP{PP: &q}
+	h.Clear()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Direct &r wrapped in any(...) passed to call kills r.
+	mutateAny(any(&r))
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Closure *ss = nil declared BEFORE ss = &s still kills s.
+	var ss **S
+	clearLater := func() {
+		if ss != nil {
+			*ss = nil
+		}
+	}
+	ss = &s
+	s = &S{}
+	clearLater()
+	_ = s.X // want "pointer \"s\" has a nil check that may not cover this use"
+}
+
+func closureSafeNonNilStarWriteAndMutatePPCall(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	pp := &p
+	safeUpdate := func() {
+		if pp != nil {
+			*pp = &S{}
+		}
+	}
+	safeUpdate()
+	_ = p.X
+
+	qq := &q
+	clearCall := func() { mutatePP(qq) }
+	clearCall()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func addrClassificationTakeOnlyVsAliasCall(p, q *S) {
+	useInt(p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+	pp := &p
+	_ = pp
+	if p == nil {
+		return
+	}
+
+	qq := &q
+	useInt(q.X) // want "pointer \"q\" is used in this function but never nil-checked"
+	mutatePP(qq)
+	if q == nil {
+		return
+	}
+}
+
+func policyTrustedRevocationVariants(t *testing.T, err error, cond bool) {
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	if res1 != nil {
+		_ = res1.X
+	} else {
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+	}
+
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	switch res2 {
+	case nil:
+		_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+	}
+
+	res3, err3 := open()
+	if err3 != nil {
+		return
+	}
+	require.Nil(t, res3)
+	_ = res3.X // want "pointer \"res3\" has a nil check that may not cover this use"
+
+	res4, err4 := open()
+	if err4 != nil {
+		return
+	}
+	if assert.Nil(t, res4) {
+		_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
+	}
+
+	res5, err5 := open()
+	if err5 != nil {
+		return
+	}
+	if !assert.NotNil(t, res5) {
+		_ = res5.X // want "pointer \"res5\" has a nil check that may not cover this use"
+	}
+
+	var target *MyErr
+	if errors.As(err, &target) {
+		if target == nil {
+			_ = target.Msg // want "pointer \"target\" has a nil check that may not cover this use"
+		}
+	}
+
+	res6, err6 := open()
+	if err6 != nil {
+		return
+	}
+	alias := res6
+	if alias == nil {
+		_ = alias.X // want "pointer \"alias\" has a nil check that may not cover this use"
+	}
+
+	var mixed *S
+	if cond {
+		mixed = &S{}
+	} else {
+		var merr error
+		mixed, merr = open()
+		if merr != nil {
+			return
+		}
+	}
+	if mixed == nil {
+		_ = mixed.X // want "pointer \"mixed\" has a nil check that may not cover this use"
+	}
+}
+
+func deferAliasPreservesGuard(p *S) {
+	if p == nil {
+		return
+	}
+	pp := &p
+	defer mutatePP(pp)
+	_ = p.X
+}
+
+func multiReturnAndNestedRefsInClosure(p, q, r *S, ch chan func()) {
+	if p == nil || q == nil || r == nil {
+		return
+	}
+	var reset, other func()
+	var err error
+	installPair := func() {
+		var unused func()
+		_ = unused
+		reset, err = getFnPair(func() { p = nil })
+		_ = err
+	}
+	installPair()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	var cbs []func()
+	cbs = append(cbs, func() { q = nil })
+	var runner func()
+	installRange := func() {
+		runner = func() {
+			for _, cb := range cbs {
+				cb()
+			}
+		}
+	}
+	installRange()
+	q = &S{}
+	runner()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	other = func() { r = nil }
+	var sender func() func()
+	installSendRet := func() {
+		sender = func() func() {
+			var local = other
+			ch <- local
+			return local
+		}
+	}
+	installSendRet()
+	r = &S{}
+	fn := sender()
+	fn()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+}
+
+func sameNodeAliasCallAndPolicyTrustedPtrEq(p, q *S) bool {
+	qq := &q
+	res := q.X > 0 && resetBoolPP(qq) && q != nil // want "pointer \"q\" is used in this function but never nil-checked"
+
+	v, err := open()
+	if err != nil {
+		return res
+	}
+	if p == v {
+		if p == nil {
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		}
+	}
+	if v == p {
+		if p == nil {
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		}
+	}
+	return res
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "rev")
+}
+
+func TestAddrHoldersBoolDiffProvenLinksAndNestedClosures(t *testing.T) {
+	src := `package addrflow
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"unsafe"
+)
+
+type S struct{ X int }
+
+type Box struct{ PP **S }
+func (b *Box) SetPP(pp **S) {
+	if b != nil {
+		b.PP = pp
+	}
+}
+func (b *Box) Clear() {}
+
+func open() (*S, error)       { return &S{}, nil }
+func mutatePP(_ **S)          {}
+func mutateAny(_ any)         {}
+func mutateUnsafe(_ unsafe.Pointer) {}
+func getUnknownPP() **S       { return nil }
+func getUnsafe() unsafe.Pointer { return nil }
+func wrapPP(pp **S) (**S, error) { return pp, nil }
+
+func addrHoldersThroughAnySliceSetterAndClosures(p, q, r, s, u, v *S) {
+	if p == nil || q == nil || r == nil || s == nil || u == nil || v == nil {
+		return
+	}
+	// Stored in any kills p, while unrelated any does not.
+	var a any = &p
+	var unrelated any = 123
+	mutateAny(unrelated)
+	_ = p.X
+	mutateAny(a)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Slice append + range propagates addrHolders.
+	var pps []**S
+	pps = append(pps, &q)
+	for _, pp := range pps {
+		mutatePP(pp)
+	}
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Method setter propagates addrHolders to receiver.
+	b := &Box{}
+	b.SetPP(&r)
+	r = &S{}
+	b.Clear()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Closure writing &s to outer holder propagates addrHolders.
+	var outerPP **S
+	install := func() { outerPP = &s }
+	install()
+	s = &S{}
+	mutatePP(outerPP)
+	_ = s.X // want "pointer \"s\" has a nil check that may not cover this use"
+
+	// Closure returning &u propagates returnAddrs to caller.
+	makePP := func() **S { return &u }
+	up, err := wrapPP(makePP())
+	if err != nil {
+		return
+	}
+	u = &S{}
+	mutatePP(up)
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Direct unsafe.Pointer kills addrTakenObjs even without local holder.
+	_ = &v
+	mutateUnsafe(getUnsafe())
+	_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
+}
+
+func indirectWriteTargetedVsFallbackAndStdlibClean(a, b, c *S) {
+	if a == nil || b == nil || c == nil {
+		return
+	}
+	pp := &a
+	_ = &b
+	*pp = nil
+	// b was NOT held by pp, so b stays safe while a is killed.
+	_, _ = fmt.Fprintln(os.Stderr, "ok")
+	log.Println("ok")
+	_ = b.X
+	_ = a.X // want "pointer \"a\" has a nil check that may not cover this use"
+
+	// Fallback when LHS base is not a tracked local holder.
+	_ = &c
+	if u := getUnknownPP(); u != nil {
+		*u = nil
+	}
+	_ = c.X // want "pointer \"c\" has a nil check that may not cover this use"
+}
+
+func boolConstAndErrAliasRevocationVsProven(p *S) {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	alwaysTrue := true
+	alwaysFalse := false
+	if res == nil {
+		if alwaysTrue {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+		if !alwaysFalse {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+
+	res2, err2 := open()
+	hasErr := err2 != nil
+	if hasErr {
+		return
+	}
+	if res2 == nil {
+		_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+	}
+
+	// Positive proven bool alias stays Proven across later redundant nil check.
+	ok := p != nil
+	if ok {
+		if p == nil {
+			_ = 1
+		}
+		_ = p.X
+	}
+}
+
+func deeplyNestedClosuresLinearTime(p *S) {
+	if p == nil {
+		return
+	}
+	var reset func()
+	f := func() {
+		f1 := func() {
+			f2 := func() {
+				f3 := func() {
+					f4 := func() {
+						f5 := func() {
+							f6 := func() {
+								f7 := func() {
+									f8 := func() {
+										f9 := func() {
+											f10 := func() {
+												f11 := func() {
+													f12 := func() {
+														f13 := func() {
+															f14 := func() {
+																f15 := func() {
+																	f16 := func() {
+																		f17 := func() {
+																			f18 := func() {
+																				f19 := func() {
+																					f20 := func() {
+																						reset = func() { p = nil }
+																					}
+																					f20()
+																				}
+																				f19()
+																			}
+																			f18()
+																		}
+																		f17()
+																	}
+																	f16()
+																}
+																f15()
+															}
+															f14()
+														}
+														f13()
+													}
+													f12()
+												}
+												f11()
+											}
+											f10()
+										}
+										f9()
+									}
+									f8()
+								}
+								f7()
+							}
+							f6()
+						}
+						f5()
+					}
+					f4()
+				}
+				f3()
+			}
+			f2()
+		}
+		f1()
+	}
+	f()
+	p = &S{}
+	reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+`
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, map[string]string{"addrflow/addrflow.go": src})
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "addrflow")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != 12 {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 12", strict, len(diags), diags)
+			}
+			for i, d := range diags {
+				if d.Category != CategoryIncompleteGuard {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, CategoryIncompleteGuard)
+				}
+			}
+		})
+	}
+}
+
+func TestReceiverPathTaintClosureNonNilKnownNilAndDerefUpgrade(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func Nil(_ TestingT, _ any, _ ...any)     {}
+func NoError(_ TestingT, _ error, _ ...any) {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func Nil(_ TestingT, _ any, _ ...any) bool    { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"recvpath/recvpath.go": `package recvpath
+
+import (
+	"errors"
+	"log"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+func (s *S) Method() {}
+func (s *S) Close()  {}
+
+type MyErr struct{ Msg string }
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type Store interface {
+	Tx(func() error) error
+	OnReset(func())
+	Reset()
+}
+
+type Logger interface {
+	Info(string)
+}
+
+type Nested struct {
+	b Store
+	c Store
+}
+
+func (n *Nested) Reset() {}
+
+type Box struct {
+	pp **S
+}
+
+func (b *Box) SetPP(pp **S) {
+	if b != nil {
+		b.pp = pp
+	}
+}
+
+func (b *Box) Clear() {}
+
+type Service struct {
+	store Store
+	log   Logger
+	a     *Nested
+	box   *Box
+	cbs   []Store
+}
+
+func (s *Service) OnReset(_ func()) {}
+func (s *Service) Reset()           {}
+
+type EmbeddedSvc struct {
+	Store
+	log Logger
+}
+
+func (e *EmbeddedSvc) Reset() {}
+
+func open() (*S, error)          { return &S{}, nil }
+func openMyErr() (*MyErr, error) { return &MyErr{}, nil }
+func load() *S                   { return &S{} }
+func runAll(_ *Service)          {}
+
+func receiverPathScopeMatrix(s, fresh *Service, freshStore Store) {
+	if s == nil || fresh == nil {
+		return
+	}
+	// Sibling call s.log.Info does not kill u tainted on s.store.
+	var u *S
+	err := s.store.Tx(func() error {
+		u = load()
+		return nil
+	})
+	if err != nil || u == nil {
+		return
+	}
+	s.log.Info("ok")
+	_ = u.X
+
+	// Same path s.store.Reset kills u.
+	s.store.Reset()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Root method s.Reset matches descendant {s, "store"}.
+	u = &S{}
+	s.Reset()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Passing root s to runAll(s) matches descendant {s, "store"}.
+	u = &S{}
+	runAll(s)
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Copying s2 := s preserves path scoping: s2.log is safe, s2.store kills.
+	u = &S{}
+	s2 := s
+	s2.log.Info("still ok")
+	_ = u.X
+	s2.store.Reset()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Overwriting s.store clears {s, "store"} and {s, "store.*"}.
+	u = &S{}
+	s.store = freshStore
+	s.store.Reset()
+	_ = u.X
+
+	// Reassigning root s = fresh clears all {s, *}.
+	var v *S
+	_ = s.store.Tx(func() error {
+		v = load()
+		return nil
+	})
+	if v == nil {
+		return
+	}
+	s = fresh
+	s.store.Reset()
+	_ = v.X
+}
+
+func nestedPathsAndRootTaintAndPromotedMethods(s *Service, es *EmbeddedSvc) {
+	if s == nil || s.a == nil || es == nil {
+		return
+	}
+	// Nested s.a.b vs sibling s.a.c vs ancestor s.a.
+	var p *S
+	s.a.b.OnReset(func() { p = nil })
+	p = &S{}
+	s.a.c.Reset()
+	s.log.Info("ok")
+	_ = p.X
+	s.a.Reset()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Root taint s.OnReset affects s.log.Info.
+	var q *S
+	s.OnReset(func() { q = nil })
+	q = &S{}
+	s.log.Info("root tainted")
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+
+	// Promoted interface method es.Tx taints {es, "Store"}, not es.log.
+	var r *S
+	_ = es.Tx(func() error {
+		r = load()
+		return nil
+	})
+	if r == nil {
+		return
+	}
+	es.log.Info("ok")
+	_ = r.X
+	es.Reset()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+}
+
+func closureInstallAndDeferredRefAndAddrHoldersScoped(s *Service) {
+	if s == nil || s.box == nil {
+		return
+	}
+	var p *S
+	logClosure := func() {
+		if s != nil {
+			s.log.Info("x")
+		}
+	}
+	storeClosure := func() {
+		if s != nil {
+			s.store.Reset()
+		}
+	}
+	install := func() {
+		if s != nil {
+			s.store.OnReset(func() { p = nil })
+		}
+	}
+	install()
+	p = &S{}
+	logClosure()
+	_ = p.X
+	storeClosure()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Receiver-path-scoped addrHolders: s.box.SetPP(&q) does not taint s.log.
+	var q *S
+	s.box.SetPP(&q)
+	q = &S{}
+	s.log.Info("ok")
+	_ = q.X
+	// Copying s2 := s preserves holderRefs, holderWrites, and addrHolders scoping.
+	var r *S
+	var deferred func()
+	s.store.OnReset(func() { deferred() })
+	var writer func()
+	s.store.OnReset(func() { writer = func() { r = nil } })
+	s2 := s
+	s2.log.Info("still ok")
+	_ = q.X
+	deferred = func() { r = nil }
+	r = &S{}
+	s2.store.Reset()
+	_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+	_ = writer
+	s2.box.Clear()
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+
+	// Indexed field path s.cbs[0] does not taint sibling s.log.
+	var idxPtr *S
+	if len(s.cbs) > 0 {
+		s.cbs[0].OnReset(func() { idxPtr = nil })
+		idxPtr = &S{}
+		s.log.Info("ok")
+		_ = idxPtr.X
+		s.cbs[0].Reset()
+		_ = idxPtr.X // want "pointer \"idxPtr\" is used in this function but never nil-checked"
+	}
+
+	// Range overwriting s.store clears {s, "store"} taint.
+	var cleared *S
+	s.store.OnReset(func() { cleared = nil })
+	cleared = &S{}
+	for _, s.store = range s.cbs {
+		s.store.Reset()
+	}
+	_ = cleared
+}
+
+func closureNonNilWriteEdgeCases(p, q *S) {
+	// Unguarded var initialized inside closure is still NG001.
+	var unguarded *S
+	init := func() { unguarded = &S{} }
+	init()
+	_ = unguarded.X // want "pointer \"unguarded\" is used in this function but never nil-checked"
+
+	// Guarded pointer written with new(S) stays safe.
+	if p == nil || q == nil {
+		return
+	}
+	resetNew := func() { p = new(S) }
+	resetNew()
+	_ = p.X
+
+	// Guarded pointer written with unknown call is still killed.
+	resetLoad := func() { q = load() }
+	resetLoad()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func knownNilVariantsBlockPromotion(t *testing.T) {
+	res1, err1 := open()
+	if res1 == nil && err1 == nil {
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+	}
+
+	res2, err2 := open()
+	if res2 != nil {
+		res2.Close()
+	} else {
+		if err2 == nil {
+			_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+		}
+	}
+
+	res3, err3 := open()
+	switch res3 {
+	case nil:
+		if err3 == nil {
+			_ = res3.X // want "pointer \"res3\" has a nil check that may not cover this use"
+		}
+	}
+
+	res4, err4 := open()
+	if assert.Nil(t, res4) {
+		if err4 == nil {
+			_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
+		}
+	}
+
+	res5, err5 := open()
+	if !assert.NotNil(t, res5) {
+		if err5 == nil {
+			_ = res5.X // want "pointer \"res5\" has a nil check that may not cover this use"
+		}
+	}
+
+	res6, err6 := open()
+	if res6 == nil {
+		alias := res6
+		if err6 == nil {
+			_ = alias.X // want "pointer \"alias\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Equality with known-nil var propagates knownNil and blocks promotion.
+	var zero *S
+	res7, err7 := open()
+	if res7 == zero {
+		if err7 == nil {
+			_ = res7.X // want "pointer \"res7\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Typed-nil reassignment kills errLink and sets knownNil.
+	res8, err8 := open()
+	res8 = (*S)(nil)
+	if err8 == nil {
+		_ = res8.X // want "pointer \"res8\" is used in this function but never nil-checked"
+	}
+
+	// Non-exiting nil check before err check clears knownNil at merge.
+	res9, err9 := open()
+	if res9 == nil {
+		log.Print("nil before err")
+	}
+	if err9 != nil {
+		return
+	}
+	_ = res9.X
+
+	// require.Nil followed by require.NoError blocks err promotion.
+	res10, err10 := open()
+	require.Nil(t, res10)
+	require.NoError(t, err10)
+	_ = res10.X // want "pointer \"res10\" has a nil check that may not cover this use"
+}
+
+func knownNilWithErrorsAsEdgeCases(err, otherErr error) {
+	// Explicit nil before ok := errors.As still promotes on ok.
+	var target *MyErr
+	target = nil
+	ok := errors.As(err, &target)
+	if ok {
+		_ = target.Msg
+	}
+
+	// Prior contradicted errLink is not revived by an ignored errors.As call.
+	res, rerr := openMyErr()
+	if res == nil {
+		_ = errors.As(otherErr, &res)
+		if rerr == nil {
+			_ = res.Msg // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+	}
+}
+
+func policyTrustedUpgradeVsNonPropagatingAndNoLint() {
+	// Pointer-receiver method call does NOT upgrade PolicyTrusted -> Proven.
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	res1.Method()
+	if res1 == nil {
+		_ = res1.X // want "pointer \"res1\" has a nil check that may not cover this use"
+	}
+
+	// Nolint-suppressed deref does NOT upgrade PolicyTrusted -> Proven.
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	_ = res2.X //nolint:nilguard
+	if res2 == nil {
+		_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "recvpath")
+}
+
+func TestMonotoneAddrHoldersAndUnderlyingStarWrites(t *testing.T) {
+	files := map[string]string{
+		"addrholders/addrholders.go": `package addrholders
+
+import (
+	"log"
+	"unsafe"
+)
+
+type S struct {
+	X int
+}
+
+type SPtr *S
+type SPtr2 *S
+type OtherS struct {
+	X int
+}
+
+func openA() (*S, error)         { return &S{}, nil }
+func openB() (*S, error)         { return &S{}, nil }
+func fetch(_ string) (*S, error) { return &S{}, nil }
+func keep(_ **S)                 {}
+func keepSPtr(_ *SPtr)           {}
+func getPP() **S                 { return nil }
+func mutateGlobal()              {}
+func risky()                     {}
+func resetPP(_ **S)              {}
+
+var globalPP **S
+
+// PolicyTrusted from one err-checked branch merged with err-linked branch -> 0 diags in BOTH modes.
+func policyTrustedAndErrLinkJoinBothModes(c bool) error {
+	var res *S
+	var err error
+	if c {
+		r, e := openA()
+		if e != nil {
+			return e
+		}
+		res = r
+	} else {
+		res, err = openB()
+	}
+	if err != nil {
+		return err
+	}
+	_ = res.X
+	return nil
+}
+
+// Paired monotonicity preserved alongside PolicyTrusted join.
+func policyTrustedJoinPairedMonotonicity(cond bool) {
+	res1, err1 := openA()
+	if res1 == nil {
+		log.Print("nil")
+	}
+	if err1 != nil {
+		return
+	}
+	_ = res1.X
+
+	res2, err2 := openA()
+	if err2 != nil {
+		return
+	}
+	if cond {
+		log.Print("merge")
+	}
+	if res2 == nil {
+		log.Print("nil")
+	}
+	if err2 != nil {
+		return
+	}
+	_ = res2.X
+}
+
+// Monotone empty addrHolders (no spurious fallback on bottom) + complete unknownAddrVar positive controls.
+func monotoneAddrHolderLoopAndControls(a, b *S, xs []int, ext []**S, paramPP **S, seq func(func(**S) bool), addr uintptr, c bool) {
+	// Case: pp is only ever nil or &a -> 0 diags on b.X!
+	keep(&b)
+	if a == nil || b == nil {
+		return
+	}
+	var pp **S
+	for range xs {
+		if pp != nil {
+			*pp = nil
+		}
+		pp = &a
+	}
+	_ = b.X
+
+	// Local slice starting empty in loop only ever gets &a -> 0 diags on b.X!
+	var localXS []**S
+	for range xs {
+		if len(localXS) > 0 && localXS[0] != nil {
+			*localXS[0] = nil
+		}
+		localXS = append(localXS, &a)
+	}
+	_ = b.X
+
+	// Closure over loop-initialized pp starting at nil -> 0 diags on b.X!
+	var ppC **S
+	clearC := func() {
+		if ppC != nil {
+			*ppC = nil
+		}
+	}
+	for range xs {
+		clearC()
+		ppC = &a
+	}
+	_ = b.X
+
+	// Positive control 1: copy into empty local slice []**S -> NG004.
+	b1 := b
+	keep(&b1)
+	if b1 == nil {
+		return
+	}
+	xs1 := make([]**S, 1)
+	copy(xs1, ext)
+	if xs1[0] != nil {
+		*xs1[0] = nil
+	}
+	_ = b1.X // want "pointer \"b1\" has a nil check that may not cover this use"
+
+	// Positive control 2: copy into pre-populated local slice []**S{&a} -> NG004.
+	b2 := b
+	keep(&b2)
+	if b2 == nil {
+		return
+	}
+	xs2 := []**S{&a}
+	copy(xs2, ext)
+	if xs2[0] != nil {
+		*xs2[0] = nil
+	}
+	_ = b2.X // want "pointer \"b2\" has a nil check that may not cover this use"
+
+	// Positive control 3: parameter pp **S -> NG004.
+	b3 := b
+	keep(&b3)
+	if b3 == nil {
+		return
+	}
+	if paramPP != nil {
+		*paramPP = nil
+	}
+	_ = b3.X // want "pointer \"b3\" has a nil check that may not cover this use"
+
+	// Positive control 4: pp = getPP() -> NG004.
+	b4 := b
+	keep(&b4)
+	if b4 == nil {
+		return
+	}
+	pp4 := getPP()
+	if pp4 != nil {
+		*pp4 = nil
+	}
+	_ = b4.X // want "pointer \"b4\" has a nil check that may not cover this use"
+
+	// Positive control 5: pp = &a; if c { pp = getPP() } -> NG004.
+	b5 := b
+	keep(&b5)
+	if b5 == nil {
+		return
+	}
+	pp5 := &a
+	if c {
+		pp5 = getPP()
+	}
+	if pp5 != nil {
+		*pp5 = nil
+	}
+	_ = b5.X // want "pointer \"b5\" has a nil check that may not cover this use"
+
+	// Positive control 6: globalPP cleared to nil then mutated by call -> NG004.
+	b6 := b
+	keep(&b6)
+	if b6 == nil {
+		return
+	}
+	globalPP = nil
+	mutateGlobal()
+	if globalPP != nil {
+		*globalPP = nil
+	}
+	_ = b6.X // want "pointer \"b6\" has a nil check that may not cover this use"
+
+	// Positive control 7: IIFE returning captured paramPP -> NG004.
+	b7 := b
+	keep(&b7)
+	if b7 == nil {
+		return
+	}
+	pp7 := func() **S { return paramPP }()
+	if pp7 != nil {
+		*pp7 = nil
+	}
+	_ = b7.X // want "pointer \"b7\" has a nil check that may not cover this use"
+
+	// Positive control 8: &(*paramPP) -> NG004.
+	b8 := b
+	keep(&b8)
+	if b8 == nil {
+		return
+	}
+	if paramPP != nil {
+		pp8 := &(*paramPP)
+		*pp8 = nil
+	}
+	_ = b8.X // want "pointer \"b8\" has a nil check that may not cover this use"
+
+	// Positive control 9: range-over-func yielding **S -> NG004.
+	b9 := b
+	keep(&b9)
+	if b9 == nil {
+		return
+	}
+	for pp9 := range seq {
+		if pp9 != nil {
+			*pp9 = nil
+		}
+	}
+	_ = b9.X // want "pointer \"b9\" has a nil check that may not cover this use"
+
+	// Positive control 10: unsafe.Pointer(addr) converted to **S -> NG004.
+	b10 := b
+	keep(&b10)
+	if b10 == nil {
+		return
+	}
+	up10 := unsafe.Pointer(addr)
+	pp10 := (**S)(up10)
+	if pp10 != nil {
+		*pp10 = nil
+	}
+	_ = b10.X // want "pointer \"b10\" has a nil check that may not cover this use"
+
+	// Positive control 11: indirect ***S write through interface assertion -> NG004.
+	b11 := b
+	if b11 == nil {
+		return
+	}
+	pp11 := &a
+	ppp11 := &pp11
+	var anyPPP any = ppp11
+	*(anyPPP.(***S)) = &b11
+	*pp11 = nil
+	_ = b11.X // want "pointer \"b11\" has a nil check that may not cover this use"
+}
+
+// Underlying type comparison on *pp = nil (inline, direct conversion, closure, unknown fallback).
+func underlyingTypeStarWrites(p1, p2, p3, p4, p5 SPtr, other *OtherS, extPP **S) {
+	// Inline named pointer converted via (**S)(&p1) -> NG004.
+	if p1 == nil {
+		return
+	}
+	pp1 := (**S)(&p1)
+	*pp1 = nil
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Direct conversion *(*(*S))(&p2) = nil -> NG004.
+	if p2 == nil {
+		return
+	}
+	*(**S)(&p2) = nil
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Closure with local pp := (**S)(&p3); *pp = nil -> NG004.
+	if p3 == nil {
+		return
+	}
+	reset3 := func() {
+		pp3 := (**S)(&p3)
+		*pp3 = nil
+	}
+	reset3()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Closure capturing outer pp := (**S)(&p4) -> NG004.
+	if p4 == nil {
+		return
+	}
+	pp4 := (**S)(&p4)
+	reset4 := func() {
+		if pp4 != nil {
+			*pp4 = nil
+		}
+	}
+	reset4()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// Named-to-named underlying match (SPtr vs SPtr2) + unknown **S fallback killing SPtr -> NG004.
+	keepSPtr(&p5)
+	if p5 == nil {
+		return
+	}
+	if extPP != nil {
+		*extPP = nil
+	}
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Distinct underlying type *OtherS must NOT kill unrelated *S.
+	sOk := &S{}
+	keep(&sOk)
+	if sOk == nil {
+		return
+	}
+	if other != nil {
+		po := &other
+		*po = nil
+	}
+	_ = sOk.X
+}
+
+// Direct IIFE unconditional inline defer LIFO exit-state transfer.
+func iifeLIFODefers(cond, bad bool) {
+	// Positive: unconditional inline defer initializes p -> 0 diags.
+	var ok1 *S
+	func() {
+		defer func() { ok1 = &S{} }()
+	}()
+	_ = ok1.X
+
+	// Positive LIFO: p = nil runs first, p = &S{} runs second -> 0 diags.
+	var ok2 *S
+	func() {
+		defer func() { ok2 = &S{} }()
+		defer func() { ok2 = nil }()
+	}()
+	_ = ok2.X
+
+	// Positive: unconditional init defer registered before conditional killer runs LAST -> 0 diags.
+	var ok3 *S
+	func() {
+		defer func() { ok3 = &S{} }()
+		if cond {
+			defer func() { ok3 = nil }()
+		}
+	}()
+	_ = ok3.X
+
+	// Positive: nested defer inside defer -> 0 diags.
+	var ok4 *S
+	func() {
+		defer func() {
+			defer func() { ok4 = &S{} }()
+		}()
+	}()
+	_ = ok4.X
+
+	// Positive: defer argument evaluated at registration time (non-nil q captured before q = nil) -> 0 diags.
+	var ok5 *S
+	func() {
+		q := &S{}
+		defer func(x *S) { ok5 = x }(q)
+		q = nil
+	}()
+	_ = ok5.X
+
+	// Negative LIFO: p = &S{} runs first, p = nil runs second -> NG001.
+	var bad1 *S
+	func() {
+		defer func() { bad1 = nil }()
+		defer func() { bad1 = &S{} }()
+	}()
+	_ = bad1.X // want "pointer \"bad1\" is used in this function but never nil-checked"
+
+	// Negative: conditional defer -> NG001.
+	var bad2 *S
+	func() {
+		if cond {
+			defer func() { bad2 = &S{} }()
+		}
+	}()
+	_ = bad2.X // want "pointer \"bad2\" is used in this function but never nil-checked"
+
+	// Negative: early return before defer -> NG001.
+	var bad3 *S
+	func() {
+		if cond {
+			return
+		}
+		defer func() { bad3 = &S{} }()
+	}()
+	_ = bad3.X // want "pointer \"bad3\" is used in this function but never nil-checked"
+
+	// Negative: conditional killer registered before unconditional init runs LAST -> NG001.
+	var bad4 *S
+	func() {
+		if cond {
+			defer func() { bad4 = nil }()
+		}
+		defer func() { bad4 = &S{} }()
+	}()
+	_ = bad4.X // want "pointer \"bad4\" is used in this function but never nil-checked"
+
+	// Negative: defer argument evaluated at registration time (nil q captured before q = &S{}) -> NG001.
+	var bad5 *S
+	func() {
+		var q *S
+		defer func(x *S) { bad5 = x }(q)
+		q = &S{}
+	}()
+	_ = bad5.X // want "pointer \"bad5\" is used in this function but never nil-checked"
+
+	// Negative: recover defer active before risky() + later init defer -> NG001.
+	var bad6 *S
+	func() {
+		defer func() { _ = recover() }()
+		risky()
+		defer func() { bad6 = &S{} }()
+	}()
+	_ = bad6.X // want "pointer \"bad6\" is used in this function but never nil-checked"
+
+	// Negative: recover defer runs after panicking init defer -> NG001.
+	var bad7 *S
+	func() {
+		defer func() { _ = recover() }()
+		defer func() {
+			if bad {
+				panic("x")
+			}
+			bad7 = &S{}
+		}()
+	}()
+	_ = bad7.X // want "pointer \"bad7\" is used in this function but never nil-checked"
+
+	// Negative: goto reverses AST defer registration order so bad8 = nil runs LAST -> NG001.
+	var bad8 *S
+	func() {
+		goto first
+	second:
+		defer func() { bad8 = &S{} }()
+		return
+	first:
+		defer func() { bad8 = nil }()
+		goto second
+	}()
+	_ = bad8.X // want "pointer \"bad8\" is used in this function but never nil-checked"
+
+	// Depth cap termination: 6 nested defers must terminate cleanly and stay sound.
+	var deep *S
+	func() {
+		defer func() {
+			defer func() {
+				defer func() {
+					defer func() {
+						defer func() {
+							deep = &S{}
+						}()
+					}()
+				}()
+			}()
+		}()
+	}()
+	_ = deep
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "addrholders")
+
+	// default mode -> 0 diagnostics, strict mode -> NG001 on v.X.
+	mapOkJoinDefault := map[string]string{
+		"mapokdef/mapokdef.go": `package mapokdef
+
+type S struct{ X int }
+
+func fetch(_ string) (*S, error) { return &S{}, nil }
+
+func cacheOrFetch(cache map[string]*S, k string) error {
+	var err error
+	v, ok := cache[k]
+	if !ok {
+		v, err = fetch(k)
+	}
+	if err != nil {
+		return err
+	}
+	_ = v.X
+	return nil
+}
+`,
+	}
+	mapOkJoinStrict := map[string]string{
+		"mapokstrict/mapokstrict.go": `package mapokstrict
+
+type S struct{ X int }
+
+func fetch(_ string) (*S, error) { return &S{}, nil }
+
+func cacheOrFetch(cache map[string]*S, k string) error {
+	var err error
+	v, ok := cache[k]
+	if !ok {
+		v, err = fetch(k)
+	}
+	if err != nil {
+		return err
+	}
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	return nil
+}
+`,
+	}
+	t.Run("map_ok_join_default", func(t *testing.T) {
+		runFlowPackage(t, mapOkJoinDefault, "mapokdef", Config{Strict: false})
+	})
+	t.Run("map_ok_join_strict", func(t *testing.T) {
+		runFlowPackage(t, mapOkJoinStrict, "mapokstrict", Config{Strict: true})
+	})
+}

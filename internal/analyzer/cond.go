@@ -109,13 +109,21 @@ func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState) (flow
 		if f.exprHasDirectIIFE(lhs) {
 			return whenTrue, whenFalse
 		}
-		return f.condBoolConst(lhs, op, val, in, false, nil)
+		prevRecord := f.recordPhaseADiags
+		f.recordPhaseADiags = false
+		t, fl := f.condBoolConst(lhs, op, val, in, false, nil)
+		f.recordPhaseADiags = prevRecord
+		return t, fl
 	}
 	if val, isBool := boolConstVal(f.info, lhs); isBool {
 		if f.exprHasDirectIIFE(rhs) {
 			return whenTrue, whenFalse
 		}
-		return f.condBoolConst(rhs, op, val, in, false, nil)
+		prevRecord := f.recordPhaseADiags
+		f.recordPhaseADiags = false
+		t, fl := f.condBoolConst(rhs, op, val, in, false, nil)
+		f.recordPhaseADiags = prevRecord
+		return t, fl
 	}
 
 	if op == token.EQL {

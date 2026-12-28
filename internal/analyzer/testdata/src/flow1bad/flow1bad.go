@@ -273,6 +273,24 @@ func selectReceiveUnguarded(ch <-chan *S) {
 	}
 }
 
+func selectReceiveSetNilUnguarded(ch <-chan *S) {
+	select {
+	case p := <-ch:
+		p = nil
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func selectReceiveNonDominatingGuard(ch <-chan *S) {
+	select {
+	case p := <-ch:
+		if p == nil {
+			log.Print("nil")
+		}
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
 func selectReceiveOkDoesNotGuard(ch <-chan *S) {
 	select {
 	case p, ok := <-ch:

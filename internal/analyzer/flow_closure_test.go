@@ -1,0 +1,1286 @@
+package analyzer
+
+import "testing"
+
+func TestNestedClosurePrecisionEnclosingKillsChannelsAndBoolConsts(t *testing.T) {
+	files := map[string]string{
+		"nestedclos/nestedclos.go": `package nestedclos
+
+import "runtime"
+
+type S struct{ X int }
+type FnHolder struct{ Fn func() }
+type FactoryHolder struct{ Make func() func() }
+
+type ResetServer struct {
+	fn func()
+}
+
+func (s *ResetServer) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *ResetServer) OnFactory(fn func() func()) {
+	if s != nil && fn != nil {
+		s.fn = fn()
+	}
+}
+
+func (s *ResetServer) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+func run(fn func())               { fn() }
+func runFactory(fn func() func()) { fn()() }
+func mutatePP(_ **S)              {}
+
+// --- nested FuncLit direct vs assigned/returned/sent precision ---
+
+func nestedFuncLitDirectInvocationsStillKill(p1, p2, p3, p4, p5 *S) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil {
+		return
+	}
+	f1 := func() { func() { p1 = nil }() }
+	f1()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	f2 := func() { run(func() { p2 = nil }) }
+	f2()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	f3 := func() { go func() { p3 = nil }() }
+	f3()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	f4 := func() { defer func() { p4 = nil }() }
+	f4()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	f5 := func() {
+		for range func(yield func() bool) {
+			p5 = nil
+			yield()
+		} {
+		}
+	}
+	f5()
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+}
+
+func nestedFuncLitSelfWriteInvokeAndReturn(p, q, r *S) {
+	if p == nil || q == nil || r == nil {
+		return
+	}
+	var cleanup func()
+	runBoth := func() {
+		cleanup = func() { p = nil }
+		cleanup()
+	}
+	runBoth()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	var cleanup2 func()
+	makeAndReturn := func() func() {
+		cleanup2 = func() { q = nil }
+		return cleanup2
+	}
+	fn := makeAndReturn()
+	_ = q.X
+	fn()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	var mk func() func()
+	runFactoryInside := func() {
+		mk = func() func() { return func() { r = nil } }
+		f := mk()
+		f()
+	}
+	runFactoryInside()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+}
+
+func nestedFuncLitFactoriesWrappersAndMethodFlatten(p, q, r, u, v, w *S) {
+	if p == nil || q == nil || r == nil || u == nil || v == nil || w == nil {
+		return
+	}
+	// Multi-level factory: safe until innermost closure runs.
+	makeFactory := func() func() func() {
+		return func() func() {
+			return func() { p = nil }
+		}
+	}
+	f := makeFactory()
+	_ = p.X
+	g := f()
+	_ = p.X
+	g()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Wrapper calling makeReset() without invoking returned closure is safe;
+	// wrapper invoking it or returning it propagates precisely.
+	makeReset := func() func() { return func() { q = nil } }
+	noopWrap := func() {
+		fn := makeReset()
+		_ = fn
+	}
+	noopWrap()
+	_ = q.X
+	passThrough := func() func() { return makeReset() }
+	got := passThrough()
+	_ = q.X
+	got()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Wrapper calling makeReset() and invoking returned closure kills immediately.
+	makeResetR := func() func() { return func() { r = nil } }
+	callWrap := func() {
+		fn := makeResetR()
+		fn()
+	}
+	callWrap()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Passing factory as call argument flattens returnTaint (direct & in closure).
+	makeResetU := func() func() { return func() { u = nil } }
+	runFactory(makeResetU)
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	// Passing factory to method receiver flattens when receiver method runs.
+	makeResetV := func() func() { return func() { v = nil } }
+	srv := &ResetServer{}
+	srv.OnFactory(makeResetV)
+	v = &S{}
+	srv.Reset()
+	_ = v.X // want "pointer \"v\" has a nil check that may not cover this use"
+
+	// Direct call-of-call makeReset()() kills immediately; struct field factory stays precise.
+	var fh FactoryHolder
+	fh.Make = func() func() { return func() { w = nil } }
+	wFn := fh.Make()
+	_ = w.X
+	wFn()
+	_ = w.X // want "pointer \"w\" has a nil check that may not cover this use"
+}
+
+func localFactoryAndNestedAssignmentsPrecision(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	// Outer closure with local factory returning local closure: unused stays safe, used kills.
+	safeLocal := func() {
+		localReset := func() { p = nil }
+		mk := func() func() { return localReset }
+		fn := mk()
+		_ = fn
+	}
+	safeLocal()
+	_ = p.X
+
+	callLocal := func() {
+		localReset := func() { p = nil }
+		mk := func() func() { return localReset }
+		fn := mk()
+		fn()
+	}
+	callLocal()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Doubly-nested assigned closures: safe after setup() and c1(), killed after c2().
+	var c1, c2 func()
+	setup := func() {
+		c1 = func() {
+			c2 = func() { q = nil }
+		}
+	}
+	setup()
+	_ = q.X
+	c1()
+	_ = q.X
+	c2()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Closure storing nested FuncLit in composite literal stays safe until field is called.
+	var h FnHolder
+	var r *S
+	r = &S{}
+	installHolder := func() {
+		h = FnHolder{Fn: func() { r = nil }}
+	}
+	installHolder()
+	_ = r.X
+	h.Fn()
+	_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+}
+
+// --- enclosing kills into nested and doubly-nested FuncLits ---
+
+func enclosingKillsDoublyNestedAndAliases(p, q, r *S) {
+	// Doubly-nested closure calling top-level reset, factory, and indirect *pp = nil.
+	reset := func() { p = nil }
+	makeResetQ := func() func() { return func() { q = nil } }
+	rp := &r
+	outer := func() {
+		inner := func() {
+			if p == nil || q == nil || r == nil || rp == nil {
+				return
+			}
+			reset()
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+			fn := makeResetQ()
+			_ = q.X
+			fn()
+			_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+			mutatePP(rp)
+			_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+		}
+		inner()
+	}
+	outer()
+}
+
+func enclosingKillsOrderIndependenceShadowingAndNoNonNilInheritance(p, q *S) {
+	// Sibling closure assigned AFTER run in source order still kills inside run.
+	var lateReset func()
+	runLate := func() {
+		if p == nil {
+			return
+		}
+		lateReset()
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+	lateReset = func() { p = nil }
+	runLate()
+
+	// Shadowed parameter p is NOT killed by outer lateReset, and outer reset on p
+	// does NOT kill unrelated q inside nested closure.
+	shadowAndUnrelated := func(p *S) {
+		if p == nil || q == nil {
+			return
+		}
+		lateReset()
+		_ = p.X
+		_ = q.X
+	}
+	shadowAndUnrelated(p)
+
+	// No non-nil inheritance: outer guard does NOT carry into nested FuncLit.
+	if p == nil {
+		return
+	}
+	func() {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}()
+}
+
+func enclosingKillsExactUnguardedPPAndValueSpecRangeSelect(p, q, r *S) {
+	// Exact unguarded-pp form reports NG001 on pp AND NG004 on p.
+	pp := &p
+	func() {
+		if p == nil {
+			return
+		}
+		*pp = nil // want "pointer \"pp\" is used in this function but never nil-checked"
+		_ = p.X   // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+
+	// ValueSpec + range + select in enclosing function propagate kills to nested closure.
+	var cbs = []func(){func() { q = nil }}
+	for _, cb := range cbs {
+		func() {
+			if q == nil {
+				return
+			}
+			cb()
+			_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+		}()
+	}
+
+	ch := make(chan func(), 1)
+	ch <- func() { r = nil }
+	select {
+	case fn := <-ch:
+		func() {
+			if r == nil {
+				return
+			}
+			fn()
+			_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+		}()
+	}
+}
+
+// --- channel send/select-receive edge cases & sends inside closures ---
+
+func channelAndSelectTaintVariants(p, q, r, u *S) {
+	if p == nil || q == nil || r == nil || u == nil {
+		return
+	}
+	// Select comma-ok receive closure.
+	ch1 := make(chan func(), 1)
+	ch1 <- func() { p = nil }
+	select {
+	case fn, ok := <-ch1:
+		if ok {
+			fn()
+		}
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Select comma-ok receive address-holder.
+	ch2 := make(chan **S, 1)
+	ch2 <- &q
+	select {
+	case qp, ok := <-ch2:
+		if ok {
+			mutatePP(qp)
+		}
+	}
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+
+	// Select send propagates to channel for subsequent receive.
+	ch3 := make(chan func(), 1)
+	select {
+	case ch3 <- func() { r = nil }:
+	}
+	r = &S{}
+	(<-ch3)()
+	_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+
+	// Send inside closure does NOT kill until received and invoked; same for &u.
+	ch4 := make(chan func(), 1)
+	sendFn := func() { ch4 <- func() { u = nil } }
+	sendFn()
+	_ = u.X
+	(<-ch4)()
+	_ = u.X // want "pointer \"u\" has a nil check that may not cover this use"
+
+	var v *S
+	v = &S{}
+	ch5 := make(chan **S, 1)
+	sendAddr := func() { ch5 <- &v }
+	sendAddr()
+	_ = v.X
+	mutatePP(<-ch5)
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+}
+
+// --- literal bool expressions vs shadowed/named/platform constants ---
+
+func boolConstLiteralVsNamedAndShadowed(p, q, r *S) {
+	// Literal boolean combinations still prune dead branches.
+	if false || !true {
+		_ = p.X
+	}
+	if true == false {
+		_ = p.X
+	}
+	if true != true {
+		_ = p.X
+	}
+	if true && !false {
+		p = &S{}
+	}
+	_ = p.X
+
+	// Short-circuit with platform constant does NOT prune RHS.
+	if runtime.GOOS == "nonexistent" && q.X > 0 { // want "pointer \"q\" is used in this function but never nil-checked"
+		return
+	}
+
+	// Shadowed const named "true" is NOT universe true and must NOT prune.
+	const true = false
+	if true {
+		_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "nestedclos")
+}
+
+func TestClosureSummaryAndStarWriteParity(t *testing.T) {
+	files := map[string]string{
+		"closureparity/closureparity.go": `package closureparity
+
+import "encoding/json"
+
+type S struct {
+	X int
+}
+
+type Config struct {
+	Name string
+}
+
+type ConfigWithAny struct {
+	Name string
+	Meta any
+}
+
+type ConfigBox struct {
+	PP **Config
+}
+
+func (b *ConfigBox) Fill()  {}
+func (b *ConfigBox) Clear() {}
+
+type FnHolder struct {
+	Fn func()
+}
+
+type App struct {
+	Srv *FnHolder
+}
+
+func keep(_ any)                {}
+func mutateConfigPP(_ **Config) {}
+func getPP() **S                { return nil }
+func getConfigPP() **Config     { return nil }
+
+// --- expandTaint & resolveLocalHolderTaint fixpoint ---
+
+func expandTaintChain() {
+	var p *S
+	var cleanup func()
+	setup := func() { cleanup = func() { p = nil } }
+	run := func() { setup(); cleanup() }
+	p = &S{}
+	run()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func expandTaintThreeLevelAndRetRef() {
+	// 3-level nested writes via outer vars.
+	var p1 *S
+	var b1, c1 func()
+	a1 := func() {
+		b1 = func() {
+			c1 = func() { p1 = nil }
+		}
+	}
+	run1 := func() {
+		a1()
+		b1()
+		c1()
+	}
+	p1 = &S{}
+	run1()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// retRef resolved against accumulated write from sibling setup().
+	var p2 *S
+	var makeCleanup func() func()
+	setup2 := func() {
+		makeCleanup = func() func() {
+			return func() { p2 = nil }
+		}
+	}
+	run2 := func() {
+		setup2()
+		fn := makeCleanup()
+		fn()
+	}
+	p2 = &S{}
+	run2()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+}
+
+func iifeThreeLevelLocalChain() {
+	// Case 2: IIFE 3-level local chain a -> b -> c.
+	var p1 *S
+	var run1 func()
+	func() {
+		var c func()
+		b := func() { c = func() { p1 = nil } }
+		a := func() { b(); c() }
+		run1 = func() { a() }
+	}()
+	p1 = &S{}
+	run1()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// IIFE 3-level nested local writes: a writes b which writes c; run calls a, b, c.
+	var p2 *S
+	var run2 func()
+	func() {
+		var b, c func()
+		a := func() {
+			b = func() {
+				c = func() { p2 = nil }
+			}
+		}
+		run2 = func() { a(); b(); c() }
+	}()
+	p2 = &S{}
+	run2()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// IIFE cross-closure local write chain: a writes b (calling c), d writes c (clearing p3).
+	var p3 *S
+	var run3 func()
+	func() {
+		var b, c func()
+		a := func() { b = func() { c() } }
+		d := func() { c = func() { p3 = nil } }
+		run3 = func() { a(); d(); b() }
+	}()
+	p3 = &S{}
+	run3()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	// Non-IIFE nested closure grandparent localWrites propagation.
+	var p4 *S
+	var run4 func()
+	outer := func() {
+		var c func()
+		a := func() {
+			b := func() { c = func() { p4 = nil } }
+			b()
+		}
+		run4 = func() { a(); c() }
+	}
+	outer()
+	p4 = &S{}
+	run4()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+}
+
+// --- Exact *qq star-base resolution ---
+
+func exactStarBaseClean(b []byte, n int) {
+	// Case (a): captured outer qq := &q written via *qq = nil must not kill a.
+	var a, q *Config
+	_ = json.Unmarshal(b, &a)
+	if a == nil {
+		return
+	}
+	qq := &q
+	clear := func() {
+		if qq != nil {
+			*qq = nil
+		}
+	}
+	clear()
+	_ = a.Name
+
+	// Local qq := &q inside closure must stay clean.
+	clearLocal := func() {
+		lqq := &q
+		*lqq = nil
+	}
+	clearLocal()
+	_ = a.Name
+
+	// Closure-local var c + *cc = nil must stay clean.
+	clearOwn := func() {
+		var c *Config
+		cc := &c
+		*cc = nil
+	}
+	clearOwn()
+	_ = a.Name
+
+	// ConfigWithAny with local qq := &q must stay clean.
+	var aAny, qAny *ConfigWithAny
+	_ = json.Unmarshal(b, &aAny)
+	if aAny == nil {
+		return
+	}
+	clearAny := func() {
+		lqq := &qAny
+		*lqq = nil
+	}
+	clearAny()
+	_ = aAny.Name
+
+	// Guaranteed non-nil write *aa = &Config{} inside closure preserves nonNil.
+	aa := &a
+	setNonNil := func() {
+		if aa != nil {
+			*aa = &Config{}
+		}
+	}
+	setNonNil()
+	_ = a.Name
+
+	// Loop containing *qq = nil must not mark a as loop-reassigned.
+	for i := 0; i < n; i++ {
+		*qq = nil
+	}
+	_ = a.Name
+}
+
+func exactStarBasePostUse(a1, a2, a3 *S) {
+	// Case (b): *qq = nil writes q, not a1 -> post-use NG004 (not NG001).
+	var q1 *S
+	qq1 := &q1
+	_ = a1.X // want "pointer \"a1\" has a nil check that may not cover this use"
+	*qq1 = nil
+	if a1 == nil {
+		return
+	}
+	keep(&a1)
+
+	// Positive control: *aa2 = nil DOES write a2 -> NG001.
+	aa2 := &a2
+	_ = a2.X // want "pointer \"a2\" is used in this function but never nil-checked"
+	*aa2 = nil
+	if a2 == nil {
+		return
+	}
+	keep(&a2)
+
+	// Positive control: *unk = nil unconditionally between use and check -> NG001.
+	unk := getPP()
+	if unk == nil {
+		return
+	}
+	_ = a3.X // want "pointer \"a3\" is used in this function but never nil-checked"
+	*unk = nil
+	if a3 == nil {
+		return
+	}
+	keep(&a3)
+}
+
+func exactStarBasePositiveControls(b []byte) {
+	// aa := &a; clear := func() { *aa = nil } -> NG004.
+	var a1 *Config
+	_ = json.Unmarshal(b, &a1)
+	if a1 == nil {
+		return
+	}
+	aa1 := &a1
+	clear1 := func() {
+		if aa1 != nil {
+			*aa1 = nil
+		}
+	}
+	clear1()
+	_ = a1.Name // want "pointer \"a1\" has a nil check that may not cover this use"
+
+	// unknownPP := getConfigPP(); clear := func() { *unknownPP = nil } -> NG004.
+	var a2 *Config
+	_ = json.Unmarshal(b, &a2)
+	if a2 == nil {
+		return
+	}
+	unknownPP := getConfigPP()
+	clear2 := func() {
+		if unknownPP != nil {
+			*unknownPP = nil
+		}
+	}
+	clear2()
+	_ = a2.Name // want "pointer \"a2\" has a nil check that may not cover this use"
+
+	// Reassigning qq from &q to &a between calls: first call clean, second kills a3.
+	var a3, q3 *Config
+	_ = json.Unmarshal(b, &a3)
+	if a3 == nil {
+		return
+	}
+	qq3 := &q3
+	clear3 := func() {
+		if qq3 != nil {
+			*qq3 = nil
+		}
+	}
+	clear3()
+	_ = a3.Name
+	qq3 = &a3
+	clear3()
+	_ = a3.Name // want "pointer \"a3\" has a nil check that may not cover this use"
+}
+
+// --- summarizeFuncLit ref-copy aliases & captured outer roots ---
+
+func closureRefCopyAliases() {
+	// Case: alias := h; alias.Fn = func() { p = nil }
+	var p1 *S
+	h1 := &FnHolder{}
+	install1 := func() {
+		alias := h1
+		if alias != nil {
+			alias.Fn = func() { p1 = nil }
+		}
+	}
+	install1()
+	p1 = &S{}
+	h1.Fn()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// Chained: a1 := h; a2 := a1; a2.Fn = ...
+	var p2 *S
+	h2 := &FnHolder{}
+	install2 := func() {
+		a1 := h2
+		a2 := a1
+		if a2 != nil {
+			a2.Fn = func() { p2 = nil }
+		}
+	}
+	install2()
+	p2 = &S{}
+	h2.Fn()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Selector path: alias := app.Srv; alias.Fn = ...
+	var p3 *S
+	app3 := &App{Srv: &FnHolder{}}
+	install3 := func() {
+		if app3 == nil {
+			return
+		}
+		alias := app3.Srv
+		if alias != nil {
+			alias.Fn = func() { p3 = nil }
+		}
+	}
+	install3()
+	p3 = &S{}
+	app3.Srv.Fn()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	// Composite literal capturing outer root: w := &App{Srv: outerSrv}; w.Srv.Fn = ...
+	var p4 *S
+	outerSrv4 := &FnHolder{}
+	install4 := func() {
+		w := &App{Srv: outerSrv4}
+		w.Srv.Fn = func() { p4 = nil }
+	}
+	install4()
+	p4 = &S{}
+	outerSrv4.Fn()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	// Reading tainted outer holder through alias inside closure.
+	var p5 *S
+	h5 := &FnHolder{}
+	h5.Fn = func() { p5 = nil }
+	run5 := func() {
+		alias := h5
+		if alias != nil {
+			alias.Fn()
+		}
+	}
+	p5 = &S{}
+	run5()
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	// Clean negative control: writing unrelated local holder does not taint h6.Fn.
+	var p6 *S
+	h6 := &FnHolder{Fn: func() {}}
+	install6 := func() {
+		other := &FnHolder{}
+		other.Fn = func() { p6 = nil }
+		_ = other
+	}
+	install6()
+	p6 = &S{}
+	h6.Fn()
+	_ = p6.X
+
+	// Flow-insensitive closure summary: alias rebound after aliasing h7 is
+	// conservatively treated as still potentially aliasing h7 (no false negative).
+	var p7 *S
+	h7 := &FnHolder{}
+	install7 := func() {
+		alias := h7
+		alias = &FnHolder{}
+		alias.Fn = func() { p7 = nil }
+	}
+	install7()
+	p7 = &S{}
+	h7.Fn()
+	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+}
+
+// --- Inline vs Closure parity for unknown-address call arguments ---
+
+func inlineClosureAddrParity(b []byte, nonAddrA1, nonAddrA2 *Config) {
+	// Inline: addr-taken guarded a1 + pp := getConfigPP(); mutateConfigPP(pp) -> NG004.
+	var a1 *Config
+	_ = json.Unmarshal(b, &a1)
+	if a1 == nil {
+		return
+	}
+	pp1 := getConfigPP()
+	mutateConfigPP(pp1)
+	_ = a1.Name // want "pointer \"a1\" has a nil check that may not cover this use"
+
+	// Stored closure: identical pattern -> NG004.
+	var a2 *Config
+	_ = json.Unmarshal(b, &a2)
+	if a2 == nil {
+		return
+	}
+	run2 := func() {
+		pp2 := getConfigPP()
+		mutateConfigPP(pp2)
+	}
+	run2()
+	_ = a2.Name // want "pointer \"a2\" has a nil check that may not cover this use"
+
+	// Inline method receiver widened via Fill() then Clear() -> NG004.
+	var a3 *Config
+	_ = json.Unmarshal(b, &a3)
+	if a3 == nil {
+		return
+	}
+	var box3 ConfigBox
+	box3.Fill()
+	box3.Clear()
+	_ = a3.Name // want "pointer \"a3\" has a nil check that may not cover this use"
+
+	// Clean control inline: nonAddrA1 is NOT address-taken -> clean.
+	if nonAddrA1 == nil {
+		return
+	}
+	ppClean1 := getConfigPP()
+	mutateConfigPP(ppClean1)
+	_ = nonAddrA1.Name
+
+	// Clean control stored closure: nonAddrA2 is NOT address-taken -> clean.
+	if nonAddrA2 == nil {
+		return
+	}
+	runClean2 := func() {
+		ppClean2 := getConfigPP()
+		mutateConfigPP(ppClean2)
+	}
+	runClean2()
+	_ = nonAddrA2.Name
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "closureparity")
+}
+
+func TestClosureSummaryParityEdgeCases(t *testing.T) {
+	files := map[string]string{
+		"closureparityedge/edge.go": `package closureparityedge
+
+import (
+	"encoding/json"
+	"unsafe"
+)
+
+type S struct {
+	X int
+}
+
+type Config struct {
+	Name string
+}
+
+type ConfigBox struct {
+	PP **Config
+}
+
+func (b *ConfigBox) Clear() {}
+
+type FnHolder struct {
+	Fn func()
+}
+
+type App struct {
+	Srv *FnHolder
+}
+
+func getConfigPP() **Config { return nil }
+
+// Nested closures using localStarWrites across 2 and 3 levels, plus outer addrRef & param.
+func nestedClosureLocalStarWrites(b []byte) {
+	var a, q *Config
+	_ = json.Unmarshal(b, &a)
+	if a == nil {
+		return
+	}
+	// Clean: enclosing closure defines qq := &q, inner writes *qq = nil.
+	outerClean := func() {
+		qq := &q
+		inner := func() {
+			if qq != nil {
+				*qq = nil
+			}
+		}
+		inner()
+	}
+	outerClean()
+	_ = a.Name
+
+	// Positive: enclosing closure defines qq := &a, 3-level inner writes *qq = nil -> NG004.
+	var a2 *Config
+	_ = json.Unmarshal(b, &a2)
+	if a2 == nil {
+		return
+	}
+	outer3 := func() {
+		qq := &a2
+		mid := func() {
+			inner := func() {
+				if qq != nil {
+					*qq = nil
+				}
+			}
+			inner()
+		}
+		mid()
+	}
+	outer3()
+	_ = a2.Name // want "pointer \"a2\" has a nil check that may not cover this use"
+
+	// Positive: enclosing closure receives param pp **Config -> NG004.
+	var a3 *Config
+	_ = json.Unmarshal(b, &a3)
+	if a3 == nil {
+		return
+	}
+	outerParam := func(pp **Config) {
+		inner := func() {
+			if pp != nil {
+				*pp = nil
+			}
+		}
+		inner()
+	}
+	outerParam(getConfigPP())
+	_ = a3.Name // want "pointer \"a3\" has a nil check that may not cover this use"
+
+	// Outer qq forwarded through enclosing closure local copy into inner star write.
+	var a4, q4 *Config
+	_ = json.Unmarshal(b, &a4)
+	if a4 == nil {
+		return
+	}
+	outerQQ := &q4
+	outerFwd := func() {
+		localQQ := outerQQ
+		inner := func() {
+			if localQQ != nil {
+				*localQQ = nil
+			}
+		}
+		inner()
+	}
+	outerFwd()
+	_ = a4.Name
+	outerQQ = &a4
+	outerFwd()
+	_ = a4.Name // want "pointer \"a4\" has a nil check that may not cover this use"
+}
+
+// IIFE localStarWrites, retRefs against matchWrites, and method receiver prefix addr writes.
+func iifeStarWritesAndRetRefs(b []byte) {
+	var a1, q1 *Config
+	_ = json.Unmarshal(b, &a1)
+	if a1 == nil {
+		return
+	}
+	var clearClean func()
+	func() {
+		qq := &q1
+		clearClean = func() {
+			if qq != nil {
+				*qq = nil
+			}
+		}
+	}()
+	clearClean()
+	_ = a1.Name
+
+	// IIFE local qq written by setup closure and dereferenced by clear closure -> NG004.
+	var a2 *Config
+	_ = json.Unmarshal(b, &a2)
+	if a2 == nil {
+		return
+	}
+	var run2 func()
+	func() {
+		var qq **Config
+		setup := func() { qq = &a2 }
+		clear := func() {
+			if qq != nil {
+				*qq = nil
+			}
+		}
+		run2 = func() { setup(); clear() }
+	}()
+	run2()
+	_ = a2.Name // want "pointer \"a2\" has a nil check that may not cover this use"
+
+	// IIFE local unknown qq -> fallback kills a3 -> NG004.
+	var a3 *Config
+	_ = json.Unmarshal(b, &a3)
+	if a3 == nil {
+		return
+	}
+	var clear3 func()
+	func() {
+		qq := getConfigPP()
+		clear3 = func() {
+			if qq != nil {
+				*qq = nil
+			}
+		}
+	}()
+	clear3()
+	_ = a3.Name // want "pointer \"a3\" has a nil check that may not cover this use"
+
+	// IIFE local box aliased by outerBox (localToOuter) + localStarWrites -> clean for &q4, kills &a4.
+	var a4, q4 *Config
+	_ = json.Unmarshal(b, &a4)
+	if a4 == nil {
+		return
+	}
+	var outerBox *ConfigBox
+	var clear4 func()
+	func() {
+		var box ConfigBox
+		outerBox = &box
+		clear4 = func() {
+			if box.PP != nil {
+				*box.PP = nil
+			}
+		}
+	}()
+	outerBox.PP = &q4
+	clear4()
+	_ = a4.Name
+	outerBox.PP = &a4
+	clear4()
+	_ = a4.Name // want "pointer \"a4\" has a nil check that may not cover this use"
+
+	// IIFE local retRef resolved against matchWrites.
+	var p5 *S
+	var run5 func()
+	func() {
+		var makeC func() func()
+		b5 := func() {
+			makeC = func() func() {
+				return func() { p5 = nil }
+			}
+		}
+		a5 := func() {
+			b5()
+			fn := makeC()
+			fn()
+		}
+		run5 = func() { a5() }
+	}()
+	p5 = &S{}
+	run5()
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	// IIFE local box with prefix write (box.PP = &a6) + box.Clear() -> NG004.
+	var a6 *Config
+	_ = json.Unmarshal(b, &a6)
+	if a6 == nil {
+		return
+	}
+	var run6 func()
+	func() {
+		box := &ConfigBox{}
+		setup := func() {
+			if box != nil {
+				box.PP = &a6
+			}
+		}
+		run6 = func() {
+			setup()
+			if box != nil {
+				box.Clear()
+			}
+		}
+	}()
+	run6()
+	_ = a6.Name // want "pointer \"a6\" has a nil check that may not cover this use"
+}
+
+// expandTaint with aliases, writes feeding resolveStarWrites, and returned closure resolution.
+func expandTaintAliasesAndStarWrites(b []byte) {
+	// setup writes qq = qqSrc (addrRef) and clear writes *qq = nil inside run.
+	var a1 *Config
+	_ = json.Unmarshal(b, &a1)
+	if a1 == nil {
+		return
+	}
+	qqSrc := &a1
+	var qq **Config
+	setup1 := func() { qq = qqSrc }
+	clear1 := func() {
+		if qq != nil {
+			*qq = nil
+		}
+	}
+	run1 := func() { setup1(); clear1() }
+	run1()
+	_ = a1.Name // want "pointer \"a1\" has a nil check that may not cover this use"
+
+	// Aliased outer holder in expandTaint: h2 := h1; setup writes h2.Fn; run calls h1.Fn.
+	var p2 *S
+	h1 := &FnHolder{}
+	h2 := h1
+	setup2 := func() {
+		if h2 != nil {
+			h2.Fn = func() { p2 = nil }
+		}
+	}
+	run2 := func() {
+		setup2()
+		if h1 != nil {
+			h1.Fn()
+		}
+	}
+	p2 = &S{}
+	run2()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Aliased ConfigBox with setup writing b2.PP = &a3 and run calling b1.Clear() -> NG004.
+	var a3 *Config
+	_ = json.Unmarshal(b, &a3)
+	if a3 == nil {
+		return
+	}
+	b1 := &ConfigBox{}
+	b2 := b1
+	setup3 := func() {
+		if b2 != nil {
+			b2.PP = &a3
+		}
+	}
+	run3 := func() {
+		setup3()
+		if b1 != nil {
+			b1.Clear()
+		}
+	}
+	run3()
+	_ = a3.Name // want "pointer \"a3\" has a nil check that may not cover this use"
+
+	// makeRun calls setup() and returns func() { cleanup() } -> resolves returns against writes.
+	var p4 *S
+	var cleanup4 func()
+	setup4 := func() { cleanup4 = func() { p4 = nil } }
+	makeRun4 := func() func() {
+		setup4()
+		return func() { cleanup4() }
+	}
+	p4 = &S{}
+	fn4 := makeRun4()
+	fn4()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+}
+
+// recordLitAliases forms: positional struct, slice/map composite lits, type switch, nested closure localWrites, unsafe.Pointer.
+func recordLitAliasesAndUnsafeFallback(b []byte, n int) {
+	// Positional struct composite literal: &App{outerSrv}.
+	var p1 *S
+	outer1 := &FnHolder{}
+	install1 := func() {
+		w := &App{outer1}
+		w.Srv.Fn = func() { p1 = nil }
+	}
+	install1()
+	p1 = &S{}
+	outer1.Fn()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// Slice composite literal: []*FnHolder{outer2}.
+	var p2 *S
+	outer2 := &FnHolder{}
+	install2 := func() {
+		xs := []*FnHolder{outer2}
+		xs[0].Fn = func() { p2 = nil }
+	}
+	install2()
+	p2 = &S{}
+	outer2.Fn()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Map composite literal: map[int]*FnHolder{0: outer3}.
+	var p3 *S
+	outer3 := &FnHolder{}
+	install3 := func() {
+		m := map[int]*FnHolder{0: outer3}
+		m[0].Fn = func() { p3 = nil }
+	}
+	install3()
+	p3 = &S{}
+	outer3.Fn()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	// Type switch + type conversion alias inside closure.
+	var p4 *S
+	outer4 := &FnHolder{}
+	install4 := func() {
+		var x any = (*FnHolder)(outer4)
+		switch v := x.(type) {
+		case *FnHolder:
+			if v != nil {
+				v.Fn = func() { p4 = nil }
+			}
+		}
+	}
+	install4()
+	p4 = &S{}
+	outer4.Fn()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	// Nested closure writing through enclosing closure's alias to captured outer root.
+	var p5 *S
+	outer5 := &FnHolder{}
+	var install5 func()
+	makeInstall5 := func() {
+		alias := outer5
+		install5 = func() {
+			if alias != nil {
+				alias.Fn = func() { p5 = nil }
+			}
+		}
+	}
+	makeInstall5()
+	install5()
+	p5 = &S{}
+	outer5.Fn()
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	// Direct unsafe.Pointer conversion in closure star write -> fallback kills a6 -> NG004.
+	var a6 *Config
+	_ = json.Unmarshal(b, &a6)
+	if a6 == nil {
+		return
+	}
+	var addr uintptr
+	clearUnsafe := func() {
+		*(*(*Config))(unsafe.Pointer(addr)) = nil
+	}
+	clearUnsafe()
+	_ = a6.Name // want "pointer \"a6\" has a nil check that may not cover this use"
+
+	// Loop with unknown *unk = nil falls back via forEachStarWriteTarget -> NG004.
+	var a7 *Config
+	_ = json.Unmarshal(b, &a7)
+	if a7 == nil {
+		return
+	}
+	unk := getConfigPP()
+	if unk == nil {
+		return
+	}
+	for i := 0; i < n; i++ {
+		*unk = nil
+	}
+	_ = a7.Name // want "pointer \"a7\" has a nil check that may not cover this use"
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "closureparityedge")
+}

@@ -672,6 +672,16 @@ func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 	clearBitInLinkMap(s.provenFalseOkLinks, pid)
 }
 
+// promoteErrLink, promoteOkLink, and promoteFalseOkLink intentionally subtract
+// knownNil from policy-trusted err/ok/falseOk links rather than clearing those
+// links on nil-comparison edges: by the semilattice join law K <= P ⊔ K, any
+// strictly monotone promotion that rejects known-nil branches (such as
+// `if res == nil { if err == nil { _ = res.X } }`) would also reject the
+// idiomatic `if res != nil { defer res.Close() }; if err != nil { return }`
+// diamond join (P ⊔ K). Accumulating joins (`inStates[B] = meet(inStates[B], edge)`)
+// still guarantee finite fixpoint termination, and Phase-A unguarded-use
+// observation union (`emitPhaseAOnlyUses`) preserves soundness across loop
+// headers where iteration 1 enters with knownNil before a back-edge drops it.
 func (s *flowState) promoteErrLink(obj types.Object) {
 	if s.errLinks == nil {
 		return
@@ -1530,6 +1540,33 @@ func unwrapPtrIdent(info *types.Info, expr ast.Expr) *ast.Ident {
 		}
 		tv, ok := info.Types[call.Fun]
 		if !ok || !tv.IsType() || !isPointerOrUnsafePointer(tv.Type) {
+			break
+		}
+		expr = call.Args[0]
+	}
+	id := baseIdentOf(expr)
+	if id == nil || !isPointerIdent(info, id) {
+		return nil
+	}
+	return id
+}
+
+// unwrapPtrIdentForCopy strips parentheses and single-argument concrete
+// pointer type conversions (e.g. (*S)(p), NamedSPtr(p)) without crossing
+// unsafe.Pointer or interface conversions, returning the underlying pointer
+// variable identifier if expr resolves to one.
+func unwrapPtrIdentForCopy(info *types.Info, expr ast.Expr) *ast.Ident {
+	if info == nil {
+		return nil
+	}
+	for {
+		expr = unwrapParen(expr)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			break
+		}
+		tv, ok := info.Types[call.Fun]
+		if !ok || !tv.IsType() || !isPointerType(tv.Type) {
 			break
 		}
 		expr = call.Args[0]

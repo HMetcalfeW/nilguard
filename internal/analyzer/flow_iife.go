@@ -1100,6 +1100,9 @@ func (f *funcFlow) funcObjMayRecover(fn *types.Func) bool {
 	if fn == nil {
 		return true
 	}
+	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
+		return true
+	}
 	if callsRecover, known := f.samePkgFuncCallsRecover(fn); known {
 		return callsRecover
 	}
@@ -1149,7 +1152,7 @@ func (f *funcFlow) samePkgFuncCallsRecover(fn *types.Func) (callsRecover, known 
 // false (while remaining conservatively treated by deferCallMayRecover for
 // explicit panics).
 func (f *funcFlow) deferHasExplicitRecover(call *ast.CallExpr) bool {
-	if call == nil || !isRealCall(f.info, call) {
+	if f == nil || f.info == nil || call == nil || !isRealCall(f.info, call) {
 		return false
 	}
 	fun := unwrapFuncExpr(f.info, call.Fun)
@@ -1189,13 +1192,17 @@ func (f *funcFlow) deferHasExplicitRecover(call *ast.CallExpr) bool {
 }
 
 // deferCallMayRecover reports whether call inside an IIFE can recover a panic
-// thrown by the IIFE, refining package-level deferCallMayRecover using
-// same-package concrete function/method declarations (where a body without a
-// direct builtin recover() call cannot recover caller panics per the Go spec),
-// context.CancelFunc / context.CancelCauseFunc callees, and local func-typed
-// variables whose visible assignments are all provably non-recovering.
+// thrown by the IIFE. Per the Go spec, builtins (including direct defer
+// recover()) cannot recover, deferred FuncLits can recover only when their own
+// body calls builtin recover(), same-package concrete functions/methods without
+// a direct builtin recover() call cannot recover caller panics, context cancel
+// functions and concrete stdlib cleanup functions/methods do not recover caller
+// panics, and local func-typed variables whose visible assignments are all
+// provably non-recovering do not recover. Interface methods (including stdlib
+// interfaces like io.Closer.Close) and unknown/user functions/methods are
+// treated conservatively as potentially recovering.
 func (f *funcFlow) deferCallMayRecover(call *ast.CallExpr) bool {
-	if call == nil || !isRealCall(f.info, call) {
+	if f == nil || f.info == nil || call == nil || !isRealCall(f.info, call) {
 		return false
 	}
 	fun := unwrapFuncExpr(f.info, call.Fun)
@@ -1232,19 +1239,6 @@ func (f *funcFlow) deferCallMayRecover(call *ast.CallExpr) bool {
 	return !isContextCancelFuncType(f.info.TypeOf(fun))
 }
 
-// deferHasExplicitRecover reports whether call is a deferred FuncLit whose own
-// body (excluding nested FuncLits) invokes builtin recover().
-func deferHasExplicitRecover(info *types.Info, call *ast.CallExpr) bool {
-	if info == nil || call == nil {
-		return false
-	}
-	lit, ok := unwrapFuncExpr(info, call.Fun).(*ast.FuncLit)
-	if !ok {
-		return false
-	}
-	return funcLitCallsRecover(info, lit)
-}
-
 func funcLitCallsRecover(info *types.Info, lit *ast.FuncLit) bool {
 	if lit == nil {
 		return false
@@ -1273,29 +1267,6 @@ func blockCallsRecover(info *types.Info, body *ast.BlockStmt) bool {
 		return true
 	})
 	return found
-}
-
-// deferCallMayRecover reports whether a deferred call inside an IIFE can
-// recover a panic thrown by the IIFE. Per the Go spec, builtins (including
-// direct defer recover()) cannot recover, deferred FuncLits can recover only
-// when their own body calls builtin recover(), context.CancelFunc /
-// context.CancelCauseFunc callees and known stdlib cleanup packages/methods
-// do not recover caller panics; unknown/user functions and methods (e.g.
-// defer catchPanic(), defer s.handlePanic()) are treated conservatively.
-func deferCallMayRecover(info *types.Info, call *ast.CallExpr) bool {
-	if info == nil || call == nil || !isRealCall(info, call) {
-		return false
-	}
-	fun := unwrapFuncExpr(info, call.Fun)
-	if lit, ok := fun.(*ast.FuncLit); ok {
-		return funcLitCallsRecover(info, lit)
-	}
-	if fn, _ := calleeFunc(info, call); fn != nil {
-		if fn.Pkg() != nil && isNonRecoveringStdlibPkg(stripVendor(fn.Pkg().Path())) {
-			return false
-		}
-	}
-	return !isContextCancelFuncType(info.TypeOf(fun))
 }
 
 func isNonRecoveringStdlibPkg(pkgPath string) bool {
@@ -1423,7 +1394,7 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 					subEntry.setProvenNonNil(paramPID)
 				} else if isNilExpr(f.info, arg) {
 					subEntry.knownNil.set(paramPID)
-				} else if srcID := unwrapPtrIdent(f.info, arg); srcID != nil {
+				} else if srcID := unwrapPtrIdentForCopy(f.info, arg); srcID != nil {
 					if srcPID, found := f.paths.lookupVar(f.info.ObjectOf(srcID)); found {
 						if outerState.nonNil.has(srcPID) {
 							if outerState.policyTrusted.has(srcPID) {
