@@ -1559,3 +1559,112 @@ func typedNilPointerAndErrorGuardsSafe(p, q, r *S) {
 		_ = res2.X
 	}
 }
+
+// --- Unequal-edge knownNil transfer, slice-to-array-ptr, non-recovering defers, monotonicity ---
+
+type Byte4Ptr *[4]byte
+
+func ptrNeqKnownNilSafe(p, q *S) {
+	if q == nil && p != q {
+		_ = p.X
+	}
+
+	var zero *S
+	if p != zero {
+		_ = p.X
+	}
+	if zero != p {
+		_ = p.X
+	}
+
+	switch p {
+	case zero:
+		return
+	default:
+		_ = p.X
+	}
+}
+
+func ptrEqKnownNilEarlyReturnSafe(p *S) {
+	var zero *S
+	if p == zero {
+		return
+	}
+	_ = p.X
+}
+
+func sliceToNonEmptyArrayPtrSafe(s []byte) {
+	p := (*[4]byte)(s)
+	_ = *p
+
+	p2 := Byte4Ptr(s)
+	_ = *p2
+}
+
+func cleanupOnly()         {}
+func (s *S) cleanupOnlyM() {}
+func riskyHelper()         {}
+
+func directIIFENonRecoveringSamePkgAndLocalDefersSafe(bad bool) {
+	var p1 *S
+	func() {
+		defer cleanupOnly()
+		riskyHelper()
+		p1 = &S{}
+	}()
+	_ = p1.X
+
+	var p2 *S
+	func() {
+		defer cleanupOnly()
+		if bad {
+			panic("unrecovered")
+		}
+		p2 = &S{}
+	}()
+	_ = p2.X
+
+	var p3 *S
+	func() {
+		s := &S{}
+		defer s.cleanupOnlyM()
+		riskyHelper()
+		p3 = &S{}
+	}()
+	_ = p3.X
+
+	var p4 *S
+	cleanupFn := func() {}
+	func() {
+		defer cleanupFn()
+		riskyHelper()
+		p4 = &S{}
+	}()
+	_ = p4.X
+}
+
+func errLinkNilCheckMonotonicitySafe(cond bool) {
+	res1, err1 := open()
+	if res1 == nil {
+		log.Print("nil")
+	}
+	if err1 != nil {
+		return
+	}
+	_ = res1.X
+
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	if cond {
+		log.Print("merge")
+	}
+	if res2 == nil {
+		log.Print("nil")
+	}
+	if err2 != nil {
+		return
+	}
+	_ = res2.X
+}

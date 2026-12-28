@@ -119,9 +119,9 @@ func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState) (flow
 	}
 
 	if op == token.EQL {
-		f.applyPtrEq(lhs, rhs, in, &whenTrue)
+		f.applyPtrEq(lhs, rhs, in, &whenTrue, &whenFalse)
 	} else {
-		f.applyPtrEq(lhs, rhs, in, &whenFalse)
+		f.applyPtrEq(lhs, rhs, in, &whenFalse, &whenTrue)
 	}
 	return whenTrue, whenFalse
 }
@@ -154,33 +154,35 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 	}
 }
 
-func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenTrue *flowState) {
+func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenEq, whenNeq *flowState) {
 	lhsID, rhsID := unwrapPtrIdent(f.info, lhs), unwrapPtrIdent(f.info, rhs)
 	if lhsID == nil || rhsID == nil {
 		return
 	}
 	lhsPID, okL := f.paths.lookupVar(f.info.ObjectOf(lhsID))
 	rhsPID, okR := f.paths.lookupVar(f.info.ObjectOf(rhsID))
-	if !okL || !okR {
+	if !okL || !okR || lhsPID == rhsPID {
 		return
 	}
 	if in.nonNil.has(rhsPID) {
 		if in.policyTrusted.has(rhsPID) {
-			whenTrue.setPolicyTrustedNonNil(lhsPID)
+			whenEq.setPolicyTrustedNonNil(lhsPID)
 		} else {
-			whenTrue.setProvenNonNil(lhsPID)
+			whenEq.setProvenNonNil(lhsPID)
 		}
 	} else if in.knownNil.has(rhsPID) {
-		whenTrue.revokeAndMarkKnownNil(lhsPID)
+		whenEq.revokeAndMarkKnownNil(lhsPID)
+		whenNeq.setProvenNonNil(lhsPID)
 	}
 	if in.nonNil.has(lhsPID) {
 		if in.policyTrusted.has(lhsPID) {
-			whenTrue.setPolicyTrustedNonNil(rhsPID)
+			whenEq.setPolicyTrustedNonNil(rhsPID)
 		} else {
-			whenTrue.setProvenNonNil(rhsPID)
+			whenEq.setProvenNonNil(rhsPID)
 		}
 	} else if in.knownNil.has(lhsPID) {
-		whenTrue.revokeAndMarkKnownNil(rhsPID)
+		whenEq.revokeAndMarkKnownNil(rhsPID)
+		whenNeq.setProvenNonNil(rhsPID)
 	}
 }
 

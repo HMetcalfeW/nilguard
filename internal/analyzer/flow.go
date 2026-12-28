@@ -171,9 +171,11 @@ func (t *starWriteTable) keyOf(id pathID) (starWriteKey, bool) {
 }
 
 type flowTypeCaches struct {
-	closure     map[types.Type]bool
-	addr        map[types.Type]bool
-	mutableAddr map[types.Type]bool
+	closure         map[types.Type]bool
+	addr            map[types.Type]bool
+	mutableAddr     map[types.Type]bool
+	pkgFuncRecovers map[*types.Func]bool
+	pkgFuncBuilt    bool
 }
 
 func newFlowTypeCaches() *flowTypeCaches {
@@ -638,8 +640,17 @@ func (s *flowState) revokePolicyTrusted(pid pathID) {
 	clearBitInLinkMap(s.provenFalseOkLinks, pid)
 }
 
+// revokeAndMarkKnownNil demotes a policy-trusted non-nil bit and marks pid as
+// knownNil on a nil-comparison edge while preserving err/ok links consistently
+// whether pid was already PolicyTrusted or still pending its link. This keeps
+// transfer and CFG merges monotone while knownNil blocks err/ok promotion on
+// the nil branch and fall-through merges drop nonNil unless a later err/ok
+// guard re-establishes it.
 func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
-	s.revokePolicyTrusted(pid)
+	if s.policyTrusted.has(pid) {
+		s.nonNil.clear(pid)
+		s.policyTrusted.clear(pid)
+	}
 	s.knownNil.set(pid)
 }
 
@@ -934,9 +945,9 @@ func meetFlowState(a, b flowState) flowState {
 		knownNil:           kn,
 		priorNilCheck:      prior,
 		maskedPriorCheck:   maskedPrior,
-		errLinks:           meetLinkMaps(a.errLinks, b.errLinks, a.nonNil, b.nonNil, nn),
-		okLinks:            meetLinkMaps(a.okLinks, b.okLinks, a.nonNil, b.nonNil, nn),
-		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, a.nonNil, b.nonNil, nn),
+		errLinks:           meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven, outProven),
+		okLinks:            meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven, outProven),
+		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, aProven, bProven, outProven),
 		provenOkLinks:      meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven, outProven),
 		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, outProven),
 		trueNilLinks:       meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, kn),
@@ -1292,6 +1303,8 @@ type funcFlow struct {
 	closureTypeCache      map[types.Type]bool
 	addrTypeCache         map[types.Type]bool
 	mutableAddrTypeCache  map[types.Type]bool
+	typeCaches            *flowTypeCaches
+	recoverVars           map[types.Object]bool
 	hasHolderAddr         bool
 	mayFlowTaint          flowState
 	iifeDepth             int
@@ -1342,6 +1355,7 @@ type enclosingKillSummary struct {
 	holderReturns      map[holderKey]holderTaint
 	addrHolders        map[holderKey]bitSet
 	holderAliases      map[holderKey]bitSet
+	recoverVars        map[types.Object]bool
 }
 
 func (e *enclosingKillSummary) hasEffect() bool {
@@ -1355,7 +1369,8 @@ func (e *enclosingKillSummary) hasEffect() bool {
 		len(e.holderWrites) > 0 ||
 		len(e.holderReturns) > 0 ||
 		len(e.addrHolders) > 0 ||
-		len(e.holderAliases) > 0
+		len(e.holderAliases) > 0 ||
+		len(e.recoverVars) > 0
 }
 
 type funcFlowResult struct {
@@ -1420,6 +1435,7 @@ func checkFuncWithCache(
 		closureTypeCache:     typeCaches.closure,
 		addrTypeCache:        typeCaches.addr,
 		mutableAddrTypeCache: typeCaches.mutableAddr,
+		typeCaches:           typeCaches,
 		emitted:              make(map[emittedKey]bool),
 		emittedPluginLine:    make(map[emittedLineKey]bool),
 	}
@@ -1427,6 +1443,9 @@ func checkFuncWithCache(
 	if enclosing != nil {
 		for _, obj := range enclosing.addrTakenObjs {
 			f.recordAddrTakenObj(obj)
+		}
+		for obj := range enclosing.recoverVars {
+			f.markRecoverVar(obj)
 		}
 	}
 
@@ -1495,6 +1514,51 @@ func checkFuncWithCache(
 func (f *funcFlow) prescan(body *ast.BlockStmt) {
 	var funcLits []*ast.FuncLit
 	skipNilCompare := make(map[*ast.BinaryExpr]bool)
+	type recoverCopyEdge struct {
+		dst, src types.Object
+	}
+	var recoverCopies []recoverCopyEdge
+	recordRecoverAssign := func(lhs, rhs ast.Expr) {
+		id := baseIdentOf(lhs)
+		if id == nil || id.Name == "_" {
+			return
+		}
+		lhsObj := f.info.ObjectOf(id)
+		if lhsObj == nil || lhsObj.Type() == nil {
+			return
+		}
+		if _, isSig := types.Unalias(lhsObj.Type()).Underlying().(*types.Signature); !isSig {
+			return
+		}
+		switch e := unwrapCallTarget(rhs).(type) {
+		case *ast.FuncLit:
+			if funcLitCallsRecover(f.info, e) {
+				f.markRecoverVar(lhsObj)
+			}
+		case *ast.Ident:
+			if fn, ok := f.info.Uses[e].(*types.Func); ok {
+				if callsRecover, known := f.samePkgFuncCallsRecover(fn); known && callsRecover {
+					f.markRecoverVar(lhsObj)
+				}
+				return
+			}
+			if srcObj := f.info.ObjectOf(e); srcObj != nil && srcObj != lhsObj {
+				recoverCopies = append(recoverCopies, recoverCopyEdge{dst: lhsObj, src: srcObj})
+			}
+		case *ast.SelectorExpr:
+			var fn *types.Func
+			if sel := f.info.Selections[e]; sel != nil {
+				fn, _ = sel.Obj().(*types.Func)
+			} else {
+				fn, _ = f.info.Uses[e.Sel].(*types.Func)
+			}
+			if fn != nil {
+				if callsRecover, known := f.samePkgFuncCallsRecover(fn); known && callsRecover {
+					f.markRecoverVar(lhsObj)
+				}
+			}
+		}
+	}
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -1589,22 +1653,57 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.SelectStmt:
 			f.prescanSelectStmt(x)
 		case *ast.AssignStmt:
-			if !f.hasHolderAddr && (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs) {
-				f.prescanRefHolderCopy(x.Lhs, x.Rhs)
+			if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
+				if len(x.Lhs) == len(x.Rhs) {
+					if !f.hasHolderAddr {
+						f.prescanRefHolderCopy(x.Lhs, x.Rhs)
+					}
+					for i := range x.Lhs {
+						recordRecoverAssign(x.Lhs[i], x.Rhs[i])
+					}
+				} else if !f.hasHolderAddr && len(x.Lhs) == 2 && len(x.Rhs) == 1 {
+					if _, isTA := unwrapParen(x.Rhs[0]).(*ast.TypeAssertExpr); isTA {
+						f.prescanRefHolderCopy(x.Lhs[:1], x.Rhs)
+					}
+				}
 			}
 		case *ast.ValueSpec:
-			if !f.hasHolderAddr && len(x.Names) == len(x.Values) {
-				lhs := make([]ast.Expr, len(x.Names))
-				for i, name := range x.Names {
-					lhs[i] = name
+			if len(x.Names) == len(x.Values) {
+				if !f.hasHolderAddr {
+					lhs := make([]ast.Expr, len(x.Names))
+					for i, name := range x.Names {
+						lhs[i] = name
+					}
+					f.prescanRefHolderCopy(lhs, x.Values)
 				}
-				f.prescanRefHolderCopy(lhs, x.Values)
+				for i := range x.Names {
+					recordRecoverAssign(x.Names[i], x.Values[i])
+				}
+			} else if !f.hasHolderAddr && len(x.Names) == 2 && len(x.Values) == 1 {
+				if _, isTA := unwrapParen(x.Values[0]).(*ast.TypeAssertExpr); isTA {
+					f.prescanRefHolderCopy([]ast.Expr{x.Names[0]}, x.Values)
+				}
 			}
 		case *ast.RangeStmt:
 			f.prescanRangeStmt(x)
 		}
 		return true
 	})
+
+	if len(recoverCopies) > 0 && len(f.recoverVars) > 0 {
+		for {
+			changed := false
+			for _, edge := range recoverCopies {
+				if f.recoverVars[edge.src] && !f.recoverVars[edge.dst] {
+					f.recoverVars[edge.dst] = true
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+	}
 
 	f.directFuncLits = funcLits
 
@@ -1830,18 +1929,7 @@ func (f *funcFlow) summarizeFuncLit(
 		if dstType != nil && !f.canHoldClosure(dstType) && !f.canHoldAddr(dstType) {
 			return
 		}
-		cur := unwrapParen(rhs)
-		for {
-			call, isCall := cur.(*ast.CallExpr)
-			if !isCall || len(call.Args) != 1 {
-				break
-			}
-			tv, ok := f.info.Types[call.Fun]
-			if !ok || !tv.IsType() || (!f.canHoldClosure(tv.Type) && !f.canHoldAddr(tv.Type)) {
-				break
-			}
-			cur = unwrapParen(call.Args[0])
-		}
+		cur := f.peelRefAliasExpr(rhs)
 		if u, ok := cur.(*ast.UnaryExpr); ok && u.Op == token.AND && !f.errorsAsAddrExprs[u] {
 			if innerLit, isLit := unwrapParen(u.X).(*ast.CompositeLit); isLit {
 				cur = innerLit
@@ -2046,9 +2134,15 @@ func (f *funcFlow) summarizeFuncLit(
 		case *ast.AssignStmt:
 			for i, l := range x.Lhs {
 				var rhs ast.Expr
-				if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs) {
-					rhs = x.Rhs[i]
-					recordLocalAlias(l, rhs)
+				if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
+					if len(x.Lhs) == len(x.Rhs) {
+						rhs = x.Rhs[i]
+						recordLocalAlias(l, rhs)
+					} else if i == 0 && len(x.Lhs) == 2 && len(x.Rhs) == 1 {
+						if _, isTA := unwrapParen(x.Rhs[0]).(*ast.TypeAssertExpr); isTA {
+							recordLocalAlias(l, x.Rhs[0])
+						}
+					}
 				}
 				recordMutTarget(l, rhs)
 				if slotRHS := assignSlotRHS(x.Rhs, i); slotRHS != nil {
@@ -2060,6 +2154,10 @@ func (f *funcFlow) summarizeFuncLit(
 				if slotRHS := assignSlotRHS(x.Values, i); slotRHS != nil {
 					if len(x.Names) == len(x.Values) {
 						recordLocalAlias(name, slotRHS)
+					} else if i == 0 && len(x.Names) == 2 && len(x.Values) == 1 {
+						if _, isTA := unwrapParen(x.Values[0]).(*ast.TypeAssertExpr); isTA {
+							recordLocalAlias(name, x.Values[0])
+						}
 					}
 					recordWriteEdge(name, []ast.Expr{slotRHS})
 				}
@@ -4289,9 +4387,10 @@ func (f *funcFlow) seedTypeSwitchBindings(sw *ast.TypeSwitchStmt, state *flowSta
 	srcTaint := f.exprTaint(swExpr, *state)
 	srcAddrs := f.exprAddrHolders(swExpr, *state)
 	srcAliases := f.exprHolderAliases(swExpr, *state)
+	swSrc := f.peelRefAliasExpr(swExpr)
 	if f.hasHolderAddr || len(f.addrTakenObjs) > 0 || len(f.closureMutates) > 0 || len(f.closureRefs) > 0 || len(f.closureStarWrites) > 0 || len(f.closureWrites) > 0 {
-		if srcKey, srcExact, idxExprs, ok := f.holderPathOf(swExpr); ok && srcExact && len(idxExprs) == 0 {
-			srcType := f.info.TypeOf(swExpr)
+		if srcKey, srcExact, idxExprs, ok := f.holderPathOf(swSrc); ok && srcExact && len(idxExprs) == 0 {
+			srcType := f.info.TypeOf(swSrc)
 			if isRefHolderType(srcType) && (f.canHoldClosure(srcType) || f.canHoldAddr(srcType)) {
 				srcAliases.set(f.refKeys.internKey(capHolderKey(srcKey)))
 			}
@@ -4715,7 +4814,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, emi
 		return
 	}
 	if len(lhs) >= 2 && len(rhs) == 1 {
-		f.applyMultiAssign(lhs, rhs[0], rhsSnaps[0].flatTaint(), rhsSnaps[0].flatAddrs(), out)
+		f.applyMultiAssign(lhs, rhs[0], rhsSnaps[0], clearedPrefixes, out)
 	}
 }
 
@@ -5114,17 +5213,13 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 	if !ok {
 		return
 	}
-	if in.nonNil.has(srcPID) {
-		if in.policyTrusted.has(srcPID) {
-			out.setPolicyTrustedNonNil(lhsPID)
-			copyLinksForVar(in.trueNilLinks, &out.trueNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
-			copyLinksForVar(in.falseNilLinks, &out.falseNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
-		} else {
-			out.setProvenNonNil(lhsPID)
-		}
+	if in.nonNil.has(srcPID) && !in.policyTrusted.has(srcPID) {
+		out.setProvenNonNil(lhsPID)
 		return
 	}
-	if in.knownNil.has(srcPID) {
+	if in.nonNil.has(srcPID) {
+		out.setPolicyTrustedNonNil(lhsPID)
+	} else if in.knownNil.has(srcPID) {
 		out.knownNil.set(lhsPID)
 	}
 	copyLinksForVar(in.errLinks, &out.errLinks, srcPID, lhsPID, lhsKilled, allEffects)
@@ -5149,7 +5244,19 @@ func copyLinksForVar(src map[types.Object]bitSet, dst *map[types.Object]bitSet, 
 	}
 }
 
-func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsTaint holderTaint, rhsAddrs bitSet, out *flowState) {
+func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsSnap holderSubtree, clearedPrefixes []holderKey, out *flowState) {
+	unwrapped := unwrapParen(rhs)
+	if _, isTA := unwrapped.(*ast.TypeAssertExpr); isTA && len(lhs) == 2 {
+		f.applyHolderSubtree(lhs[0], rhsSnap, out)
+		f.linkRefHolderAlias(lhs[0], rhs, clearedPrefixes, out)
+		if !f.cfg.Strict {
+			f.linkOkTarget(lhs[0], lhs[1], out)
+		}
+		return
+	}
+
+	rhsTaint := rhsSnap.flatTaint()
+	rhsAddrs := rhsSnap.flatAddrs()
 	if !rhsTaint.isEmpty() {
 		for _, l := range lhs {
 			f.propagateHolderTaint(l, rhsTaint, out)
@@ -5161,7 +5268,6 @@ func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsTaint holde
 		}
 	}
 
-	unwrapped := unwrapParen(rhs)
 	switch r := unwrapped.(type) {
 	case *ast.CallExpr:
 		if len(lhs) == 2 && isErrorsAsTypeCall(f.info, r) {
@@ -5170,7 +5276,7 @@ func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsTaint holde
 		}
 		f.linkErrorReturn(lhs, r, out)
 
-	case *ast.TypeAssertExpr, *ast.IndexExpr:
+	case *ast.IndexExpr:
 		if len(lhs) == 2 && !f.cfg.Strict {
 			f.linkOkTarget(lhs[0], lhs[1], out)
 		}
@@ -5319,6 +5425,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 
 	localDefs := make(map[types.Object]bool)
 	var defers []*ast.CallExpr
+	var deferStmts []*ast.DeferStmt
 	var mayRecoverDefers map[*ast.DeferStmt]bool
 	var explicitRecoverDefers map[*ast.DeferStmt]bool
 	ast.Inspect(lit, func(n ast.Node) bool {
@@ -5341,18 +5448,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		case *ast.DeferStmt:
 			if x.Call != nil {
 				defers = append(defers, x.Call)
-				if deferCallMayRecover(f.info, x.Call) {
-					if mayRecoverDefers == nil {
-						mayRecoverDefers = make(map[*ast.DeferStmt]bool)
-					}
-					mayRecoverDefers[x] = true
-				}
-				if deferHasExplicitRecover(f.info, x.Call) {
-					if explicitRecoverDefers == nil {
-						explicitRecoverDefers = make(map[*ast.DeferStmt]bool)
-					}
-					explicitRecoverDefers[x] = true
-				}
+				deferStmts = append(deferStmts, x)
 			}
 		}
 		return true
@@ -5393,6 +5489,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		closureTypeCache:     f.closureTypeCache,
 		addrTypeCache:        f.addrTypeCache,
 		mutableAddrTypeCache: f.mutableAddrTypeCache,
+		typeCaches:           f.typeCaches,
 		iifeDepth:            f.iifeDepth + 1,
 		emitted:              make(map[emittedKey]bool),
 		emittedPluginLine:    make(map[emittedLineKey]bool),
@@ -5400,7 +5497,24 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}
+	for obj := range f.recoverVars {
+		sub.markRecoverVar(obj)
+	}
 	sub.prescan(lit.Body)
+	for _, ds := range deferStmts {
+		if sub.deferCallMayRecover(ds.Call) {
+			if mayRecoverDefers == nil {
+				mayRecoverDefers = make(map[*ast.DeferStmt]bool)
+			}
+			mayRecoverDefers[ds] = true
+		}
+		if sub.deferHasExplicitRecover(ds.Call) {
+			if explicitRecoverDefers == nil {
+				explicitRecoverDefers = make(map[*ast.DeferStmt]bool)
+			}
+			explicitRecoverDefers[ds] = true
+		}
+	}
 	for _, obj := range f.paths.objs {
 		sub.paths.internVar(obj)
 	}
@@ -6413,6 +6527,94 @@ func (f *funcFlow) applyNodePanicCallKills(n ast.Node, state *flowState) {
 	})
 }
 
+func (f *funcFlow) markRecoverVar(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.recoverVars == nil {
+		f.recoverVars = make(map[types.Object]bool)
+	}
+	f.recoverVars[obj] = true
+}
+
+func (f *funcFlow) samePkgFuncCallsRecover(fn *types.Func) (callsRecover, known bool) {
+	if fn == nil || f.pass == nil || f.pass.Pkg == nil || f.info == nil {
+		return false, false
+	}
+	origin := fn.Origin()
+	if origin == nil || origin.Pkg() == nil || origin.Pkg() != f.pass.Pkg {
+		return false, false
+	}
+	if f.typeCaches == nil {
+		f.typeCaches = newFlowTypeCaches()
+	}
+	if !f.typeCaches.pkgFuncBuilt {
+		f.typeCaches.pkgFuncBuilt = true
+		if f.typeCaches.pkgFuncRecovers == nil {
+			f.typeCaches.pkgFuncRecovers = make(map[*types.Func]bool)
+		}
+		for _, file := range f.pass.Files {
+			for _, decl := range file.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Name == nil || fd.Body == nil {
+					continue
+				}
+				if obj, ok := f.info.Defs[fd.Name].(*types.Func); ok {
+					f.typeCaches.pkgFuncRecovers[obj.Origin()] = blockCallsRecover(f.info, fd.Body)
+				}
+			}
+		}
+	}
+	recovers, ok := f.typeCaches.pkgFuncRecovers[origin]
+	return recovers, ok
+}
+
+// deferHasExplicitRecover reports whether call inside an IIFE is statically
+// known to invoke builtin recover() directly: an inline FuncLit, a same-package
+// function or method whose declaration body calls recover(), or a local closure
+// variable assigned such a function/literal. Cross-package callees and
+// interface methods whose bodies are unavailable in the current package return
+// false (while remaining conservatively treated by deferCallMayRecover for
+// explicit panics).
+func (f *funcFlow) deferHasExplicitRecover(call *ast.CallExpr) bool {
+	if call == nil || !isRealCall(f.info, call) {
+		return false
+	}
+	if deferHasExplicitRecover(f.info, call) {
+		return true
+	}
+	if fn, _ := calleeFunc(f.info, call); fn != nil {
+		if callsRecover, known := f.samePkgFuncCallsRecover(fn); known {
+			return callsRecover
+		}
+	}
+	if id := baseIdentOf(call.Fun); id != nil {
+		if obj := f.info.ObjectOf(id); obj != nil && f.recoverVars[obj] {
+			return true
+		}
+	}
+	return false
+}
+
+// deferCallMayRecover reports whether call inside an IIFE can recover a panic
+// thrown by the IIFE, refining package-level deferCallMayRecover using
+// same-package concrete function/method declarations (where a body without a
+// direct builtin recover() call cannot recover caller panics per the Go spec).
+func (f *funcFlow) deferCallMayRecover(call *ast.CallExpr) bool {
+	if call == nil || !isRealCall(f.info, call) {
+		return false
+	}
+	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok {
+		return funcLitCallsRecover(f.info, lit)
+	}
+	if fn, _ := calleeFunc(f.info, call); fn != nil {
+		if callsRecover, known := f.samePkgFuncCallsRecover(fn); known {
+			return callsRecover
+		}
+	}
+	return deferCallMayRecover(f.info, call)
+}
+
 // deferHasExplicitRecover reports whether call is a deferred FuncLit whose own
 // body (excluding nested FuncLits) invokes builtin recover().
 func deferHasExplicitRecover(info *types.Info, call *ast.CallExpr) bool {
@@ -6427,11 +6629,18 @@ func deferHasExplicitRecover(info *types.Info, call *ast.CallExpr) bool {
 }
 
 func funcLitCallsRecover(info *types.Info, lit *ast.FuncLit) bool {
-	if info == nil || lit == nil || lit.Body == nil {
+	if lit == nil {
+		return false
+	}
+	return blockCallsRecover(info, lit.Body)
+}
+
+func blockCallsRecover(info *types.Info, body *ast.BlockStmt) bool {
+	if info == nil || body == nil {
 		return false
 	}
 	found := false
-	ast.Inspect(lit.Body, func(n ast.Node) bool {
+	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil || found {
 			return false
 		}
@@ -6555,15 +6764,16 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 				subEntry.addHolderAliases(targetFor(suffix), remapRefSet(aliases, f.refKeys, sub.refKeys))
 			}
 		}
-		if srcKey, srcExact, idxExprs, ok := f.holderPathOf(arg); ok && srcExact && len(idxExprs) == 0 {
-			argType := f.info.TypeOf(arg)
-			if isRefHolderType(argType) && (f.canHoldClosure(argType) || f.canHoldAddr(argType)) &&
+		src := f.peelRefAliasExpr(arg)
+		if srcKey, srcExact, idxExprs, ok := f.holderPathOf(src); ok && srcExact && len(idxExprs) == 0 {
+			srcType := f.info.TypeOf(src)
+			if isRefHolderType(srcType) && (f.canHoldClosure(srcType) || f.canHoldAddr(srcType)) &&
 				(f.canHoldClosure(paramObj.Type()) || f.canHoldAddr(paramObj.Type())) {
 				var aliasSet bitSet
 				aliasSet.set(sub.refKeys.internKey(capHolderKey(srcKey)))
 				subEntry.addHolderAliases(paramKey, aliasSet)
 			}
-		} else if recvKey, ok := f.methodValAliasTarget(arg); ok &&
+		} else if recvKey, ok := f.methodValAliasTarget(src); ok &&
 			(f.canHoldClosure(paramObj.Type()) || f.canHoldAddr(paramObj.Type())) {
 			var aliasSet bitSet
 			aliasSet.set(sub.refKeys.internKey(recvKey))
@@ -7987,19 +8197,55 @@ func isRefHolderType(t types.Type) bool {
 	}
 }
 
+// peelRefAliasExpr strips parentheses, single-argument type conversions whose
+// target type can hold a closure or tracked address, and type assertions whose
+// asserted type can hold a closure or tracked address, so reference-holder
+// alias tracking sees through wrappers like Resetter(srv), (*ResetServer)(x),
+// and x.(*ResetServer).
+func (f *funcFlow) peelRefAliasExpr(expr ast.Expr) ast.Expr {
+	cur := expr
+	for cur != nil {
+		cur = unwrapParen(cur)
+		switch e := cur.(type) {
+		case *ast.CallExpr:
+			if len(e.Args) != 1 {
+				return cur
+			}
+			tv, ok := f.info.Types[e.Fun]
+			if !ok || !tv.IsType() || (!f.canHoldClosure(tv.Type) && !f.canHoldAddr(tv.Type)) {
+				return cur
+			}
+			cur = e.Args[0]
+		case *ast.TypeAssertExpr:
+			if e.Type == nil {
+				return cur
+			}
+			tv, ok := f.info.Types[e.Type]
+			if !ok || (!f.canHoldClosure(tv.Type) && !f.canHoldAddr(tv.Type)) {
+				return cur
+			}
+			cur = e.X
+		default:
+			return cur
+		}
+	}
+	return cur
+}
+
 func (f *funcFlow) prescanRefHolderCopy(lhs, rhs []ast.Expr) {
 	for i := range lhs {
 		if _, _, _, dstOK := f.holderPathOf(lhs[i]); !dstOK {
 			continue
 		}
-		if _, isMethodVal := f.methodValAliasTarget(rhs[i]); isMethodVal {
+		src := f.peelRefAliasExpr(rhs[i])
+		if _, isMethodVal := f.methodValAliasTarget(src); isMethodVal {
 			f.hasHolderAddr = true
 			return
 		}
-		if _, srcExact, idxExprs, srcOK := f.holderPathOf(rhs[i]); !srcOK || !srcExact || len(idxExprs) > 0 {
+		if _, srcExact, idxExprs, srcOK := f.holderPathOf(src); !srcOK || !srcExact || len(idxExprs) > 0 {
 			continue
 		}
-		srcType := f.info.TypeOf(rhs[i])
+		srcType := f.info.TypeOf(src)
 		if isRefHolderType(srcType) && (f.canHoldClosure(srcType) || f.canHoldAddr(srcType)) {
 			f.hasHolderAddr = true
 			return
@@ -8263,7 +8509,8 @@ func (f *funcFlow) linkRefHolderAlias(lhs, rhs ast.Expr, clearedPrefixes []holde
 	if dstType := f.lhsTargetType(lhs); dstType != nil && !f.canHoldClosure(dstType) && !f.canHoldAddr(dstType) {
 		return
 	}
-	if recvKey, ok := f.methodValAliasTarget(rhs); ok {
+	src := f.peelRefAliasExpr(rhs)
+	if recvKey, ok := f.methodValAliasTarget(src); ok {
 		if dstKey == recvKey || isKeyCleared(recvKey, clearedPrefixes) {
 			return
 		}
@@ -8272,7 +8519,7 @@ func (f *funcFlow) linkRefHolderAlias(lhs, rhs ast.Expr, clearedPrefixes []holde
 		out.addHolderAliases(dstKey, dstToRecv)
 		return
 	}
-	srcKey, srcExact, idxExprs, srcOK := f.holderPathOf(rhs)
+	srcKey, srcExact, idxExprs, srcOK := f.holderPathOf(src)
 	if !srcOK || !srcExact || len(idxExprs) > 0 {
 		return
 	}
@@ -8283,7 +8530,7 @@ func (f *funcFlow) linkRefHolderAlias(lhs, rhs ast.Expr, clearedPrefixes []holde
 	if isKeyCleared(srcKey, clearedPrefixes) {
 		return
 	}
-	srcType := f.info.TypeOf(rhs)
+	srcType := f.info.TypeOf(src)
 	if !isRefHolderType(srcType) || (!f.canHoldClosure(srcType) && !f.canHoldAddr(srcType)) {
 		return
 	}
@@ -8363,7 +8610,7 @@ func (f *funcFlow) collectCompositeLitSubtree(
 	clearedPrefixes []holderKey,
 	snap *holderSubtree,
 ) bool {
-	cur := unwrapParen(expr)
+	cur := f.peelRefAliasExpr(expr)
 	if u, ok := cur.(*ast.UnaryExpr); ok && u.Op == token.AND {
 		if inner, isLit := unwrapParen(u.X).(*ast.CompositeLit); isLit {
 			cur = inner
@@ -8386,18 +8633,7 @@ func (f *funcFlow) collectCompositeLitSubtree(
 		if elem == nil {
 			return
 		}
-		unwrapped := unwrapParen(elem)
-		for {
-			call, isCall := unwrapped.(*ast.CallExpr)
-			if !isCall || len(call.Args) != 1 {
-				break
-			}
-			tv, ok := f.info.Types[call.Fun]
-			if !ok || !tv.IsType() || (!f.canHoldClosure(tv.Type) && !f.canHoldAddr(tv.Type)) {
-				break
-			}
-			unwrapped = unwrapParen(call.Args[0])
-		}
+		unwrapped := f.peelRefAliasExpr(elem)
 		if f.collectCompositeLitSubtree(unwrapped, suffix, elemFlatten, state, clearedPrefixes, snap) {
 			return
 		}
@@ -8483,7 +8719,7 @@ func (f *funcFlow) exprHolderAliases(expr ast.Expr, state flowState) bitSet {
 	if expr == nil {
 		return out
 	}
-	cur := unwrapParen(expr)
+	cur := f.peelRefAliasExpr(expr)
 	switch e := cur.(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND && !f.errorsAsAddrExprs[e] {
@@ -8493,10 +8729,6 @@ func (f *funcFlow) exprHolderAliases(expr ast.Expr, state flowState) bitSet {
 					out.set(f.refKeys.internKey(key))
 				}
 			}
-		}
-	case *ast.CallExpr:
-		if tv, ok := f.info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
-			return f.exprHolderAliases(e.Args[0], state)
 		}
 	case *ast.Ident, *ast.SelectorExpr:
 		if recvKey, ok := f.methodValAliasTarget(cur); ok {
@@ -8515,11 +8747,12 @@ func (f *funcFlow) snapshotExprHolders(expr ast.Expr, state flowState, clearedPr
 	if expr == nil {
 		return snap
 	}
-	if f.collectCompositeLitSubtree(expr, "", false, state, clearedPrefixes, &snap) {
+	peeled := f.peelRefAliasExpr(expr)
+	if f.collectCompositeLitSubtree(peeled, "", false, state, clearedPrefixes, &snap) {
 		return snap
 	}
-	if srcKey, _, idxExprs, ok := f.holderPathOf(expr); ok && len(idxExprs) == 0 {
-		valType := f.info.TypeOf(expr)
+	if srcKey, _, idxExprs, ok := f.holderPathOf(peeled); ok && len(idxExprs) == 0 {
+		valType := f.info.TypeOf(peeled)
 		wantTaint := valType == nil || f.canHoldClosure(valType)
 		wantAddrs := valType == nil || f.canHoldAddr(valType)
 		for _, q := range f.expandAliasedTargets(srcKey, state) {
@@ -9343,6 +9576,13 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 		len(f.closureReturns) > 0 ||
 		len(f.closureReturnAddrs) > 0
 	if !hasParent && !hasLocal {
+		if len(f.recoverVars) > 0 {
+			rv := make(map[types.Object]bool, len(f.recoverVars))
+			for obj := range f.recoverVars {
+				rv[obj] = true
+			}
+			return flowState{}, &enclosingKillSummary{recoverVars: rv}
+		}
 		return flowState{}, nil
 	}
 
@@ -9482,6 +9722,13 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 		}
 	}
 
+	var recoverVars map[types.Object]bool
+	if len(f.recoverVars) > 0 {
+		recoverVars = make(map[types.Object]bool, len(f.recoverVars))
+		for obj := range f.recoverVars {
+			recoverVars[obj] = true
+		}
+	}
 	summary := &enclosingKillSummary{
 		mutVars:            f.mutVars,
 		refKeys:            f.refKeys,
@@ -9497,6 +9744,7 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 		holderReturns:      st.holderReturns,
 		addrHolders:        st.addrHolders,
 		holderAliases:      st.holderAliases,
+		recoverVars:        recoverVars,
 	}
 	if !summary.hasEffect() {
 		return st, nil
@@ -9603,6 +9851,13 @@ func (f *funcFlow) transferEnclosingAssign(lhs, rhs []ast.Expr, st *flowState) {
 	}
 	if len(lhs) >= 2 && len(rhs) == 1 {
 		snap := f.snapshotExprHolders(rhs[0], *st, nil)
+		if len(lhs) == 2 {
+			if _, isTA := unwrapParen(rhs[0]).(*ast.TypeAssertExpr); isTA {
+				f.mergeHolderSubtree(lhs[0], snap, st)
+				f.linkRefHolderAlias(lhs[0], rhs[0], nil, st)
+				return
+			}
+		}
 		taint := snap.flatTaint()
 		addrs := snap.flatAddrs()
 		for _, l := range lhs {
@@ -10691,10 +10946,13 @@ func (f *funcFlow) nodeContainsNilCheck(node ast.Node, obj types.Object, inCond 
 	return found
 }
 
-// isGuaranteedNonNilExpr reports whether expr is a local allocation or address
-// expression guaranteed to evaluate to a non-nil pointer. In Go, any
-// successfully evaluated &x yields a non-nil pointer (dereferencing a nil base
-// in &p.Field or &(*p) panics and is checked independently by evalDeref).
+// isGuaranteedNonNilExpr reports whether expr is a local allocation, address
+// expression, or slice-to-non-empty-array-pointer conversion guaranteed to
+// evaluate to a non-nil pointer. In Go, any successfully evaluated &x yields a
+// non-nil pointer (dereferencing a nil base in &p.Field or &(*p) panics and is
+// checked independently by evalDeref), and converting a slice to *[N]T with
+// N > 0 either panics (if len(s) < N) or yields a non-nil pointer to the
+// backing array.
 func isGuaranteedNonNilExpr(info *types.Info, expr ast.Expr) bool {
 	expr = unwrapParen(expr)
 	switch e := expr.(type) {
@@ -10704,9 +10962,15 @@ func isGuaranteedNonNilExpr(info *types.Info, expr ast.Expr) bool {
 		if isBuiltinCall(info, e, "new") || isTestifyNewCall(info, e) {
 			return true
 		}
-		// Type conversion of a guaranteed non-nil expression, e.g. NamedPtr(&S{}).
-		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
-			return isGuaranteedNonNilExpr(info, e.Args[0])
+		// Type conversion of a guaranteed non-nil expression (e.g. NamedPtr(&S{})),
+		// or a slice-to-non-empty-array-pointer conversion (e.g. (*[4]byte)(s)).
+		if info != nil {
+			if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
+				if isPointerType(tv.Type) && isSliceToArrayConversion(info, tv.Type, e.Args) {
+					return true
+				}
+				return isGuaranteedNonNilExpr(info, e.Args[0])
+			}
 		}
 		return false
 	default:

@@ -383,6 +383,29 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatalf("applyNilLinks failed to revoke policy-trusted and set knownNil: %+v", nlMeet)
 	}
 
+	// Verify revokeAndMarkKnownNil handles err/ok links monotonically whether
+	// pid is PolicyTrusted or Unknown, and meetFlowState preserves err/ok links
+	// across PolicyTrusted merges.
+	var monoUnk, monoPT flowState
+	monoUnk.reachable, monoPT.reachable = true, true
+	monoUnk.addErrLink(vErr, 0)
+	monoUnk.addOkLink(vOk, 0)
+	monoUnk.addFalseOkLink(vOk, 0)
+	monoPT.addErrLink(vErr, 0)
+	monoPT.addOkLink(vOk, 0)
+	monoPT.addFalseOkLink(vOk, 0)
+	monoPT.setPolicyTrustedNonNil(0)
+	monoMerged := meetFlowState(monoPT, monoPT.clone())
+	if !monoMerged.nonNil.has(0) || !monoMerged.policyTrusted.has(0) ||
+		!monoMerged.errLinks[vErr].has(0) || !monoMerged.okLinks[vOk].has(0) || !monoMerged.falseOkLinks[vOk].has(0) {
+		t.Fatalf("meetFlowState(PT, PT) dropped policy links: %+v", monoMerged)
+	}
+	monoUnk.revokeAndMarkKnownNil(0)
+	monoMerged.revokeAndMarkKnownNil(0)
+	if !monoUnk.equal(monoMerged) {
+		t.Fatalf("revokeAndMarkKnownNil not monotone between Unknown and PolicyTrusted: %+v vs %+v", monoUnk, monoMerged)
+	}
+
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.
 	var wtA, wtB writeTaint
 	wtA.mut.set(0)
@@ -10703,6 +10726,410 @@ func recordLitAliasesAndUnsafeFallback(b []byte, n int) {
 				CategoryUnguardedPointer,
 				CategoryUnguardedPointer,
 				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestOpus56FinalFiveFindings(t *testing.T) {
+	files := map[string]string{
+		"opus56/opus56.go": `package opus56
+
+import "log"
+
+type S struct {
+	X int
+}
+
+type Resetter interface {
+	Reset()
+}
+
+type ResetServer struct {
+	onReset func()
+}
+
+func (srv *ResetServer) OnReset(fn func()) {
+	if srv != nil {
+		srv.onReset = fn
+	}
+}
+
+func (srv *ResetServer) Reset() {
+	if srv != nil && srv.onReset != nil {
+		srv.onReset()
+	}
+}
+
+type Byte4Ptr *[4]byte
+
+func open() (*S, error)     { return &S{}, nil }
+func risky()                {}
+func cleanupOnly()          {}
+func catchPanic()           { _ = recover() }
+func catchGeneric[T any]()  { _ = recover() }
+func (s *S) handlePanic()   { _ = recover() }
+func (s *S) cleanupMethod() {}
+
+// Finding 1: unequal-edge knownNil transfer + knownNil intersection.
+func finding1PtrNeqKnownNilAndMeet(p, q *S, c bool) {
+	if q == nil && p != q {
+		_ = p.X
+	}
+
+	var zero *S
+	if p != zero {
+		_ = p.X
+	}
+	switch p {
+	case zero:
+		return
+	default:
+		_ = p.X
+	}
+}
+
+func finding1KnownNilIntersectionNegativeControls(p1, p2, q2, p3 *S, c bool) {
+	if c {
+		if p1 != nil {
+			return
+		}
+	}
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	if c {
+		if q2 != nil {
+			return
+		}
+	}
+	if p2 != q2 {
+		_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	}
+
+	var zero *S
+	if c {
+		zero = &S{}
+	}
+	if p3 != zero {
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	}
+}
+
+// Finding 2: slice-to-array-pointer conversion (*[N]T)(s).
+func finding2SliceToArrayPtr(s []byte) {
+	ok1 := (*[4]byte)(s)
+	_ = *ok1
+	ok2 := Byte4Ptr(s)
+	_ = *ok2
+
+	badZero := (*[0]byte)(s)
+	_ = *badZero // want "pointer \"badZero\" is used in this function but never nil-checked"
+
+	badNil := (*[4]byte)(nil)
+	_ = *badNil // want "pointer \"badNil\" is used in this function but never nil-checked"
+}
+
+// Finding 3: peeled conversions & type assertions across inline, multi-assign, closures, and IIFEs.
+func finding3PeeledRefAliases(p1, p2, p3, p4, p5, p6 *S) {
+	// Conversion alias: Resetter(srv).
+	if p1 != nil {
+		srv := &ResetServer{}
+		r := Resetter(srv)
+		srv.OnReset(func() { p1 = nil })
+		p1 = &S{}
+		r.Reset()
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	// Single-value type assertion alias (both directions).
+	if p2 != nil {
+		srv := &ResetServer{}
+		var x any = srv
+		r := x.(*ResetServer)
+		if r != nil {
+			r.OnReset(func() { p2 = nil })
+			p2 = &S{}
+			srv.Reset()
+			_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Comma-ok type assertion alias (AssignStmt + ValueSpec).
+	if p3 != nil {
+		srv := &ResetServer{}
+		var x any = srv
+		r, ok := x.(*ResetServer)
+		if ok && r != nil {
+			srv.OnReset(func() { p3 = nil })
+			p3 = &S{}
+			r.Reset()
+			_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+		}
+	}
+
+	if p4 != nil {
+		srv := &ResetServer{}
+		var x any = srv
+		var r, ok = x.(*ResetServer)
+		if ok && r != nil {
+			r.OnReset(func() { p4 = nil })
+			p4 = &S{}
+			srv.Reset()
+			_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Type assertion inside closure (recordLitAliases) + IIFE param binding.
+	if p5 != nil {
+		srv := &ResetServer{}
+		var x any = srv
+		install := func() {
+			r, ok := x.(*ResetServer)
+			if ok && r != nil {
+				r.OnReset(func() { p5 = nil })
+			}
+		}
+		install()
+		p5 = &S{}
+		srv.Reset()
+		_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	}
+
+	if p6 != nil {
+		srv := &ResetServer{}
+		func(r Resetter) {
+			if srv != nil {
+				srv.OnReset(func() { p6 = nil })
+			}
+			p6 = &S{}
+			r.Reset()
+		}(Resetter(srv))
+		_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	}
+}
+
+// Finding 4: same-package functions/methods & local closure variables calling recover().
+func finding4RecoverResolution(bad bool) {
+	// Same-package func calling recover().
+	var p1 *S
+	func() {
+		defer catchPanic()
+		risky()
+		p1 = &S{}
+	}()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// Same-package generic func calling recover().
+	var p2 *S
+	func() {
+		defer catchGeneric[int]()
+		risky()
+		p2 = &S{}
+	}()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Same-package method calling recover().
+	var p3 *S
+	func() {
+		s := &S{}
+		defer s.handlePanic()
+		risky()
+		p3 = &S{}
+	}()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	// Local closure var declared inside IIFE.
+	var p4 *S
+	func() {
+		recoverFn := func() { _ = recover() }
+		defer recoverFn()
+		risky()
+		p4 = &S{}
+	}()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	// Local closure var declared in enclosing func and copied.
+	var p5 *S
+	outerRecover := func() { _ = recover() }
+	copiedRecover := outerRecover
+	func() {
+		defer copiedRecover()
+		risky()
+		p5 = &S{}
+	}()
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	// Local var holding same-package recovering method value, used inside nested FuncLit's IIFE.
+	var p6 *S
+	sOuter := &S{}
+	methodVal := sOuter.handlePanic
+	nested := func() {
+		func() {
+			defer methodVal()
+			risky()
+			p6 = &S{}
+		}()
+		_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+	}
+	_ = nested
+
+	// Negative controls: same-package func/method & local closure NOT calling recover() -> 0 diags.
+	var ok1, ok2, ok3, ok4 *S
+	func() {
+		defer cleanupOnly()
+		risky()
+		ok1 = &S{}
+	}()
+	_ = ok1.X
+
+	func() {
+		defer cleanupOnly()
+		if bad {
+			panic("boom")
+		}
+		ok2 = &S{}
+	}()
+	_ = ok2.X
+
+	func() {
+		s := &S{}
+		defer s.cleanupMethod()
+		risky()
+		ok3 = &S{}
+	}()
+	_ = ok3.X
+
+	cleanupVar := func() {}
+	func() {
+		defer cleanupVar()
+		risky()
+		ok4 = &S{}
+	}()
+	_ = ok4.X
+}
+
+// Finding 5: paired monotonicity of revokeAndMarkKnownNil with and without earlier err guard.
+func finding5Monotonicity(cond bool) {
+	// Without earlier err guard.
+	r1, e1 := open()
+	if r1 == nil {
+		log.Print("nil")
+	}
+	if e1 != nil {
+		return
+	}
+	_ = r1.X
+
+	// With earlier err guard + merge: must behave identically (monotone).
+	r2, e2 := open()
+	if e2 != nil {
+		return
+	}
+	if cond {
+		log.Print("merge")
+	}
+	if r2 == nil {
+		log.Print("nil")
+	}
+	if e2 != nil {
+		return
+	}
+	_ = r2.X
+
+	// Copy alias after earlier err guard preserves monotonicity.
+	r3, e3 := open()
+	if e3 != nil {
+		return
+	}
+	q3 := r3
+	if q3 == nil {
+		log.Print("nil")
+	}
+	if e3 != nil {
+		return
+	}
+	_ = q3.X
+
+	// Proven bool alias preserved across nil check whether or not err was already checked.
+	r4, e4 := open()
+	if e4 != nil {
+		return
+	}
+	hasR4 := r4 != nil
+	if r4 == nil {
+		log.Print("nil")
+	}
+	if hasR4 {
+		_ = r4.X
+	}
+
+	// Revocation still flags when no err check follows non-exiting nil check, or inside nil branch.
+	r5, e5 := open()
+	if e5 != nil {
+		return
+	}
+	if r5 == nil {
+		log.Print("nil")
+	}
+	_ = r5.X // want "pointer \"r5\" has a nil check that may not cover this use"
+
+	r6, e6 := open()
+	if e6 != nil {
+		return
+	}
+	if r6 == nil {
+		if e6 == nil {
+			_ = r6.X // want "pointer \"r6\" has a nil check that may not cover this use"
+		}
+	}
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "opus56")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				// finding1KnownNilIntersectionNegativeControls (p1, p2, p3)
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				// finding2SliceToArrayPtr (badZero, badNil)
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				// finding3PeeledRefAliases (p1..p6)
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				// finding4RecoverResolution (p1..p6)
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				// finding5Monotonicity (r5, r6)
 				CategoryIncompleteGuard,
 				CategoryIncompleteGuard,
 			}

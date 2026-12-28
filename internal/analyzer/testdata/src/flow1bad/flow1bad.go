@@ -1268,3 +1268,110 @@ func typedNilProvenNilBranchAndInterfaceNegativeControl(p *S) {
 		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
 	}
 }
+
+// --- knownNil intersection, slice-to-array-ptr negative controls, alias peeling, same-pkg/local recover ---
+
+func knownNilIntersectNotProven(p, q *S, c bool) {
+	if c {
+		if p != nil {
+			return
+		}
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func knownNilIntersectPeerNotKnownNil(p, q *S, c bool) {
+	if c {
+		if q != nil {
+			return
+		}
+	}
+	if p != q {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func knownNilIntersectZeroReassigned(p *S, c bool) {
+	var zero *S
+	if c {
+		zero = &S{}
+	}
+	if p != zero {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func sliceToZeroArrayPtrAndNilConvUnsafe(s []byte) {
+	p0 := (*[0]byte)(s)
+	_ = *p0 // want "pointer \"p0\" is used in this function but never nil-checked"
+
+	pn := (*[4]byte)(nil)
+	_ = *pn // want "pointer \"pn\" is used in this function but never nil-checked"
+}
+
+type Resetter interface {
+	Reset()
+}
+
+func refHolderConversionAndTypeAssertAliasKills() {
+	var p1 *S
+	srv1 := &ResetServer{}
+	r1 := Resetter(srv1)
+	srv1.OnReset(func() { p1 = nil })
+	p1 = &S{}
+	r1.Reset()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	var p2 *S
+	srv2 := &ResetServer{}
+	var x2 any = srv2
+	r2 := x2.(*ResetServer)
+	if r2 != nil {
+		srv2.OnReset(func() { p2 = nil })
+		p2 = &S{}
+		r2.Reset()
+		_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	}
+
+	var p3 *S
+	srv3 := &ResetServer{}
+	var x3 any = srv3
+	r3, ok3 := x3.(*ResetServer)
+	if ok3 && r3 != nil {
+		srv3.OnReset(func() { p3 = nil })
+		p3 = &S{}
+		r3.Reset()
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	}
+}
+
+func catchPanicPkg()       { _ = recover() }
+func (s *S) handlePanicM() { _ = recover() }
+
+func directIIFESamePkgAndLocalClosureRecover() {
+	var p1 *S
+	func() {
+		defer catchPanicPkg()
+		risky()
+		p1 = &S{}
+	}()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	var p2 *S
+	func() {
+		s := &S{}
+		defer s.handlePanicM()
+		risky()
+		p2 = &S{}
+	}()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	var p3 *S
+	recoverFn := func() { _ = recover() }
+	func() {
+		defer recoverFn()
+		risky()
+		p3 = &S{}
+	}()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+}
