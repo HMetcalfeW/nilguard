@@ -1681,6 +1681,13 @@ func unsafePointerCopyDropsProofAndLinks(p *S) {
 			_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
 		}((*U)(unsafe.Pointer(p)))
 	}
+
+	var v S
+	q4 := (*U)(unsafe.Pointer(&v))
+	_ = q4.X // want "pointer \"q4\" is used in this function but never nil-checked"
+
+	q5 := (*U)(unsafe.Pointer(new(S)))
+	_ = q5.X // want "pointer \"q5\" is used in this function but never nil-checked"
 }
 
 func unsafePointerNilCompareAndSafePointerCopyWork(p *S) {
@@ -1695,6 +1702,10 @@ func unsafePointerNilCompareAndSafePointerCopyWork(p *S) {
 		q2 := (*S)(p)
 		_ = q2.X
 	}
+
+	var v S
+	q3 := NamedSPtr(&v)
+	_ = q3.X
 }
 `,
 	}

@@ -1404,8 +1404,11 @@ func pureFunc() int              { return 1 }
 func idInt(v int) int            { return v }
 func useInt(_ int)               {}
 func useTwo(_, _ int)            {}
-func useThree(_, _, _ int)       {}
-func useFive(_, _, _, _, _ int)  {}
+func useThree(_, _, _ int)        {}
+func useThreeBool(_ bool, _, _ int) {}
+func useFive(_, _, _, _, _ int)   {}
+
+func (s S) ValInt() int { return s.X }
 
 func assignRHSSameSlotUnsequencedInit() {
 	var p1 *S
@@ -1538,7 +1541,7 @@ func lhsUnsequencedInitAndKillThenReinit(q1, q2, q3, q4 *S) {
 		_ = q3.Y
 	}
 
-	// Repeated kill-then-reinit resets firstInitIdx on the second kill.
+	// Repeated kill-then-reinit still hides the final reinit from q4.X.
 	if q4 != nil {
 		useFive(resetInt(&q4), func() int { q4 = &S{}; return 0 }(), resetInt(&q4), q4.X, func() int { q4 = &S{}; return 0 }()) // want "pointer \"q4\" has a nil check that may not cover this use"
 		_ = q4.Y
@@ -1623,6 +1626,49 @@ func sameSlotTransientKillAndSlotOrderIndependentHiding(q1, q2, q3, q4, q5, q6 *
 	var p8 *S
 	useTwo(idInt(p8.X+func() int { p8 = &S{}; return 0 }()), p8.Y) // want "pointer \"p8\" is used in this function but never nil-checked" "pointer \"p8\" is used in this function but never nil-checked"
 	_ = p8.Y
+}
+
+func phase1DerefedMustSemanticsAcrossLogicalBranches(c bool) {
+	// Conditional RHS deref in && must NOT suppress Phase-2 deref when IIFE
+	// initializes p (when c is false, p.Y may evaluate before the IIFE).
+	var p1 *S
+	useThreeBool(c && p1.X > 0, func() int { p1 = &S{}; return 0 }(), p1.Y) // want "pointer \"p1\" is used in this function but never nil-checked" "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.Y
+
+	// Symmetric || variant: when c is true, p2.X is skipped, so p2.Y must report.
+	var p2 *S
+	useThreeBool(c || p2.X > 0, func() int { p2 = &S{}; return 0 }(), p2.Y) // want "pointer \"p2\" is used in this function but never nil-checked" "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.Y
+
+	// Conditional RHS deref inside nested call still must not leak into phase1Derefed.
+	var p3 *S
+	useThreeBool(c && idInt(p3.X) > 0, func() int { p3 = &S{}; return 0 }(), p3.Y) // want "pointer \"p3\" is used in this function but never nil-checked" "pointer \"p3\" is used in this function but never nil-checked"
+	_ = p3.Y
+
+	var p4 *S
+	useThreeBool(c || idInt(p4.X) > 0, func() int { p4 = &S{}; return 0 }(), p4.Y) // want "pointer \"p4\" is used in this function but never nil-checked" "pointer \"p4\" is used in this function but never nil-checked"
+	_ = p4.Y
+
+	// Unconditional LHS deref in &&/|| and unconditional value-receiver call
+	// stay in phase1Derefed and deduplicate cleanly (1 diagnostic each).
+	var p5 *S
+	useThreeBool(p5.X > 0 && c, func() int { p5 = &S{}; return 0 }(), p5.Y) // want "pointer \"p5\" is used in this function but never nil-checked"
+	_ = p5.Y
+
+	var p6 *S
+	useThreeBool(p6.X > 0 || c, func() int { p6 = &S{}; return 0 }(), p6.Y) // want "pointer \"p6\" is used in this function but never nil-checked"
+	_ = p6.Y
+
+	var p7 *S
+	useThreeBool(true && p7.X > 0, func() int { p7 = &S{}; return 0 }(), p7.Y) // want "pointer \"p7\" is used in this function but never nil-checked"
+	_ = p7.Y
+
+	var p8 *S
+	useThreeBool(false || p8.X > 0, func() int { p8 = &S{}; return 0 }(), p8.Y) // want "pointer \"p8\" is used in this function but never nil-checked"
+	_ = p8.Y
+
+	var p9 *S
+	useTwo(p9.ValInt(), p9.X) // want "pointer \"p9\" is used in this function but never nil-checked"
 }
 `,
 	}

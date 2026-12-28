@@ -1436,11 +1436,16 @@ func isGuaranteedNonNilExpr(info *types.Info, expr ast.Expr) bool {
 		if isBuiltinCall(info, e, "new") || isTestifyNewCall(info, e) {
 			return true
 		}
-		// Type conversion of a guaranteed non-nil expression (e.g. NamedPtr(&S{})),
-		// or a slice-to-non-empty-array-pointer conversion (e.g. (*[4]byte)(s)).
+		// Concrete pointer type conversion of a guaranteed non-nil expression
+		// (e.g. NamedPtr(&S{})), or a slice-to-non-empty-array-pointer
+		// conversion (e.g. (*[4]byte)(s)). Stop at unsafe.Pointer and interface
+		// conversions to stay consistent with unwrapPtrIdentForCopy.
 		if info != nil {
 			if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
-				if isPointerType(tv.Type) && isSliceToArrayConversion(info, tv.Type, e.Args) {
+				if !isPointerType(tv.Type) {
+					return false
+				}
+				if isSliceToArrayConversion(info, tv.Type, e.Args) {
 					return true
 				}
 				return isGuaranteedNonNilExpr(info, e.Args[0])

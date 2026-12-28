@@ -36,33 +36,38 @@ type phaseAUse struct {
 // funcFlow holds per-function analysis context and pre-indexed AST metadata
 // needed to interpret go/cfg blocks accurately.
 type funcFlow struct {
-	pass                  *analysis.Pass
-	info                  *types.Info
-	cfg                   Config
-	noLint                *noLintIndex
-	fileIndex             map[string]bool
-	inCgoFile             bool
-	paths                 *pathTable
-	mutVars               *pathTable
-	refKeys               *holderKeyTable
-	starKeys              *starWriteTable
-	hasTrackedUse         bool
-	hasNilCheck           map[types.Object]bool
-	errorsAsAddrExprs     map[*ast.UnaryExpr]bool
-	addrTakenObjs         []types.Object
-	addrTakenSet          map[types.Object]bool
-	caseToSwitch          map[*ast.CaseClause]*ast.SwitchStmt
-	caseToTypeSwitch      map[*ast.CaseClause]*ast.TypeSwitchStmt
-	assignToTypeSwitch    map[ast.Stmt]*ast.TypeSwitchStmt
-	taggedSwitches        []*ast.SwitchStmt
-	switchTagMutatedExpr  map[ast.Expr]bool
-	selectComms           map[ast.Stmt]bool
-	rangeKeyVal           map[ast.Expr]bool
-	guaranteedForStmts    map[*ast.ForStmt]bool
-	guaranteedRangeStmts  map[*ast.RangeStmt]bool
-	directFuncLits        []*ast.FuncLit
-	localDefs             map[types.Object]bool
-	usedVars              map[types.Object]bool
+	// Pass context, configuration, and per-function interning tables.
+	pass      *analysis.Pass
+	info      *types.Info
+	cfg       Config
+	noLint    *noLintIndex
+	fileIndex map[string]bool
+	inCgoFile bool
+	paths     *pathTable
+	mutVars   *pathTable
+	refKeys   *holderKeyTable
+	starKeys  *starWriteTable
+
+	// Prescan AST indexes and control-flow parent metadata.
+	hasTrackedUse        bool
+	hasNilCheck          map[types.Object]bool
+	errorsAsAddrExprs    map[*ast.UnaryExpr]bool
+	addrTakenObjs        []types.Object
+	addrTakenSet         map[types.Object]bool
+	caseToSwitch         map[*ast.CaseClause]*ast.SwitchStmt
+	caseToTypeSwitch     map[*ast.CaseClause]*ast.TypeSwitchStmt
+	assignToTypeSwitch   map[ast.Stmt]*ast.TypeSwitchStmt
+	taggedSwitches       []*ast.SwitchStmt
+	switchTagMutatedExpr map[ast.Expr]bool
+	selectComms          map[ast.Stmt]bool
+	rangeKeyVal          map[ast.Expr]bool
+	guaranteedForStmts   map[*ast.ForStmt]bool
+	guaranteedRangeStmts map[*ast.RangeStmt]bool
+	directFuncLits       []*ast.FuncLit
+	localDefs            map[types.Object]bool
+	usedVars             map[types.Object]bool
+
+	// Closure taint summaries, type caches, and flow-insensitive holder state.
 	closureMutates        map[*ast.FuncLit]bitSet
 	closureNonNilWrites   map[*ast.FuncLit]bitSet
 	closureRefs           map[*ast.FuncLit]bitSet
@@ -81,17 +86,21 @@ type funcFlow struct {
 	unsafeFuncVars        map[types.Object]bool
 	hasHolderAddr         bool
 	mayFlowTaint          flowState
-	iifeDepth             int
-	iifeCache             map[*ast.FuncLit]*iifeCacheEntry
+
+	// Direct-IIFE cache, recursion depth, and panic/mutation scratch state.
+	iifeDepth         int
+	iifeCache         map[*ast.FuncLit]*iifeCacheEntry
+	trackPanicDerefs  bool
+	sawUnguardedDeref bool
+	recordedMut       map[types.Object]bool
+
+	// CFG fixpoint, phased-eval tracking, and Phase-A/Phase-B emission state.
 	preds                 [][]*cfg.Block
 	rpoPos                []int
 	loopHeaders           []int32
 	loopReassigned        []bitSet
 	loopBodyBlocks        []bitSet
-	trackPanicDerefs      bool
-	sawUnguardedDeref     bool
 	suppressPriorNilCheck bool
-	recordedMut           map[types.Object]bool
 	phase1Killed          *bitSet
 	phase1Derefed         *bitSet
 	curBlock              *cfg.Block
@@ -388,6 +397,9 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.StarExpr:
 			f.prescanDerefBase(x.X)
 		case *ast.SelectorExpr:
+			if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
+				f.recordAddrTakenObj(obj)
+			}
 			if !isDirectPtrMethodVal(f.info, x) {
 				f.prescanDerefBase(x.X)
 			}
@@ -968,6 +980,9 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 				}
 				if !isRealCall(f.info, x) {
 					return true
+				}
+				if obj := f.implicitPtrRecvAddrObj(x.Fun); obj != nil {
+					addObj(obj)
 				}
 				f.forEachCallAddrArg(x, func(arg ast.Expr) {
 					f.walkExprDirectAddrs(arg, addObj)

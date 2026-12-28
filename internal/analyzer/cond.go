@@ -59,12 +59,12 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool, record
 	switch e.Op {
 	case token.LAND:
 		tA, fA := f.cond(e.X, in, emit, recorded)
-		tB, fB := f.cond(e.Y, tA, emit, recorded)
+		tB, fB := f.condShortCircuitRHS(e.Y, tA, fA.reachable, emit, recorded)
 		return tB, meetFlowState(fA, fB)
 
 	case token.LOR:
 		tA, fA := f.cond(e.X, in, emit, recorded)
-		tB, fB := f.cond(e.Y, fA, emit, recorded)
+		tB, fB := f.condShortCircuitRHS(e.Y, fA, tA.reachable, emit, recorded)
 		return meetFlowState(tA, tB), fB
 
 	case token.EQL, token.NEQ:
@@ -81,6 +81,25 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool, record
 	default:
 		return f.condFallback(e, in, emit, recorded)
 	}
+}
+
+// condShortCircuitRHS evaluates the conditionally-executed RHS of && or ||.
+// When shortCircuitReachable is true, the RHS is skipped along the short-circuit
+// branch, so its dereferences must not leak into phase1Derefed (which tracks
+// must-dereferenced pointers for Phase-2 deduplication).
+func (f *funcFlow) condShortCircuitRHS(rhs ast.Expr, rhsIn flowState, shortCircuitReachable, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
+	if f.phase1Derefed == nil {
+		return f.cond(rhs, rhsIn, emit, recorded)
+	}
+	origDerefed := f.phase1Derefed
+	rhsDerefed := origDerefed.clone()
+	f.phase1Derefed = &rhsDerefed
+	tB, fB := f.cond(rhs, rhsIn, emit, recorded)
+	f.phase1Derefed = origDerefed
+	if !shortCircuitReachable && (tB.reachable || fB.reachable) {
+		origDerefed.union(rhsDerefed)
+	}
+	return tB, fB
 }
 
 func (f *funcFlow) condBoolConst(expr ast.Expr, op token.Token, val bool, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {

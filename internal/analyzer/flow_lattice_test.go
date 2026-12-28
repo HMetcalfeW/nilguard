@@ -780,6 +780,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 	vOk := types.NewVar(token.NoPos, nil, "ok", types.Typ[types.Bool])
 	vHolder := types.NewVar(token.NoPos, nil, "h", fnType)
 	vHolder2 := types.NewVar(token.NoPos, nil, "h2", fnType)
+	vLocal := types.NewVar(token.NoPos, nil, "local", fnType)
 
 	kDummy := holderKey{root: vDummy}
 	kHolder := holderKey{root: vHolder}
@@ -790,6 +791,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 	// Explicitly documented fields intentionally omitted by remapStateToSub.
 	remapOmittedFields := map[string]string{
 		"priorNilCheck": "sub runs emit=false solely for IIFE exit-state computation; adoptIIFEExitState unions exit.priorNilCheck back into outer so outer pre-IIFE nil checks do not pollute sub loop-header masking",
+	}
+
+	// Explicitly documented fields intentionally omitted by adoptIIFEExitState.
+	adoptOmittedFields := map[string]string{
+		"reachable": "callers handle unreachable IIFE exits before calling adoptIIFEExitState; adoptIIFEExitState leaves outer reachability untouched",
 	}
 
 	// Explicitly documented non-holder flow/guard/link fields never seeded by seedEnclosingKills.
@@ -843,6 +849,12 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		setForRemap func(s *flowState)
 		// verifyRemap checks that remapStateToSub translated outer ID 0 to sub ID 1.
 		verifyRemap func(t *testing.T, got flowState, sub *funcFlow)
+		// setForAdopt populates this field on a sub-function exit state using
+		// ID 0 from sub's tables (vPtr / kHolder2 / skTarget); defaults to
+		// setForRemap when nil.
+		setForAdopt func(s *flowState)
+		// verifyAdopt checks that adoptIIFEExitState translated sub ID 0 to outer ID 1.
+		verifyAdopt func(t *testing.T, got flowState, outer *funcFlow)
 		// seedSummary populates ONLY this holder field on an enclosingKillSummary
 		// (nil for fields in enclosingNonHolderFields).
 		seedSummary func(enc *enclosingKillSummary)
@@ -888,6 +900,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub nonNil = %+v, want bit %d", got.nonNil, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.nonNil.has(id) || got.nonNil.has(0) {
+					t.Fatalf("adoptIIFEExitState nonNil = %+v, want bit %d only", got.nonNil, id)
+				}
+			},
 		},
 		"policyTrusted": {
 			base: func() flowState {
@@ -912,6 +929,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub policyTrusted = %+v, want bit %d", got.policyTrusted, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.policyTrusted.has(id) || got.policyTrusted.has(0) {
+					t.Fatalf("adoptIIFEExitState policyTrusted = %+v, want bit %d only", got.policyTrusted, id)
+				}
+			},
 		},
 		"knownNil": {
 			base:   defaultBase,
@@ -931,6 +953,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub knownNil = %+v, want bit %d", got.knownNil, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.knownNil.has(id) || got.knownNil.has(0) {
+					t.Fatalf("adoptIIFEExitState knownNil = %+v, want bit %d only", got.knownNil, id)
+				}
+			},
 		},
 		"priorNilCheck": {
 			base:   defaultBase,
@@ -945,6 +972,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 			setForRemap: func(s *flowState) { s.priorNilCheck = makeZeroSet() },
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.priorNilCheck.has(id) || got.priorNilCheck.has(0) {
+					t.Fatalf("adoptIIFEExitState priorNilCheck = %+v, want bit %d only", got.priorNilCheck, id)
+				}
+			},
 		},
 		"maskedPriorCheck": {
 			base:   defaultBase,
@@ -962,6 +994,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.maskedPriorCheck.has(id) {
 					t.Fatalf("remapStateToSub maskedPriorCheck = %+v, want bit %d", got.maskedPriorCheck, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.maskedPriorCheck.has(id) || got.maskedPriorCheck.has(0) {
+					t.Fatalf("adoptIIFEExitState maskedPriorCheck = %+v, want bit %d only", got.maskedPriorCheck, id)
 				}
 			},
 		},
@@ -987,6 +1024,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub errLinks = %+v, want bit %d", got.errLinks, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.errLinks[vErr].has(id) || got.errLinks[vErr].has(0) {
+					t.Fatalf("adoptIIFEExitState errLinks = %+v, want bit %d only", got.errLinks, id)
+				}
+			},
 		},
 		"okLinks": {
 			base: defaultBase,
@@ -1008,6 +1050,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.okLinks[vOk].has(id) {
 					t.Fatalf("remapStateToSub okLinks = %+v, want bit %d", got.okLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.okLinks[vOk].has(id) || got.okLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState okLinks = %+v, want bit %d only", got.okLinks, id)
 				}
 			},
 		},
@@ -1033,6 +1080,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub falseOkLinks = %+v, want bit %d", got.falseOkLinks, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseOkLinks[vOk].has(id) || got.falseOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState falseOkLinks = %+v, want bit %d only", got.falseOkLinks, id)
+				}
+			},
 		},
 		"provenOkLinks": {
 			base: defaultBase,
@@ -1054,6 +1106,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.provenOkLinks[vOk].has(id) {
 					t.Fatalf("remapStateToSub provenOkLinks = %+v, want bit %d", got.provenOkLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.provenOkLinks[vOk].has(id) || got.provenOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState provenOkLinks = %+v, want bit %d only", got.provenOkLinks, id)
 				}
 			},
 		},
@@ -1079,6 +1136,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub provenFalseOkLinks = %+v, want bit %d", got.provenFalseOkLinks, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.provenFalseOkLinks[vOk].has(id) || got.provenFalseOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState provenFalseOkLinks = %+v, want bit %d only", got.provenFalseOkLinks, id)
+				}
+			},
 		},
 		"trueNilLinks": {
 			base: defaultBase,
@@ -1100,6 +1162,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.trueNilLinks[vOk].has(id) {
 					t.Fatalf("remapStateToSub trueNilLinks = %+v, want bit %d", got.trueNilLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.trueNilLinks[vOk].has(id) || got.trueNilLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState trueNilLinks = %+v, want bit %d only", got.trueNilLinks, id)
 				}
 			},
 		},
@@ -1125,6 +1192,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub falseNilLinks = %+v, want bit %d", got.falseNilLinks, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseNilLinks[vOk].has(id) || got.falseNilLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState falseNilLinks = %+v, want bit %d only", got.falseNilLinks, id)
+				}
+			},
 		},
 		"holderMutates": {
 			base: defaultBase,
@@ -1146,6 +1218,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderMutates[kHolder].has(id) {
 					t.Fatalf("remapStateToSub holderMutates = %+v, want bit %d", got.holderMutates, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderMutates[kHolder].has(id) || got.holderMutates[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState holderMutates = %+v, want bit %d only", got.holderMutates, id)
 				}
 			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.holderMutates = map[holderKey]bitSet{kHolder: makeZeroSet()} },
@@ -1177,6 +1254,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub holderNonNilWrites = %+v, want bit %d", got.holderNonNilWrites, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderNonNilWrites[kHolder].has(id) || got.holderNonNilWrites[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState holderNonNilWrites = %+v, want bit %d only", got.holderNonNilWrites, id)
+				}
+			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.holderNonNilWrites = map[holderKey]bitSet{kHolder: makeZeroSet()} },
 			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
 				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.holderNonNilWrites[kHolder].has(id) {
@@ -1204,6 +1286,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id := sub.refKeys.internKey(kHolder); id != 1 || !got.holderRefs[kHolder].has(id) {
 					t.Fatalf("remapStateToSub holderRefs = %+v, want bit %d", got.holderRefs, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id := outer.refKeys.internKey(kHolder2); id != 1 || !got.holderRefs[kHolder].has(id) || got.holderRefs[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState holderRefs = %+v, want bit %d only", got.holderRefs, id)
 				}
 			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.holderRefs = map[holderKey]bitSet{kHolder: makeZeroSet()} },
@@ -1235,6 +1322,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub holderRetRefs = %+v, want bit %d", got.holderRetRefs, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id := outer.refKeys.internKey(kHolder2); id != 1 || !got.holderRetRefs[kHolder].has(id) || got.holderRetRefs[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState holderRetRefs = %+v, want bit %d only", got.holderRetRefs, id)
+				}
+			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.holderRetRefs = map[holderKey]bitSet{kHolder: makeZeroSet()} },
 			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
 				if id := child.refKeys.internKey(kHolder); id != 1 || !dst.holderRetRefs[kHolder].has(id) {
@@ -1262,6 +1354,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id := sub.starKeys.internKey(skTarget); id != 1 || !got.holderStarWrites[kHolder].has(id) {
 					t.Fatalf("remapStateToSub holderStarWrites = %+v, want bit %d", got.holderStarWrites, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id := outer.starKeys.internKey(skTarget); id != 1 || !got.holderStarWrites[kHolder].has(id) || got.holderStarWrites[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState holderStarWrites = %+v, want bit %d only", got.holderStarWrites, id)
 				}
 			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.holderStarWrites = map[holderKey]bitSet{kHolder: makeZeroSet()} },
@@ -1299,6 +1396,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderWrites[kHolder][kHolder2].mut.has(id) {
 					t.Fatalf("remapStateToSub holderWrites = %+v, want bit %d", got.holderWrites, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderWrites[kHolder][kHolder2].mut.has(id) || got.holderWrites[kHolder][kHolder2].mut.has(0) {
+					t.Fatalf("adoptIIFEExitState holderWrites = %+v, want bit %d only", got.holderWrites, id)
 				}
 			},
 			seedSummary: func(enc *enclosingKillSummary) {
@@ -1342,6 +1444,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub holderReturns = %+v, want bit %d", got.holderReturns, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderReturns[kHolder].mut.has(id) || got.holderReturns[kHolder].mut.has(0) {
+					t.Fatalf("adoptIIFEExitState holderReturns = %+v, want bit %d only", got.holderReturns, id)
+				}
+			},
 			seedSummary: func(enc *enclosingKillSummary) {
 				enc.holderReturns = map[holderKey]holderTaint{
 					kHolder: {mut: makeZeroSet()},
@@ -1375,6 +1482,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("remapStateToSub addrHolders = %+v, want bit %d", got.addrHolders, id)
 				}
 			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.addrHolders[kHolder].has(id) || got.addrHolders[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState addrHolders = %+v, want bit %d only", got.addrHolders, id)
+				}
+			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.addrHolders = map[holderKey]bitSet{kHolder: makeZeroSet()} },
 			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
 				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.addrHolders[kHolder].has(id) {
@@ -1402,6 +1514,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id := sub.refKeys.internKey(kHolder); id != 1 || !got.holderAliases[kHolder].has(id) {
 					t.Fatalf("remapStateToSub holderAliases = %+v, want bit %d", got.holderAliases, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id := outer.refKeys.internKey(kHolder2); id != 1 || !got.holderAliases[kHolder].has(id) || got.holderAliases[kHolder].has(0) {
+					t.Fatalf("adoptIIFEExitState holderAliases = %+v, want bit %d only", got.holderAliases, id)
 				}
 			},
 			seedSummary: func(enc *enclosingKillSummary) { enc.holderAliases = map[holderKey]bitSet{kHolder: makeZeroSet()} },
@@ -1480,7 +1597,59 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				spec.verifyRemap(t, remapped, sub)
 			}
 
-			// 5. seedEnclosingKills().
+			// 5. adoptIIFEExitState() with shifted IDs (sub ID 0 -> outer ID 1)
+			// under both empty and non-empty localDefs.
+			for _, tc := range []struct {
+				name      string
+				localDefs map[types.Object]bool
+			}{
+				{name: "empty_localDefs", localDefs: nil},
+				{name: "nonempty_localDefs", localDefs: map[types.Object]bool{vLocal: true}},
+			} {
+				adoptSub := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+				adoptSub.paths.internVar(vPtr)
+				adoptSub.mutVars.internVar(vPtr)
+				adoptSub.refKeys.internKey(kHolder2)
+				adoptSub.starKeys.internKey(skTarget)
+
+				adoptOuter := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+				adoptOuter.paths.internVar(vDummy)
+				adoptOuter.paths.internVar(vPtr)
+				adoptOuter.mutVars.internVar(vDummy)
+				adoptOuter.mutVars.internVar(vPtr)
+				adoptOuter.refKeys.internKey(kDummy)
+				adoptOuter.refKeys.internKey(kHolder2)
+				adoptOuter.starKeys.internKey(skDummy)
+				adoptOuter.starKeys.internKey(skTarget)
+
+				subExit := flowState{reachable: true}
+				if spec.setForAdopt != nil {
+					spec.setForAdopt(&subExit)
+				} else {
+					spec.setForRemap(&subExit)
+				}
+				dst := flowState{}
+				adoptOuter.adoptIIFEExitState(subExit, adoptSub, tc.localDefs, nil, &dst, nil)
+				adoptedVal := reflect.ValueOf(dst).FieldByName(fieldName)
+				if reason, omitted := adoptOmittedFields[fieldName]; omitted {
+					if reason == "" {
+						t.Fatalf("adoptOmittedFields[%q] must document rationale", fieldName)
+					}
+					if !adoptedVal.IsZero() {
+						t.Fatalf("adoptIIFEExitState(%s): field %q is listed in adoptOmittedFields (%s) but was populated", tc.name, fieldName, reason)
+					}
+				} else {
+					if spec.verifyAdopt == nil {
+						t.Fatalf("field %q must define verifyAdopt or be listed in adoptOmittedFields", fieldName)
+					}
+					if adoptedVal.IsZero() {
+						t.Fatalf("adoptIIFEExitState(%s) dropped field %q without listing it in adoptOmittedFields", tc.name, fieldName)
+					}
+					spec.verifyAdopt(t, dst, adoptOuter)
+				}
+			}
+
+			// 6. seedEnclosingKills().
 			if reason, nonHolder := enclosingNonHolderFields[fieldName]; nonHolder {
 				if reason == "" {
 					t.Fatalf("enclosingNonHolderFields[%q] must document rationale", fieldName)
@@ -1543,7 +1712,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
 		t.Error("assert helpers should return false/nil for nil")
 	}
-	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || (*funcFlow)(nil).implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {

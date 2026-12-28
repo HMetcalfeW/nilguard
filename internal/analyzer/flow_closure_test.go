@@ -1637,3 +1637,144 @@ func nonHoldingReturnsAndTestingExemptionsSafe(t *testing.T, p *S) {
 	}
 	runFlowPackageBothModes(t, files, "foreignclosure")
 }
+
+func TestImplicitPtrRecvCompanionMutationInClosures(t *testing.T) {
+	files := map[string]string{
+		"implicitclos/implicitclos.go": `package implicitclos
+
+import "go/scanner"
+
+type S struct{ X int }
+
+type Flag bool
+
+func (f *Flag) Set() {
+	if f != nil {
+		*f = true
+	}
+}
+func (f Flag) Read() bool { return bool(f) }
+
+type ErrList []error
+
+func (e ErrList) Error() string { return "err" }
+func (e *ErrList) Reset() {
+	if e != nil {
+		*e = nil
+	}
+}
+func (e ErrList) Len() int { return len(e) }
+
+func parse() (*S, ErrList)                  { return &S{}, nil }
+func parseScanner() (*S, scanner.ErrorList) { return &S{}, nil }
+
+func flagPtrRecvStoredClosureAndMethodValInClosure(p1, p2, p3, p4 *S) {
+	// Stored closure invoking ok.Set().
+	var ok1 Flag = p1 != nil
+	f1 := func() { ok1.Set() }
+	f1()
+	if ok1 {
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	// Stored closure capturing and invoking method value ok.Set.
+	var ok2 Flag = p2 != nil
+	f2 := func() {
+		fn := ok2.Set
+		fn()
+	}
+	f2()
+	if ok2 {
+		_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	}
+
+	// Closure returning method value ok.Set; only kills when returned fn runs.
+	var ok3 Flag = p3 != nil
+	makeSet := func() func() { return ok3.Set }
+	fn3 := makeSet()
+	if ok3 {
+		_ = p3.X
+	}
+	fn3()
+	if ok3 {
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	}
+
+	// Closure only capturing method value without invoking or returning must not kill ok.
+	var ok4 Flag = p4 != nil
+	noop := func() {
+		fn := ok4.Set
+		_ = fn
+	}
+	noop()
+	if ok4 {
+		_ = p4.X
+	}
+}
+
+func errListAndScannerPtrRecvInClosures() {
+	res1, errs1 := parse()
+	f1 := func() { errs1.Reset() }
+	f1()
+	if errs1 == nil {
+		_ = res1.X // want "pointer \"res1\" is used in this function but never nil-checked"
+	}
+
+	res2, errs2 := parse()
+	f2 := func() {
+		fn := errs2.Reset
+		fn()
+	}
+	f2()
+	if errs2 == nil {
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+
+	res3, errs3 := parse()
+	makeReset := func() func() { return errs3.Reset }
+	fn3 := makeReset()
+	if errs3 == nil {
+		_ = res3.X
+	}
+	fn3()
+	if errs3 == nil {
+		_ = res3.X // want "pointer \"res3\" is used in this function but never nil-checked"
+	}
+
+	res4, errs4 := parseScanner()
+	f4 := func() { errs4.Reset() }
+	f4()
+	if errs4 == nil {
+		_ = res4.X // want "pointer \"res4\" is used in this function but never nil-checked"
+	}
+
+	res5, errs5 := parseScanner()
+	f5 := func() {
+		fn := errs5.Reset
+		fn()
+	}
+	f5()
+	if errs5 == nil {
+		_ = res5.X // want "pointer \"res5\" is used in this function but never nil-checked"
+	}
+}
+
+func valueRecvInClosuresNegativeControl(p *S) {
+	var ok Flag = p != nil
+	f := func() { _ = ok.Read() }
+	f()
+	if ok {
+		_ = p.X
+	}
+
+	res, errs := parse()
+	f2 := func() { _ = errs.Len() }
+	f2()
+	if errs == nil {
+		_ = res.X
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "implicitclos")
+}

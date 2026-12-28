@@ -2152,3 +2152,227 @@ func cacheOrFetch(cache map[string]*S, k string) error {
 		runFlowPackage(t, mapOkJoinStrict, "mapokstrict", Config{Strict: true})
 	})
 }
+
+func TestImplicitPtrRecvCompanionMutationAndGoDeferSpec(t *testing.T) {
+	files := map[string]string{
+		"implicitrecv/implicitrecv.go": `package implicitrecv
+
+import "go/scanner"
+
+type S struct {
+	X int
+	Y int
+}
+
+type Flag bool
+
+func (f *Flag) Set() {
+	if f != nil {
+		*f = true
+	}
+}
+func (f *Flag) SetAndRead() Flag {
+	if f != nil {
+		*f = true
+		return *f
+	}
+	return false
+}
+func (f Flag) Read() bool { return bool(f) }
+
+type ErrList []error
+
+func (e ErrList) Error() string { return "err" }
+func (e *ErrList) Reset() {
+	if e != nil {
+		*e = nil
+	}
+}
+func (e ErrList) Len() int { return len(e) }
+
+func parse() (*S, ErrList)                   { return &S{}, nil }
+func parseScanner() (*S, scanner.ErrorList)  { return &S{}, nil }
+func invoke(fn func())                       { fn() }
+
+// --- Repro A: named bool Flag pointer-receiver vs value-receiver ---
+
+func flagPtrRecvDirectCall(p *S) {
+	var ok Flag = p != nil
+	ok.Set()
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func flagPtrRecvMethodValue(p *S) {
+	var ok Flag = p != nil
+	fn := ok.Set
+	if ok {
+		// Method value not yet called: ok is still valid.
+		_ = p.X
+	}
+	fn()
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func flagPtrRecvPassedAndGoAndDefer(p1, p2, p3 *S) {
+	var ok1 Flag = p1 != nil
+	invoke(ok1.Set)
+	if ok1 {
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	var ok2 Flag = p2 != nil
+	go ok2.Set()
+	if ok2 {
+		_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	}
+
+	// Deferred pointer-receiver call runs at function return, not synchronously.
+	var ok3 Flag = p3 != nil
+	defer ok3.Set()
+	if ok3 {
+		_ = p3.X
+	}
+}
+
+func flagPtrRecvDirectIIFEAndSwitch(p1, p2, p3 *S) {
+	var ok1 Flag = p1 != nil
+	func() { ok1.Set() }()
+	if ok1 {
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	var ok2 Flag = p2 != nil
+	func() { defer ok2.Set() }()
+	if ok2 {
+		_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	}
+
+	var ok3 Flag = p3 != nil
+	switch ok3 {
+	case ok3.SetAndRead():
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	case true:
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	}
+}
+
+func flagValueRecvNegativeControl(p *S) {
+	var ok Flag = p != nil
+	_ = ok.Read()
+	if ok {
+		_ = p.X
+	}
+
+	fn := ok.Read
+	_ = fn()
+	if ok {
+		_ = p.X
+	}
+}
+
+// --- Repro B: slice-typed error ErrList & go/scanner.ErrorList ---
+
+func errListPtrRecvDirectAndMethodValue() {
+	res1, errs1 := parse()
+	errs1.Reset()
+	if errs1 == nil {
+		_ = res1.X // want "pointer \"res1\" is used in this function but never nil-checked"
+	}
+
+	res2, errs2 := parse()
+	fn2 := errs2.Reset
+	if errs2 == nil {
+		_ = res2.X
+	}
+	fn2()
+	if errs2 == nil {
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+
+	res3, errs3 := parse()
+	invoke(errs3.Reset)
+	if errs3 == nil {
+		_ = res3.X // want "pointer \"res3\" is used in this function but never nil-checked"
+	}
+
+	res4, errs4 := parse()
+	defer errs4.Reset()
+	if errs4 == nil {
+		_ = res4.X
+	}
+}
+
+func scannerErrorListPtrRecvDirectAndMethodValue() {
+	res1, errs1 := parseScanner()
+	errs1.Reset()
+	if errs1 == nil {
+		_ = res1.X // want "pointer \"res1\" is used in this function but never nil-checked"
+	}
+
+	res2, errs2 := parseScanner()
+	fn2 := errs2.Reset
+	fn2()
+	if errs2 == nil {
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+}
+
+func errListValueRecvNegativeControl() {
+	res1, errs1 := parse()
+	_ = errs1.Len()
+	if errs1 == nil {
+		_ = res1.X
+	}
+
+	fn1 := errs1.Len
+	_ = fn1()
+	if errs1 == nil {
+		_ = res1.X
+	}
+
+	res2, errs2 := parseScanner()
+	_ = errs2.Error()
+	if errs2 == nil {
+		_ = res2.X
+	}
+}
+
+// --- F1-18 locked spec fixtures: go run() & defer cleanup() ---
+
+func f118GoRunInitializedAndGuarded(p2 *S) {
+	p := &S{}
+	run := func() { p = nil }
+	_ = p.X
+	go run()
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+
+	if p2 == nil {
+		return
+	}
+	run2 := func() { p2 = nil }
+	_ = p2.X
+	go run2()
+	_ = p2.Y // want "pointer \"p2\" has a nil check that may not cover this use"
+}
+
+func f118DeferCleanupSafe(c2 *S) {
+	c := &S{}
+	cleanup := func() { c = nil }
+	defer cleanup()
+	_ = c.X
+
+	if c2 == nil {
+		return
+	}
+	cleanup2 := func() { c2 = nil }
+	defer cleanup2()
+	_ = c2.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "implicitrecv")
+}

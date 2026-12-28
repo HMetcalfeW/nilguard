@@ -12,6 +12,7 @@ import (
 
 type S struct {
 	X     int
+	Y     int
 	Ready bool
 	Next  *S
 }
@@ -1525,5 +1526,40 @@ func correlatedBranchNotTracked(p *S, c bool) {
 	}
 	if !c {
 		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+// --- F1-18: go run() kills guard after launch without flagging prior use ---
+
+func goRunKillsAfterLaunch(p2 *S) {
+	p := &S{}
+	run := func() { p = nil }
+	_ = p.X
+	go run()
+	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+
+	if p2 == nil {
+		return
+	}
+	run2 := func() { p2 = nil }
+	_ = p2.X
+	go run2()
+	_ = p2.Y // want "pointer \"p2\" has a nil check that may not cover this use"
+}
+
+// --- F1-15: loop-carried prev guarded only by i > 0 correlation ---
+
+func nextPtr(_ int) *S { return &S{} }
+
+func loopCarriedPrevF115(xs []int) {
+	var prev *S
+	for i, x := range xs {
+		if i > 0 {
+			_ = prev.X // want "pointer \"prev\" is used in this function but never nil-checked"
+		}
+		prev = nextPtr(x)
+		if prev == nil {
+			return
+		}
 	}
 }

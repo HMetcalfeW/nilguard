@@ -1898,3 +1898,19 @@ func guaranteedFirstIterLoopBeforeErrAndOkLinkDiamondsSafe(err error) {
 		}
 	}()
 }
+
+// --- F1-18: defer cleanup() runs at function return, never synchronously ---
+
+func deferCleanupClosureSafe(c2 *S) {
+	c := &S{}
+	cleanup := func() { c = nil }
+	defer cleanup()
+	_ = c.X
+
+	if c2 == nil {
+		return
+	}
+	cleanup2 := func() { c2 = nil }
+	defer cleanup2()
+	_ = c2.X
+}

@@ -1820,3 +1820,28 @@ func okLinkGuaranteedFirstIterLoopDiamondSafe(m map[string]*S, k string) {
 	}
 	runFlowPackage(t, okFiles, "knokloop", DefaultConfig())
 }
+
+func TestLoopCarriedPrevF115(t *testing.T) {
+	files := map[string]string{
+		"loopf115/loopf115.go": `package loopf115
+
+type S struct{ X int }
+
+func next(_ int) *S { return &S{} }
+
+func loopCarriedPrev(xs []int) {
+	var prev *S
+	for i, x := range xs {
+		if i > 0 {
+			_ = prev.X // want "pointer \"prev\" is used in this function but never nil-checked"
+		}
+		prev = next(x)
+		if prev == nil {
+			return
+		}
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "loopf115")
+}

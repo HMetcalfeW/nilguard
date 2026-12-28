@@ -57,7 +57,7 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 		rootParamDef: make(map[types.Object]bool),
 		subLocalDef:  make(map[*ast.FuncLit]map[types.Object]bool),
 	}
-	var addrVars []*types.Var
+	var addrVars []types.Object
 	var walk func(lit *ast.FuncLit)
 	walk = func(lit *ast.FuncLit) {
 		subDefs := make(map[types.Object]bool)
@@ -106,6 +106,10 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 							addrVars = append(addrVars, v)
 						}
 					}
+				}
+			case *ast.SelectorExpr:
+				if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
+					addrVars = append(addrVars, obj)
 				}
 			}
 			return true
@@ -169,6 +173,20 @@ type litWriteEdge struct {
 	exprs      []ast.Expr
 }
 
+// litSummarizer holds the shared scope and fixpoint state while summarizing a
+// single FuncLit body bottom-up into a litSummary.
+type litSummarizer struct {
+	f             *funcFlow
+	curPkg        *types.Package
+	rootLocalDefs map[types.Object]bool
+	rootParamDefs map[types.Object]bool
+	subLocalDefs  map[types.Object]bool
+	summaries     map[*ast.FuncLit]*litSummary
+	litAliases    map[holderKey][]litAliasEdge
+	localTaint    map[types.Object]writeTaint
+	localStars    map[types.Object][]localStarWrite
+}
+
 func (f *funcFlow) summarizeFuncLit(
 	lit *ast.FuncLit,
 	rootLocalDefs map[types.Object]bool,
@@ -180,7 +198,14 @@ func (f *funcFlow) summarizeFuncLit(
 	if lit == nil || lit.Body == nil {
 		return sum
 	}
-	curPkg := f.curPkg()
+	s := &litSummarizer{
+		f:             f,
+		curPkg:        f.curPkg(),
+		rootLocalDefs: rootLocalDefs,
+		rootParamDefs: rootParamDefs,
+		subLocalDefs:  subLocalDefs,
+		summaries:     summaries,
+	}
 	mutated := make(map[types.Object]bool)
 	nonNilWritten := make(map[types.Object]bool)
 	var callFunExprs []ast.Expr
@@ -190,126 +215,9 @@ func (f *funcFlow) summarizeFuncLit(
 	var returnExprs []ast.Expr
 	var edges []litWriteEdge
 	var childLocalWrites []map[holderKey]writeTaint
-	var litAliases map[holderKey][]litAliasEdge
 	var widenedLocalAddrs map[types.Object]bool
 	var widenedOuterAddrs []holderKey
 	hasNakedReturn := false
-
-	addLitAlias := func(dst, target holderKey, isAddrOf bool) {
-		dst = capHolderKey(dst)
-		target = capHolderKey(target)
-		if dst.isZero() || target.isZero() || dst == target {
-			return
-		}
-		if litAliases == nil {
-			litAliases = make(map[holderKey][]litAliasEdge)
-		}
-		for i, existing := range litAliases[dst] {
-			if existing.target == target {
-				// Ref-copy (isAddrOf=false) is strictly more general than addr-of.
-				if !isAddrOf && existing.isAddrOf {
-					litAliases[dst][i].isAddrOf = false
-				}
-				return
-			}
-		}
-		litAliases[dst] = append(litAliases[dst], litAliasEdge{target: target, isAddrOf: isAddrOf})
-	}
-
-	var recordLitAliases func(dstKey holderKey, dstType types.Type, rhs ast.Expr, flatten bool)
-	recordLitAliases = func(dstKey holderKey, dstType types.Type, rhs ast.Expr, flatten bool) {
-		if dstKey.isZero() || rhs == nil {
-			return
-		}
-		if dstType != nil && !f.canHoldClosure(dstType) && !f.canHoldAddr(dstType) {
-			return
-		}
-		cur := f.peelRefAliasExpr(rhs)
-		if u, ok := cur.(*ast.UnaryExpr); ok && u.Op == token.AND && !f.errorsAsAddrExprs[u] {
-			if innerLit, isLit := unwrapParen(u.X).(*ast.CompositeLit); isLit {
-				cur = innerLit
-			} else {
-				if targetKey, _, _, hasTarget := f.holderPathOf(u.X); hasTarget {
-					t := f.info.TypeOf(u.X)
-					if t == nil || f.canHoldClosure(t) || f.canHoldAddr(t) {
-						addLitAlias(dstKey, targetKey, true)
-					}
-				}
-				return
-			}
-		}
-		if compLit, ok := cur.(*ast.CompositeLit); ok {
-			litType := f.info.TypeOf(compLit)
-			if litType == nil {
-				return
-			}
-			if _, isTP := litType.(*types.TypeParam); isTP {
-				return
-			}
-			switch u := types.Unalias(litType).Underlying().(type) {
-			case *types.Struct:
-				for i, elt := range compLit.Elts {
-					if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
-						if fid, ok := kv.Key.(*ast.Ident); ok {
-							fieldKey := dstKey
-							if !flatten {
-								fieldKey = dstKey.join(fid.Name)
-							}
-							recordLitAliases(fieldKey, f.info.TypeOf(kv.Value), kv.Value, flatten)
-						}
-						continue
-					}
-					if i < u.NumFields() {
-						fieldKey := dstKey
-						if !flatten {
-							fieldKey = dstKey.join(u.Field(i).Name())
-						}
-						recordLitAliases(fieldKey, u.Field(i).Type(), elt, flatten)
-					}
-				}
-			case *types.Slice, *types.Array:
-				for _, elt := range compLit.Elts {
-					val := elt
-					if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
-						val = kv.Value
-					}
-					recordLitAliases(dstKey, f.info.TypeOf(val), val, true)
-				}
-			case *types.Map:
-				for _, elt := range compLit.Elts {
-					if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
-						recordLitAliases(dstKey, f.info.TypeOf(kv.Key), kv.Key, true)
-						recordLitAliases(dstKey, f.info.TypeOf(kv.Value), kv.Value, true)
-					}
-				}
-			}
-			return
-		}
-		if recvKey, ok := f.methodValAliasTarget(cur); ok {
-			addLitAlias(dstKey, recvKey, false)
-			return
-		}
-		if srcKey, srcExact, idxExprs, srcOK := f.holderPathOf(cur); srcOK && srcExact && len(idxExprs) == 0 {
-			srcType := f.info.TypeOf(cur)
-			if isRefHolderType(srcType) && (f.canHoldClosure(srcType) || f.canHoldAddr(srcType)) {
-				addLitAlias(dstKey, srcKey, false)
-			}
-		}
-	}
-
-	recordLocalAlias := func(lhs, rhs ast.Expr) {
-		if lhs == nil || rhs == nil {
-			return
-		}
-		if _, isStar := unwrapParen(lhs).(*ast.StarExpr); isStar {
-			return
-		}
-		dstKey, _, _, dstOK := f.holderPathOf(lhs)
-		if !dstOK {
-			return
-		}
-		recordLitAliases(dstKey, f.lhsTargetType(lhs), rhs, false)
-	}
 
 	recordDirectMut := func(expr, rhs ast.Expr) {
 		id := baseIdentOf(expr)
@@ -356,7 +264,7 @@ func (f *funcFlow) summarizeFuncLit(
 		}
 		edges = append(edges, litWriteEdge{
 			target:     key,
-			isLocal:    rootLocalDefs[key.root],
+			isLocal:    s.rootLocalDefs[key.root],
 			canClosure: canClosure,
 			canAddr:    canAddr,
 			exprs:      exprs,
@@ -389,17 +297,20 @@ func (f *funcFlow) summarizeFuncLit(
 						nonNilWritten[obj] = true
 					}
 				}
+				if obj := f.implicitPtrRecvAddrObj(x.Fun); obj != nil {
+					mutated[obj] = true
+				}
 				if len(f.addrTakenObjs) > 0 {
 					f.forEachCallAddrArg(x, func(arg ast.Expr) {
 						callAddrArgs = append(callAddrArgs, arg)
-						f.collectLitWidenedLocalAddrs(arg, rootLocalDefs, curPkg, &widenedLocalAddrs)
+						s.collectWidenedLocalAddrs(arg, &widenedLocalAddrs)
 					})
 					if selExpr, ok := unwrapCallTarget(x.Fun).(*ast.SelectorExpr); ok {
 						if sel := f.info.Selections[selExpr]; sel != nil && sel.Kind() == types.MethodVal {
 							if fn, ok := sel.Obj().(*types.Func); ok {
 								if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isPointerType(sig.Recv().Type()) {
-									if key, _, _, hasKey := f.holderPathOf(selExpr.X); hasKey && rootLocalDefs[key.root] {
-										if f.typeMayContainAnyOuterAddrTaken(f.info.TypeOf(selExpr.X), rootLocalDefs, curPkg) {
+									if key, _, _, hasKey := f.holderPathOf(selExpr.X); hasKey && s.rootLocalDefs[key.root] {
+										if s.typeMayContainAnyOuterAddrTaken(f.info.TypeOf(selExpr.X)) {
 											if widenedLocalAddrs == nil {
 												widenedLocalAddrs = make(map[types.Object]bool)
 											}
@@ -423,7 +334,7 @@ func (f *funcFlow) summarizeFuncLit(
 					if canClosure || canAddr {
 						edges = append(edges, litWriteEdge{
 							target:     key,
-							isLocal:    rootLocalDefs[key.root],
+							isLocal:    s.rootLocalDefs[key.root],
 							canClosure: canClosure,
 							canAddr:    canAddr,
 							exprs:      args,
@@ -439,10 +350,10 @@ func (f *funcFlow) summarizeFuncLit(
 				if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
 					if len(x.Lhs) == len(x.Rhs) {
 						rhs = x.Rhs[i]
-						recordLocalAlias(l, rhs)
+						s.recordLocalAlias(l, rhs)
 					} else if i == 0 && len(x.Lhs) == 2 && len(x.Rhs) == 1 {
 						if _, isTA := unwrapParen(x.Rhs[0]).(*ast.TypeAssertExpr); isTA {
-							recordLocalAlias(l, x.Rhs[0])
+							s.recordLocalAlias(l, x.Rhs[0])
 						}
 					}
 				}
@@ -455,10 +366,10 @@ func (f *funcFlow) summarizeFuncLit(
 			for i, name := range x.Names {
 				if slotRHS := assignSlotRHS(x.Values, i); slotRHS != nil {
 					if len(x.Names) == len(x.Values) {
-						recordLocalAlias(name, slotRHS)
+						s.recordLocalAlias(name, slotRHS)
 					} else if i == 0 && len(x.Names) == 2 && len(x.Values) == 1 {
 						if _, isTA := unwrapParen(x.Values[0]).(*ast.TypeAssertExpr); isTA {
-							recordLocalAlias(name, x.Values[0])
+							s.recordLocalAlias(name, x.Values[0])
 						}
 					}
 					recordWriteEdge(name, []ast.Expr{slotRHS})
@@ -480,10 +391,10 @@ func (f *funcFlow) summarizeFuncLit(
 					if !canClosure && !canAddr {
 						continue
 					}
-					recordLitAliases(holderKey{root: implObj}, implObj.Type(), swExpr, false)
+					s.recordAliases(holderKey{root: implObj}, implObj.Type(), swExpr, false)
 					edges = append(edges, litWriteEdge{
 						target:     holderKey{root: implObj},
-						isLocal:    rootLocalDefs[implObj],
+						isLocal:    s.rootLocalDefs[implObj],
 						canClosure: canClosure,
 						canAddr:    canAddr,
 						exprs:      []ast.Expr{swExpr},
@@ -501,7 +412,7 @@ func (f *funcFlow) summarizeFuncLit(
 							continue
 						}
 						if key, _, _, ok := f.holderPathOf(target); ok {
-							if rootLocalDefs[key.root] {
+							if s.rootLocalDefs[key.root] {
 								if widenedLocalAddrs == nil {
 									widenedLocalAddrs = make(map[types.Object]bool)
 								}
@@ -540,28 +451,28 @@ func (f *funcFlow) summarizeFuncLit(
 	}
 
 	for obj := range mutated {
-		if rootLocalDefs[obj] || !isFlowTrackedMutObj(obj) {
+		if s.rootLocalDefs[obj] || !isFlowTrackedMutObj(obj) {
 			continue
 		}
 		sum.mut.set(f.mutVars.internVar(obj))
 	}
 	for obj := range nonNilWritten {
-		if rootLocalDefs[obj] || mutated[obj] || !isPointerType(obj.Type()) {
+		if s.rootLocalDefs[obj] || mutated[obj] || !isPointerType(obj.Type()) {
 			continue
 		}
 		sum.nonNilWrites.set(f.mutVars.internVar(obj))
 	}
 
-	if len(litAliases) > 0 {
+	if len(s.litAliases) > 0 {
 		origEdges := edges
 		for _, e := range origEdges {
-			for _, expanded := range expandLitWriteTargets(e.target, litAliases) {
+			for _, expanded := range expandLitWriteTargets(e.target, s.litAliases) {
 				if expanded == e.target {
 					continue
 				}
 				edges = append(edges, litWriteEdge{
 					target:     expanded,
-					isLocal:    rootLocalDefs[expanded.root],
+					isLocal:    s.rootLocalDefs[expanded.root],
 					canClosure: e.canClosure,
 					canAddr:    e.canAddr,
 					exprs:      e.exprs,
@@ -570,7 +481,7 @@ func (f *funcFlow) summarizeFuncLit(
 		}
 	}
 
-	localTaint, localStars := f.resolveLocalLitTaint(edges, childLocalWrites, widenedLocalAddrs, rootLocalDefs, rootParamDefs, subLocalDefs, litAliases, summaries)
+	s.resolveLocalTaint(edges, childLocalWrites, widenedLocalAddrs)
 
 	var outLocalStarWrites []localStarWrite
 	appendLocalStarWrite := func(lsw localStarWrite) {
@@ -588,13 +499,13 @@ func (f *funcFlow) summarizeFuncLit(
 		guaranteedNonNil := is.rhs != nil && isGuaranteedNonNilExpr(f.info, is.rhs)
 		var starWT writeTaint
 		starLocalRefs := make(map[types.Object]bool)
-		f.walkLitExpr(is.star.X, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &starWT, starLocalRefs, nil, nil)
+		s.walkExpr(is.star.X, &starWT, starLocalRefs, nil, nil)
 		f.withoutUnknownAddr(starWT.addrs).forEach(func(id pathID) {
-			f.recordStarWriteObj(f.mutVars.objOf(id), elemType, guaranteedNonNil, rootLocalDefs, &sum.mut, &sum.nonNilWrites)
+			f.recordStarWriteObj(f.mutVars.objOf(id), elemType, guaranteedNonNil, s.rootLocalDefs, &sum.mut, &sum.nonNilWrites)
 		})
 		if f.hasUnknownAddr(starWT.addrs) || exprHasDirectUnsafePointer(f.info, is.star.X) {
 			for _, obj := range f.addrTakenObjs {
-				f.recordStarWriteObj(obj, elemType, guaranteedNonNil, rootLocalDefs, &sum.mut, &sum.nonNilWrites)
+				f.recordStarWriteObj(obj, elemType, guaranteedNonNil, s.rootLocalDefs, &sum.mut, &sum.nonNilWrites)
 			}
 		} else {
 			starWT.addrRefs.forEach(func(id pathID) {
@@ -607,7 +518,7 @@ func (f *funcFlow) summarizeFuncLit(
 				}
 			})
 			for lv := range starLocalRefs {
-				if !subLocalDefs[lv] {
+				if !s.subLocalDefs[lv] {
 					appendLocalStarWrite(localStarWrite{
 						obj:              lv,
 						elemType:         elemType,
@@ -620,11 +531,11 @@ func (f *funcFlow) summarizeFuncLit(
 
 	for _, arg := range callAddrArgs {
 		var argWT writeTaint
-		f.walkLitExpr(arg, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &argWT, nil, nil, nil)
+		s.walkExpr(arg, &argWT, nil, nil, nil)
 		sum.mut.union(f.withoutUnknownAddr(argWT.addrs))
 		argType := f.info.TypeOf(arg)
 		if f.hasUnknownAddr(argWT.addrs) || !argWT.addrRefs.isEmpty() || isDirectUnsafePointer(argType) {
-			f.killMatchingOuterAddrTaken(argType, rootLocalDefs, curPkg, &sum.mut)
+			s.killMatchingOuterAddrTaken(argType, &sum.mut)
 		}
 	}
 
@@ -632,12 +543,12 @@ func (f *funcFlow) summarizeFuncLit(
 	outLocalRefs := make(map[types.Object]bool)
 	outLocalRetRefs := make(map[types.Object]bool)
 	for _, expr := range callFunExprs {
-		f.walkLitExpr(expr, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &invokedTaint, outLocalRefs, outLocalRetRefs, appendLocalStarWrite)
+		s.walkExpr(expr, &invokedTaint, outLocalRefs, outLocalRetRefs, appendLocalStarWrite)
 	}
 	for _, expr := range callArgExprs {
 		var argWT writeTaint
 		argLocalRefs := make(map[types.Object]bool)
-		f.walkLitExpr(expr, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &argWT, argLocalRefs, outLocalRetRefs, appendLocalStarWrite)
+		s.walkExpr(expr, &argWT, argLocalRefs, outLocalRetRefs, appendLocalStarWrite)
 		invokedTaint.mut.union(argWT.mut)
 		invokedTaint.mut.union(f.withoutUnknownAddr(argWT.addrs))
 		invokedTaint.nonNilWrites.union(argWT.nonNilWrites)
@@ -680,7 +591,7 @@ func (f *funcFlow) summarizeFuncLit(
 	var retTaint writeTaint
 	outLocalReturnRefs := make(map[types.Object]bool)
 	for _, expr := range returnExprs {
-		f.walkLitExpr(expr, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &retTaint, outLocalReturnRefs, outLocalReturnRefs, nil)
+		s.walkExpr(expr, &retTaint, outLocalReturnRefs, outLocalReturnRefs, nil)
 	}
 	sum.returnAddrs = retTaint.addrs
 	sum.returnAddrRefs = retTaint.addrRefs
@@ -703,7 +614,7 @@ func (f *funcFlow) summarizeFuncLit(
 	}
 
 	for lv := range widenedLocalAddrs {
-		if !subLocalDefs[lv] {
+		if !s.subLocalDefs[lv] {
 			if sum.localWrites == nil {
 				sum.localWrites = make(map[holderKey]writeTaint)
 			}
@@ -716,7 +627,7 @@ func (f *funcFlow) summarizeFuncLit(
 
 	for _, cw := range childLocalWrites {
 		for target, wt := range cw {
-			if !subLocalDefs[target.root] && !wt.isEmpty() {
+			if !s.subLocalDefs[target.root] && !wt.isEmpty() {
 				if sum.localWrites == nil {
 					sum.localWrites = make(map[holderKey]writeTaint)
 				}
@@ -729,8 +640,8 @@ func (f *funcFlow) summarizeFuncLit(
 
 	for _, e := range edges {
 		if e.isLocal {
-			if !subLocalDefs[e.target.root] {
-				wt, _ := f.evalLitWriteEdge(e, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries)
+			if !s.subLocalDefs[e.target.root] {
+				wt, _ := s.evalWriteEdge(e)
 				if !wt.isEmpty() {
 					if sum.localWrites == nil {
 						sum.localWrites = make(map[holderKey]writeTaint)
@@ -743,7 +654,7 @@ func (f *funcFlow) summarizeFuncLit(
 			}
 			continue
 		}
-		wt, _ := f.evalLitWriteEdge(e, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries)
+		wt, _ := s.evalWriteEdge(e)
 		if !wt.isEmpty() {
 			addWriteTaint(&sum.writes, e.target, capWriteTaint(wt, maxReturnTaintDepth, maxWriteTaintDepth-1))
 		}
@@ -802,6 +713,121 @@ func (f *funcFlow) summarizeFuncLit(
 	}
 	sum.nonNilWrites.andNot(sum.mut)
 	return sum
+}
+
+func (s *litSummarizer) addAlias(dst, target holderKey, isAddrOf bool) {
+	dst = capHolderKey(dst)
+	target = capHolderKey(target)
+	if dst.isZero() || target.isZero() || dst == target {
+		return
+	}
+	if s.litAliases == nil {
+		s.litAliases = make(map[holderKey][]litAliasEdge)
+	}
+	for i, existing := range s.litAliases[dst] {
+		if existing.target == target {
+			// Ref-copy (isAddrOf=false) is strictly more general than addr-of.
+			if !isAddrOf && existing.isAddrOf {
+				s.litAliases[dst][i].isAddrOf = false
+			}
+			return
+		}
+	}
+	s.litAliases[dst] = append(s.litAliases[dst], litAliasEdge{target: target, isAddrOf: isAddrOf})
+}
+
+func (s *litSummarizer) recordAliases(dstKey holderKey, dstType types.Type, rhs ast.Expr, flatten bool) {
+	if dstKey.isZero() || rhs == nil {
+		return
+	}
+	if dstType != nil && !s.f.canHoldClosure(dstType) && !s.f.canHoldAddr(dstType) {
+		return
+	}
+	cur := s.f.peelRefAliasExpr(rhs)
+	if u, ok := cur.(*ast.UnaryExpr); ok && u.Op == token.AND && !s.f.errorsAsAddrExprs[u] {
+		if innerLit, isLit := unwrapParen(u.X).(*ast.CompositeLit); isLit {
+			cur = innerLit
+		} else {
+			if targetKey, _, _, hasTarget := s.f.holderPathOf(u.X); hasTarget {
+				t := s.f.info.TypeOf(u.X)
+				if t == nil || s.f.canHoldClosure(t) || s.f.canHoldAddr(t) {
+					s.addAlias(dstKey, targetKey, true)
+				}
+			}
+			return
+		}
+	}
+	if compLit, ok := cur.(*ast.CompositeLit); ok {
+		litType := s.f.info.TypeOf(compLit)
+		if litType == nil {
+			return
+		}
+		if _, isTP := litType.(*types.TypeParam); isTP {
+			return
+		}
+		switch u := types.Unalias(litType).Underlying().(type) {
+		case *types.Struct:
+			for i, elt := range compLit.Elts {
+				if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
+					if fid, ok := kv.Key.(*ast.Ident); ok {
+						fieldKey := dstKey
+						if !flatten {
+							fieldKey = dstKey.join(fid.Name)
+						}
+						s.recordAliases(fieldKey, s.f.info.TypeOf(kv.Value), kv.Value, flatten)
+					}
+					continue
+				}
+				if i < u.NumFields() {
+					fieldKey := dstKey
+					if !flatten {
+						fieldKey = dstKey.join(u.Field(i).Name())
+					}
+					s.recordAliases(fieldKey, u.Field(i).Type(), elt, flatten)
+				}
+			}
+		case *types.Slice, *types.Array:
+			for _, elt := range compLit.Elts {
+				val := elt
+				if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
+					val = kv.Value
+				}
+				s.recordAliases(dstKey, s.f.info.TypeOf(val), val, true)
+			}
+		case *types.Map:
+			for _, elt := range compLit.Elts {
+				if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
+					s.recordAliases(dstKey, s.f.info.TypeOf(kv.Key), kv.Key, true)
+					s.recordAliases(dstKey, s.f.info.TypeOf(kv.Value), kv.Value, true)
+				}
+			}
+		}
+		return
+	}
+	if recvKey, ok := s.f.methodValAliasTarget(cur); ok {
+		s.addAlias(dstKey, recvKey, false)
+		return
+	}
+	if srcKey, srcExact, idxExprs, srcOK := s.f.holderPathOf(cur); srcOK && srcExact && len(idxExprs) == 0 {
+		srcType := s.f.info.TypeOf(cur)
+		if isRefHolderType(srcType) && (s.f.canHoldClosure(srcType) || s.f.canHoldAddr(srcType)) {
+			s.addAlias(dstKey, srcKey, false)
+		}
+	}
+}
+
+func (s *litSummarizer) recordLocalAlias(lhs, rhs ast.Expr) {
+	if lhs == nil || rhs == nil {
+		return
+	}
+	if _, isStar := unwrapParen(lhs).(*ast.StarExpr); isStar {
+		return
+	}
+	dstKey, _, _, dstOK := s.f.holderPathOf(lhs)
+	if !dstOK {
+		return
+	}
+	s.recordAliases(dstKey, s.f.lhsTargetType(lhs), rhs, false)
 }
 
 func compareHolderKey(a, b holderKey) int {
@@ -1263,27 +1289,28 @@ func exprHasDirectUnsafePointer(info *types.Info, expr ast.Expr) bool {
 	}
 }
 
-func (f *funcFlow) typeMayContainAnyOuterAddrTaken(t types.Type, rootLocalDefs map[types.Object]bool, curPkg *types.Package) bool {
-	for _, obj := range f.addrTakenObjs {
-		if !rootLocalDefs[obj] && typeMayContainPtrTo(t, obj.Type(), curPkg) {
+func (s *litSummarizer) typeMayContainAnyOuterAddrTaken(t types.Type) bool {
+	for _, obj := range s.f.addrTakenObjs {
+		if !s.rootLocalDefs[obj] && typeMayContainPtrTo(t, obj.Type(), s.curPkg) {
 			return true
 		}
 	}
 	return false
 }
 
-func (f *funcFlow) killMatchingOuterAddrTaken(t types.Type, rootLocalDefs map[types.Object]bool, curPkg *types.Package, dst *bitSet) {
-	for _, obj := range f.addrTakenObjs {
-		if !rootLocalDefs[obj] && typeMayContainPtrTo(t, obj.Type(), curPkg) {
-			dst.set(f.mutVars.internVar(obj))
+func (s *litSummarizer) killMatchingOuterAddrTaken(t types.Type, dst *bitSet) {
+	for _, obj := range s.f.addrTakenObjs {
+		if !s.rootLocalDefs[obj] && typeMayContainPtrTo(t, obj.Type(), s.curPkg) {
+			dst.set(s.f.mutVars.internVar(obj))
 		}
 	}
 }
 
-func (f *funcFlow) collectLitWidenedLocalAddrs(expr ast.Expr, rootLocalDefs map[types.Object]bool, curPkg *types.Package, out *map[types.Object]bool) {
+func (s *litSummarizer) collectWidenedLocalAddrs(expr ast.Expr, out *map[types.Object]bool) {
 	if expr == nil {
 		return
 	}
+	f := s.f
 	mark := func(obj types.Object) {
 		if *out == nil {
 			*out = make(map[types.Object]bool)
@@ -1308,21 +1335,21 @@ func (f *funcFlow) collectLitWidenedLocalAddrs(expr ast.Expr, rootLocalDefs map[
 			}
 		case *ast.UnaryExpr:
 			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
-				if key, _, _, ok := f.holderPathOf(x.X); ok && rootLocalDefs[key.root] {
-					if f.typeMayContainAnyOuterAddrTaken(f.info.TypeOf(x.X), rootLocalDefs, curPkg) {
+				if key, _, _, ok := f.holderPathOf(x.X); ok && s.rootLocalDefs[key.root] {
+					if s.typeMayContainAnyOuterAddrTaken(f.info.TypeOf(x.X)) {
 						mark(key.root)
 					}
 				}
 			}
 		case *ast.SelectorExpr:
-			if key, _, _, ok := f.holderPathOf(x); ok && rootLocalDefs[key.root] {
-				if t := f.info.TypeOf(x); f.hasMutableAddrContainer(t) && f.typeMayContainAnyOuterAddrTaken(t, rootLocalDefs, curPkg) {
+			if key, _, _, ok := f.holderPathOf(x); ok && s.rootLocalDefs[key.root] {
+				if t := f.info.TypeOf(x); f.hasMutableAddrContainer(t) && s.typeMayContainAnyOuterAddrTaken(t) {
 					mark(key.root)
 				}
 			}
 		case *ast.Ident:
-			if key, _, _, ok := f.holderPathOf(x); ok && rootLocalDefs[key.root] {
-				if t := f.info.TypeOf(x); f.hasMutableAddrContainer(t) && f.typeMayContainAnyOuterAddrTaken(t, rootLocalDefs, curPkg) {
+			if key, _, _, ok := f.holderPathOf(x); ok && s.rootLocalDefs[key.root] {
+				if t := f.info.TypeOf(x); f.hasMutableAddrContainer(t) && s.typeMayContainAnyOuterAddrTaken(t) {
 					mark(key.root)
 				}
 			}
@@ -1342,30 +1369,27 @@ func appendUniqueLocalStarWrite(dst []localStarWrite, lsw localStarWrite) []loca
 	return append(dst, lsw)
 }
 
-func (f *funcFlow) applyLocalStarWrite(
+func (s *litSummarizer) applyLocalStarWrite(
 	lsw localStarWrite,
-	rootLocalDefs map[types.Object]bool,
-	rootParamDefs map[types.Object]bool,
-	subLocalDefs map[types.Object]bool,
-	localTaint map[types.Object]writeTaint,
 	out *writeTaint,
 	outLocalStarWrites func(localStarWrite),
 ) {
-	if !subLocalDefs[lsw.obj] {
+	if !s.subLocalDefs[lsw.obj] {
 		if outLocalStarWrites != nil {
 			outLocalStarWrites(lsw)
 		}
 		return
 	}
-	lt, hasLT := localTaint[lsw.obj]
+	f := s.f
+	lt, hasLT := s.localTaint[lsw.obj]
 	if hasLT {
 		f.withoutUnknownAddr(lt.addrs).forEach(func(id pathID) {
-			f.recordStarWriteObj(f.mutVars.objOf(id), lsw.elemType, lsw.guaranteedNonNil, rootLocalDefs, &out.mut, &out.nonNilWrites)
+			f.recordStarWriteObj(f.mutVars.objOf(id), lsw.elemType, lsw.guaranteedNonNil, s.rootLocalDefs, &out.mut, &out.nonNilWrites)
 		})
 	}
-	if rootParamDefs[lsw.obj] || (hasLT && f.hasUnknownAddr(lt.addrs)) {
+	if s.rootParamDefs[lsw.obj] || (hasLT && f.hasUnknownAddr(lt.addrs)) {
 		for _, obj := range f.addrTakenObjs {
-			f.recordStarWriteObj(obj, lsw.elemType, lsw.guaranteedNonNil, rootLocalDefs, &out.mut, &out.nonNilWrites)
+			f.recordStarWriteObj(obj, lsw.elemType, lsw.guaranteedNonNil, s.rootLocalDefs, &out.mut, &out.nonNilWrites)
 		}
 	} else if hasLT && !lt.addrRefs.isEmpty() {
 		lt.addrRefs.forEach(func(id pathID) {
@@ -1380,23 +1404,14 @@ func (f *funcFlow) applyLocalStarWrite(
 	}
 }
 
-func (f *funcFlow) evalLitWriteEdge(
-	e litWriteEdge,
-	rootLocalDefs map[types.Object]bool,
-	rootParamDefs map[types.Object]bool,
-	subLocalDefs map[types.Object]bool,
-	localTaint map[types.Object]writeTaint,
-	localStars map[types.Object][]localStarWrite,
-	litAliases map[holderKey][]litAliasEdge,
-	summaries map[*ast.FuncLit]*litSummary,
-) (writeTaint, []localStarWrite) {
+func (s *litSummarizer) evalWriteEdge(e litWriteEdge) (writeTaint, []localStarWrite) {
 	var wt writeTaint
 	var forwardedStars []localStarWrite
 	collectStar := func(lsw localStarWrite) {
 		forwardedStars = appendUniqueLocalStarWrite(forwardedStars, lsw)
 	}
 	for _, expr := range e.exprs {
-		f.walkLitExpr(expr, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &wt, nil, nil, collectStar)
+		s.walkExpr(expr, &wt, nil, nil, collectStar)
 	}
 	if !e.canClosure {
 		wt.mut = bitSet{}
@@ -1425,62 +1440,55 @@ func assignSlotRHS(rhs []ast.Expr, idx int) ast.Expr {
 	return nil
 }
 
-// resolveLocalLitTaint propagates closure and address-holder taint through
+// resolveLocalTaint propagates closure and address-holder taint through
 // closure-local variables (e.g. `fn := func() { p = nil }; reset = fn`) to a
 // monotone fixpoint using precomputed child FuncLit summaries in O(1).
-func (f *funcFlow) resolveLocalLitTaint(
+func (s *litSummarizer) resolveLocalTaint(
 	edges []litWriteEdge,
 	childLocalWrites []map[holderKey]writeTaint,
 	widenedLocalAddrs map[types.Object]bool,
-	rootLocalDefs map[types.Object]bool,
-	rootParamDefs map[types.Object]bool,
-	subLocalDefs map[types.Object]bool,
-	litAliases map[holderKey][]litAliasEdge,
-	summaries map[*ast.FuncLit]*litSummary,
-) (map[types.Object]writeTaint, map[types.Object][]localStarWrite) {
-	var localTaint map[types.Object]writeTaint
-	var localStars map[types.Object][]localStarWrite
+) {
 	mergeLocal := func(target types.Object, wt writeTaint) bool {
 		if wt.isEmpty() {
 			return false
 		}
-		if localTaint == nil {
-			localTaint = make(map[types.Object]writeTaint)
+		if s.localTaint == nil {
+			s.localTaint = make(map[types.Object]writeTaint)
 		}
-		cur := localTaint[target]
+		cur := s.localTaint[target]
 		next := cur.clone()
 		next.union(wt)
 		if next.equal(cur) {
 			return false
 		}
-		localTaint[target] = next
+		s.localTaint[target] = next
 		return true
 	}
 	mergeStars := func(target types.Object, stars []localStarWrite) bool {
 		if len(stars) == 0 {
 			return false
 		}
-		if localStars == nil {
-			localStars = make(map[types.Object][]localStarWrite)
+		if s.localStars == nil {
+			s.localStars = make(map[types.Object][]localStarWrite)
 		}
-		before := len(localStars[target])
+		before := len(s.localStars[target])
 		for _, lsw := range stars {
-			localStars[target] = appendUniqueLocalStarWrite(localStars[target], lsw)
+			s.localStars[target] = appendUniqueLocalStarWrite(s.localStars[target], lsw)
 		}
-		return len(localStars[target]) > before
+		return len(s.localStars[target]) > before
 	}
 	for _, cw := range childLocalWrites {
 		for target, wt := range cw {
-			if subLocalDefs[target.root] {
+			if s.subLocalDefs[target.root] {
 				mergeLocal(target.root, wt)
 			}
 		}
 	}
 	if len(widenedLocalAddrs) > 0 {
 		var unkWT writeTaint
-		unkWT.addrs.set(f.unknownAddrID())
+		unkWT.addrs.set(s.f.unknownAddrID())
 		for target := range widenedLocalAddrs {
-			if subLocalDefs[target] {
+			if s.subLocalDefs[target] {
 				mergeLocal(target, unkWT)
 			}
 		}
@@ -1488,10 +1496,10 @@ func (f *funcFlow) resolveLocalLitTaint(
 	for {
 		changed := false
 		for _, e := range edges {
-			if !e.isLocal || !subLocalDefs[e.target.root] {
+			if !e.isLocal || !s.subLocalDefs[e.target.root] {
 				continue
 			}
-			wt, stars := f.evalLitWriteEdge(e, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries)
+			wt, stars := s.evalWriteEdge(e)
 			if mergeLocal(e.target.root, wt) {
 				changed = true
 			}
@@ -1503,18 +1511,11 @@ func (f *funcFlow) resolveLocalLitTaint(
 			break
 		}
 	}
-	return localTaint, localStars
 }
 
-func (f *funcFlow) recordLitHolderRef(
+func (s *litSummarizer) recordHolderRef(
 	key holderKey,
 	valType types.Type,
-	rootLocalDefs map[types.Object]bool,
-	rootParamDefs map[types.Object]bool,
-	subLocalDefs map[types.Object]bool,
-	localTaint map[types.Object]writeTaint,
-	localStars map[types.Object][]localStarWrite,
-	litAliases map[holderKey][]litAliasEdge,
 	out *writeTaint,
 	outLocalRefs map[types.Object]bool,
 	outLocalStarWrites func(localStarWrite),
@@ -1522,24 +1523,25 @@ func (f *funcFlow) recordLitHolderRef(
 	if key.isZero() {
 		return
 	}
+	f := s.f
 	wantClosure := f.canHoldClosure(valType)
 	wantAddr := f.canHoldAddr(valType)
 	recordLocal := func(localRoot types.Object) {
-		if lt, ok := localTaint[localRoot]; ok {
+		if lt, ok := s.localTaint[localRoot]; ok {
 			out.union(lt)
 		}
-		for _, lsw := range localStars[localRoot] {
-			f.applyLocalStarWrite(lsw, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, out, outLocalStarWrites)
+		for _, lsw := range s.localStars[localRoot] {
+			s.applyLocalStarWrite(lsw, out, outLocalStarWrites)
 		}
-		if rootParamDefs[localRoot] && len(f.addrTakenObjs) > 0 && wantAddr {
+		if s.rootParamDefs[localRoot] && len(f.addrTakenObjs) > 0 && wantAddr {
 			out.addrs.set(f.unknownAddrID())
 		}
-		if outLocalRefs != nil && !subLocalDefs[localRoot] {
+		if outLocalRefs != nil && !s.subLocalDefs[localRoot] {
 			outLocalRefs[localRoot] = true
 		}
 	}
-	if len(litAliases) == 0 {
-		if rootLocalDefs[key.root] {
+	if len(s.litAliases) == 0 {
+		if s.rootLocalDefs[key.root] {
 			recordLocal(key.root)
 			return
 		}
@@ -1556,8 +1558,8 @@ func (f *funcFlow) recordLitHolderRef(
 	}
 	seenLocals := make(map[types.Object]bool)
 	if wantClosure {
-		for _, target := range expandLitReadTargets(key, litAliases, false) {
-			if rootLocalDefs[target.root] {
+		for _, target := range expandLitReadTargets(key, s.litAliases, false) {
+			if s.rootLocalDefs[target.root] {
 				if !seenLocals[target.root] {
 					seenLocals[target.root] = true
 					recordLocal(target.root)
@@ -1568,8 +1570,8 @@ func (f *funcFlow) recordLitHolderRef(
 		}
 	}
 	if wantAddr {
-		for _, target := range expandLitReadTargets(key, litAliases, true) {
-			if rootLocalDefs[target.root] {
+		for _, target := range expandLitReadTargets(key, s.litAliases, true) {
+			if s.rootLocalDefs[target.root] {
 				if !seenLocals[target.root] {
 					seenLocals[target.root] = true
 					recordLocal(target.root)
@@ -1582,7 +1584,7 @@ func (f *funcFlow) recordLitHolderRef(
 			}
 		}
 	}
-	if !wantClosure && !wantAddr && rootLocalDefs[key.root] && !seenLocals[key.root] {
+	if !wantClosure && !wantAddr && s.rootLocalDefs[key.root] && !seenLocals[key.root] {
 		recordLocal(key.root)
 	}
 }
@@ -1603,15 +1605,8 @@ func unionWriteTaintReturn(dst *writeTaint, funWT writeTaint) {
 	dst.addrRefs.union(funWT.addrRefs)
 }
 
-func (f *funcFlow) walkLitExpr(
+func (s *litSummarizer) walkExpr(
 	expr ast.Expr,
-	rootLocalDefs map[types.Object]bool,
-	rootParamDefs map[types.Object]bool,
-	subLocalDefs map[types.Object]bool,
-	localTaint map[types.Object]writeTaint,
-	localStars map[types.Object][]localStarWrite,
-	litAliases map[holderKey][]litAliasEdge,
-	summaries map[*ast.FuncLit]*litSummary,
 	out *writeTaint,
 	outLocalRefs map[types.Object]bool,
 	outLocalRetRefs map[types.Object]bool,
@@ -1620,7 +1615,7 @@ func (f *funcFlow) walkLitExpr(
 	if expr == nil {
 		return
 	}
-	curPkg := f.curPkg()
+	f := s.f
 	ast.Inspect(expr, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -1632,7 +1627,7 @@ func (f *funcFlow) walkLitExpr(
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
-			if cs := summaries[x]; cs != nil {
+			if cs := s.summaries[x]; cs != nil {
 				out.mut.union(cs.mut)
 				out.nonNilWrites.union(cs.nonNilWrites)
 				out.refs.union(cs.refs)
@@ -1642,46 +1637,46 @@ func (f *funcFlow) walkLitExpr(
 				unionHolderTaintPtr(&out.returns, cs.returns)
 				out.addrs.union(cs.returnAddrs)
 				out.addrRefs.union(cs.returnAddrRefs)
-				if len(cs.localWrites) > 0 && len(litAliases) > 0 {
+				if len(cs.localWrites) > 0 && len(s.litAliases) > 0 {
 					for lk, lwt := range cs.localWrites {
 						if lwt.isEmpty() {
 							continue
 						}
-						for _, expanded := range expandLitWriteTargets(lk, litAliases) {
-							if !rootLocalDefs[expanded.root] {
+						for _, expanded := range expandLitWriteTargets(lk, s.litAliases) {
+							if !s.rootLocalDefs[expanded.root] {
 								addWriteTaint(&out.writes, expanded, capWriteTaint(lwt, maxReturnTaintDepth, maxWriteTaintDepth-1))
 							}
 						}
 					}
 				}
 				for _, lsw := range cs.localStarWrites {
-					f.applyLocalStarWrite(lsw, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, out, outLocalStarWrites)
+					s.applyLocalStarWrite(lsw, out, outLocalStarWrites)
 				}
 				for lv := range cs.localRefs {
-					if lt, ok := localTaint[lv]; ok {
+					if lt, ok := s.localTaint[lv]; ok {
 						out.union(lt)
 						out.mut.union(f.withoutUnknownAddr(lt.addrs))
 						if f.hasUnknownAddr(lt.addrs) || !lt.addrRefs.isEmpty() {
-							f.killMatchingOuterAddrTaken(lv.Type(), rootLocalDefs, curPkg, &out.mut)
+							s.killMatchingOuterAddrTaken(lv.Type(), &out.mut)
 						}
 					}
-					if rootParamDefs[lv] && len(f.addrTakenObjs) > 0 && f.canHoldAddr(lv.Type()) {
-						f.killMatchingOuterAddrTaken(lv.Type(), rootLocalDefs, curPkg, &out.mut)
+					if s.rootParamDefs[lv] && len(f.addrTakenObjs) > 0 && f.canHoldAddr(lv.Type()) {
+						s.killMatchingOuterAddrTaken(lv.Type(), &out.mut)
 					}
-					if outLocalRefs != nil && !subLocalDefs[lv] {
+					if outLocalRefs != nil && !s.subLocalDefs[lv] {
 						outLocalRefs[lv] = true
 					}
 				}
 				for lv := range cs.localRetRefs {
-					if lt, ok := localTaint[lv]; ok {
+					if lt, ok := s.localTaint[lv]; ok {
 						unionWriteTaintReturn(out, lt)
 					}
-					if outLocalRetRefs != nil && !subLocalDefs[lv] {
+					if outLocalRetRefs != nil && !s.subLocalDefs[lv] {
 						outLocalRetRefs[lv] = true
 					}
 				}
 				for lv := range cs.localReturnRefs {
-					if lt, ok := localTaint[lv]; ok && lt.hasClosureTaint() {
+					if lt, ok := s.localTaint[lv]; ok && lt.hasClosureTaint() {
 						rt := holderTaint{
 							mut:          lt.mut,
 							nonNilWrites: lt.nonNilWrites,
@@ -1693,7 +1688,7 @@ func (f *funcFlow) walkLitExpr(
 						}
 						unionHolderTaintPtr(&out.returns, &rt)
 					}
-					if outLocalRetRefs != nil && !subLocalDefs[lv] {
+					if outLocalRetRefs != nil && !s.subLocalDefs[lv] {
 						outLocalRetRefs[lv] = true
 					}
 				}
@@ -1708,7 +1703,7 @@ func (f *funcFlow) walkLitExpr(
 					out.addrs.set(f.unknownAddrID())
 				}
 				for _, arg := range x.Args {
-					f.walkLitExpr(arg, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(arg, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 				}
 				return false
 			}
@@ -1726,14 +1721,14 @@ func (f *funcFlow) walkLitExpr(
 					if outLocalRetRefs != nil {
 						funLocalRefs = make(map[types.Object]bool)
 					}
-					f.walkLitExpr(funExpr, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, &funWT, funLocalRefs, outLocalRetRefs, nil)
+					s.walkExpr(funExpr, &funWT, funLocalRefs, outLocalRetRefs, nil)
 					unionWriteTaintReturn(out, funWT)
 					for lv := range funLocalRefs {
 						outLocalRetRefs[lv] = true
 					}
 				},
 				func(valExpr ast.Expr) {
-					f.walkLitExpr(valExpr, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(valExpr, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 				},
 			)
 			return false
@@ -1743,46 +1738,49 @@ func (f *funcFlow) walkLitExpr(
 			}
 		case *ast.UnaryExpr:
 			if x.Op == token.ARROW {
-				f.walkLitExpr(x.X, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+				s.walkExpr(x.X, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 				return false
 			}
 			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
 				if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-					if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !rootLocalDefs[v] && isFlowTrackedMutObj(v) {
+					if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !s.rootLocalDefs[v] && isFlowTrackedMutObj(v) {
 						out.addrs.set(f.mutVars.internVar(v))
 					}
 				} else if star, isStar := unwrapParen(x.X).(*ast.StarExpr); isStar {
-					f.walkLitExpr(star.X, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(star.X, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 					return false
 				}
 			}
 		case *ast.IndexExpr:
 			if isContainerIndexExpr(f.info, x) {
 				if tv, ok := f.info.Types[x]; ok && tv.IsValue() && tv.Type != nil && f.canHoldAddr(tv.Type) {
-					f.walkLitExpr(x.X, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
-					f.walkLitExpr(x.Index, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(x.X, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(x.Index, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 					return false
 				}
 			}
 		case *ast.SelectorExpr:
 			if key, recvType, idxExprs, ok := f.methodValReceiverPath(x); ok {
-				f.recordLitHolderRef(key, recvType, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, out, outLocalRefs, outLocalStarWrites)
-				if rootLocalDefs[key.root] {
-					if lt, ok := localTaint[key.root]; ok {
+				if obj := f.implicitPtrRecvAddrObj(x); obj != nil && !s.rootLocalDefs[obj] {
+					out.mut.set(f.mutVars.internVar(obj))
+				}
+				s.recordHolderRef(key, recvType, out, outLocalRefs, outLocalStarWrites)
+				if s.rootLocalDefs[key.root] {
+					if lt, ok := s.localTaint[key.root]; ok {
 						out.mut.union(f.withoutUnknownAddr(lt.addrs))
 					}
 				} else if f.canHoldAddr(recvType) {
 					out.refs.set(f.refKeys.internKey(key))
 				}
 				for _, idx := range idxExprs {
-					f.walkLitExpr(idx, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(idx, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 				}
 				return false
 			}
 			if key, _, idxExprs, ok := f.holderPathOf(x); ok {
-				f.recordLitHolderRef(key, f.info.TypeOf(x), rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, out, outLocalRefs, outLocalStarWrites)
+				s.recordHolderRef(key, f.info.TypeOf(x), out, outLocalRefs, outLocalStarWrites)
 				for _, idx := range idxExprs {
-					f.walkLitExpr(idx, rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, summaries, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
+					s.walkExpr(idx, out, outLocalRefs, outLocalRetRefs, outLocalStarWrites)
 				}
 				return false
 			}
@@ -1792,7 +1790,7 @@ func (f *funcFlow) walkLitExpr(
 				return true
 			}
 			if v, ok := obj.(*types.Var); ok {
-				f.recordLitHolderRef(holderKey{root: v}, v.Type(), rootLocalDefs, rootParamDefs, subLocalDefs, localTaint, localStars, litAliases, out, outLocalRefs, outLocalStarWrites)
+				s.recordHolderRef(holderKey{root: v}, v.Type(), out, outLocalRefs, outLocalStarWrites)
 			}
 		}
 		return true
@@ -1878,6 +1876,43 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 	})
 }
 
+// implicitPtrRecvAddrObj reports the addressable non-pointer tracked variable
+// whose address Go implicitly takes when evaluating a pointer-receiver method
+// value or call (e.g. `ok.Set()`, `fn := ok.Set`, `errs.Reset()`).
+func (f *funcFlow) implicitPtrRecvAddrObj(expr ast.Expr) types.Object {
+	if f == nil || f.info == nil || expr == nil {
+		return nil
+	}
+	selExpr, ok := unwrapParen(expr).(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	sel := f.info.Selections[selExpr]
+	if sel == nil || sel.Kind() != types.MethodVal {
+		return nil
+	}
+	fn, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return nil
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || !isPointerType(sig.Recv().Type()) {
+		return nil
+	}
+	id := baseIdentOf(selExpr.X)
+	if id == nil || id.Name == "_" {
+		return nil
+	}
+	v, ok := f.info.ObjectOf(id).(*types.Var)
+	if !ok || isPointerType(v.Type()) || !isFlowTrackedMutObj(v) {
+		return nil
+	}
+	if selectionDerefsEmbeddedPtr(sel) {
+		return nil
+	}
+	return v
+}
+
 func (f *funcFlow) forEachCallAddrArg(call *ast.CallExpr, fn func(arg ast.Expr)) {
 	if call == nil {
 		return
@@ -1927,6 +1962,10 @@ func (f *funcFlow) walkExprDirectAddrs(expr ast.Expr, fn func(types.Object)) {
 					}
 				}
 			}
+		case *ast.SelectorExpr:
+			if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
+				fn(obj)
+			}
 		}
 		return true
 	})
@@ -1968,6 +2007,12 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, rec
 
 	if selExpr, ok := unwrapCallTarget(call.Fun).(*ast.SelectorExpr); ok {
 		if sel := f.info.Selections[selExpr]; sel != nil && sel.Kind() == types.MethodVal {
+			if obj := f.implicitPtrRecvAddrObj(selExpr); obj != nil {
+				f.killVar(state, obj)
+				if recorded != nil {
+					recorded[obj] = true
+				}
+			}
 			if key, recvType, idxExprs, hasPath := f.methodValReceiverPath(selExpr); hasPath {
 				f.walkExprDirectAddrs(selExpr.X, func(obj types.Object) {
 					f.killVar(state, obj)
@@ -2115,6 +2160,9 @@ func (f *funcFlow) widenCallMutableAddrHolders(call *ast.CallExpr, state *flowSt
 }
 
 func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map[types.Object]bool) bool {
+	if obj := f.implicitPtrRecvAddrObj(call.Fun); obj != nil && targets[obj] {
+		return true
+	}
 	curPkg := f.curPkg()
 	found := false
 	f.forEachCallAddrArg(call, func(arg ast.Expr) {
@@ -3367,6 +3415,9 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 			return false
 		case *ast.SelectorExpr:
 			if key, recvType, idxExprs, ok := f.methodValReceiverPath(x); ok {
+				if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
+					out.mut.set(f.mutVars.internVar(obj))
+				}
 				if f.canHoldClosure(recvType) {
 					f.collectAliasedHolderTaint(state, key, out)
 				}
