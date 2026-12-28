@@ -75,8 +75,7 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool, record
 			return f.condBoolConst(e.Y, e.Op, val, in, emit, recorded)
 		}
 		base := in.clone()
-		f.evalExpr(e.X, &base, emit, recorded)
-		f.evalExpr(e.Y, &base, emit, recorded)
+		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, &base, emit, recorded)
 		return f.condEq(e.X, e.Y, e.Op, base)
 
 	default:
@@ -215,6 +214,8 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool, recorde
 	case testifyAssertFalse:
 		whenTrue, whenFalse := f.evalTestifyBoolCall(call, targetArg, in, emit, recorded)
 		return whenFalse, whenTrue
+	case testifyAssertNotNil, testifyAssertNil, testifyAssertNoError:
+		return f.evalTestifyValueCall(call, kind, targetArg, in, emit, recorded)
 	}
 
 	base := in.clone()
@@ -227,50 +228,14 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool, recorde
 		}
 		return whenTrue, whenFalse
 	}
-
-	switch kind {
-	case testifyAssertNotNil:
-		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
-			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
-				if !f.suppressPriorNilCheck {
-					whenTrue.priorNilCheck.set(pid)
-					whenFalse.priorNilCheck.set(pid)
-				}
-				whenTrue.setProvenNonNil(pid)
-				whenFalse.revokeAndMarkKnownNil(pid)
-			}
-		}
-	case testifyAssertNil:
-		if id := baseIdentOf(targetArg); id != nil {
-			if obj := f.info.ObjectOf(id); obj != nil {
-				if isPointerIdent(f.info, id) {
-					if pid, ok := f.paths.lookupVar(obj); ok {
-						if !f.suppressPriorNilCheck {
-							whenTrue.priorNilCheck.set(pid)
-							whenFalse.priorNilCheck.set(pid)
-						}
-						whenFalse.setProvenNonNil(pid)
-						whenTrue.revokeAndMarkKnownNil(pid)
-					}
-				}
-				whenTrue.promoteErrLink(obj)
-			}
-		}
-	case testifyAssertNoError:
-		if id := baseIdentOf(targetArg); id != nil {
-			if obj := f.info.ObjectOf(id); obj != nil {
-				whenTrue.promoteErrLink(obj)
-			}
-		}
-	}
 	return whenTrue, whenFalse
 }
 
-// evalExpr evaluates expr in Go's left-to-right order, mutating state directly
-// to commit pointer dereference checks, post-deref proven non-nil facts, prior
-// nil comparisons, and real-call side effects (IIFEs, receiver tainting, addr
-// and closure kills) exactly once. Short-circuit && and || delegate to cond
-// and adopt the joined post-state directly.
+// evalExpr evaluates expr following Go's evaluation order: calls, channel
+// receives, and short-circuit &&/|| are sequenced left-to-right, while plain
+// operand dereferences within an unsequenced operand list observe kills from
+// sibling calls before being checked. Each call/IIFE side effect is committed
+// once directly on state.
 func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	if expr == nil || !state.reachable {
 		return
@@ -309,8 +274,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool, recorded
 			}
 			return
 		}
-		f.evalExpr(e.X, state, emit, recorded)
-		f.evalExpr(e.Y, state, emit, recorded)
+		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, state, emit, recorded)
 		if state.reachable && (e.Op == token.EQL || e.Op == token.NEQ) {
 			f.recordPriorNilCompare(e.X, e.Y, state)
 		}
@@ -347,17 +311,39 @@ func (f *funcFlow) evalCallCallee(e *ast.CallExpr, state *flowState, emit bool, 
 	f.evalExpr(e.Fun, state, emit, recorded)
 }
 
+func (f *funcFlow) evalCallCalleeRemaining(e *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
+		f.evalDerefRemaining(selExpr.X, selExpr.Pos(), state, emit, false, recorded)
+		return
+	}
+	f.evalRemainingOps(e.Fun, state, emit, recorded)
+}
+
+func (f *funcFlow) evalCallCalleeAndArgs(e *ast.CallExpr, args []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	if e == nil || !state.reachable {
+		return
+	}
+	if !f.exprHasRealCall(e.Fun) && !f.anyExprHasRealCall(args) {
+		f.evalCallCallee(e, state, emit, recorded)
+		for _, arg := range args {
+			if !state.reachable {
+				return
+			}
+			f.evalExpr(arg, state, emit, recorded)
+		}
+		return
+	}
+	all := make([]ast.Expr, 0, 1+len(args))
+	all = append(all, e.Fun)
+	all = append(all, args...)
+	f.evalPhasedExprs(all, e, state, emit, recorded)
+}
+
 func (f *funcFlow) evalCallExpr(e *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool, runCall bool) {
 	if e == nil || !state.reachable || isUnsafeNoEvalCall(f.info, e) {
 		return
 	}
-	f.evalCallCallee(e, state, emit, recorded)
-	for _, arg := range e.Args {
-		if !state.reachable {
-			return
-		}
-		f.evalExpr(arg, state, emit, recorded)
-	}
+	f.evalCallCalleeAndArgs(e, e.Args, state, emit, recorded)
 	if runCall && state.reachable {
 		f.applySingleCallSideEffects(e, state, recorded)
 	}
@@ -369,6 +355,14 @@ func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, emi
 		return
 	}
 	f.evalExpr(base, state, emit, recorded)
+}
+
+func (f *funcFlow) evalDerefRemaining(base ast.Expr, pos token.Pos, state *flowState, emit, propagate bool, recorded map[types.Object]bool) {
+	if id := unwrapPtrIdent(f.info, base); id != nil {
+		f.checkUse(id, pos, state, emit, propagate)
+		return
+	}
+	f.evalRemainingOps(base, state, emit, recorded)
 }
 
 // isDirectPtrMethodVal reports whether selExpr selects a direct (non-promoted)
@@ -421,39 +415,388 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool, reco
 		f.evalExpr(e.X, state, emit, recorded)
 
 	case *ast.IndexExpr:
-		f.evalExpr(e.X, state, emit, recorded)
-		f.evalExpr(e.Index, state, emit, recorded)
+		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Index}, state, emit, recorded)
 
 	case *ast.IndexListExpr:
-		f.evalExpr(e.X, state, emit, recorded)
-		f.evalExprSeq(e.Indices, state, emit, recorded)
+		all := make([]ast.Expr, 0, 1+len(e.Indices))
+		all = append(all, e.X)
+		all = append(all, e.Indices...)
+		f.evalUnsequencedExprs(all, state, emit, recorded)
 
 	case *ast.SliceExpr:
-		f.evalExpr(e.X, state, emit, recorded)
-		f.evalExpr(e.Low, state, emit, recorded)
-		f.evalExpr(e.High, state, emit, recorded)
-		f.evalExpr(e.Max, state, emit, recorded)
+		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Low, e.High, e.Max}, state, emit, recorded)
 
 	case *ast.TypeAssertExpr:
 		f.evalExpr(e.X, state, emit, recorded)
 
 	case *ast.CompositeLit:
-		f.evalExprSeq(e.Elts, state, emit, recorded)
+		f.evalUnsequencedExprs(e.Elts, state, emit, recorded)
 
 	case *ast.KeyValueExpr:
-		f.evalExpr(e.Key, state, emit, recorded)
-		f.evalExpr(e.Value, state, emit, recorded)
+		f.evalUnsequencedExprs([]ast.Expr{e.Key, e.Value}, state, emit, recorded)
 	}
 }
 
-// evalExprSeq evaluates exprs left-to-right on state, stopping early if any
-// expression makes the continuation unreachable.
-func (f *funcFlow) evalExprSeq(exprs []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
-	for _, expr := range exprs {
+// evalUnsequencedExprs evaluates a sibling list of operands that Go does not
+// sequence relative to each other: all calls, channel receives, and
+// call-bearing &&/|| run left-to-right in Phase 1, then remaining unsequenced
+// dereferences are checked in Phase 2 against the post-call state. Any nonNil
+// fact newly proved by a Phase-2 dereference at an index earlier than a
+// Phase-1 kill of the same variable is reverted so subsequent statements still
+// observe the kill.
+func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	if !state.reachable || len(exprs) == 0 {
+		return
+	}
+	if len(exprs) == 1 || !f.anyExprHasRealCall(exprs) {
+		for _, expr := range exprs {
+			if !state.reachable {
+				return
+			}
+			f.evalExpr(expr, state, emit, recorded)
+		}
+		return
+	}
+	f.evalPhasedExprs(exprs, nil, state, emit, recorded)
+}
+
+func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	prePhase1NonNil := state.nonNil.clone()
+	var lastKillIdx map[pathID]int
+	var firstInitIdx map[pathID]int
+	for i, expr := range exprs {
 		if !state.reachable {
 			return
 		}
-		f.evalExpr(expr, state, emit, recorded)
+		if expr == nil {
+			continue
+		}
+		beforeP1 := state.nonNil.clone()
+		slotMut := make(map[types.Object]bool)
+		f.evalSequencedOps(expr, state, emit, slotMut)
+		for obj := range slotMut {
+			if recorded != nil {
+				recorded[obj] = true
+			}
+			pid, ok := f.paths.lookupVar(obj)
+			if !ok {
+				continue
+			}
+			if !state.nonNil.has(pid) {
+				if lastKillIdx == nil {
+					lastKillIdx = make(map[pathID]int)
+				}
+				lastKillIdx[pid] = i
+			} else if !prePhase1NonNil.has(pid) && !beforeP1.has(pid) {
+				if firstInitIdx == nil {
+					firstInitIdx = make(map[pathID]int)
+				}
+				if _, seen := firstInitIdx[pid]; !seen {
+					firstInitIdx[pid] = i
+				}
+			}
+		}
+	}
+	if !state.reachable {
+		return
+	}
+
+	postPhase1NonNil := state.nonNil.clone()
+	var provedAtIdx map[pathID]int
+	for i, expr := range exprs {
+		if !state.reachable {
+			return
+		}
+		if expr == nil {
+			continue
+		}
+		hiddenNN, hiddenPT := hideLaterPhase1Inits(state, firstInitIdx, i)
+		beforeNonNil := state.nonNil.clone()
+		if callCallee != nil && i == 0 {
+			f.evalCallCalleeRemaining(callCallee, state, emit, recorded)
+		} else {
+			f.evalRemainingOps(expr, state, emit, recorded)
+		}
+		if len(lastKillIdx) > 0 && state.reachable {
+			added := state.nonNil.clone()
+			added.andNot(beforeNonNil)
+			added.andNot(hiddenNN)
+			if !added.isEmpty() {
+				if provedAtIdx == nil {
+					provedAtIdx = make(map[pathID]int)
+				}
+				added.forEach(func(pid pathID) {
+					provedAtIdx[pid] = i
+				})
+			}
+		}
+		restoreHiddenPhase1Inits(state, hiddenNN, hiddenPT)
+	}
+	revertKilledPhase2NonNil(state, postPhase1NonNil, lastKillIdx, provedAtIdx)
+}
+
+func hideLaterPhase1Inits(state *flowState, firstInitIdx map[pathID]int, slotIdx int) (hiddenNN, hiddenPT bitSet) {
+	if !state.reachable || len(firstInitIdx) == 0 {
+		return
+	}
+	for pid, initIdx := range firstInitIdx {
+		if initIdx > slotIdx && state.nonNil.has(pid) {
+			hiddenNN.set(pid)
+			if state.policyTrusted.has(pid) {
+				hiddenPT.set(pid)
+			}
+			state.nonNil.clear(pid)
+			state.policyTrusted.clear(pid)
+		}
+	}
+	return hiddenNN, hiddenPT
+}
+
+func restoreHiddenPhase1Inits(state *flowState, hiddenNN, hiddenPT bitSet) {
+	if !state.reachable || hiddenNN.isEmpty() {
+		return
+	}
+	hiddenNN.forEach(func(pid pathID) {
+		if hiddenPT.has(pid) {
+			state.setPolicyTrustedNonNil(pid)
+		} else {
+			state.setProvenNonNil(pid)
+		}
+	})
+}
+
+func revertKilledPhase2NonNil(state *flowState, postPhase1NonNil bitSet, lastKillIdx, provedAtIdx map[pathID]int) {
+	if !state.reachable || len(lastKillIdx) == 0 || len(provedAtIdx) == 0 {
+		return
+	}
+	for pid, killIdx := range lastKillIdx {
+		if postPhase1NonNil.has(pid) || !state.nonNil.has(pid) {
+			continue
+		}
+		if provedIdx, ok := provedAtIdx[pid]; ok && provedIdx < killIdx {
+			state.nonNil.clear(pid)
+			state.policyTrusted.clear(pid)
+		}
+	}
+}
+
+func evalExprChildren(expr ast.Expr, state *flowState, visit func(ast.Expr)) {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		visit(e.X)
+	case *ast.IndexExpr:
+		visit(e.X)
+		visit(e.Index)
+	case *ast.IndexListExpr:
+		visit(e.X)
+		for _, idx := range e.Indices {
+			if !state.reachable {
+				return
+			}
+			visit(idx)
+		}
+	case *ast.SliceExpr:
+		visit(e.X)
+		visit(e.Low)
+		visit(e.High)
+		visit(e.Max)
+	case *ast.TypeAssertExpr:
+		visit(e.X)
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if !state.reachable {
+				return
+			}
+			visit(elt)
+		}
+	case *ast.KeyValueExpr:
+		visit(e.Key)
+		visit(e.Value)
+	}
+}
+
+// evalSequencedOps executes Phase 1 of unsequenced operand evaluation: every
+// real call, channel receive, cgo synthesized FuncLit, and sequenced &&/||
+// containing one is evaluated completely in left-to-right lexical order, while
+// plain dereferences outside calls are deferred to evalRemainingOps.
+func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	if expr == nil || !state.reachable {
+		return
+	}
+	if tv, ok := f.info.Types[expr]; ok && tv.IsType() {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.FuncLit:
+		if f.inCgoFile && isCgoSynthesizedFuncLit(e) {
+			f.evalCgoFuncLit(e, state, emit, recorded)
+		}
+	case *ast.CallExpr:
+		if isUnsafeNoEvalCall(f.info, e) {
+			return
+		}
+		if isRealCall(f.info, e) {
+			f.evalCallExpr(e, state, emit, recorded, true)
+			return
+		}
+		for _, arg := range e.Args {
+			if !state.reachable {
+				return
+			}
+			f.evalSequencedOps(arg, state, emit, recorded)
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND || e.Op == token.LOR {
+			if f.exprHasSequencedOp(e) {
+				f.evalExpr(e, state, emit, recorded)
+			}
+			return
+		}
+		f.evalSequencedOps(e.X, state, emit, recorded)
+		f.evalSequencedOps(e.Y, state, emit, recorded)
+	case *ast.UnaryExpr:
+		if e.Op == token.ARROW {
+			f.evalExpr(e, state, emit, recorded)
+			return
+		}
+		f.evalSequencedOps(e.X, state, emit, recorded)
+	case *ast.StarExpr:
+		f.evalSequencedOps(e.X, state, emit, recorded)
+	case *ast.SelectorExpr:
+		f.evalSequencedOps(e.X, state, emit, recorded)
+	default:
+		evalExprChildren(expr, state, func(child ast.Expr) {
+			f.evalSequencedOps(child, state, emit, recorded)
+		})
+	}
+}
+
+// evalRemainingOps executes Phase 2 of unsequenced operand evaluation: checks
+// dereferences, prior nil comparisons, and call-free &&/|| while skipping
+// operations already evaluated completely by evalSequencedOps.
+func (f *funcFlow) evalRemainingOps(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	if expr == nil || !state.reachable {
+		return
+	}
+	if tv, ok := f.info.Types[expr]; ok && tv.IsType() {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.FuncLit:
+		return
+	case *ast.CallExpr:
+		if isUnsafeNoEvalCall(f.info, e) || isRealCall(f.info, e) {
+			return
+		}
+		for _, arg := range e.Args {
+			if !state.reachable {
+				return
+			}
+			f.evalRemainingOps(arg, state, emit, recorded)
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND || e.Op == token.LOR {
+			if !f.exprHasSequencedOp(e) {
+				f.evalExpr(e, state, emit, recorded)
+			}
+			return
+		}
+		f.evalRemainingOps(e.X, state, emit, recorded)
+		f.evalRemainingOps(e.Y, state, emit, recorded)
+		if state.reachable && (e.Op == token.EQL || e.Op == token.NEQ) {
+			f.recordPriorNilCompare(e.X, e.Y, state)
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.ARROW {
+			return
+		}
+		f.evalRemainingOps(e.X, state, emit, recorded)
+	case *ast.StarExpr:
+		f.evalDerefRemaining(e.X, e.Pos(), state, emit, true, recorded)
+	case *ast.SelectorExpr:
+		if isDirectPtrMethodVal(f.info, e) {
+			f.evalRemainingOps(e.X, state, emit, recorded)
+			return
+		}
+		f.evalDerefRemaining(e.X, e.Pos(), state, emit, true, recorded)
+	default:
+		evalExprChildren(expr, state, func(child ast.Expr) {
+			f.evalRemainingOps(child, state, emit, recorded)
+		})
+	}
+}
+
+func (f *funcFlow) exprHasSequencedOp(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			if f.inCgoFile && isCgoSynthesizedFuncLit(x) {
+				found = true
+			}
+			return false
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) {
+				return false
+			}
+			if isRealCall(f.info, x) {
+				found = true
+				return false
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.ARROW {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// isSequencedCondExpr reports whether a refinable bool RHS expression should
+// be evaluated via cond() during Phase 1 of assignment evaluation (so its
+// calls/receives/short-circuit operators run in lexical order without double
+// execution).
+func (f *funcFlow) isSequencedCondExpr(expr ast.Expr) bool {
+	if expr == nil || !f.exprHasSequencedOp(expr) {
+		return false
+	}
+	for {
+		expr = unwrapParen(expr)
+		switch e := expr.(type) {
+		case *ast.UnaryExpr:
+			if e.Op == token.NOT {
+				expr = e.X
+				continue
+			}
+			return e.Op == token.ARROW
+		case *ast.BinaryExpr:
+			if e.Op == token.LAND || e.Op == token.LOR {
+				return true
+			}
+			if e.Op == token.EQL || e.Op == token.NEQ {
+				if _, ok := boolConstVal(f.info, e.Y); ok {
+					expr = e.X
+					continue
+				}
+				if _, ok := boolConstVal(f.info, e.X); ok {
+					expr = e.Y
+					continue
+				}
+			}
+			return false
+		case *ast.CallExpr:
+			return isRealCall(f.info, e)
+		default:
+			return false
+		}
 	}
 }
 

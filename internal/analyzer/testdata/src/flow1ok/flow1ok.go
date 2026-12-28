@@ -1465,15 +1465,19 @@ func directIIFEUnrecoverableTerminatorsSafe(t *testing.T, p, q, r *S, err error)
 	_ = cfg2.Name
 }
 
-func leftToRightEvalBeforeSideEffectSafe(p *S) {
+func idInt(v int) int { return v }
+
+func sequencedEvalBeforeSideEffectSafe(p *S) {
 	if p == nil {
 		return
 	}
-	useTwo(p.X, resetInt(&p))
+	_ = p.X > 0 && resetInt(&p) > 0
 
 	p = &S{}
-	x, _ := p.X, resetInt(&p)
-	_ = x
+	_ = p.X == 0 || resetInt(&p) > 0
+
+	p = &S{}
+	useTwo(idInt(p.X), resetInt(&p))
 }
 
 // --- Single-commit PolicyTrusted -> Proven upgrade after call, alias rebind FP, and typed-nil guards ---

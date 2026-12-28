@@ -1163,14 +1163,21 @@ func loopExitRestoresPriorNilCheck(items []*S) {
 func resetInt(_ **S) int { return 0 }
 func useTwo(_, _ int)    {}
 
-func interleavedCallArgAndMultiRHSSideEffects(p, q *S) {
-	if p == nil || q == nil {
+func interleavedCallArgAndMultiRHSSideEffects(p, q, r, s *S) {
+	if p == nil || q == nil || r == nil || s == nil {
 		return
 	}
 	useTwo(resetInt(&p), p.X) // want "pointer \"p\" has a nil check that may not cover this use"
 
 	_, x := resetInt(&q), q.X // want "pointer \"q\" has a nil check that may not cover this use"
 	_ = x
+
+	// Per the Go spec, plain dereferences (r.X, s.X) are unordered with sibling
+	// calls (resetInt(&r), resetInt(&s)) in the same call or RHS list.
+	useTwo(r.X, resetInt(&r)) // want "pointer \"r\" has a nil check that may not cover this use"
+
+	y, _ := s.X, resetInt(&s) // want "pointer \"s\" has a nil check that may not cover this use"
+	_ = y
 }
 
 // --- Bidirectional may-alias on reference-container holder copy ---
