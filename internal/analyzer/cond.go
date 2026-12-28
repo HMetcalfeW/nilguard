@@ -352,7 +352,7 @@ func (f *funcFlow) evalCallCalleeAndArgs(e *ast.CallExpr, args []ast.Expr, state
 	if e == nil || !state.reachable {
 		return phasedArgMask{}
 	}
-	if !f.exprHasRealCall(e.Fun) && !f.anyExprHasRealCall(args) {
+	if !f.exprHasCallOrRecv(e.Fun) && !f.anyExprHasCallOrRecv(args) {
 		f.evalCallCallee(e, state, emit, recorded)
 		for _, arg := range args {
 			if !state.reachable {
@@ -481,7 +481,7 @@ func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit
 	if !state.reachable || len(exprs) == 0 {
 		return
 	}
-	if len(exprs) == 1 || !f.anyExprHasRealCall(exprs) {
+	if len(exprs) == 1 || !f.anyExprHasCallOrRecv(exprs) {
 		for _, expr := range exprs {
 			if !state.reachable {
 				return
@@ -876,16 +876,19 @@ func (f *funcFlow) isSequencedCondExpr(expr ast.Expr) bool {
 	}
 }
 
-func (f *funcFlow) anyExprHasRealCall(exprs []ast.Expr) bool {
+// anyExprHasCallOrRecv / exprHasCallOrRecv gate two-phase operand evaluation
+// on side-effecting Go Phase-1 operations (real calls and channel receives),
+// leaving pure boolean &&/|| expressions on the fast path.
+func (f *funcFlow) anyExprHasCallOrRecv(exprs []ast.Expr) bool {
 	for _, expr := range exprs {
-		if f.exprHasRealCall(expr) {
+		if f.exprHasCallOrRecv(expr) {
 			return true
 		}
 	}
 	return false
 }
 
-func (f *funcFlow) exprHasRealCall(expr ast.Expr) bool {
+func (f *funcFlow) exprHasCallOrRecv(expr ast.Expr) bool {
 	if expr == nil {
 		return false
 	}
@@ -902,6 +905,11 @@ func (f *funcFlow) exprHasRealCall(expr ast.Expr) bool {
 				return false
 			}
 			if isRealCall(f.info, x) {
+				found = true
+				return false
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.ARROW {
 				found = true
 				return false
 			}

@@ -2805,7 +2805,7 @@ func escapedNonNilDemotedOnCall(p1, p2, p3, p4, p5, p6, bare *S, register func(f
 	fire()
 	_ = p6.X
 
-	// Captured outer local inside FuncLit: re-check after call -> NG004, no re-check -> 0 diags.
+	// Captured outer local inside FuncLit: reassigned in enclosing scope -> re-check after call -> NG004, no re-check -> 0 diags.
 	var capPtr *S
 	register(func() {
 		if capPtr == nil {
@@ -2823,6 +2823,7 @@ func escapedNonNilDemotedOnCall(p1, p2, p3, p4, p5, p6, bare *S, register func(f
 		fire()
 		_ = capPtr.X
 	})
+	capPtr = &S{}
 
 	// Positive control: unescaped bare local keeps Proven nonNil across opaque calls (0 diags).
 	if bare == nil {
@@ -2833,6 +2834,121 @@ func escapedNonNilDemotedOnCall(p1, p2, p3, p4, p5, p6, bare *S, register func(f
 		log.Print("dead")
 	}
 	_ = bare.X
+}
+
+type Config struct {
+	Name string
+}
+
+func loadConfig() *Config        { return &Config{Name: "ok"} }
+func loadConfigErr() (*Config, error) { return &Config{Name: "ok"}, nil }
+
+func readOnlyCapturedOuterPositiveControls(cfg *Config, items []*Config) func() {
+	// Single-init local variable never reassigned or address-taken.
+	localCfg := loadConfig()
+
+	// Nested FuncLit and nested direct IIFE capturing read-only outer param/local.
+	nested := func() func() {
+		return func() {
+			if cfg == nil || localCfg == nil {
+				return
+			}
+			log.Print("x")
+			if cfg != nil {
+				log.Print("y")
+			}
+			if localCfg != nil {
+				log.Print("z")
+			}
+			_ = cfg.Name
+			_ = localCfg.Name
+			func() {
+				if cfg == nil {
+					return
+				}
+				log.Print("inner")
+				if cfg != nil {
+					log.Print("inner-y")
+				}
+				_ = cfg.Name
+			}()
+		}
+	}
+	_ = nested
+
+	// Per-iteration range variable is read-only inside closure.
+	for _, item := range items {
+		fn := func() {
+			if item == nil {
+				return
+			}
+			log.Print("x")
+			if item != nil {
+				log.Print("y")
+			}
+			_ = item.Name
+		}
+		_ = fn
+	}
+
+	return func() {
+		if cfg == nil {
+			return
+		}
+		log.Print("x")
+		if cfg != nil {
+			log.Print("y")
+		}
+		_ = cfg.Name
+	}
+}
+
+func mutatedCapturedOuterNegativeControls(cfgParam *Config, items []*Config, register func(func()), fire func()) {
+	// Reassigned via := re-use of existing outer variable.
+	redefCfg, err := loadConfigErr()
+	_ = err
+	register(func() {
+		if redefCfg == nil {
+			return
+		}
+		fire()
+		if redefCfg != nil {
+			log.Print("y")
+		}
+		_ = redefCfg.Name // want "pointer \"redefCfg\" has a nil check that may not cover this use"
+	})
+	redefCfg, err2 := loadConfigErr()
+	_ = err2
+
+	// Mutated via range assignment into outer variable.
+	var rangeCfg *Config
+	register(func() {
+		if rangeCfg == nil {
+			return
+		}
+		fire()
+		if rangeCfg == nil {
+			_ = rangeCfg.Name // want "pointer \"rangeCfg\" has a nil check that may not cover this use"
+		}
+	})
+	for _, rangeCfg = range items {
+	}
+
+	// Parameter mutated by sibling direct IIFE in enclosing function, observed in nested FuncLit.
+	register(func() {
+		register(func() {
+			if cfgParam == nil {
+				return
+			}
+			fire()
+			if cfgParam == nil {
+				_ = cfgParam.Name // want "pointer \"cfgParam\" has a nil check that may not cover this use"
+			}
+		})
+	})
+	func() {
+		cfgParam = nil
+	}()
 }
 `,
 	}

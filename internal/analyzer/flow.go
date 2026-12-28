@@ -35,7 +35,8 @@ type funcFlow struct {
 	addrTakenSet                   map[types.Object]bool
 	syncIIFELits                   map[*ast.FuncLit]bool
 	closureWrittenSet              map[types.Object]bool
-	capturedOuterSet               map[types.Object]bool
+	enclosingMutatedObjs           map[types.Object]bool
+	mutatedOrAddrTakenObjs         map[types.Object]bool
 	pkgAndAddrTakenKnownNilTargets bitSet
 	caseToSwitch                   map[*ast.CaseClause]*ast.SwitchStmt
 	caseToTypeSwitch               map[*ast.CaseClause]*ast.TypeSwitchStmt
@@ -71,11 +72,12 @@ type funcFlow struct {
 	mayFlowTaint          flowState
 
 	// Direct-IIFE cache, recursion depth, and panic/mutation scratch state.
-	iifeDepth         int
-	iifeCache         map[*ast.FuncLit]*iifeCacheEntry
-	trackPanicDerefs  bool
-	sawUnguardedDeref bool
-	recordedMut       map[types.Object]bool
+	iifeDepth              int
+	iifeCache              map[*ast.FuncLit]*iifeCacheEntry
+	trackPanicDerefs       bool
+	sawUnguardedDeref      bool
+	recordedMut            map[types.Object]bool
+	onIIFEUnrecoveredPanic func(flowState)
 
 	// CFG fixpoint, phased-eval tracking, and Phase-A/Phase-B emission state.
 	preds                 [][]*cfg.Block
@@ -108,9 +110,10 @@ type enclosingKillSummary struct {
 	addrTakenObjs   []types.Object
 	exactAddrLocals map[types.Object]bool
 	holderState
-	recoverVars    map[types.Object]bool
-	nonRecoverVars map[types.Object]bool
-	unsafeFuncVars map[types.Object]bool
+	recoverVars            map[types.Object]bool
+	nonRecoverVars         map[types.Object]bool
+	unsafeFuncVars         map[types.Object]bool
+	mutatedOrAddrTakenObjs map[types.Object]bool
 }
 
 func (f *funcFlow) holderTables() holderTables {
@@ -143,7 +146,8 @@ func (e *enclosingKillSummary) hasEffect() bool {
 	return e.hasHolderEffect() ||
 		len(e.recoverVars) > 0 ||
 		len(e.nonRecoverVars) > 0 ||
-		len(e.unsafeFuncVars) > 0
+		len(e.unsafeFuncVars) > 0 ||
+		len(e.mutatedOrAddrTakenObjs) > 0
 }
 
 func cloneObjBoolMap(m map[types.Object]bool) map[types.Object]bool {
@@ -260,6 +264,10 @@ func checkFuncWithCache(
 		}
 		for obj := range enclosing.unsafeFuncVars {
 			f.markUnsafeFuncVar(obj)
+		}
+		for obj := range enclosing.mutatedOrAddrTakenObjs {
+			f.recordEnclosingMutatedObj(obj)
+			f.recordMutatedOrAddrTakenObj(obj)
 		}
 	}
 
@@ -1222,7 +1230,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, emi
 		}
 	}
 
-	if !f.anyExprHasRealCall(lhs) && !f.anyExprHasRealCall(rhs) {
+	if !f.anyExprHasCallOrRecv(lhs) && !f.anyExprHasCallOrRecv(rhs) {
 		evalRHS()
 		evalLHS()
 	} else {

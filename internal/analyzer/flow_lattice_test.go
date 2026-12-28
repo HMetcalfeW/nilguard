@@ -1414,7 +1414,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 
 	// Exhaustive reflection coverage over every field of holderState across
 	// isEmpty, hasClosureTaint, enclosingKillSummary.hasHolderEffect/hasEffect,
-	// clone, equal, union, cap, remap, meetFlowState, remapStateToSub,
+	// clone, equal, union, remap, meetFlowState, remapStateToSub,
 	// adoptIIFEExitState, computeFlowInsensitiveHolders, seedEnclosingKills,
 	// getIIFEEntry, and applyIIFEDefers.
 	const deferSrc = `package deferexh
@@ -1477,9 +1477,6 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 		skDT0 = starWriteKey{ref: kDT0, elemType: ptrType}
 		skDT1 = starWriteKey{ref: kDT1, elemType: ptrType}
 	)
-
-	kDeep := holderKey{root: vHolder, fields: "a.b.c.d.e.f"}
-	kDeepCap := capHolderKey(kDeep)
 
 	type holderStateFieldSpec struct {
 		expectClosureTaint bool
@@ -1759,16 +1756,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 			spec.verifyBitAt(t, m.holderState, kHolder, hiBitA, false, "meetFlowState")
 			spec.verifyBitAt(t, m.holderState, kHolder, hiBitB, false, "meetFlowState")
 
-			// 4. cap() bounds deep keys and preserves isolation.
-			var deepHS holderState
-			spec.setAt(&deepHS, kDeep, hiBitA)
-			capped := deepHS.cap()
-			if !zero.cap().isEmpty() {
-				t.Fatalf("holderState.cap() on zero must be empty")
-			}
-			spec.verifyBitAt(t, capped, kDeepCap, hiBitA, false, "holderState.cap")
-
-			// 5. remap() (unfiltered + filtered) and remapStateToSub().
+			// 4. remap() (unfiltered + filtered) and remapStateToSub().
 			outer := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
 			outer.mutVars.internVar(vPtr)
 			outer.refKeys.internKey(kHolder)
@@ -1794,7 +1782,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 			}
 			spec.verifyRemapped(t, remapped.holderState, sub, kHolder, vPtr, kHolder, skTarget, true, "remapStateToSub")
 
-			// 6. adoptIIFEExitState() under empty and non-empty localDefs.
+			// 5. adoptIIFEExitState() under empty and non-empty localDefs.
 			for _, tc := range []struct {
 				name      string
 				localDefs map[types.Object]bool
@@ -1823,7 +1811,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 				spec.verifyRemapped(t, dst.holderState, adoptOuter, kHolder, vPtr, kHolder2, skTarget, true, "adoptIIFEExitState("+tc.name+")")
 			}
 
-			// 7. seedEnclosingKills() and computeFlowInsensitiveHolders() with ONLY this field set.
+			// 6. seedEnclosingKills() and computeFlowInsensitiveHolders() with ONLY this field set.
 			enc := &enclosingKillSummary{
 				mutVars:     outer.mutVars,
 				refKeys:     outer.refKeys,
@@ -1854,7 +1842,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 			spec.verifyRemapped(t, fiState.holderState, fiChild, kHolder, vPtr, kHolder, skTarget, true, "computeFlowInsensitiveHolders(state)")
 			spec.verifyRemapped(t, fiSummary.holderState, fiChild, kHolder, vPtr, kHolder, skTarget, true, "computeFlowInsensitiveHolders(summary)")
 
-			// 8. getIIFEEntry() propagates ONLY this field into sub.mayFlowTaint.
+			// 7. getIIFEEntry() propagates ONLY this field into sub.mayFlowTaint.
 			iifeOuter := newFuncFlow(nil, deferInfo, DefaultConfig(), nil, nil, false, nil)
 			iifeOuter.mutVars.internVar(dP0)
 			iifeOuter.refKeys.internKey(kDT0)
@@ -1867,7 +1855,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 				t.Fatalf("getIIFEEntry dropped holderState.%s from sub.mayFlowTaint", fieldName)
 			}
 
-			// 9. applyIIFEDefers() unions regState and exit holderState across all 9 maps.
+			// 8. applyIIFEDefers() unions regState and exit holderState across all 9 maps.
 			defFlow := newFuncFlow(nil, deferInfo, DefaultConfig(), nil, nil, false, nil)
 			defEntry := defFlow.getIIFEEntry(deferOuterLit)
 			if defEntry == nil || defEntry.g == nil {

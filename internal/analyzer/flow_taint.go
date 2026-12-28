@@ -1280,11 +1280,12 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 		len(f.closureReturnAddrs) > 0 ||
 		len(f.closureReturnAddrRefs) > 0
 	if !hasParent && !hasLocal {
-		if len(f.recoverVars) > 0 || len(f.nonRecoverVars) > 0 || len(f.unsafeFuncVars) > 0 {
+		if len(f.recoverVars) > 0 || len(f.nonRecoverVars) > 0 || len(f.unsafeFuncVars) > 0 || len(f.mutatedOrAddrTakenObjs) > 0 {
 			return flowState{}, &enclosingKillSummary{
-				recoverVars:    cloneObjBoolMap(f.recoverVars),
-				nonRecoverVars: cloneObjBoolMap(f.nonRecoverVars),
-				unsafeFuncVars: cloneObjBoolMap(f.unsafeFuncVars),
+				recoverVars:            cloneObjBoolMap(f.recoverVars),
+				nonRecoverVars:         cloneObjBoolMap(f.nonRecoverVars),
+				unsafeFuncVars:         cloneObjBoolMap(f.unsafeFuncVars),
+				mutatedOrAddrTakenObjs: cloneObjBoolMap(f.mutatedOrAddrTakenObjs),
 			}
 		}
 		return flowState{}, nil
@@ -1439,15 +1440,16 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 	}
 
 	summary := &enclosingKillSummary{
-		mutVars:         f.mutVars,
-		refKeys:         f.refKeys,
-		starKeys:        f.starKeys,
-		addrTakenObjs:   slices.Clone(f.addrTakenObjs),
-		exactAddrLocals: exactAddrLocals,
-		holderState:     st.holderState,
-		recoverVars:     cloneObjBoolMap(f.recoverVars),
-		nonRecoverVars:  cloneObjBoolMap(f.nonRecoverVars),
-		unsafeFuncVars:  cloneObjBoolMap(f.unsafeFuncVars),
+		mutVars:                f.mutVars,
+		refKeys:                f.refKeys,
+		starKeys:               f.starKeys,
+		addrTakenObjs:          slices.Clone(f.addrTakenObjs),
+		exactAddrLocals:        exactAddrLocals,
+		holderState:            st.holderState,
+		recoverVars:            cloneObjBoolMap(f.recoverVars),
+		nonRecoverVars:         cloneObjBoolMap(f.nonRecoverVars),
+		unsafeFuncVars:         cloneObjBoolMap(f.unsafeFuncVars),
+		mutatedOrAddrTakenObjs: cloneObjBoolMap(f.mutatedOrAddrTakenObjs),
 	}
 	if !summary.hasEffect() {
 		return st, nil

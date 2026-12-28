@@ -810,6 +810,35 @@ func (f *funcFlow) propagateAddrHolders(target ast.Expr, held bitSet, state *flo
 	}
 }
 
+func (f *funcFlow) isOpaqueUnsafePtrConv(targetType types.Type, args []ast.Expr) bool {
+	return len(args) == 1 &&
+		isDirectUnsafePointer(targetType) &&
+		len(f.addrTakenObjs) > 0 &&
+		!isNilExpr(f.info, args[0]) &&
+		!f.canHoldAddr(f.info.TypeOf(args[0]))
+}
+
+func (f *funcFlow) isUnknownAddrBuiltin(call *ast.CallExpr) bool {
+	return (isBuiltinCall(f.info, call, "recover") || isUnsafeAddrBuiltin(f.info, call)) &&
+		len(f.addrTakenObjs) > 0 &&
+		f.canHoldAddr(f.info.TypeOf(call))
+}
+
+func (f *funcFlow) directAddrTrackedVar(u *ast.UnaryExpr) *types.Var {
+	if u == nil || u.Op != token.AND || f.errorsAsAddrExprs[u] {
+		return nil
+	}
+	id := baseIdentOf(u.X)
+	if id == nil || id.Name == "_" {
+		return nil
+	}
+	v, ok := f.info.ObjectOf(id).(*types.Var)
+	if !ok || !isFlowTrackedMutObj(v) {
+		return nil
+	}
+	return v
+}
+
 func (f *funcFlow) exprAddrHolders(expr ast.Expr, state flowState) bitSet {
 	var out bitSet
 	if expr == nil {
@@ -841,7 +870,7 @@ func (f *funcFlow) exprAddrHolders(expr ast.Expr, state flowState) bitSet {
 				return false
 			}
 			if tv, ok := f.info.Types[x.Fun]; ok && tv.IsType() {
-				if len(x.Args) == 1 && isDirectUnsafePointer(tv.Type) && len(f.addrTakenObjs) > 0 && !isNilExpr(f.info, x.Args[0]) && !f.canHoldAddr(f.info.TypeOf(x.Args[0])) {
+				if f.isOpaqueUnsafePtrConv(tv.Type, x.Args) {
 					out.set(f.unknownAddrID())
 				}
 				for _, arg := range x.Args {
@@ -854,7 +883,7 @@ func (f *funcFlow) exprAddrHolders(expr ast.Expr, state flowState) bitSet {
 					for _, arg := range x.Args {
 						out.union(f.exprAddrHolders(arg, state))
 					}
-				} else if (isBuiltinCall(f.info, x, "recover") || isUnsafeAddrBuiltin(f.info, x)) && len(f.addrTakenObjs) > 0 && f.canHoldAddr(f.info.TypeOf(x)) {
+				} else if f.isUnknownAddrBuiltin(x) {
 					out.set(f.unknownAddrID())
 				}
 				return false
@@ -893,10 +922,8 @@ func (f *funcFlow) exprAddrHolders(expr ast.Expr, state flowState) bitSet {
 				return false
 			}
 			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
-				if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-					if v, ok := f.info.ObjectOf(id).(*types.Var); ok && isFlowTrackedMutObj(v) {
-						out.set(f.mutVars.internVar(v))
-					}
+				if v := f.directAddrTrackedVar(x); v != nil {
+					out.set(f.mutVars.internVar(v))
 				} else if star, isStar := unwrapParen(x.X).(*ast.StarExpr); isStar {
 					out.union(f.exprAddrHolders(star.X, state))
 					return false

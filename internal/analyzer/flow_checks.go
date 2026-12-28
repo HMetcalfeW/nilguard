@@ -74,8 +74,13 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 					f.markSyncIIFELit(lit)
 				}
 			}
-			if addr, _ := errorsAsAddrAndTarget(f.info, x); addr != nil {
+			if addr, targetID := errorsAsAddrAndTarget(f.info, x); addr != nil {
 				f.errorsAsAddrExprs[addr] = true
+				if targetID != nil {
+					if v, ok := f.info.ObjectOf(targetID).(*types.Var); ok && isPointerType(v.Type()) {
+						f.recordMutatedOrAddrTakenObj(v)
+					}
+				}
 			}
 			if !skipAssertCall[x] {
 				if kind, targetArg := classifyTestifyCall(f.info, x); kind == testifyAssertNotNil || kind == testifyAssertNil {
@@ -159,6 +164,13 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.SelectStmt:
 			f.prescanSelectStmt(x)
 		case *ast.AssignStmt:
+			for _, l := range x.Lhs {
+				if id := baseIdentOf(l); id != nil && id.Name != "_" {
+					if v, ok := f.info.Uses[id].(*types.Var); ok && isPointerType(v.Type()) {
+						f.recordMutatedOrAddrTakenObj(v)
+					}
+				}
+			}
 			if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
 				if len(x.Lhs) == len(x.Rhs) {
 					if !f.hasHolderAddr {
@@ -187,6 +199,13 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			}
 			fv.recordValueSpec(x)
 		case *ast.RangeStmt:
+			for _, target := range []ast.Expr{x.Key, x.Value} {
+				if id := baseIdentOf(target); id != nil && id.Name != "_" {
+					if v, ok := f.info.Uses[id].(*types.Var); ok && isPointerType(v.Type()) {
+						f.recordMutatedOrAddrTakenObj(v)
+					}
+				}
+			}
 			f.prescanRangeStmt(x)
 			fv.recordRangeStmt(x)
 		}
@@ -214,17 +233,17 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 // buildPkgAndAddrTakenKnownNilTargets precomputes the bitSet of tracked
 // pointer pathIDs whose underlying variable is externally reachable (package
 // global, address-taken, written by a non-IIFE closure, or captured from an
-// enclosing function inside a FuncLit), so real calls and goroutine/channel
-// operations can clear stale knownNil facts in O(1) when empty.
+// enclosing function where it is reassigned/mutated/address-taken), so real
+// calls and goroutine/channel operations can clear stale knownNil facts and
+// demote proven non-nil proofs in O(1) while leaving read-only captures intact.
 func (f *funcFlow) buildPkgAndAddrTakenKnownNilTargets() {
 	var bs bitSet
 	for id, obj := range f.paths.objs {
-		if isPackageGlobalVar(obj) || f.addrTakenSet[obj] || f.closureWrittenSet[obj] || f.capturedOuterSet[obj] {
+		if isPackageGlobalVar(obj) || f.addrTakenSet[obj] || f.closureWrittenSet[obj] {
 			bs.set(pathID(id))
 			continue
 		}
-		if f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] {
-			f.recordCapturedOuterObj(obj)
+		if f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] && f.enclosingMutatedObjs[obj] {
 			bs.set(pathID(id))
 		}
 	}
@@ -277,14 +296,24 @@ func (f *funcFlow) recordClosureWrittenObj(obj types.Object) {
 	f.closureWrittenSet[obj] = true
 }
 
-func (f *funcFlow) recordCapturedOuterObj(obj types.Object) {
+func (f *funcFlow) recordEnclosingMutatedObj(obj types.Object) {
 	if obj == nil {
 		return
 	}
-	if f.capturedOuterSet == nil {
-		f.capturedOuterSet = make(map[types.Object]bool)
+	if f.enclosingMutatedObjs == nil {
+		f.enclosingMutatedObjs = make(map[types.Object]bool)
 	}
-	f.capturedOuterSet[obj] = true
+	f.enclosingMutatedObjs[obj] = true
+}
+
+func (f *funcFlow) recordMutatedOrAddrTakenObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.mutatedOrAddrTakenObjs == nil {
+		f.mutatedOrAddrTakenObjs = make(map[types.Object]bool)
+	}
+	f.mutatedOrAddrTakenObjs[obj] = true
 }
 
 func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
@@ -293,6 +322,9 @@ func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
 	}
 	f.addrTakenSet[obj] = true
 	f.addrTakenObjs = append(f.addrTakenObjs, obj)
+	if isPointerType(obj.Type()) {
+		f.recordMutatedOrAddrTakenObj(obj)
+	}
 }
 
 // forLoopEntersFirstIter reports whether s is a classic constant-initialized

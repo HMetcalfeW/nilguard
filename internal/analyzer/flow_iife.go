@@ -66,8 +66,8 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for obj := range f.closureWrittenSet {
 		sub.recordClosureWrittenObj(obj)
 	}
-	for obj := range f.capturedOuterSet {
-		sub.recordCapturedOuterObj(obj)
+	for obj := range f.enclosingMutatedObjs {
+		sub.recordEnclosingMutatedObj(obj)
 	}
 	if f.isFuncLit {
 		sub.isFuncLit = true
@@ -308,8 +308,8 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 	}
 
 	deferPlan := computeIIFEDeferPlan(entry, inStates)
-	var uncondDefers bitSet
-	hasExitMust := false
+	var uncondDefers, uncondPanicDefers bitSet
+	hasExitMust, hasPanicMust := false, false
 	recordExitMust := func(must bitSet) {
 		if deferPlan == nil {
 			return
@@ -321,32 +321,66 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 			uncondDefers.intersect(must)
 		}
 	}
+	recordPanicMust := func(must bitSet) {
+		if deferPlan == nil {
+			return
+		}
+		if !hasPanicMust {
+			uncondPanicDefers = must.clone()
+			hasPanicMust = true
+		} else {
+			uncondPanicDefers.intersect(must)
+		}
+	}
 
-	var exit flowState
+	var exit, unrecoveredPanicExit flowState
+	onPanic := func(ps flowState, mayActive bool, curMust bitSet) {
+		if !ps.reachable {
+			return
+		}
+		if mayActive {
+			exit = meetFlowState(exit, ps)
+			recordExitMust(curMust)
+		} else if f.onIIFEUnrecoveredPanic != nil {
+			unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, ps)
+			recordPanicMust(curMust)
+		}
+	}
+	collectPanicExits := hasMayRecover || f.onIIFEUnrecoveredPanic != nil
+	walkBlocks := hasExplicitRecover || (collectPanicExits && len(sub.syncIIFELits) > 0)
+
 	for _, blk := range entry.rpo {
 		if !inStates[blk.Index].reachable {
 			continue
 		}
-		if hasExplicitRecover {
+		if walkBlocks {
 			var blockMustIn bitSet
 			if deferPlan != nil {
 				blockMustIn = deferPlan.mustIn[blk.Index]
 			}
+			var mayIn, explIn bool
+			if mayRecoverIn != nil {
+				mayIn = mayRecoverIn[blk.Index]
+				explIn = explicitRecoverIn[blk.Index]
+			}
 			endState, mayActive, curMust := sub.collectIIFEBlockExits(
 				blk,
 				inStates[blk.Index],
-				mayRecoverIn[blk.Index],
-				explicitRecoverIn[blk.Index],
+				mayIn,
+				explIn,
 				entry,
 				deferPlan,
 				blockMustIn,
 				recordExitMust,
 				&exit,
+				onPanic,
 			)
 			if len(blk.Succs) == 0 && endState.reachable {
-				if blk.Return() != nil || (mayActive && sub.isRecoverablePanicBlock(blk)) {
+				if blk.Return() != nil {
 					exit = meetFlowState(exit, endState)
 					recordExitMust(curMust)
+				} else if sub.isRecoverablePanicBlock(blk) {
+					onPanic(endState, mayActive, curMust)
 				}
 			}
 			continue
@@ -364,28 +398,50 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 			}
 			continue
 		}
-		if hasMayRecover && sub.isRecoverablePanicBlock(blk) {
-			if mayRecoverIn[blk.Index] || blockHasRecoverDefer(blk, entry.mayRecoverDefers) {
+		if collectPanicExits && sub.isRecoverablePanicBlock(blk) {
+			mayActive := hasMayRecover && (mayRecoverIn[blk.Index] || blockHasRecoverDefer(blk, entry.mayRecoverDefers))
+			if mayActive || f.onIIFEUnrecoveredPanic != nil {
 				endState := sub.transferBlockEnd(blk, inStates[blk.Index])
 				if endState.reachable {
-					exit = meetFlowState(exit, endState)
+					var must bitSet
 					if deferPlan != nil {
-						recordExitMust(deferPlan.mustOut[blk.Index])
+						must = deferPlan.mustOut[blk.Index]
 					}
+					onPanic(endState, mayActive, must)
 				}
 			}
 		}
 	}
+	if unrecoveredPanicExit.reachable && f.onIIFEUnrecoveredPanic != nil && deferPlan != nil {
+		var deferPanic flowState
+		prevHook := sub.onIIFEUnrecoveredPanic
+		sub.onIIFEUnrecoveredPanic = func(ps flowState) {
+			deferPanic = meetFlowState(deferPanic, ps)
+		}
+		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondPanicDefers, &unrecoveredPanicExit, nil)
+		sub.onIIFEUnrecoveredPanic = prevHook
+		if deferPanic.reachable {
+			unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, deferPanic)
+		}
+	}
+	if exit.reachable && deferPlan != nil {
+		prevHook := sub.onIIFEUnrecoveredPanic
+		if f.onIIFEUnrecoveredPanic != nil {
+			sub.onIIFEUnrecoveredPanic = func(ps flowState) {
+				unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, ps)
+			}
+		}
+		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondDefers, &exit, sub.recordedMut)
+		sub.onIIFEUnrecoveredPanic = prevHook
+	}
+	if unrecoveredPanicExit.reachable && f.onIIFEUnrecoveredPanic != nil {
+		projected := f.projectIIFEState(unrecoveredPanicExit, sub, entry.localDefs, state.priorNilCheck)
+		projected.reachable = true
+		f.onIIFEUnrecoveredPanic(projected)
+	}
 	if !exit.reachable {
 		*state = flowState{}
 		return true
-	}
-	if deferPlan != nil {
-		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondDefers, &exit, sub.recordedMut)
-		if !exit.reachable {
-			*state = flowState{}
-			return true
-		}
 	}
 	f.adoptIIFEExitState(exit, sub, entry.localDefs, lit, state, recorded)
 	return true
@@ -593,11 +649,21 @@ func (f *funcFlow) collectIIFEBlockExits(
 	mustIn bitSet,
 	recordExitMust func(bitSet),
 	exit *flowState,
+	onPanic func(flowState, bool, bitSet),
 ) (flowState, bool, bitSet) {
 	f.curBlock = blk
 	f.curNodeIdx = -1
 	cur := in.clone()
 	curMust := mustIn.clone()
+	if onPanic != nil {
+		prevHook := f.onIIFEUnrecoveredPanic
+		f.onIIFEUnrecoveredPanic = func(ps flowState) {
+			onPanic(ps, mayActive, curMust)
+		}
+		defer func() {
+			f.onIIFEUnrecoveredPanic = prevHook
+		}()
+	}
 
 	var preEntry flowState
 	if explActive {
@@ -1411,9 +1477,30 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 	return out
 }
 
+func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, priorNilCheck bitSet) flowState {
+	out := flowState{
+		nonNil:             remapPathSet(exit.nonNil, sub.paths, f.paths, false),
+		policyTrusted:      remapPathSet(exit.policyTrusted, sub.paths, f.paths, false),
+		knownNil:           remapPathSet(exit.knownNil, sub.paths, f.paths, false),
+		priorNilCheck:      priorNilCheck.clone(),
+		maskedPriorCheck:   remapPathSet(exit.maskedPriorCheck, sub.paths, f.paths, false),
+		errLinks:           remapLinkMap(exit.errLinks, sub.paths, f.paths, localDefs, false),
+		okLinks:            remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false),
+		falseOkLinks:       remapLinkMap(exit.falseOkLinks, sub.paths, f.paths, localDefs, false),
+		provenOkLinks:      remapLinkMap(exit.provenOkLinks, sub.paths, f.paths, localDefs, false),
+		provenFalseOkLinks: remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false),
+		trueNilLinks:       remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false),
+		falseNilLinks:      remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false),
+	}
+	out.priorNilCheck.union(remapPathSet(exit.priorNilCheck, sub.paths, f.paths, false))
+	f.adoptIIFEHolders(exit, sub, localDefs, &out)
+	return out
+}
+
 func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, lit *ast.FuncLit, state *flowState, recorded map[types.Object]bool) {
-	newNonNil := remapPathSet(exit.nonNil, sub.paths, f.paths, false)
-	newKnownNil := remapPathSet(exit.knownNil, sub.paths, f.paths, false)
+	projected := f.projectIIFEState(exit, sub, localDefs, state.priorNilCheck)
+	newNonNil := projected.nonNil
+	newKnownNil := projected.knownNil
 	if f.phase1Killed != nil {
 		// Record every outer pointer killed by this IIFE: either it was non-nil
 		// on entry and is no longer non-nil at exit, or the IIFE mutated it and
@@ -1466,22 +1553,9 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 		}
 	}
 
-	state.nonNil = newNonNil
-	state.policyTrusted = remapPathSet(exit.policyTrusted, sub.paths, f.paths, false)
-	state.knownNil = newKnownNil
-	state.priorNilCheck.union(remapPathSet(exit.priorNilCheck, sub.paths, f.paths, false))
-	state.maskedPriorCheck = remapPathSet(exit.maskedPriorCheck, sub.paths, f.paths, false)
-	state.errLinks = remapLinkMap(exit.errLinks, sub.paths, f.paths, localDefs, false)
-	state.okLinks = remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false)
-	state.falseOkLinks = remapLinkMap(exit.falseOkLinks, sub.paths, f.paths, localDefs, false)
-	state.provenOkLinks = remapLinkMap(exit.provenOkLinks, sub.paths, f.paths, localDefs, false)
-	state.provenFalseOkLinks = remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false)
-	state.trueNilLinks = remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false)
-	state.falseNilLinks = remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false)
-
-	state.holderState = holderState{}
-
-	f.adoptIIFEHolders(exit, sub, localDefs, state)
+	reachable := state.reachable
+	*state = projected
+	state.reachable = reachable
 }
 
 func (f *funcFlow) adoptIIFEHolders(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, state *flowState) {

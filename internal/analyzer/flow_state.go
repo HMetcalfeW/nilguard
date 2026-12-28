@@ -188,7 +188,13 @@ type holderTables struct {
 
 // holderState bundles the 9 parallel holder-tracking maps shared by flowState
 // and enclosingKillSummary so emptiness checks, cloning, equality, joining,
-// capping, and table remapping are maintained in one authoritative place.
+// and table remapping are maintained in one authoritative place. Key depth
+// (maxHolderKeyDepth) and nested return/write taint depth
+// (maxReturnTaintDepth, maxWriteTaintDepth) are bounded at every add* and
+// interning site (capHolderKey, capHolderTaint, capWriteTaint,
+// holderKeyTable.internKey, starWriteTable.internKey, addHolderTaint,
+// addHolderReturns, addWriteTaint, addAddrHolders, addHolderAliases), keeping
+// the holder lattice strictly finite for fixpoint termination.
 type holderState struct {
 	holderMutates      map[holderKey]bitSet
 	holderNonNilWrites map[holderKey]bitSet
@@ -324,64 +330,6 @@ func (h holderState) remap(src, dst holderTables, keep func(holderKey) bool) hol
 			continue
 		}
 		addBitSetToMap(&out.holderAliases, k, remapRefSet(bs, src.refKeys, dst.refKeys))
-	}
-	return out
-}
-
-// cap bounds every holder key depth and nested return/write taint depth in h
-// to enforce a finite lattice height across all 9 holder maps.
-func (h holderState) cap() holderState {
-	if h.isEmpty() {
-		return holderState{}
-	}
-	var out holderState
-	for k, bs := range h.holderMutates {
-		if !k.isZero() {
-			addBitSetToMap(&out.holderMutates, capHolderKey(k), bs)
-		}
-	}
-	for k, bs := range h.holderNonNilWrites {
-		if !k.isZero() {
-			addBitSetToMap(&out.holderNonNilWrites, capHolderKey(k), bs)
-		}
-	}
-	for k, bs := range h.holderRefs {
-		if !k.isZero() {
-			addBitSetToMap(&out.holderRefs, capHolderKey(k), bs)
-		}
-	}
-	for k, bs := range h.holderRetRefs {
-		if !k.isZero() {
-			addBitSetToMap(&out.holderRetRefs, capHolderKey(k), bs)
-		}
-	}
-	for k, bs := range h.holderStarWrites {
-		if !k.isZero() {
-			addBitSetToMap(&out.holderStarWrites, capHolderKey(k), bs)
-		}
-	}
-	for k, wm := range h.holderWrites {
-		if k.isZero() {
-			continue
-		}
-		var capped closureWriteMap
-		for wk, wt := range wm {
-			addWriteTaint(&capped, wk, capWriteTaint(wt, maxReturnTaintDepth, maxWriteTaintDepth))
-		}
-		addHolderWrites(&out.holderWrites, capHolderKey(k), capped)
-	}
-	for k, ret := range h.holderReturns {
-		addHolderReturns(&out.holderReturns, k, ret)
-	}
-	for k, bs := range h.addrHolders {
-		if !k.isZero() {
-			addBitSetToMap(&out.addrHolders, capHolderKey(k), bs)
-		}
-	}
-	for k, bs := range h.holderAliases {
-		if !k.isZero() {
-			addBitSetToMap(&out.holderAliases, capHolderKey(k), bs)
-		}
 	}
 	return out
 }

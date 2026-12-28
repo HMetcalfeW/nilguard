@@ -1728,6 +1728,51 @@ func preExistingKnownNilWithPureSiblingPositiveControl(p, q *S) {
 		}
 	}
 }
+
+var cur *S
+
+func chanRecvSequencedPhase1AssignAndCalls(q1, q2, q3, q4, q5, q6, localNil *S, ch <-chan int, boolCh <-chan bool) {
+	if cur == nil {
+		ok, _ := q1 != cur, <-ch
+		if ok {
+			_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+		}
+	}
+	if cur == nil {
+		_, ok := <-ch, q2 != cur
+		if ok {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+	if cur == nil {
+		var ok bool
+		func(a *S, _ int) { ok = q3 != a }(cur, <-ch)
+		if ok {
+			_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
+		}
+	}
+	if cur != nil {
+		ok, _ := q4 == cur, <-ch
+		if ok {
+			if q4 == nil {
+				_ = q4.X // want "pointer \"q4\" has a nil check that may not cover this use"
+			}
+		}
+	}
+	// Positive control 1: unescaped local knownNil is NOT cleared by <-ch.
+	if localNil == nil {
+		ok, _ := q5 != localNil, <-ch
+		if ok {
+			_ = q5.X
+		}
+	}
+	// Positive control 2: short-circuit && sequences q6 != cur strictly BEFORE <-boolCh.
+	if cur == nil {
+		if q6 != cur && <-boolCh {
+			_ = q6.X
+		}
+	}
+}
 `,
 	}
 	runFlowPackageBothModes(t, files, "p1knownnil")

@@ -1500,6 +1500,148 @@ func guardedParamWithPureAndAtomicSiblingPositiveControls() {
 	runFlowPackageBothModes(t, files, "iifesibarg")
 }
 
+func TestNestedIIFEUnrecoveredPanicPropagation(t *testing.T) {
+	files := map[string]string{
+		"example.com/crash/crash.go": `package crash
+
+func Handle() {}
+`,
+		"nestediifepanic/nestediifepanic.go": `package nestediifepanic
+
+import (
+	"sync"
+
+	"example.com/crash"
+)
+
+type T struct {
+	X int
+}
+
+func nestedIIFEGuardPanicMayRecover(p *T) {
+	func() {
+		defer crash.Handle()
+		func() {
+			if p == nil {
+				panic("nil p")
+			}
+		}()
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func nestedIIFEAlwaysPanicMayRecover(p *T) {
+	func() {
+		defer crash.Handle()
+		func() {
+			panic("boom")
+		}()
+	}()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func nestedIIFEThreeLevelGuardAndAlwaysPanic(p1, p2 *T) {
+	func() {
+		defer crash.Handle()
+		func() {
+			func() {
+				if p1 == nil {
+					panic("nil p1")
+				}
+			}()
+		}()
+	}()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	func() {
+		defer crash.Handle()
+		func() {
+			func() {
+				panic("deep boom")
+			}()
+		}()
+	}()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+}
+
+func nestedIIFEMutationBeforePanicAndInnerDeferUnwind(p1, p2, p3 *T) {
+	live := &T{}
+	func() {
+		defer crash.Handle()
+		func() {
+			live = nil
+			panic("boom")
+		}()
+	}()
+	_ = live.X // want "pointer \"live\" is used in this function but never nil-checked"
+
+	// Inner deferred IIFE panics on normal return -> outer defer crash.Handle() catches it.
+	func() {
+		defer crash.Handle()
+		func() {
+			defer func() {
+				if p1 == nil {
+					panic("nil p1 in defer")
+				}
+			}()
+		}()
+	}()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Inner non-recovering defer runs on unwind and clears pointer before outer catches.
+	live2 := &T{}
+	func() {
+		defer crash.Handle()
+		func() {
+			defer func() {
+				live2 = nil
+			}()
+			panic("boom")
+		}()
+	}()
+	_ = live2.X // want "pointer \"live2\" is used in this function but never nil-checked"
+
+	// Inner non-recovering defer re-panics during unwind -> outer still catches reachable state.
+	func() {
+		defer crash.Handle()
+		func() {
+			defer func() {
+				if p2 == nil {
+					panic("re-panic")
+				}
+			}()
+			panic("first")
+		}()
+	}()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Outer defer registered AFTER panicking nested IIFE cannot recover it (continuation unreachable).
+	func() {
+		func() {
+			panic("before defer")
+		}()
+		defer crash.Handle()
+	}()
+	_ = p3.X
+}
+
+func nestedIIFEGuardPanicNonRecoveringDeferClean(p *T) {
+	var mu sync.Mutex
+	func() {
+		defer mu.Unlock()
+		func() {
+			if p == nil {
+				panic("nil p")
+			}
+		}()
+	}()
+	_ = p.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "nestediifepanic")
+}
+
 func BenchmarkFlowNestedIIFEAndClosures(b *testing.B) {
 	const src = `package benchpkg
 

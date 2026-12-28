@@ -1672,3 +1672,19 @@ func closureWrittenLocalDemotedNonNilRecheckFlags(register func(func()), fire fu
 	}
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
+
+// --- F1-16: non-dominating if-not-nil fallthrough guards (NG004) ---
+
+func f116IfNotNilFallthrough(p *S, log func()) {
+	if p != nil {
+		log()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func f116IfCondAndNotNilFallthrough(cond bool, p *S, log func()) {
+	if cond && p != nil {
+		log()
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
