@@ -1475,3 +1475,83 @@ func leftToRightEvalBeforeSideEffectSafe(p *S) {
 	x, _ := p.X, resetInt(&p)
 	_ = x
 }
+
+// --- Single-commit PolicyTrusted -> Proven upgrade after call, alias rebind FP, and typed-nil guards ---
+
+type ResetServer struct {
+	onReset func()
+}
+
+func (srv *ResetServer) OnReset(fn func()) {
+	if srv != nil {
+		srv.onReset = fn
+	}
+}
+
+func (srv *ResetServer) Reset() {
+	if srv != nil && srv.onReset != nil {
+		srv.onReset()
+	}
+}
+
+func nextInt() int { return 1 }
+
+func policyTrustedUpgradeSurvivesCallInSameStmtSafe() {
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	res1.X = nextInt()
+	if res1 == nil {
+		_ = 1
+	}
+	_ = res1.X
+
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	useTwo(nextInt(), res2.X)
+	if res2 == nil {
+		_ = 1
+	}
+	_ = res2.X
+}
+
+func holderAliasDetachedOnRebindSafe(p *S, fresh *ResetServer) {
+	if p == nil || fresh == nil {
+		return
+	}
+	srv := &ResetServer{}
+	alias := srv
+	srv = fresh
+	srv.OnReset(func() { p = nil })
+	p = &S{}
+	alias.Reset()
+	_ = p.X
+}
+
+func typedNilPointerAndErrorGuardsSafe(p, q, r *S) {
+	if p == (*S)(nil) {
+		return
+	}
+	_ = p.X
+
+	if q != (*S)(nil) {
+		_ = q.X
+	}
+
+	if ((*S)(nil)) != r {
+		_ = r.X
+	}
+
+	res, err := open()
+	if err == error(nil) {
+		_ = res.X
+	}
+
+	res2, perr := parse()
+	if perr == (*ParseErr)(nil) {
+		_ = res2.X
+	}
+}

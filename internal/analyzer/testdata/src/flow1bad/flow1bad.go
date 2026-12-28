@@ -1186,3 +1186,78 @@ func refHolderCopyBidirectionalAliasKills(p *S) {
 	srv.Reset()
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
+
+// --- Single-commit expr eval: dedup after calls, F1-19, and no IIFE double-exec ---
+
+type MultiField struct {
+	A int
+	B int
+	C int
+}
+
+func nextInt() int               { return 1 }
+func (s S) ValInt() int          { return s.X }
+func (s *S) PtrInt() int         { return 0 }
+func (e *Embedded) PromInt() int { return 0 }
+
+func fieldAssignCallsDeduplicateToOne(p *MultiField) {
+	p.A = nextInt() // want "pointer \"p\" is used in this function but never nil-checked"
+	p.B = nextInt()
+	p.C = nextInt()
+}
+
+func callArgDerefAfterCallDeduplicates(p *S) {
+	useTwo(nextInt(), p.X) // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X
+}
+
+func f119MethodAndFieldInCallArgs(p *S, o *Outer, q *S) {
+	useTwo(p.ValInt(), p.X) // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X
+
+	useTwo(o.PromInt(), o.X) // want "pointer \"o\" is used in this function but never nil-checked"
+	_ = o.X
+
+	useTwo(nextInt(), q.ValInt()) // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X
+}
+
+func iifeShortCircuitAndOrNoDoubleExec(flag bool) {
+	var cur1, prev1 *S
+	ok1 := func() bool { prev1 = cur1; cur1 = &S{}; return true }() && flag
+	_ = ok1
+	_ = prev1.X // want "pointer \"prev1\" is used in this function but never nil-checked"
+
+	var cur2, prev2 *S
+	ok2 := func() bool { prev2 = cur2; cur2 = &S{}; return false }() || flag
+	_ = ok2
+	_ = prev2.X // want "pointer \"prev2\" is used in this function but never nil-checked"
+}
+
+// --- Holder alias materialization before rebind (FN case) ---
+
+func holderAliasMaterializedBeforeRebindKills(p *S, fresh *ResetServer) {
+	if p == nil || fresh == nil {
+		return
+	}
+	srv := &ResetServer{}
+	alias := srv
+	srv.OnReset(func() { p = nil })
+	srv = fresh
+	p = &S{}
+	alias.Reset()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Typed-nil comparisons (proven-nil branch NG004 & interface negative control) ---
+
+func typedNilProvenNilBranchAndInterfaceNegativeControl(p *S) {
+	if p == ((*S)(nil)) {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+
+	res, err := open()
+	if err == (*MyErr)(nil) {
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	}
+}

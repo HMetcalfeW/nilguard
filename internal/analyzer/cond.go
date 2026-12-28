@@ -13,7 +13,7 @@ import (
 // It handles parentheses, logical negation (!), short-circuit && and ||,
 // nil comparisons, ok-linked boolean identifiers, errors.As(err, &target),
 // and testify assert.NotNil* / assert.NoError* calls.
-func (f *funcFlow) cond(expr ast.Expr, in flowState, emit bool) (flowState, flowState) {
+func (f *funcFlow) cond(expr ast.Expr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
 	if !in.reachable || expr == nil {
 		return in, in
 	}
@@ -26,69 +26,66 @@ func (f *funcFlow) cond(expr ast.Expr, in flowState, emit bool) (flowState, flow
 
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
-		return f.cond(e.X, in, emit)
+		return f.cond(e.X, in, emit, recorded)
 
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			t, fl := f.cond(e.X, in, emit)
+			t, fl := f.cond(e.X, in, emit, recorded)
 			return fl, t
 		}
-		return f.condFallback(e, in, emit)
+		return f.condFallback(e, in, emit, recorded)
 
 	case *ast.BinaryExpr:
-		return f.condBinary(e, in, emit)
+		return f.condBinary(e, in, emit, recorded)
 
 	case *ast.Ident:
 		return f.condIdent(e, in)
 
 	case *ast.CallExpr:
-		return f.condCall(e, in, emit)
+		return f.condCall(e, in, emit, recorded)
 
 	default:
-		return f.condFallback(expr, in, emit)
+		return f.condFallback(expr, in, emit, recorded)
 	}
 }
 
-func (f *funcFlow) condFallback(expr ast.Expr, in flowState, emit bool) (flowState, flowState) {
+func (f *funcFlow) condFallback(expr ast.Expr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
 	next := in.clone()
-	f.evalExpr(expr, &next, emit)
-	f.killExprSideEffects(expr, &next, nil)
+	f.evalExpr(expr, &next, emit, recorded)
 	return next, next.clone()
 }
 
-func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool) (flowState, flowState) {
+func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
 	switch e.Op {
 	case token.LAND:
-		tA, fA := f.cond(e.X, in, emit)
-		tB, fB := f.cond(e.Y, tA, emit)
+		tA, fA := f.cond(e.X, in, emit, recorded)
+		tB, fB := f.cond(e.Y, tA, emit, recorded)
 		return tB, meetFlowState(fA, fB)
 
 	case token.LOR:
-		tA, fA := f.cond(e.X, in, emit)
-		tB, fB := f.cond(e.Y, fA, emit)
+		tA, fA := f.cond(e.X, in, emit, recorded)
+		tB, fB := f.cond(e.Y, fA, emit, recorded)
 		return meetFlowState(tA, tB), fB
 
 	case token.EQL, token.NEQ:
 		if val, isBool := boolConstVal(f.info, e.Y); isBool {
-			return f.condBoolConst(e.X, e.Op, val, in, emit)
+			return f.condBoolConst(e.X, e.Op, val, in, emit, recorded)
 		}
 		if val, isBool := boolConstVal(f.info, e.X); isBool {
-			return f.condBoolConst(e.Y, e.Op, val, in, emit)
+			return f.condBoolConst(e.Y, e.Op, val, in, emit, recorded)
 		}
 		base := in.clone()
-		f.evalExpr(e.X, &base, emit)
-		f.killExprSideEffects(e.X, &base, nil)
-		f.evalExpr(e.Y, &base, emit)
-		f.killExprSideEffects(e.Y, &base, nil)
+		f.evalExpr(e.X, &base, emit, recorded)
+		f.evalExpr(e.Y, &base, emit, recorded)
 		return f.condEq(e.X, e.Y, e.Op, base)
 
 	default:
-		return f.condFallback(e, in, emit)
+		return f.condFallback(e, in, emit, recorded)
 	}
 }
 
-func (f *funcFlow) condBoolConst(expr ast.Expr, op token.Token, val bool, in flowState, emit bool) (flowState, flowState) {
-	t, fl := f.cond(expr, in, emit)
+func (f *funcFlow) condBoolConst(expr ast.Expr, op token.Token, val bool, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
+	t, fl := f.cond(expr, in, emit, recorded)
 	if (op == token.EQL && !val) || (op == token.NEQ && val) {
 		return fl, t
 	}
@@ -100,24 +97,26 @@ func (f *funcFlow) condBoolConst(expr ast.Expr, op token.Token, val bool, in flo
 func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState) (flowState, flowState) {
 	whenTrue, whenFalse := in.clone(), in.clone()
 
-	if isNil(f.info, rhs) {
-		if id := nilCompareIdent(f.info, lhs); id != nil {
-			f.applyNilCompare(id, op, &whenTrue, &whenFalse)
-		}
+	if id := nilCompareIdent(f.info, lhs); id != nil && isNilForCompare(f.info, id, rhs) {
+		f.applyNilCompare(id, op, &whenTrue, &whenFalse)
 		return whenTrue, whenFalse
 	}
-	if isNil(f.info, lhs) {
-		if id := nilCompareIdent(f.info, rhs); id != nil {
-			f.applyNilCompare(id, op, &whenTrue, &whenFalse)
-		}
+	if id := nilCompareIdent(f.info, rhs); id != nil && isNilForCompare(f.info, id, lhs) {
+		f.applyNilCompare(id, op, &whenTrue, &whenFalse)
 		return whenTrue, whenFalse
 	}
 
 	if val, isBool := boolConstVal(f.info, rhs); isBool {
-		return f.condBoolConst(lhs, op, val, in, false)
+		if f.exprHasDirectIIFE(lhs) {
+			return whenTrue, whenFalse
+		}
+		return f.condBoolConst(lhs, op, val, in, false, nil)
 	}
 	if val, isBool := boolConstVal(f.info, lhs); isBool {
-		return f.condBoolConst(rhs, op, val, in, false)
+		if f.exprHasDirectIIFE(rhs) {
+			return whenTrue, whenFalse
+		}
+		return f.condBoolConst(rhs, op, val, in, false, nil)
 	}
 
 	if op == token.EQL {
@@ -206,20 +205,18 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState) (flowState, flowState)
 	return whenTrue, whenFalse
 }
 
-func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowState, flowState) {
-	base := in.clone()
-	f.evalExpr(call, &base, emit)
-
+func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
 	kind, targetArg := classifyTestifyCall(f.info, call)
 	switch kind {
 	case testifyAssertTrue:
-		return f.applyTestifyBoolCond(call, targetArg, base)
+		return f.evalTestifyBoolCall(call, targetArg, in, emit, recorded)
 	case testifyAssertFalse:
-		whenTrue, whenFalse := f.applyTestifyBoolCond(call, targetArg, base)
+		whenTrue, whenFalse := f.evalTestifyBoolCall(call, targetArg, in, emit, recorded)
 		return whenFalse, whenTrue
 	}
 
-	f.killExprSideEffects(call, &base, nil)
+	base := in.clone()
+	f.evalExpr(call, &base, emit, recorded)
 	whenTrue, whenFalse := base, base.clone()
 
 	if targetID := errorsAsTarget(f.info, call); targetID != nil {
@@ -263,10 +260,12 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool) (flowSt
 	return whenTrue, whenFalse
 }
 
-// evalExpr checks pointer dereferences inside expr under state, delegating
-// short-circuit && and || subexpressions to cond so expressions like
-// `return p != nil && p.X > 0` observe the refined state on the RHS.
-func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
+// evalExpr evaluates expr in Go's left-to-right order, mutating state directly
+// to commit pointer dereference checks, post-deref proven non-nil facts, prior
+// nil comparisons, and real-call side effects (IIFEs, receiver tainting, addr
+// and closure kills) exactly once. Short-circuit && and || delegate to cond
+// and adopt the joined post-state directly.
+func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	if expr == nil || !state.reachable {
 		return
 	}
@@ -277,7 +276,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 	switch e := expr.(type) {
 	case *ast.FuncLit:
 		if f.inCgoFile && isCgoSynthesizedFuncLit(e) {
-			f.evalCgoFuncLit(e, state, emit)
+			f.evalCgoFuncLit(e, state, emit, recorded)
 			return
 		}
 		// Nested function literals are analyzed independently by run().
@@ -285,75 +284,85 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, emit bool) {
 
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
-			t, fl := f.cond(e, *state, emit)
-			merged := meetFlowState(t, fl)
-			state.mergeEvaluatedNonNil(merged)
+			pre := state.clone()
+			rec := recorded
+			var localMut map[types.Object]bool
+			if !pre.policyTrusted.isEmpty() {
+				localMut = make(map[types.Object]bool)
+				rec = localMut
+			}
+			t, fl := f.cond(e, *state, emit, rec)
+			if recorded != nil && localMut != nil {
+				for obj := range localMut {
+					recorded[obj] = true
+				}
+			}
+			*state = meetFlowState(t, fl)
+			if localMut != nil {
+				f.restoreUnmutatedPolicyTrusted(pre, state, localMut)
+			}
 			return
 		}
-		f.evalExprSeq([]ast.Expr{e.X, e.Y}, state, emit)
-		if e.Op == token.EQL || e.Op == token.NEQ {
+		f.evalExpr(e.X, state, emit, recorded)
+		f.evalExpr(e.Y, state, emit, recorded)
+		if state.reachable && (e.Op == token.EQL || e.Op == token.NEQ) {
 			f.recordPriorNilCompare(e.X, e.Y, state)
 		}
 
 	case *ast.StarExpr:
-		f.evalDeref(e.X, e.Pos(), state, emit, true)
+		f.evalDeref(e.X, e.Pos(), state, emit, true, recorded)
 
 	case *ast.SelectorExpr:
 		// Direct pointer-receiver method values (e.g. f := p.Method or
 		// mux.HandleFunc("/", s.Handle)) capture the pointer without
 		// dereferencing it at creation; evaluate e.X only for inner derefs.
 		if isDirectPtrMethodVal(f.info, e) {
-			f.evalExpr(e.X, state, emit)
+			f.evalExpr(e.X, state, emit, recorded)
 			return
 		}
-		f.evalDeref(e.X, e.Pos(), state, emit, true)
+		f.evalDeref(e.X, e.Pos(), state, emit, true, recorded)
 
 	case *ast.CallExpr:
-		if isUnsafeNoEvalCall(f.info, e) {
-			return
-		}
-		cur := state
-		if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
-			// Direct pointer-receiver method calls do not panic at the call
-			// site on a nil receiver, so check the receiver without
-			// propagating post-report nonNil to subsequent dereferences.
-			f.evalDeref(selExpr.X, selExpr.Pos(), cur, emit, false)
-		} else {
-			f.evalExpr(e.Fun, cur, emit)
-		}
-		if hasNonTrivialExpr(e.Args) && f.exprHasRealCall(e.Fun) {
-			cloned := state.clone()
-			cur = &cloned
-			f.killExprSideEffects(e.Fun, cur, nil)
-		}
-		for i, arg := range e.Args {
-			if !cur.reachable {
-				break
-			}
-			f.evalExpr(arg, cur, emit)
-			if hasNonTrivialExpr(e.Args[i+1:]) && f.exprHasRealCall(arg) {
-				if cur == state {
-					cloned := state.clone()
-					cur = &cloned
-				}
-				f.killExprSideEffects(arg, cur, nil)
-			}
-		}
-		if cur != state {
-			state.priorNilCheck.union(cur.priorNilCheck)
-		}
+		f.evalCallExpr(e, state, emit, recorded, true)
 
 	default:
-		f.evalSubExprs(expr, state, emit)
+		f.evalSubExprs(expr, state, emit, recorded)
 	}
 }
 
-func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, emit, propagate bool) {
+func (f *funcFlow) evalCallCallee(e *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
+		// Direct pointer-receiver method calls do not panic at the call
+		// site on a nil receiver, so check the receiver without
+		// propagating post-report nonNil to subsequent dereferences.
+		f.evalDeref(selExpr.X, selExpr.Pos(), state, emit, false, recorded)
+		return
+	}
+	f.evalExpr(e.Fun, state, emit, recorded)
+}
+
+func (f *funcFlow) evalCallExpr(e *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool, runCall bool) {
+	if e == nil || !state.reachable || isUnsafeNoEvalCall(f.info, e) {
+		return
+	}
+	f.evalCallCallee(e, state, emit, recorded)
+	for _, arg := range e.Args {
+		if !state.reachable {
+			return
+		}
+		f.evalExpr(arg, state, emit, recorded)
+	}
+	if runCall && state.reachable {
+		f.applySingleCallSideEffects(e, state, recorded)
+	}
+}
+
+func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, emit, propagate bool, recorded map[types.Object]bool) {
 	if id := unwrapPtrIdent(f.info, base); id != nil {
 		f.checkUse(id, pos, state, emit, propagate)
 		return
 	}
-	f.evalExpr(base, state, emit)
+	f.evalExpr(base, state, emit, recorded)
 }
 
 // isDirectPtrMethodVal reports whether selExpr selects a direct (non-promoted)
@@ -381,9 +390,9 @@ func isDirectPtrMethodVal(info *types.Info, selExpr *ast.SelectorExpr) bool {
 
 func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState) {
 	var id *ast.Ident
-	if isNil(f.info, rhs) {
+	if isNilExpr(f.info, rhs) {
 		id = unwrapPtrIdent(f.info, lhs)
-	} else if isNil(f.info, lhs) {
+	} else if isNilExpr(f.info, lhs) {
 		id = unwrapPtrIdent(f.info, rhs)
 	}
 	if id == nil {
@@ -394,90 +403,49 @@ func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState) {
 	}
 }
 
-func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool) {
+func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
-		f.evalExpr(e.X, state, emit)
+		f.evalExpr(e.X, state, emit, recorded)
 
 	case *ast.ParenExpr:
-		f.evalExpr(e.X, state, emit)
+		f.evalExpr(e.X, state, emit, recorded)
 
 	case *ast.IndexExpr:
-		f.evalExprSeq([]ast.Expr{e.X, e.Index}, state, emit)
+		f.evalExpr(e.X, state, emit, recorded)
+		f.evalExpr(e.Index, state, emit, recorded)
 
 	case *ast.IndexListExpr:
-		exprs := make([]ast.Expr, 0, 1+len(e.Indices))
-		exprs = append(exprs, e.X)
-		exprs = append(exprs, e.Indices...)
-		f.evalExprSeq(exprs, state, emit)
+		f.evalExpr(e.X, state, emit, recorded)
+		f.evalExprSeq(e.Indices, state, emit, recorded)
 
 	case *ast.SliceExpr:
-		f.evalExprSeq([]ast.Expr{e.X, e.Low, e.High, e.Max}, state, emit)
+		f.evalExpr(e.X, state, emit, recorded)
+		f.evalExpr(e.Low, state, emit, recorded)
+		f.evalExpr(e.High, state, emit, recorded)
+		f.evalExpr(e.Max, state, emit, recorded)
 
 	case *ast.TypeAssertExpr:
-		f.evalExpr(e.X, state, emit)
+		f.evalExpr(e.X, state, emit, recorded)
 
 	case *ast.CompositeLit:
-		f.evalExprSeq(e.Elts, state, emit)
+		f.evalExprSeq(e.Elts, state, emit, recorded)
 
 	case *ast.KeyValueExpr:
-		f.evalExprSeq([]ast.Expr{e.Key, e.Value}, state, emit)
+		f.evalExpr(e.Key, state, emit, recorded)
+		f.evalExpr(e.Value, state, emit, recorded)
 	}
 }
 
-// evalExprSeq evaluates exprs left-to-right, applying call side effects onto a
-// lazy local copy whenever an expression contains a real call followed by a
-// non-trivial expression so later operands observe kills from earlier calls
-// without double-executing side effects on the caller's state.
-func (f *funcFlow) evalExprSeq(exprs []ast.Expr, state *flowState, emit bool) {
-	f.evalExprSeqTwo(exprs, nil, state, emit)
-}
-
-func (f *funcFlow) evalExprSeqTwo(first, second []ast.Expr, state *flowState, emit bool) {
-	cur := state
-	secondNonTrivial := hasNonTrivialExpr(second)
-	step := func(expr ast.Expr, moreNonTrivial bool) {
-		if expr == nil || !cur.reachable {
+// evalExprSeq evaluates exprs left-to-right on state, stopping early if any
+// expression makes the continuation unreachable.
+func (f *funcFlow) evalExprSeq(exprs []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
+	for _, expr := range exprs {
+		if !state.reachable {
 			return
 		}
-		f.evalExpr(expr, cur, emit)
-		if moreNonTrivial && f.exprHasRealCall(expr) {
-			if cur == state {
-				cloned := state.clone()
-				cur = &cloned
-			}
-			f.killExprSideEffects(expr, cur, nil)
-		}
+		f.evalExpr(expr, state, emit, recorded)
 	}
-	for i, expr := range first {
-		if !cur.reachable {
-			break
-		}
-		step(expr, secondNonTrivial || hasNonTrivialExpr(first[i+1:]))
-	}
-	for i, expr := range second {
-		if !cur.reachable {
-			break
-		}
-		step(expr, hasNonTrivialExpr(second[i+1:]))
-	}
-	if cur != state {
-		state.priorNilCheck.union(cur.priorNilCheck)
-	}
-}
-
-func hasNonTrivialExpr(exprs []ast.Expr) bool {
-	for _, expr := range exprs {
-		if expr == nil {
-			continue
-		}
-		switch unwrapParen(expr).(type) {
-		case *ast.Ident, *ast.BasicLit:
-		default:
-			return true
-		}
-	}
-	return false
 }
 
 func (f *funcFlow) anyExprHasRealCall(exprs []ast.Expr) bool {
@@ -506,6 +474,32 @@ func (f *funcFlow) exprHasRealCall(expr ast.Expr) bool {
 				return false
 			}
 			if isRealCall(f.info, x) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (f *funcFlow) exprHasDirectIIFE(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return f.inCgoFile && isCgoSynthesizedFuncLit(x)
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) {
+				return false
+			}
+			if lit, ok := unwrapParen(x.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) {
 				found = true
 				return false
 			}

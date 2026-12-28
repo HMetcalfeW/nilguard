@@ -282,11 +282,6 @@ func TestFlowStateLattice(t *testing.T) {
 	if !ptProven.nonNil.has(0) {
 		t.Fatalf("revokePolicyTrusted cleared proven bit: %+v", ptProven)
 	}
-	ptMerge := ptTrusted.clone()
-	ptMerge.mergeEvaluatedNonNil(ptProven)
-	if !ptMerge.nonNil.has(0) || ptMerge.policyTrusted.has(0) || !ptMerge.policyTrusted.has(1) {
-		t.Fatalf("mergeEvaluatedNonNil failed to upgrade proven bit: %+v", ptMerge)
-	}
 
 	// Verify provenOkLinks / provenFalseOkLinks, addrHolders, and knownNil in clone/equal/meet.
 	var plA, plB flowState
@@ -758,7 +753,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) {
+	if implementsError(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -6423,6 +6418,374 @@ func largeSwitchInLoop(items []int, p1, p2, p3, p4 *S) {
 				CategoryIncompleteGuard,  // refContainerAliasVariants local enclosing alias
 				CategoryIncompleteGuard,  // largeSwitchInLoop p1
 				CategoryUnguardedPointer, // largeSwitchInLoop p2
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestRev9SingleCommitAliasRebindAndTypedNil(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func True(_ TestingT, _ bool, _ ...any) {}
+`,
+		"flow1rev9/flow1rev9.go": `package flow1rev9
+
+import (
+	"testing"
+	"unsafe"
+
+	"github.com/stretchr/testify/require"
+)
+
+type S struct {
+	A int
+	B int
+	C int
+	X int
+	Y int
+}
+
+func (s S) ValInt() int  { return s.X }
+func (s *S) PtrInt() int { return 0 }
+
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type ResetServer struct {
+	fn func()
+}
+
+func (s *ResetServer) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *ResetServer) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+type InfoLogger struct{}
+
+func (l *InfoLogger) Info(_ string) {}
+
+type AppService struct {
+	store *ResetServer
+	log   *InfoLogger
+}
+
+func nextInt() int          { return 1 }
+func open() (*S, error)     { return &S{}, nil }
+func parse() (*S, *MyErr)   { return &S{}, nil }
+func useTwo(_, _ int)       {}
+func mutatePP(_ **S)        {}
+func resetErr(_ *error) int { return 0 }
+func resetInt(_ **S) int    { return 0 }
+
+// 1. M1: Single-commit expression evaluation preserves setProvenNonNil and PolicyTrusted -> Proven.
+func singleCommitDedupAndUpgrade(p1, p2, p3, p4, p5 *S) {
+	// Multiple field assignments with RHS calls emit exactly 1 NG001.
+	p1.A = nextInt() // want "pointer \"p1\" is used in this function but never nil-checked"
+	p1.B = nextInt()
+	p1.C = nextInt()
+
+	// Deref after call arg deduplicates subsequent deref.
+	useTwo(nextInt(), p2.X) // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.Y
+
+	// F1-19: value-receiver method in call args proves non-nil across args and after call.
+	useTwo(p3.ValInt(), p3.X) // want "pointer \"p3\" is used in this function but never nil-checked"
+	_ = p3.Y
+
+	// Direct pointer-receiver method still does not propagate to p4.X, while p4.X DOES
+	// propagate to p4.Y (2 NG001s, not 3).
+	useTwo(p4.PtrInt(), p4.X) // want "pointer \"p4\" is used in this function but never nil-checked" "pointer \"p4\" is used in this function but never nil-checked"
+	_ = p4.Y
+
+	// PolicyTrusted -> Proven upgrade preserved after call in same statement.
+	res1, err1 := open()
+	if err1 != nil {
+		return
+	}
+	res1.A = nextInt()
+	if res1 == nil {
+		_ = 1
+	}
+	_ = res1.B
+
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	useTwo(nextInt(), res2.X)
+	if res2 == nil {
+		_ = 1
+	}
+	_ = res2.Y
+
+	// Parallel bool assign with sibling err mutation still invalidates ok link.
+	res3, err3 := open()
+	ok3, _ := err3 == nil, resetErr(&err3)
+	if ok3 {
+		_ = res3.X // want "pointer \"res3\" is used in this function but never nil-checked"
+	}
+
+	// Guarded pointer still caught if call kills it before LHS store, then deduped after store.
+	if p5 == nil {
+		return
+	}
+	p5.A = resetInt(&p5) // want "pointer \"p5\" has a nil check that may not cover this use"
+	p5.B = nextInt()
+}
+
+// 2. M2: No double-execution of IIFEs under && / ||, require.True, switch tag, or bare exprs.
+func singleCommitIIFENoDoubleExec(t *testing.T, flag bool) {
+	var cur1, prev1 *S
+	ok1 := func() bool { prev1 = cur1; cur1 = &S{}; return true }() && flag
+	_ = ok1
+	_ = prev1.X // want "pointer \"prev1\" is used in this function but never nil-checked"
+	_ = cur1.X
+
+	var cur2, prev2 *S
+	ok2 := func() bool { prev2 = cur2; cur2 = &S{}; return false }() || flag
+	_ = ok2
+	_ = prev2.X // want "pointer \"prev2\" is used in this function but never nil-checked"
+	_ = cur2.X
+
+	var cur3, prev3 *S
+	_ = func() bool { prev3 = cur3; cur3 = &S{}; return true }() && flag
+	_ = prev3.X // want "pointer \"prev3\" is used in this function but never nil-checked"
+	_ = cur3.X
+
+	var cur4, prev4 *S
+	require.True(t, func() bool { prev4 = cur4; cur4 = &S{}; return true }())
+	_ = prev4.X // want "pointer \"prev4\" is used in this function but never nil-checked"
+	_ = cur4.X
+
+	var cur5, prev5 *S
+	switch func() bool { prev5 = cur5; cur5 = &S{}; return true }() {
+	case true:
+		_ = prev5.X // want "pointer \"prev5\" is used in this function but never nil-checked"
+		_ = cur5.X
+	}
+
+	// PolicyTrusted killed by IIFE inside && must NOT be restored.
+	res6, err6 := open()
+	if err6 != nil {
+		return
+	}
+	_ = func() bool { res6 = nil; return true }() && flag
+	_ = res6.X // want "pointer \"res6\" is used in this function but never nil-checked"
+}
+
+// 3. L1: Materialize holder taint, addrHolders, sub-paths, and sibling aliases before strong rebind.
+func holderAliasRebindVariants(p1, p2, p3, p4, p5, p6, p7, p8 *S, fresh *ResetServer, freshApp *AppService, srvs []*ResetServer) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil || p7 == nil || p8 == nil || fresh == nil || freshApp == nil {
+		return
+	}
+
+	// FN case: taint registered before rebind survives on alias.
+	srv1 := &ResetServer{}
+	alias1 := srv1
+	srv1.OnReset(func() { p1 = nil })
+	srv1 = fresh
+	p1 = &S{}
+	alias1.Reset()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// FP case: taint registered AFTER rebind does NOT leak onto detached alias.
+	srv2 := &ResetServer{}
+	alias2 := srv2
+	srv2 = fresh
+	srv2.OnReset(func() { p2 = nil })
+	p2 = &S{}
+	alias2.Reset()
+	_ = p2.X
+
+	// Sub-path precision: appAlias.store gets store taint while appAlias.log stays clean.
+	app3 := &AppService{store: &ResetServer{}, log: &InfoLogger{}}
+	appAlias3 := app3
+	app3.store.OnReset(func() { p3 = nil })
+	app3 = freshApp
+	p3 = &S{}
+	appAlias3.log.Info("ok")
+	_ = p3.X
+	appAlias3.store.Reset()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Sibling aliases stay linked to each other when srv is rebound, and stay isolated from fresh srv.
+	srv4 := &ResetServer{}
+	a4 := srv4
+	b4 := srv4
+	srv4 = fresh
+	srv4.OnReset(func() { p4 = nil })
+	a4.OnReset(func() { p5 = nil })
+	p4 = &S{}
+	p5 = &S{}
+	b4.Reset()
+	_ = p4.X
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Parallel rebind: alias, srv = srv, fresh (old taint moves to alias; post-rebind taint stays on srv).
+	srv6 := &ResetServer{}
+	var alias6 *ResetServer
+	srv6.OnReset(func() { p6 = nil })
+	alias6, srv6 = srv6, fresh
+	srv6.OnReset(func() { p7 = nil })
+	p6 = &S{}
+	p7 = &S{}
+	alias6.Reset()
+	_ = p7.X
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+
+	// Addr-holder alias materialized before rebind.
+	m := make(map[string]**S)
+	mAlias := m
+	m["k"] = &p8
+	m = make(map[string]**S)
+	mutatePP(mAlias["k"])
+	_ = p8.X // want "pointer \"p8\" has a nil check that may not cover this use"
+
+	// Range-loop rebind detaches & materializes alias.
+	p9 := &S{}
+	srv9 := &ResetServer{}
+	alias9 := srv9
+	srv9.OnReset(func() { p9 = nil })
+	for _, srv9 = range srvs {
+		_ = srv9
+	}
+	p9 = &S{}
+	alias9.Reset()
+	_ = p9.X // want "pointer \"p9\" is used in this function but never nil-checked"
+}
+
+// 4. L2: Typed-nil comparisons (*S)(nil), unsafe.Pointer(nil), switch case, and interface negative controls.
+func typedNilComparisonVariants(p1, p2, p3, p4, p5, p6, p7 *S) {
+	if p1 == (*S)(nil) {
+		return
+	}
+	_ = p1.X
+
+	if p2 != (*S)(nil) {
+		_ = p2.X
+	}
+
+	if ((*S)(nil)) == p3 {
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	}
+
+	if unsafe.Pointer(p4) == unsafe.Pointer(nil) {
+		return
+	}
+	_ = p4.X
+
+	switch p5 {
+	case (*S)(nil):
+		return
+	default:
+		_ = p5.X
+	}
+
+	// Post-use typed-nil check classifies earlier use as NG004.
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	if p6 == (*S)(nil) {
+		return
+	}
+
+	// Negative control: p == any(nil) is ALWAYS false in Go (not a nil check on p).
+	if p7 == any(nil) {
+		return
+	}
+	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+
+	// Interface error: error(nil) unlocks, (*MyErr)(nil) and error((*MyErr)(nil)) do NOT unlock.
+	res1, err1 := open()
+	if err1 == error(nil) {
+		_ = res1.X
+	}
+
+	res2, err2 := open()
+	if err2 == (*MyErr)(nil) {
+		_ = res2.X // want "pointer \"res2\" is used in this function but never nil-checked"
+	}
+
+	res3, err3 := open()
+	if err3 == error((*MyErr)(nil)) {
+		_ = res3.X // want "pointer \"res3\" is used in this function but never nil-checked"
+	}
+
+	// Concrete pointer error *MyErr compared with (*MyErr)(nil) DOES unlock.
+	res4, perr4 := parse()
+	if perr4 == (*MyErr)(nil) {
+		_ = res4.X
+	}
+
+	// Typed-nil check revokes PolicyTrusted on the nil branch.
+	res5, err5 := open()
+	if err5 != nil {
+		return
+	}
+	if res5 == (*S)(nil) {
+		_ = res5.X // want "pointer \"res5\" has a nil check that may not cover this use"
+	}
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev9")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryUnguardedPointer, // singleCommitDedupAndUpgrade p1.A (1, not 3)
+				CategoryUnguardedPointer, // singleCommitDedupAndUpgrade p2.X (1, not 2)
+				CategoryUnguardedPointer, // singleCommitDedupAndUpgrade p3.ValInt (1, not 2)
+				CategoryUnguardedPointer, // singleCommitDedupAndUpgrade p4.PtrInt
+				CategoryUnguardedPointer, // singleCommitDedupAndUpgrade p4.X (2 total, not 3)
+				CategoryUnguardedPointer, // singleCommitDedupAndUpgrade res3
+				CategoryIncompleteGuard,  // singleCommitDedupAndUpgrade p5.A
+				CategoryUnguardedPointer, // singleCommitIIFENoDoubleExec prev1
+				CategoryUnguardedPointer, // singleCommitIIFENoDoubleExec prev2
+				CategoryUnguardedPointer, // singleCommitIIFENoDoubleExec prev3
+				CategoryUnguardedPointer, // singleCommitIIFENoDoubleExec prev4
+				CategoryUnguardedPointer, // singleCommitIIFENoDoubleExec prev5
+				CategoryUnguardedPointer, // singleCommitIIFENoDoubleExec res6
+				CategoryIncompleteGuard,  // holderAliasRebindVariants p1
+				CategoryIncompleteGuard,  // holderAliasRebindVariants p3
+				CategoryIncompleteGuard,  // holderAliasRebindVariants p5
+				CategoryIncompleteGuard,  // holderAliasRebindVariants p6
+				CategoryIncompleteGuard,  // holderAliasRebindVariants p8
+				CategoryUnguardedPointer, // holderAliasRebindVariants p9
+				CategoryIncompleteGuard,  // typedNilComparisonVariants p3
+				CategoryIncompleteGuard,  // typedNilComparisonVariants p6
+				CategoryUnguardedPointer, // typedNilComparisonVariants p7 (any(nil))
+				CategoryUnguardedPointer, // typedNilComparisonVariants res2 ((*MyErr)(nil))
+				CategoryUnguardedPointer, // typedNilComparisonVariants res3 (error((*MyErr)(nil)))
+				CategoryIncompleteGuard,  // typedNilComparisonVariants res5
 			}
 			diags := results[0].Diagnostics
 			if len(diags) != len(wantCats) {
