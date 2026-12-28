@@ -9513,32 +9513,32 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			`}`,                                                        // 174
 			``,                                                         // 175
 			`func F2SelfPrefixOverwrite(n *Node) int {`, // 176
-			`	if n == nil {`,                        // 177: Eligible (deref n.Next at 180 col 6)
-			`		return 0`,                            // 178
-			`	}`,                                    // 179
-			`	n = n.Next`,                           // 180
-			`	if n == nil {`,                        // 181: Eligible (deref n.Next at 184 col 5)
-			`		return 0`,                            // 182
-			`	}`,                                    // 183
-			`	if n.Next == nil {`,                   // 184: Eligible (n != post-assign n.Next!)
-			`		return 0`,                            // 185
-			`	}`,                                    // 186
-			`	return n.Next.Val`,                    // 187 col 9: NG002 on "n.Next"
-			`}`,                                     // 188
-			``,                                      // 189
-			`func F2ClosureDropsEqLinks(p *User) {`, // 190
-			`	q := p`,                               // 191
-			`	go func() {`,                          // 192
-			`		if q == nil {`,                       // 193: unused inside closure (eq dropped on entry)
-			`			return`,                             // 194
-			`		}`,                                   // 195
-			`		if p == nil {`,                       // 196: Eligible (q == p dropped on closure entry!)
-			`			return`,                             // 197
-			`		}`,                                   // 198
-			`		_ = p.X`,                             // 199 col 7: NG001 on "p"
-			`	}()`,                                  // 200
-			`}`,                                     // 201
-			``,                                      // 202
+			`	if n == nil {`,      // 177: Eligible (deref n.Next at 180 col 6)
+			`		return 0`,          // 178
+			`	}`,                  // 179
+			`	n = n.Next`,         // 180
+			`	if n == nil {`,      // 181: Eligible (deref n.Next at 184 col 5)
+			`		return 0`,          // 182
+			`	}`,                  // 183
+			`	if n.Next == nil {`, // 184: Eligible (n != post-assign n.Next!)
+			`		return 0`,          // 185
+			`	}`,                  // 186
+			`	return n.Next.Val`,  // 187 col 9: NG002 on "n.Next"
+			`}`,                   // 188
+			``,                    // 189
+			`func F2ClosureKeepsBareLocalEqLinks(p *User) {`, // 190
+			`	q := p`,         // 191
+			`	go func() {`,    // 192
+			`		if q == nil {`, // 193: Ineligible (deref p.X guarded by line 196 via q==p)
+			`			return`,       // 194
+			`		}`,             // 195
+			`		if p == nil {`, // 196: Ineligible (already guarded by q == nil via q==p)
+			`			return`,       // 197
+			`		}`,             // 198
+			`		_ = p.X`,       // 199
+			`	}()`,            // 200
+			`}`,               // 201
+			``,                // 202
 			`func F2CopyAliasPassOnlyUnsupported(p *User) {`, // 203
 			`	q := p`,        // 204
 			`	if q == nil {`, // 205: Unsupported[untracked-subsequent-use]
@@ -9737,7 +9737,6 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			{guardLine: 177, diagLine: 180, diagCol: 6, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "n"`},
 			{guardLine: 181, diagLine: 184, diagCol: 5, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "n"`},
 			{guardLine: 184, diagLine: 187, diagCol: 9, category: nilguard.CategoryUnguardedPath, message: `unguarded use of path "n.Next"`},
-			{guardLine: 196, diagLine: 199, diagCol: 7, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "p"`},
 			// Finding 3:
 			{guardLine: 0, diagLine: 213, diagCol: 6, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "r"`},
 			{guardLine: 0, diagLine: 217, diagCol: 2, category: nilguard.CategoryUnguardedPath, message: `unguarded use of path "r.Cfg"`},
@@ -9797,7 +9796,7 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 
 		wantEligibleLines := []int{
 			72, 82, 92, // Finding 1
-			115, 122, 126, 133, 147, 155, 170, 177, 181, 184, 196, // Finding 2
+			115, 122, 126, 133, 147, 155, 170, 177, 181, 184, // Finding 2
 			222,      // Finding 3
 			242, 270, // Finding 4
 			321, 332, 366, // Finding 5
@@ -9825,6 +9824,8 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			101: "already reported in baseline",
 			137: "subsequent dereference independently nil-guarded",
 			140: "already guarded by dominating nil check",
+			193: "subsequent dereference independently nil-guarded",
+			196: "already guarded by dominating nil check",
 			214: "outer pointer prefix r.Cfg is unguarded",
 			231: "already dereferenced before guard",
 			255: "subsequent dereference independently nil-guarded",
@@ -13177,14 +13178,14 @@ func TestOpusRound2DeepFlowAndLoopCoverage(t *testing.T) {
 		`	return nil`,
 		`}`,
 		``,
-		// 7. Sync IIFE (eq dropped on closure entry) & stored closure writes (applyClosureWritesToEnclosingFactsVisited)
+		// 7. Sync IIFE (eq kept on closure entry per [R-CLOSURE]) & stored closure writes (applyClosureWritesToEnclosingFactsVisited)
 		`func SyncIIFEAndStoredClosureAliasWrites(k string, cfg Req) {`,
 		`	req := &Req{User: loadUser()}`,
 		`	r := req`,
 		`	func() {`,
 		`		r.User = &User{}`,
 		`	}()`,
-		`	if req.User == nil { // M:iife-eq-dropped-elig`,
+		`	if req.User == nil { // M:iife-eq-kept-inelig`,
 		`		return`,
 		`	}`,
 		`	_ = req.User.Name`,
@@ -13270,6 +13271,7 @@ func TestOpusRound2DeepFlowAndLoopCoverage(t *testing.T) {
 		"M:loop-len-inelig",
 		"M:loop-ptreq-inelig",
 		"M:labeled-break-inelig",
+		"M:iife-eq-kept-inelig",
 		"M:iife-direct-inelig",
 	}
 	for _, marker := range mustIneligible {
@@ -13286,7 +13288,6 @@ func TestOpusRound2DeepFlowAndLoopCoverage(t *testing.T) {
 		"M:map-dyn-elig",
 		"M:loop-struct-elig",
 		"M:goto-switch-elig",
-		"M:iife-eq-dropped-elig",
 		"M:closure-map-elig",
 		"M:closure-ptr-elig",
 		"M:closure-struct-elig",
@@ -13920,5 +13921,969 @@ func TestOpusRound3EdgeCasesAndDivergenceAlgebra(t *testing.T) {
 	}
 	if exp := expandFactsEqPathsWithPrefixes(pt, facts, pt.intern(gp1Cache)); len(exp) != 3 {
 		t.Fatalf("bridged merge sibling c1.Cache expanded to %v, want len 3", exp)
+	}
+}
+
+// TestIndependentHandWrittenOracleOpusRound4 is an independent hand-written
+// oracle test (sharing zero helpers with guard_deletion.go, guard_eligibility.go,
+// or guard_paths.go) covering all 4 code-analysis fixes from Opus 5.6 round 4:
+//   - Finding 1: [R-CLOSURE] / F2-20 / F2-22 closure model (IIFE full inline
+//     inheritance + kept eqAliases, non-IIFE inheritable bare-local eqAliases,
+//     compound/non-inheritable pair drops, and direct FuncLit param seeding for
+//     IIFE / go / defer).
+//   - Finding 2: classifyUnsupportedGuard routing break edges through
+//     classifyEscapingBreakGuardUse even with zero intervening uses.
+//   - Finding 3: Transparent non-unsafe pointer conversions ((*U)(p), SPtr(p)),
+//     non-transparent unsafe.Pointer conversions, and slice-to-array-pointer
+//     conversions ((*[N]T)(s) with N>0 vs N==0 vs nil).
+//   - Finding 5: cond() unequal-edge knownNil transfer (F1-01) and strict
+//     predeclared true/false literal-only constant folding.
+func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround4\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package opusround4`,
+		``,
+		`import "unsafe"`,
+		``,
+		`type User struct {`,
+		`	X    int`,
+		`	Name string`,
+		`}`,
+		`type UserAlias struct {`,
+		`	X    int`,
+		`	Name string`,
+		`}`,
+		`type UserPtr *User`,
+		`type DB struct{ Host string }`,
+		`type Req struct{ User *User }`,
+		`type Config struct{ DB *DB }`,
+		``,
+		`func loadUser() *User            { return nil }`,
+		`func openUser() (*User, error)   { return nil, nil }`,
+		`func sinkAny(any)                {}`,
+		``,
+		// --- Finding 1a: IIFE & non-IIFE bare-local eqAliases ---
+		`func F1IIFESoleEqGuardEligible(p *User) {`,
+		`	q := p`,
+		`	func() {`,
+		`		if q == nil { // G:iife-sole-eq`,
+		`			return`,
+		`		}`,
+		`		_ = p.X // D:iife-sole-eq`,
+		`	}()`,
+		`}`,
+		``,
+		`func F1IIFERedundantEqGuardIneligible(p *User) {`,
+		`	q := p`,
+		`	func() {`,
+		`		if q == nil { // I:iife-eq-first`,
+		`			return`,
+		`		}`,
+		`		if p == nil { // I:iife-eq-second`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}()`,
+		`}`,
+		``,
+		`func F1GoSoleBareLocalEqEligible(p *User) {`,
+		`	q := p`,
+		`	go func() {`,
+		`		if q == nil { // G:go-sole-eq`,
+		`			return`,
+		`		}`,
+		`		_ = p.X // D:go-sole-eq`,
+		`	}()`,
+		`}`,
+		``,
+		`func F1GoCompoundEqDroppedEligible(req *Req) {`,
+		`	if req == nil { // G:go-compound-outer-req`,
+		`		return`,
+		`	}`,
+		`	u := req.User // D:go-compound-outer-req`,
+		`	go func() {`,
+		`		if u == nil {`,
+		`			return`,
+		`		}`,
+		`		if req.User == nil { // G:go-compound-eq-dropped`,
+		`			return`,
+		`		}`,
+		`		_ = req.User.Name // D:go-compound-eq-dropped`,
+		`	}()`,
+		`}`,
+		``,
+		`func F1GoNonInheritableBareEqDroppedEligible(p *User) {`,
+		`	q := p`,
+		`	go func() {`,
+		`		if q == nil {`,
+		`			return`,
+		`		}`,
+		`		if p == nil { // G:go-noninheritable-eq-dropped`,
+		`			return`,
+		`		}`,
+		`		_ = p.X // D:go-noninheritable-eq-dropped`,
+		`	}()`,
+		`	p = nil`,
+		`}`,
+		``,
+		// --- Finding 1b: Direct IIFE full inline inheritance ---
+		`func F1IIFECompoundAndMapAndErrInheritance(req *Req, m map[string]*User, k string) {`,
+		`	if req == nil { // G:iife-req-outer`,
+		`		return`,
+		`	}`,
+		`	if req.User == nil { // I:iife-req-user-outer`,
+		`		return`,
+		`	}`,
+		`	func() {`,
+		`		if req.User == nil { // I:iife-req-user-inner`,
+		`			return`,
+		`		}`,
+		`		_ = req.User.Name`,
+		`	}()`,
+		`	cfg := &Config{DB: &DB{Host: "localhost"}}`,
+		`	func() {`,
+		`		if cfg.DB == nil { // I:iife-cfg-db-inner`,
+		`			return`,
+		`		}`,
+		`		_ = cfg.DB.Host`,
+		`	}()`,
+		`	if m[k] != nil {`,
+		`		func() {`,
+		`			if m[k] == nil { // I:iife-map-lookup-inner`,
+		`				return`,
+		`			}`,
+		`			_ = m[k].X`,
+		`		}()`,
+		`	}`,
+		`	res, err := openUser()`,
+		`	func() {`,
+		`		if err != nil {`,
+		`			return`,
+		`		}`,
+		`		if res == nil { // I:iife-err-link-inner`,
+		`			return`,
+		`		}`,
+		`		_ = res.X`,
+		`	}()`,
+		`}`,
+		``,
+		`func F1IIFEOuterCompoundGuardEligible(req *Req) {`,
+		`	if req == nil { // G:iife-outer-req`,
+		`		return`,
+		`	}`,
+		`	if req.User == nil { // G:iife-outer-req-user`,
+		`		return`,
+		`	}`,
+		`	func() {`,
+		`		_ = req.User.Name // D:iife-outer-req-user`,
+		`	}()`,
+		`}`,
+		``,
+		// --- Finding 1c: Direct FuncLit parameter seeding (IIFE, go, defer) ---
+		`func F1GoParamSeedOuterEligible(p *User) {`,
+		`	if p == nil { // G:go-param-outer`,
+		`		return`,
+		`	}`,
+		`	go func(q *User) {`,
+		`		_ = q.X // D:go-param-outer`,
+		`	}(p)`,
+		`	p = nil`,
+		`}`,
+		``,
+		`func F1GoParamSeedRedundantInnerIneligible(p *User) {`,
+		`	if p == nil { // I:go-param-red-outer`,
+		`		return`,
+		`	}`,
+		`	go func(q *User) {`,
+		`		if q == nil { // I:go-param-red-inner`,
+		`			return`,
+		`		}`,
+		`		_ = q.X`,
+		`	}(p)`,
+		`	p = nil`,
+		`}`,
+		``,
+		`func F1DeferParamSeedOuterEligible(p *User) {`,
+		`	if p == nil { // G:defer-param-outer`,
+		`		return`,
+		`	}`,
+		`	defer func(q *User) {`,
+		`		_ = q.X // D:defer-param-outer`,
+		`	}(p)`,
+		`	p = nil`,
+		`}`,
+		``,
+		`func F1DeferParamSeedRedundantInnerIneligible(p *User) {`,
+		`	if p == nil { // I:defer-param-red-outer`,
+		`		return`,
+		`	}`,
+		`	defer func(q *User) {`,
+		`		if q == nil { // I:defer-param-red-inner`,
+		`			return`,
+		`		}`,
+		`		_ = q.X`,
+		`	}(p)`,
+		`	p = nil`,
+		`}`,
+		``,
+		`func F1GoCompoundParamSeedEligible(req *Req) {`,
+		`	if req == nil { // G:go-comp-param-req`,
+		`		return`,
+		`	}`,
+		`	if req.User == nil { // G:go-comp-param-user`,
+		`		return`,
+		`	}`,
+		`	go func(u *User) {`,
+		`		_ = u.Name // D:go-comp-param-user`,
+		`	}(req.User)`,
+		`}`,
+		``,
+		`func F1GoCompoundParamSeedRedundantIneligible(req *Req) {`,
+		`	if req == nil { // G:go-comp-red-req`,
+		`		return`,
+		`	}`,
+		`	if req.User == nil { // I:go-comp-red-outer`,
+		`		return`,
+		`	}`,
+		`	go func(u *User) {`,
+		`		if u == nil { // I:go-comp-red-inner`,
+		`			return`,
+		`		}`,
+		`		_ = u.Name`,
+		`	}(req.User)`,
+		`}`,
+		``,
+		`func F1IIFEParamSeedWriteBackIneligible() {`,
+		`	req := &Req{User: loadUser()}`,
+		`	func(r *Req) {`,
+		`		r.User = &User{Name: "ok"}`,
+		`	}(req)`,
+		`	if req.User == nil { // I:iife-param-writeback`,
+		`		return`,
+		`	}`,
+		`	_ = req.User.Name`,
+		`}`,
+		``,
+		`func F1GoParamLinkedToInheritableArgEligible(p *User) {`,
+		`	go func(q *User) {`,
+		`		if q == nil { // G:go-param-eq-arg`,
+		`			return`,
+		`		}`,
+		`		_ = p.X // D:go-param-eq-arg`,
+		`	}(p)`,
+		`}`,
+		``,
+		// --- Finding 2: classifyUnsupportedGuard break edges with NO intervening use ---
+		`func F2ForBreakNoInterveningUse(p *User) int {`,
+		`	for {`,
+		`		if p == nil { // U:for-break-after`,
+		`			return 0`,
+		`		}`,
+		`		break`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func F2SwitchBreakNoInterveningUse(p *User, k int) int {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // U:switch-break-after`,
+		`			return 0`,
+		`		}`,
+		`		break`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func F2LabeledNestedBreakNoInterveningUse(p *User) int {`,
+		`outer:`,
+		`	for {`,
+		`		for {`,
+		`			if p == nil { // U:labeled-break-after`,
+		`				return 0`,
+		`			}`,
+		`			break outer`,
+		`		}`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func F2NestedLoopBreakBackEdgeNoInterveningUse(p *User, c bool) int {`,
+		`	for c {`,
+		`		if c {`,
+		`			_ = p.X`,
+		`		}`,
+		`		for {`,
+		`			if p == nil { // U:nested-break-backedge`,
+		`				return 0`,
+		`			}`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return 0`,
+		`}`,
+		``,
+		`func F2SelectBreakNoInterveningUse(p *User, ch <-chan struct{}) int {`,
+		`	select {`,
+		`	case <-ch:`,
+		`		if p == nil { // U:select-break-after`,
+		`			return 0`,
+		`		}`,
+		`		break`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// --- Finding 3: Pointer conversions & slice-to-array-pointer conversions ---
+		`func F3PtrConvTransparentRedundantIneligible(p *User) {`,
+		`	if p == nil { // I:ptrconv-outer`,
+		`		return`,
+		`	}`,
+		`	q := (*UserAlias)(p)`,
+		`	if q == nil { // I:ptrconv-inner`,
+		`		return`,
+		`	}`,
+		`	_ = q.X`,
+		`}`,
+		``,
+		`func F3NamedPtrConvTransparentRedundantIneligible(p *User) {`,
+		`	if p == nil { // I:named-ptrconv-outer`,
+		`		return`,
+		`	}`,
+		`	q := UserPtr(p)`,
+		`	if q == nil { // I:named-ptrconv-inner`,
+		`		return`,
+		`	}`,
+		`	_ = q.X`,
+		`}`,
+		``,
+		`func F3PtrConvReverseAliasEligible(p *User) {`,
+		`	q := (*UserAlias)(p)`,
+		`	if q == nil { // G:ptrconv-rev-alias`,
+		`		return`,
+		`	}`,
+		`	_ = p.X // D:ptrconv-rev-alias`,
+		`}`,
+		``,
+		`func F3PtrConvForwardAliasEligible(p *User) {`,
+		`	if p == nil { // G:ptrconv-fwd-alias`,
+		`		return`,
+		`	}`,
+		`	q := (*UserAlias)(p)`,
+		`	_ = q.X // D:ptrconv-fwd-alias`,
+		`}`,
+		``,
+		`func F3PtrConvAddrOfOriginIneligible() {`,
+		`	q := (*UserAlias)(&User{X: 7})`,
+		`	if q == nil { // I:ptrconv-addrof`,
+		`		return`,
+		`	}`,
+		`	_ = q.X`,
+		`}`,
+		``,
+		`func F3UnsafePtrConvNotTransparentEligible(p *User) {`,
+		`	if p == nil { // U:unsafe-outer-untracked`,
+		`		return`,
+		`	}`,
+		`	q := (*UserAlias)(unsafe.Pointer(p))`,
+		`	if q == nil { // G:unsafe-ptrconv-inner`,
+		`		return`,
+		`	}`,
+		`	_ = q.X // D:unsafe-ptrconv-inner`,
+		`}`,
+		``,
+		`func F3SliceToArrayPtrConversions(s []byte) {`,
+		`	a4 := (*[4]byte)(s)`,
+		`	if a4 == nil { // I:slice-arr4`,
+		`		return`,
+		`	}`,
+		`	_ = a4[0]`,
+		`	a0 := (*[0]byte)(s)`,
+		`	if a0 == nil { // G:slice-arr0`,
+		`		return`,
+		`	}`,
+		`	_ = *a0 // D:slice-arr0`,
+		`	aNil := (*[4]byte)(nil)`,
+		`	if aNil == nil { // G:slice-arrnil`,
+		`		return`,
+		`	}`,
+		`	_ = aNil[0] // D:slice-arrnil`,
+		`}`,
+		``,
+		// --- Finding 5: cond() unequal-edge knownNil transfer & literal-only bool consts ---
+		`func F5UnequalKnownNilAndChainIneligible(p, q *User) {`,
+		`	if q == nil && p != q {`,
+		`		if p == nil { // I:unequal-and-chain`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`}`,
+		``,
+		`func F5UnequalKnownNilOrExitIneligible(p, q *User) {`,
+		`	if q != nil || p == q {`,
+		`		return`,
+		`	}`,
+		`	if p == nil { // I:unequal-or-exit`,
+		`		return`,
+		`	}`,
+		`	_ = p.X`,
+		`}`,
+		``,
+		`func F5UnequalKnownNilPriorBranchAndEqIneligible(p, q *User) {`,
+		`	r := p`,
+		`	if q == nil {`,
+		`		if p != q {`,
+		`			if r == nil { // I:unequal-prior-eq`,
+		`				return`,
+		`			}`,
+		`			_ = r.X`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		`func F5UnequalKnownNilZeroVarIneligible(p *User) {`,
+		`	var q *User`,
+		`	if p != q {`,
+		`		if p == nil { // I:unequal-zero-var`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`}`,
+		``,
+		`func F5UnequalMergedKnownNilNegEligible(p, q *User, c bool) {`,
+		`	if c {`,
+		`		if q != nil {`,
+		`			return`,
+		`		}`,
+		`	}`,
+		`	if p != q {`,
+		`		if p == nil { // G:unequal-merged-neg`,
+		`			return`,
+		`		}`,
+		`		_ = p.X // D:unequal-merged-neg`,
+		`	}`,
+		`}`,
+		``,
+		`func F5NamedBoolConstNotFoldedEligible(p *User) {`,
+		`	const debug = false`,
+		`	if debug {`,
+		`		return`,
+		`	}`,
+		`	if p == nil { // G:named-const-debug`,
+		`		return`,
+		`	}`,
+		`	_ = p.X // D:named-const-debug`,
+		`}`,
+		``,
+		`func F5NamedBoolConstForTrueNotFoldedEligible(p *User) {`,
+		`	const enabled = true`,
+		`	for enabled {`,
+		`		p = &User{X: 1}`,
+		`		break`,
+		`	}`,
+		`	if p == nil { // G:named-const-for`,
+		`		return`,
+		`	}`,
+		`	_ = p.X // D:named-const-for`,
+		`}`,
+		``,
+		`func F5NamedBoolConstLinkCompareNotFoldedEligible(p *User) {`,
+		`	const enabled = true`,
+		`	valid := p != nil`,
+		`	if valid == enabled {`,
+		`		if p == nil { // G:named-const-link`,
+		`			return`,
+		`		}`,
+		`		_ = p.X // D:named-const-link`,
+		`	}`,
+		`}`,
+		``,
+		`func F5PredeclaredBoolLiteralFoldedIneligible(p *User) {`,
+		`	valid := p != nil`,
+		`	if valid == !false {`,
+		`		if p == nil { // I:predeclared-lit-link`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`}`,
+		``,
+		`func init() { sinkAny(loadUser) }`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "opusround4.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+	colOf := func(line int, tokenStr string) int {
+		idx := strings.Index(srcLines[line-1], tokenStr)
+		if idx < 0 {
+			t.Fatalf("token %q not found on line %d (%q)", tokenStr, line, srcLines[line-1])
+		}
+		return idx + 1
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagMarker  string
+		diagToken   string
+		category    string
+		message     string
+	}
+	ruleSpecs := []oracleRule{
+		// Finding 1a:
+		{"G:iife-sole-eq", "D:iife-sole-eq", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:go-sole-eq", "D:go-sole-eq", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:go-compound-outer-req", "D:go-compound-outer-req", "req.User", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "req"`},
+		{"G:go-compound-eq-dropped", "D:go-compound-eq-dropped", "req.User.Name", nilguard.CategoryUnguardedPath, `unguarded use of path "req.User"`},
+		{"G:go-noninheritable-eq-dropped", "D:go-noninheritable-eq-dropped", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		// Finding 1b:
+		{"G:iife-req-outer", "I:iife-req-user-outer", "req.User", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "req"`},
+		{"G:iife-outer-req", "G:iife-outer-req-user", "req.User", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "req"`},
+		{"G:iife-outer-req-user", "D:iife-outer-req-user", "req.User.Name", nilguard.CategoryUnguardedPath, `unguarded use of path "req.User"`},
+		// Finding 1c:
+		{"G:go-param-outer", "D:go-param-outer", "q.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "q"`},
+		{"G:defer-param-outer", "D:defer-param-outer", "q.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "q"`},
+		{"G:go-comp-param-req", "G:go-comp-param-user", "req.User", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "req"`},
+		{"G:go-comp-param-user", "D:go-comp-param-user", "u.Name", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "u"`},
+		{"G:go-comp-red-req", "I:go-comp-red-outer", "req.User", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "req"`},
+		{"G:go-param-eq-arg", "D:go-param-eq-arg", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		// Finding 3:
+		{"G:ptrconv-rev-alias", "D:ptrconv-rev-alias", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:ptrconv-fwd-alias", "D:ptrconv-fwd-alias", "q.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "q"`},
+		{"G:unsafe-ptrconv-inner", "D:unsafe-ptrconv-inner", "q.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "q"`},
+		{"G:slice-arr0", "D:slice-arr0", "*a0", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "a0"`},
+		{"G:slice-arrnil", "D:slice-arrnil", "aNil[0]", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "aNil"`},
+		// Finding 5:
+		{"G:unequal-merged-neg", "D:unequal-merged-neg", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:named-const-debug", "D:named-const-debug", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:named-const-for", "D:named-const-for", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+		{"G:named-const-link", "D:named-const-link", "p.X", nilguard.CategoryUnguardedPointer, `unguarded use of pointer "p"`},
+	}
+
+	type resolvedRule struct {
+		guardLine int
+		diagLine  int
+		diagCol   int
+		category  string
+		message   string
+	}
+	rules := make([]resolvedRule, 0, len(ruleSpecs))
+	wantEligibleLines := make([]int, 0, len(ruleSpecs))
+	for _, spec := range ruleSpecs {
+		gl := lineOf(spec.guardMarker)
+		dl := lineOf(spec.diagMarker)
+		dc := colOf(dl, spec.diagToken)
+		rules = append(rules, resolvedRule{
+			guardLine: gl,
+			diagLine:  dl,
+			diagCol:   dc,
+			category:  spec.category,
+			message:   spec.message,
+		})
+		wantEligibleLines = append(wantEligibleLines, gl)
+	}
+	slices.Sort(wantEligibleLines)
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "opusround4_handwritten_oracle",
+			Doc:  "independent hand-written policy oracle for Opus round 4 findings 1, 2, 3, and 5",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						ifStmt, ok := n.(*ast.IfStmt)
+						if !ok {
+							return true
+						}
+						if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+							mutatedLines[tf.Line(ifStmt.Pos())] = true
+						}
+						return true
+					})
+					for _, r := range rules {
+						if mutatedLines[r.guardLine] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(r.diagLine) + token.Pos(r.diagCol-1),
+								Category: r.category,
+								Message:  r.message,
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(opusround4): %v", err)
+	}
+
+	gotEligibleLines := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
+	}
+	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
+		t.Fatalf("opusround4 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+			gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
+		rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("opusround4 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:iife-eq-first"):         "subsequent dereference independently nil-guarded",
+		lineOf("I:iife-eq-second"):        "already guarded by dominating nil check",
+		lineOf("I:iife-req-user-outer"):   "subsequent dereference independently nil-guarded",
+		lineOf("I:iife-req-user-inner"):   "inherited non-nil from enclosing scope",
+		lineOf("I:iife-cfg-db-inner"):     "inherited non-nil from enclosing scope",
+		lineOf("I:iife-map-lookup-inner"): "inherited non-nil from enclosing scope",
+		lineOf("I:iife-err-link-inner"):   "pointer from error-checked (T, error) call",
+		lineOf("I:go-param-red-outer"):    "subsequent dereference independently nil-guarded",
+		lineOf("I:go-param-red-inner"):    "already guarded by dominating nil check",
+		lineOf("I:defer-param-red-outer"): "subsequent dereference independently nil-guarded",
+		lineOf("I:defer-param-red-inner"): "already guarded by dominating nil check",
+		lineOf("I:go-comp-red-outer"):     "subsequent dereference independently nil-guarded",
+		lineOf("I:go-comp-red-inner"):     "already guarded by dominating nil check",
+		lineOf("I:iife-param-writeback"):  "non-nil origin: address-of expression (&...)",
+		lineOf("I:ptrconv-outer"):         "subsequent dereference independently nil-guarded",
+		lineOf("I:ptrconv-inner"):         "already guarded by dominating nil check",
+		lineOf("I:named-ptrconv-outer"):   "subsequent dereference independently nil-guarded",
+		lineOf("I:named-ptrconv-inner"):   "already guarded by dominating nil check",
+		lineOf("I:ptrconv-addrof"):        "non-nil origin: address-of expression (&...)",
+		lineOf("I:slice-arr4"):            "non-nil origin: slice-to-array-pointer conversion",
+		lineOf("I:unequal-and-chain"):     "already guarded by dominating nil check",
+		lineOf("I:unequal-or-exit"):       "already guarded by dominating nil check",
+		lineOf("I:unequal-prior-eq"):      "already guarded by dominating nil check",
+		lineOf("I:unequal-zero-var"):      "already guarded by dominating nil check",
+		lineOf("I:predeclared-lit-link"):  "already guarded by dominating nil check",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("opusround4 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("opusround4 Ineligible line %d (%q) reason = %q, want %q", line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+		}
+	}
+
+	wantUnsupported := map[string]int{
+		"use-after-enclosing-block": 4, // U:for-break-after, U:switch-break-after, U:labeled-break-after, U:select-break-after
+		"loop-back-edge-use":        1, // U:nested-break-backedge
+		"untracked-subsequent-use":  1, // U:unsafe-outer-untracked
+	}
+	if rep.Unsupported != 6 {
+		t.Fatalf("opusround4 Unsupported = %d, want 6; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+	}
+	for reason, wantCount := range wantUnsupported {
+		if got := rep.UnsupportedByReason[reason]; got != wantCount {
+			t.Errorf("opusround4 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+		}
+	}
+}
+
+func TestOpusRound4EdgeCasesAndParamSeeding(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround4edges\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package opusround4edges`,
+		``,
+		`type User struct {`,
+		`	X    int`,
+		`	Name string`,
+		`}`,
+		`type Inner struct{ User *User }`,
+		`type Req struct {`,
+		`	User  *User`,
+		`	Inner *Inner`,
+		`}`,
+		``,
+		`func openUser() (*User, error) { return nil, nil }`,
+		``,
+		// 1. Bool guard links with unequal-edge knownNil + equal-pair chains (propagateUnequalPairsInBranchFacts)
+		`func BoolLinkUnequalChains(p, q, r *User) {`,
+		`	ok1 := q == nil && p != q`,
+		`	if ok1 {`,
+		`		if p == nil { // I:blink-unequal-1`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	ok2 := q == r && q == nil && p != r`,
+		`	if ok2 {`,
+		`		if p == nil { // I:blink-unequal-2`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	ok3 := r == q && q == nil && r != p`,
+		`	if ok3 {`,
+		`		if p == nil { // I:blink-unequal-3`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	q2 := q`,
+		`	if q2 == nil {`,
+		`		if p != q {`,
+		`			if p == nil { // I:knownnil-eq-alias`,
+		`				return`,
+		`			}`,
+		`			_ = p.X`,
+		`		}`,
+		`	}`,
+		`}`,
+		``,
+		// 2. Predeclared bool literal compound folding & shadowed true/false
+		`func PredeclaredBoolLiteralOpsAndShadowing(p *User, cond bool) {`,
+		`	valid := p != nil`,
+		`	if valid == (true && !false) {`,
+		`		if p == nil { // I:lit-and`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	if valid == (false || true) {`,
+		`		if p == nil { // I:lit-or`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	if valid == (true == true) {`,
+		`		if p == nil { // I:lit-eq`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	if valid == (true != false) {`,
+		`		if p == nil { // I:lit-neq`,
+		`			return`,
+		`		}`,
+		`		_ = p.X`,
+		`	}`,
+		`	true := cond`,
+		`	if true {`,
+		`		return`,
+		`	}`,
+		`	if p == nil { // E:shadowed-true`,
+		`		return`,
+		`	}`,
+		`	_ = p.X`,
+		`}`,
+		``,
+		// 3. Direct FuncLit parameter seeding: bool links, closures, composite lits, new(T), value structs, map lookups, variadic/blank
+		`func DirectFuncLitParamSeedingVariants(p, q *User, cfg Req, m map[string]*User, k string) {`,
+		`	valid := p != nil`,
+		`	go func(ok bool) {`,
+		`		if ok {`,
+		`			if p == nil { // I:go-bool-param-inheritable`,
+		`				return`,
+		`			}`,
+		`			_ = p.X`,
+		`		}`,
+		`	}(valid)`,
+		`	validQ := q != nil`,
+		`	go func(ok bool) {`,
+		`		if ok {`,
+		`			if q == nil { // E:go-bool-param-noninheritable`,
+		`				return`,
+		`			}`,
+		`			_ = q.X`,
+		`		}`,
+		`	}(validQ)`,
+		`	q = nil`,
+		`	target := &User{X: 1}`,
+		`	mut := func() { target = nil }`,
+		`	func(fn func()) {`,
+		`		fn()`,
+		`	}(mut)`,
+		`	if target == nil { // E:iife-closure-param`,
+		`		return`,
+		`	}`,
+		`	_ = target.X`,
+		`	func(r *Req) {`,
+		`		if r.User == nil { // I:iife-complit-param`,
+		`			return`,
+		`		}`,
+		`		_ = r.User.Name`,
+		`	}(&Req{User: &User{Name: "a"}})`,
+		`	func(r *Req) {`,
+		`		if r.User == nil { // E:iife-new-param`,
+		`			return`,
+		`		}`,
+		`		_ = r.User.Name`,
+		`	}(new(Req))`,
+		`	if cfg.User != nil {`,
+		`		func(c Req) {`,
+		`			if c.User == nil { // I:iife-valstruct-param`,
+		`				return`,
+		`			}`,
+		`			_ = c.User.Name`,
+		`		}(cfg)`,
+		`	}`,
+		`	if m[k] != nil {`,
+		`		func(u *User) {`,
+		`			if u == nil { // I:iife-maplookup-param`,
+		`				return`,
+		`			}`,
+		`			_ = u.Name`,
+		`		}(m[k])`,
+		`	}`,
+		`	func(_ *User, xs ...*User) {`,
+		`		_ = len(xs)`,
+		`	}(p, p)`,
+		`}`,
+		``,
+		// 4. Post-guard collector: IIFE sub-path param binding, stopped-alias param use, and non-IIFE closure links
+		`func PostGuardClosureParamAndLinks(req *Req, p, q *User, c bool) {`,
+		`	if req == nil {`,
+		`		return`,
+		`	}`,
+		`	if req.Inner == nil {`,
+		`		return`,
+		`	}`,
+		`	if req.Inner.User == nil { // E:iife-deep-subpath-param`,
+		`		return`,
+		`	}`,
+		`	func(r *Req) {`,
+		`		_ = r.Inner.User.Name`,
+		`	}(req)`,
+		`	if req.User == nil { // I:iife-stopped-subpath-param`,
+		`		return`,
+		`	}`,
+		`	req.User = &User{Name: "fresh"}`,
+		`	func(r *Req) {`,
+		`		_ = r.User.Name`,
+		`	}(req)`,
+		`	if p == nil { // I:go-knownnil-link-guarded`,
+		`		return`,
+		`	}`,
+		`	var z *User`,
+		`	z2 := z`,
+		`	if c {`,
+		`		z2 = &User{}`,
+		`		_ = z2`,
+		`	}`,
+		`	validQ := q != nil`,
+		`	res, err := openUser()`,
+		`	go func() {`,
+		`		if z == nil && p != z {`,
+		`			_ = p.X`,
+		`		}`,
+		`		if validQ {`,
+		`			_ = q.X`,
+		`		}`,
+		`		if err == nil {`,
+		`			_ = res.X`,
+		`		}`,
+		`	}()`,
+		`}`,
+		``,
+		// 5. Switch at end of function with fallthrough and zero trailing statements after switch
+		`func SwitchEndFallthroughNoContinuation(p *User, k int) {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // U:switch-end-fallthrough`,
+		`			return`,
+		`		}`,
+		`		fallthrough`,
+		`	case 2:`,
+		`		_ = p.X`,
+		`	}`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "opusround4edges.go"), src)
+
+	targets, inelig, unsup, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(opusround4edges): %v", err)
+	}
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	eligLines := make(map[int]bool, len(targets))
+	for _, tg := range targets {
+		eligLines[tg.site.Line] = true
+	}
+	ineligByLine := make(map[int]string, len(inelig))
+	for _, ig := range inelig {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+
+	for _, marker := range []string{
+		"E:shadowed-true",
+		"E:go-bool-param-noninheritable",
+		"E:iife-closure-param",
+		"E:iife-new-param",
+		"E:iife-deep-subpath-param",
+	} {
+		ln := lineOf(marker)
+		if !eligLines[ln] {
+			t.Errorf("line %d (%s) expected Eligible; inelig=%q", ln, marker, ineligByLine[ln])
+		}
+	}
+
+	for _, marker := range []string{
+		"I:blink-unequal-1",
+		"I:blink-unequal-2",
+		"I:blink-unequal-3",
+		"I:knownnil-eq-alias",
+		"I:lit-and",
+		"I:lit-or",
+		"I:lit-eq",
+		"I:lit-neq",
+		"I:go-bool-param-inheritable",
+		"I:iife-complit-param",
+		"I:iife-valstruct-param",
+		"I:iife-maplookup-param",
+		"I:iife-stopped-subpath-param",
+		"I:go-knownnil-link-guarded",
+	} {
+		ln := lineOf(marker)
+		if _, ok := ineligByLine[ln]; !ok {
+			t.Errorf("line %d (%s) expected Ineligible; elig=%v", ln, marker, eligLines[ln])
+		}
+	}
+
+	if unsup["use-after-enclosing-block"] != 1 {
+		t.Errorf("expected use-after-enclosing-block=1 for switch-end fallthrough, got %v", unsup)
 	}
 }

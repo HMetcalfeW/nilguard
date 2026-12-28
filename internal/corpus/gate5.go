@@ -94,6 +94,9 @@ func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFi
 		if rep == nil {
 			return nil, fmt.Errorf("reports[%d] must not be nil", i)
 		}
+		if rep.Strict {
+			return nil, fmt.Errorf("reports[%d] (%q) is a strict-mode report; Gate 5 samples default-mode findings only", i, rep.Target)
+		}
 		total += len(rep.Findings)
 	}
 	if total == 0 || sampleSize == 0 {
@@ -191,8 +194,12 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 	if len(labels) > totalFindings {
 		return Gate5Summary{}, fmt.Errorf("label count (%d) exceeds totalFindings (%d)", len(labels), totalFindings)
 	}
-	if totalFindings > 0 && len(labels) == 0 {
-		return Gate5Summary{}, fmt.Errorf("labels must not be empty when totalFindings (%d) > 0", totalFindings)
+	if totalFindings > 0 {
+		required := min(DefaultGate5SampleSize, totalFindings)
+		if len(labels) < required {
+			return Gate5Summary{}, fmt.Errorf("label count (%d) is below minimum required Gate 5 sample size (%d for totalFindings=%d)",
+				len(labels), required, totalFindings)
+		}
 	}
 
 	counts := make(map[AuditLabel]int, len(orderedAuditLabels))

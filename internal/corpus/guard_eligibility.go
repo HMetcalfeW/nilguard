@@ -364,6 +364,7 @@ type ptrFacts struct {
 	nilGuarded       bool
 	inheritedNonNil  bool
 	dereferenced     bool
+	knownNil         bool
 	localNilEvidence bool
 	originExported   bool
 	accumulatedDepth int
@@ -384,6 +385,7 @@ func (pf ptrFacts) isEmpty() bool {
 		!pf.nilGuarded &&
 		!pf.inheritedNonNil &&
 		!pf.dereferenced &&
+		!pf.knownNil &&
 		!pf.localNilEvidence &&
 		!pf.originExported &&
 		pf.accumulatedDepth == 0 &&
@@ -591,10 +593,76 @@ func isStructType(t types.Type) bool {
 	return ok
 }
 
+func isNonUnsafePointerType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if basic, ok := t.Underlying().(*types.Basic); ok && basic.Kind() == types.UnsafePointer {
+		return false
+	}
+	_, ok := t.Underlying().(*types.Pointer)
+	return ok
+}
+
+// unwrapTransparentPtrConv strips parentheses and transparent pointer-to-pointer
+// type conversions (`(*U)(p)`, `SPtr(p)`) where both result and operand have
+// underlying `*types.Pointer` type, explicitly excluding `unsafe.Pointer` and
+// literal `nil` conversions (Policy [R-COPY]).
+func unwrapTransparentPtrConv(info *types.Info, expr ast.Expr) ast.Expr {
+	for {
+		expr = unwrapParens(expr)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 || info == nil {
+			return expr
+		}
+		tv, ok := info.Types[call.Fun]
+		if !ok || !tv.IsType() {
+			return expr
+		}
+		if !isNonUnsafePointerType(info.TypeOf(call)) || !isNonUnsafePointerType(info.TypeOf(call.Args[0])) {
+			return expr
+		}
+		expr = call.Args[0]
+	}
+}
+
+// isNonEmptySliceToArrayPtrConv reports whether call is a Go 1.17+ slice-to-
+// array-pointer conversion `(*[N]T)(s)` with constant length N > 0 and an
+// operand whose underlying type is `*types.Slice` (explicitly rejecting
+// untyped `nil` and N == 0; Policy §3).
+func isNonEmptySliceToArrayPtrConv(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil || len(call.Args) != 1 {
+		return false
+	}
+	tv, ok := info.Types[call.Fun]
+	if !ok || !tv.IsType() {
+		return false
+	}
+	dstType := info.TypeOf(call)
+	if dstType == nil {
+		return false
+	}
+	dstPtr, ok := dstType.Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	arr, ok := dstPtr.Elem().Underlying().(*types.Array)
+	if !ok || arr.Len() <= 0 {
+		return false
+	}
+	srcType := info.TypeOf(call.Args[0])
+	if srcType == nil {
+		return false
+	}
+	_, isSlice := srcType.Underlying().(*types.Slice)
+	return isSlice
+}
+
 // resolveEqCopyPath resolves a tracked pointer, map, or struct-value path (depth
-// <= maxTrackedPathDepth) eligible to participate in must-equal copy aliases.
+// <= maxTrackedPathDepth) eligible to participate in must-equal copy aliases,
+// transparently unwrapping non-unsafe pointer-to-pointer conversions.
 func resolveEqCopyPath(info *types.Info, expr ast.Expr) (guardPath, bool) {
-	expr = unwrapParens(expr)
+	expr = unwrapTransparentPtrConv(info, expr)
 	if expr == nil {
 		return guardPath{}, false
 	}
@@ -1374,19 +1442,51 @@ func mergeEqPartitionIntoFacts(facts map[pathID]ptrFacts, saved eqPartition) {
 	}
 }
 
-func dropAllEqAliases(facts map[pathID]ptrFacts) {
-	for id, pf := range facts {
-		if len(pf.eqAliases) == 0 && len(pf.eqDiverged) == 0 {
-			continue
-		}
-		pf.eqAliases = nil
-		pf.eqDiverged = nil
-		if pf.isEmpty() {
-			delete(facts, id)
-		} else {
-			facts[id] = pf
+func clonePeerDiverged(list []eqPeerDiverged) []eqPeerDiverged {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]eqPeerDiverged, len(list))
+	for i, item := range list {
+		out[i] = eqPeerDiverged{
+			peer:     item.peer,
+			suffixes: slices.Clone(item.suffixes),
 		}
 	}
+	return out
+}
+
+func filterEqPartition(eq eqPartition, keep func(pathID) bool) eqPartition {
+	if eq.isEmpty() {
+		return eqPartition{}
+	}
+	var out eqPartition
+	for id, peers := range eq.peers {
+		if !keep(id) {
+			continue
+		}
+		var kept []pathID
+		for _, peer := range peers {
+			if keep(peer) {
+				kept = append(kept, peer)
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		if out.peers == nil {
+			out.peers = make(map[pathID][]pathID)
+		}
+		out.peers[id] = kept
+		for _, peer := range kept {
+			if id < peer {
+				if div := eq.divergedSuffixes(id, peer); len(div) > 0 {
+					out.setDiverged(id, peer, div)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func eqPartitionFromFacts(facts map[pathID]ptrFacts) eqPartition {
@@ -1933,6 +2033,7 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 		out.fromCommaOk = b.fromCommaOk
 	}
 
+	out.knownNil = !aNonNil && !bNonNil && a.knownNil && b.knownNil
 	out.localNilEvidence = (!aNonNil && a.localNilEvidence) || (!bNonNil && b.localNilEvidence)
 	return out
 }
@@ -2502,7 +2603,7 @@ func deriveCopyAliasesForAssign(info *types.Info, lhs, rhs []ast.Expr, active []
 		if isBlankIdent(unwrapParens(l)) {
 			continue
 		}
-		r := rhs[i]
+		r := unwrapTransparentPtrConv(info, rhs[i])
 		for _, ap := range active {
 			if exprMatchesPath(info, r, ap) {
 				if dst, st := resolveGuardPath(info, l); st == pathOK && !containsGuardPath(active, dst) && !containsGuardPath(added, dst) {
@@ -2661,32 +2762,37 @@ func (a trackedAlias) clone() trackedAlias {
 }
 
 type postFlowState struct {
-	aliases      []trackedAlias
-	closures     map[pathID][]*ast.FuncLit
-	addrAliases  map[pathID][]pathID
-	nonNilPaths  map[pathID]bool
-	indepNonNil  map[pathID]bool
-	boolNilLinks map[*types.Var]*boolGuardLink
-	errLinks     map[pathID]*types.Var
-	eqAliases    eqPartition
+	aliases       []trackedAlias
+	closures      map[pathID][]*ast.FuncLit
+	addrAliases   map[pathID][]pathID
+	nonNilPaths   map[pathID]bool
+	indepNonNil   map[pathID]bool
+	knownNilPaths map[pathID]bool
+	boolNilLinks  map[*types.Var]*boolGuardLink
+	errLinks      map[pathID]*types.Var
+	eqAliases     eqPartition
 }
 
 func (s *postFlowState) clone() *postFlowState {
 	out := &postFlowState{
-		aliases:      make([]trackedAlias, len(s.aliases)),
-		closures:     maps.Clone(s.closures),
-		addrAliases:  maps.Clone(s.addrAliases),
-		nonNilPaths:  maps.Clone(s.nonNilPaths),
-		indepNonNil:  maps.Clone(s.indepNonNil),
-		boolNilLinks: maps.Clone(s.boolNilLinks),
-		errLinks:     maps.Clone(s.errLinks),
-		eqAliases:    s.eqAliases.clone(),
+		aliases:       make([]trackedAlias, len(s.aliases)),
+		closures:      maps.Clone(s.closures),
+		addrAliases:   maps.Clone(s.addrAliases),
+		nonNilPaths:   maps.Clone(s.nonNilPaths),
+		indepNonNil:   maps.Clone(s.indepNonNil),
+		knownNilPaths: maps.Clone(s.knownNilPaths),
+		boolNilLinks:  maps.Clone(s.boolNilLinks),
+		errLinks:      maps.Clone(s.errLinks),
+		eqAliases:     s.eqAliases.clone(),
 	}
 	if out.nonNilPaths == nil {
 		out.nonNilPaths = make(map[pathID]bool)
 	}
 	if out.indepNonNil == nil {
 		out.indepNonNil = make(map[pathID]bool)
+	}
+	if out.knownNilPaths == nil {
+		out.knownNilPaths = make(map[pathID]bool)
 	}
 	for i, a := range s.aliases {
 		out.aliases[i] = a.clone()
@@ -2785,13 +2891,14 @@ func joinAliasStopReasons(a, b aliasStopReason) aliasStopReason {
 
 func joinPostFlowState(paths *pathTable, a, b *postFlowState) *postFlowState {
 	out := &postFlowState{
-		closures:     make(map[pathID][]*ast.FuncLit, len(a.closures)+len(b.closures)),
-		addrAliases:  make(map[pathID][]pathID, len(a.addrAliases)+len(b.addrAliases)),
-		nonNilPaths:  intersectNonNilPaths(a.nonNilPaths, b.nonNilPaths),
-		indepNonNil:  intersectNonNilPaths(a.indepNonNil, b.indepNonNil),
-		boolNilLinks: joinBoolNilLinkMaps(paths, a.boolNilLinks, b.boolNilLinks, a.nonNilPaths, b.nonNilPaths),
-		errLinks:     joinErrLinks(a.errLinks, b.errLinks, a.nonNilPaths, b.nonNilPaths),
-		eqAliases:    intersectEqPartitions(a.eqAliases, b.eqAliases),
+		closures:      make(map[pathID][]*ast.FuncLit, len(a.closures)+len(b.closures)),
+		addrAliases:   make(map[pathID][]pathID, len(a.addrAliases)+len(b.addrAliases)),
+		nonNilPaths:   intersectNonNilPaths(a.nonNilPaths, b.nonNilPaths),
+		indepNonNil:   intersectNonNilPaths(a.indepNonNil, b.indepNonNil),
+		knownNilPaths: intersectNonNilPaths(a.knownNilPaths, b.knownNilPaths),
+		boolNilLinks:  joinBoolNilLinkMaps(paths, a.boolNilLinks, b.boolNilLinks, a.nonNilPaths, b.nonNilPaths),
+		errLinks:      joinErrLinks(a.errLinks, b.errLinks, a.nonNilPaths, b.nonNilPaths),
+		eqAliases:     intersectEqPartitions(a.eqAliases, b.eqAliases),
 	}
 	for id, lits := range a.closures {
 		if u := unionFuncLits(lits, b.closures[id]); len(u) > 0 {
@@ -2939,6 +3046,7 @@ func collectPostGuardUses(
 	addrAliases := make(map[pathID][]pathID)
 	nonNilPaths := make(map[pathID]bool)
 	indepNonNil := make(map[pathID]bool)
+	knownNilPaths := make(map[pathID]bool)
 	var errLinks map[pathID]*types.Var
 	for id, pf := range facts {
 		if len(pf.closureLits) > 0 {
@@ -2950,6 +3058,8 @@ func collectPostGuardUses(
 		if isProvenNonNil(pf) {
 			nonNilPaths[id] = true
 			indepNonNil[id] = true
+		} else if pf.knownNil {
+			knownNilPaths[id] = true
 		}
 		if pf.fromErrVar != nil {
 			if errLinks == nil {
@@ -2979,14 +3089,15 @@ func collectPostGuardUses(
 	}
 
 	state := &postFlowState{
-		aliases:      aliases,
-		closures:     closures,
-		addrAliases:  addrAliases,
-		nonNilPaths:  nonNilPaths,
-		indepNonNil:  indepNonNil,
-		boolNilLinks: factsBoolNilLinks(ctx.paths, facts),
-		errLinks:     errLinks,
-		eqAliases:    eqPartitionFromFacts(facts),
+		aliases:       aliases,
+		closures:      closures,
+		addrAliases:   addrAliases,
+		nonNilPaths:   nonNilPaths,
+		indepNonNil:   indepNonNil,
+		knownNilPaths: knownNilPaths,
+		boolNilLinks:  factsBoolNilLinks(ctx.paths, facts),
+		errLinks:      errLinks,
+		eqAliases:     eqPartitionFromFacts(facts),
 	}
 	activeLoops := maps.Clone(ctx.activeLoops)
 	if activeLoops == nil {
@@ -3026,6 +3137,7 @@ func (c *postUseCollector) isExprFlowNonNil(expr ast.Expr, nonNilPaths map[pathI
 	if guaranteedNonNilOrigin(info, expr) != "" {
 		return true
 	}
+	expr = unwrapTransparentPtrConv(info, expr)
 	if gp, st := resolveGuardPath(info, expr); st == pathOK {
 		if nonNilPaths[c.ctx.paths.intern(gp)] {
 			return true
@@ -3033,6 +3145,21 @@ func (c *postUseCollector) isExprFlowNonNil(expr ast.Expr, nonNilPaths map[pathI
 		if gp.depth == 0 && c.ctx.pkgNonNilVars[gp.root] != "" {
 			return true
 		}
+	}
+	return false
+}
+
+func (c *postUseCollector) isExprFlowKnownNil(expr ast.Expr, knownNilPaths map[pathID]bool) bool {
+	if expr == nil {
+		return false
+	}
+	info := c.ctx.pkg.TypesInfo
+	if isExplicitNilExpr(info, expr) {
+		return true
+	}
+	expr = unwrapTransparentPtrConv(info, expr)
+	if gp, st := resolveGuardPath(info, expr); st == pathOK {
+		return knownNilPaths[c.ctx.paths.intern(gp)]
 	}
 	return false
 }
@@ -3200,12 +3327,38 @@ func knownNonNilFromMap(
 	}
 }
 
+func knownNilFromMap(
+	paths *pathTable,
+	knownNil map[pathID]bool,
+	eqAliases eqPartition,
+) func(guardPath) bool {
+	if len(knownNil) == 0 || paths == nil {
+		return nil
+	}
+	return func(gp guardPath) bool {
+		if gp.root == nil {
+			return false
+		}
+		id := paths.intern(gp)
+		if knownNil[id] {
+			return true
+		}
+		for _, mid := range expandEqPathsWithPrefixes(paths, eqAliases, id) {
+			if knownNil[mid] {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func applyCondNonNilPaths(
 	info *types.Info,
 	paths *pathTable,
 	cond ast.Expr,
 	condTrue bool,
 	nonNilPaths map[pathID]bool,
+	knownNilPaths map[pathID]bool,
 	boolLinks map[*types.Var]*boolGuardLink,
 	errLinks map[pathID]*types.Var,
 	eqAliases *eqPartition,
@@ -3220,24 +3373,36 @@ func applyCondNonNilPaths(
 	}
 	eqL := eqLookupFromPartition(curEq)
 	knownNonNil := knownNonNilFromMap(paths, nonNilPaths, pkgNonNilVars, curEq)
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, paths, boolLinks, knownNonNil, eqL) {
+	knownNil := knownNilFromMap(paths, knownNilPaths, curEq)
+	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, paths, boolLinks, knownNonNil, knownNil, eqL) {
 		for _, mid := range expandEqPathsWithPrefixes(paths, curEq, paths.intern(gp)) {
 			nonNilPaths[mid] = true
+			delete(knownNilPaths, mid)
 		}
 	}
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, false, paths, boolLinks, nil, eqLookup{}) {
+	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, false, paths, boolLinks, nil, knownNil, eqL) {
 		for _, mid := range expandEqPathsWithPrefixes(paths, curEq, paths.intern(gp)) {
 			delete(nonNilPaths, mid)
+			if knownNilPaths != nil {
+				knownNilPaths[mid] = true
+			}
 		}
 	}
 	for _, ptrVar := range collectCondMayMatchErrorsAsTargets(info, cond, condTrue, boolLinks) {
 		unlinkEqPartition(eqAliases, paths.bareVar(ptrVar))
 		killEqPartitionForStrictSubPaths(paths, ptrVar, eqAliases)
 		bare := bareVarPath(ptrVar)
+		delete(knownNilPaths, paths.bareVar(ptrVar))
 		for id := range nonNilPaths {
 			gp := paths.get(id)
 			if gp.hasStrictPrefix(bare) || gp.usesIndexKeyPrefix(bare) {
 				delete(nonNilPaths, id)
+			}
+		}
+		for id := range knownNilPaths {
+			gp := paths.get(id)
+			if gp.hasStrictPrefix(bare) || gp.usesIndexKeyPrefix(bare) {
+				delete(knownNilPaths, id)
 			}
 		}
 	}
@@ -3245,7 +3410,9 @@ func applyCondNonNilPaths(
 		curEq = *eqAliases
 	}
 	for _, ptrVar := range collectCondImpliedErrorsAsTargets(info, cond, condTrue, boolLinks) {
-		nonNilPaths[paths.bareVar(ptrVar)] = true
+		id := paths.bareVar(ptrVar)
+		nonNilPaths[id] = true
+		delete(knownNilPaths, id)
 	}
 	if len(errLinks) > 0 {
 		if errVars := collectCondImpliedErrNilVars(info, cond, condTrue, boolLinks); len(errVars) > 0 {
@@ -3254,6 +3421,7 @@ func applyCondNonNilPaths(
 					delete(errLinks, id)
 					for _, mid := range expandEqPathsWithPrefixes(paths, curEq, id) {
 						nonNilPaths[mid] = true
+						delete(knownNilPaths, mid)
 					}
 				}
 			}
@@ -3262,7 +3430,9 @@ func applyCondNonNilPaths(
 	// Propagate newly unlocked non-nil paths (e.g. from err == nil or errors.As)
 	// across p == q equal-edges in the same condition.
 	if pairs := collectCondEqualPointerPairs(info, cond, condTrue); len(pairs) > 0 {
-		propagateEqualPairsIntoMap(paths, pairs, nonNilPaths, pkgNonNilVars, curEq)
+		for _, added := range propagateEqualPairsIntoMap(paths, pairs, nonNilPaths, pkgNonNilVars, curEq) {
+			delete(knownNilPaths, added)
+		}
 	}
 }
 
@@ -3612,7 +3782,7 @@ func recordBoolNilLinksForDirectAssign(
 	preLinks map[*types.Var]*boolGuardLink,
 	dstLinks *map[*types.Var]*boolGuardLink,
 ) {
-	recordBoolNilLinksForDirectAssignWithKnown(info, scope, paths, eqPartition{}, lhs, rhs, preLinks, nil, dstLinks)
+	recordBoolNilLinksForDirectAssignWithKnown(info, scope, paths, eqPartition{}, lhs, rhs, preLinks, nil, nil, dstLinks)
 }
 
 func recordBoolNilLinksForDirectAssignWithKnown(
@@ -3623,6 +3793,7 @@ func recordBoolNilLinksForDirectAssignWithKnown(
 	lhs, rhs []ast.Expr,
 	preLinks map[*types.Var]*boolGuardLink,
 	knownNonNil func(guardPath) bool,
+	knownNil func(guardPath) bool,
 	dstLinks *map[*types.Var]*boolGuardLink,
 ) {
 	for i, l := range lhs {
@@ -3630,7 +3801,7 @@ func recordBoolNilLinksForDirectAssignWithKnown(
 		if !ok {
 			continue
 		}
-		link := extractBoolGuardLinkWithKnown(info, rhs[i], paths, preLinks, nil, knownNonNil)
+		link := extractBoolGuardLinkWithKnown(info, rhs[i], paths, preLinks, nil, knownNonNil, knownNil)
 		if link.isEmpty() {
 			continue
 		}
@@ -3940,11 +4111,50 @@ func (c *postUseCollector) tryAdvanceAllPrefixes(state *postFlowState, path guar
 	}
 }
 
+func updateKnownNilPathsForAssignLHSWithEq(
+	info *types.Info,
+	scope *funcScopeInfo,
+	paths *pathTable,
+	preEq eqPartition,
+	lhs, rhsExpr ast.Expr,
+	rhsKnownNil bool,
+	writeTargets []guardPath,
+	starBases []guardPath,
+	knownNilPaths map[pathID]bool,
+) {
+	if knownNilPaths == nil {
+		return
+	}
+	for id := range knownNilPaths {
+		gp := paths.get(id)
+		if lhsInvalidatesPath(info, lhs, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, lhs, rhsExpr, false, gp) ||
+			pathInvalidatedByWriteTargets(gp, writeTargets) {
+			delete(knownNilPaths, id)
+			continue
+		}
+		for _, sb := range starBases {
+			if gp.hasStrictPrefix(sb) {
+				delete(knownNilPaths, id)
+				break
+			}
+		}
+	}
+	if rhsKnownNil {
+		for _, wt := range writeTargets {
+			if isPtrOrMapType(wt.typ) && wt.depth <= maxTrackedPathDepth {
+				knownNilPaths[paths.intern(wt)] = true
+			}
+		}
+	}
+}
+
 func (c *postUseCollector) applyCondToState(info *types.Info, cond ast.Expr, condTrue bool, state *postFlowState) {
 	eqL := eqLookupFromPartition(state.eqAliases)
 	indepKnown := knownNonNilFromMap(c.ctx.paths, state.indepNonNil, c.ctx.pkgNonNilVars, state.eqAliases)
+	knownNil := knownNilFromMap(c.ctx.paths, state.knownNilPaths, state.eqAliases)
 	impliedNonNil := make(map[pathID]bool)
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, c.ctx.paths, state.boolNilLinks, indepKnown, eqL) {
+	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, c.ctx.paths, state.boolNilLinks, indepKnown, knownNil, eqL) {
 		for _, mid := range expandEqPathsWithPrefixes(c.ctx.paths, state.eqAliases, c.ctx.paths.intern(gp)) {
 			impliedNonNil[mid] = true
 		}
@@ -3964,12 +4174,13 @@ func (c *postUseCollector) applyCondToState(info *types.Info, cond ast.Expr, con
 	mayMatchAllErrorsAs := collectCondMayMatchErrorsAsTargets(info, cond, condTrue, state.boolNilLinks)
 	impliedErrorsAs := collectCondImpliedErrorsAsTargets(info, cond, condTrue, state.boolNilLinks)
 
-	// Update independent non-nil map FIRST (on a clone of errLinks/eqAliases so
+	// Update independent non-nil map FIRST (on a clone of errLinks/eqAliases/knownNilPaths so
 	// baseline update sees the identical pre-condition links), then update baseline.
 	indepErrLinks := maps.Clone(state.errLinks)
 	indepEq := state.eqAliases.clone()
-	applyCondNonNilPaths(info, c.ctx.paths, cond, condTrue, state.indepNonNil, state.boolNilLinks, indepErrLinks, &indepEq, c.ctx.pkgNonNilVars)
-	applyCondNonNilPaths(info, c.ctx.paths, cond, condTrue, state.nonNilPaths, state.boolNilLinks, state.errLinks, &state.eqAliases, c.ctx.pkgNonNilVars)
+	indepKnownNil := maps.Clone(state.knownNilPaths)
+	applyCondNonNilPaths(info, c.ctx.paths, cond, condTrue, state.indepNonNil, indepKnownNil, state.boolNilLinks, indepErrLinks, &indepEq, c.ctx.pkgNonNilVars)
+	applyCondNonNilPaths(info, c.ctx.paths, cond, condTrue, state.nonNilPaths, state.knownNilPaths, state.boolNilLinks, state.errLinks, &state.eqAliases, c.ctx.pkgNonNilVars)
 
 	for _, ptrVar := range mayMatchAllErrorsAs {
 		c.invalidateStrictSubPathsByVar(ptrVar, state)
@@ -3980,10 +4191,12 @@ func (c *postUseCollector) applyCondToState(info *types.Info, cond ast.Expr, con
 	for _, ptrVar := range impliedErrorsAs {
 		impliedNonNil[c.ctx.paths.bareVar(ptrVar)] = true
 	}
-	// Any path newly proven non-nil in indepNonNil via equal-edge propagation
-	// (e.g. `err == nil && p == res`, `errors.As(err, &t) && p == t`) also counts
-	// as independently guarding active aliases.
-	if pairs := collectCondEqualPointerPairs(info, cond, condTrue); len(pairs) > 0 {
+	// Any path newly proven non-nil in indepNonNil via equal-edge or unequal-edge
+	// propagation also counts as independently guarding active aliases.
+	for _, pairs := range [][][2]guardPath{
+		collectCondEqualPointerPairs(info, cond, condTrue),
+		collectCondUnequalPointerPairs(info, cond, condTrue),
+	} {
 		for _, pair := range pairs {
 			for _, side := range pair {
 				for _, mid := range expandEqPathsWithPrefixes(c.ctx.paths, state.eqAliases, c.ctx.paths.intern(side)) {
@@ -4117,14 +4330,15 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		bodyState := state.clone()
 		bodyState.closures = loopClosures
 		bodyState.addrAliases = loopAddrs
-		headNonNil, headIndepNonNil, headBoolLinks, headErrLinks, headEq := c.computeLoopHeadState(s, bodyState, false)
+		headNonNil, headIndepNonNil, headKnownNil, headBoolLinks, headErrLinks, headEq := c.computeLoopHeadState(s, bodyState, false)
 		bodyState.nonNilPaths = maps.Clone(headNonNil)
 		bodyState.indepNonNil = maps.Clone(headIndepNonNil)
+		bodyState.knownNilPaths = maps.Clone(headKnownNil)
 		bodyState.boolNilLinks = maps.Clone(headBoolLinks)
 		bodyState.errLinks = maps.Clone(headErrLinks)
 		bodyState.eqAliases = headEq.clone()
 		// Flow-sensitive back-edge invalidation across Cond, Body, and Post.
-		sim := c.applyLoopBackEdgeInvalidation(s, label, bodyState, headNonNil, headIndepNonNil, headBoolLinks, headErrLinks, headEq)
+		sim := c.applyLoopBackEdgeInvalidation(s, label, bodyState, headNonNil, headIndepNonNil, headKnownNil, headBoolLinks, headErrLinks, headEq)
 
 		contCol := &postBreakCollector{}
 		c.activeLoops[s] = true
@@ -4179,7 +4393,7 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		state.closures = loopClosures
 		state.addrAliases = loopAddrs
 		if sim != nil {
-			c.applyPostLoopDirtyToState(s, sim, state, headNonNil, headIndepNonNil, headBoolLinks, headErrLinks, headEq)
+			c.applyPostLoopDirtyToState(s, sim, state, headNonNil, headIndepNonNil, headKnownNil, headBoolLinks, headErrLinks, headEq)
 		} else {
 			c.applyNodeInvalidationToState(s.Cond, state, false, false, nil, nil)
 			c.applyNodeInvalidationToState(s.Body, state, false, false, nil, nil)
@@ -4201,15 +4415,16 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		bodyState := state.clone()
 		bodyState.closures = loopClosures
 		bodyState.addrAliases = loopAddrs
-		postHeadNonNil, postHeadIndepNonNil, postHeadBoolLinks, postHeadErrLinks, postHeadEq := c.computeLoopHeadState(s, bodyState, false)
-		bodyHeadNonNil, bodyHeadIndepNonNil, bodyHeadBoolLinks, bodyHeadErrLinks, bodyHeadEq := c.computeLoopHeadState(s, bodyState, true)
+		postHeadNonNil, postHeadIndepNonNil, postHeadKnownNil, postHeadBoolLinks, postHeadErrLinks, postHeadEq := c.computeLoopHeadState(s, bodyState, false)
+		bodyHeadNonNil, bodyHeadIndepNonNil, bodyHeadKnownNil, bodyHeadBoolLinks, bodyHeadErrLinks, bodyHeadEq := c.computeLoopHeadState(s, bodyState, true)
 		bodyState.nonNilPaths = maps.Clone(bodyHeadNonNil)
 		bodyState.indepNonNil = maps.Clone(bodyHeadIndepNonNil)
+		bodyState.knownNilPaths = maps.Clone(bodyHeadKnownNil)
 		bodyState.boolNilLinks = maps.Clone(bodyHeadBoolLinks)
 		bodyState.errLinks = maps.Clone(bodyHeadErrLinks)
 		bodyState.eqAliases = bodyHeadEq.clone()
 		c.applyRangeHeaderInvalidation(s, bodyState)
-		sim := c.applyLoopBackEdgeInvalidation(s, label, bodyState, bodyHeadNonNil, bodyHeadIndepNonNil, bodyHeadBoolLinks, bodyHeadErrLinks, bodyHeadEq)
+		sim := c.applyLoopBackEdgeInvalidation(s, label, bodyState, bodyHeadNonNil, bodyHeadIndepNonNil, bodyHeadKnownNil, bodyHeadBoolLinks, bodyHeadErrLinks, bodyHeadEq)
 		// Policy [R-JOIN] / F2-23: entering `for range m` proves the map base m
 		// (and any path must-equal to m at loop entry, including prefix aliases)
 		// non-nil inside the loop body independently of any pre-loop nil guard on m.
@@ -4251,7 +4466,7 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		state.closures = loopClosures
 		state.addrAliases = loopAddrs
 		if sim != nil {
-			c.applyPostLoopDirtyToState(s, sim, state, postHeadNonNil, postHeadIndepNonNil, postHeadBoolLinks, postHeadErrLinks, postHeadEq)
+			c.applyPostLoopDirtyToState(s, sim, state, postHeadNonNil, postHeadIndepNonNil, postHeadKnownNil, postHeadBoolLinks, postHeadErrLinks, postHeadEq)
 		} else {
 			c.applyRangeHeaderInvalidation(s, state)
 			c.applyNodeInvalidationToState(s.Body, state, false, false, nil, nil)
@@ -4493,8 +4708,10 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 		var rhsAddrs [][]pathID
 		var rhsFlowNonNil []bool
 		var rhsIndepNonNil []bool
+		var rhsKnownNil []bool
 		var preBoolLinks map[*types.Var]*boolGuardLink
 		var preIndepKnown func(guardPath) bool
+		var preKnownNil func(guardPath) bool
 		preEq := state.eqAliases.clone()
 		var eqBindings []directCopyEqBinding
 		if isDirect {
@@ -4502,12 +4719,15 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 			rhsClosures, rhsAddrs = c.snapshotPostAssignClosuresAndAddrs(s.Rhs, state)
 			rhsFlowNonNil = make([]bool, len(s.Rhs))
 			rhsIndepNonNil = make([]bool, len(s.Rhs))
+			rhsKnownNil = make([]bool, len(s.Rhs))
 			for i, rhs := range s.Rhs {
 				rhsFlowNonNil[i] = c.isExprFlowNonNil(rhs, state.nonNilPaths)
 				rhsIndepNonNil[i] = c.isExprFlowNonNil(rhs, state.indepNonNil)
+				rhsKnownNil[i] = c.isExprFlowKnownNil(rhs, state.knownNilPaths)
 			}
 			preBoolLinks = maps.Clone(state.boolNilLinks)
 			preIndepKnown = knownNonNilFromMap(c.ctx.paths, state.indepNonNil, c.ctx.pkgNonNilVars, preEq)
+			preKnownNil = knownNilFromMap(c.ctx.paths, state.knownNilPaths, preEq)
 			eqBindings = collectDirectCopyEqBindings(
 				info, c.curScope, c.ctx.paths, preEq, s.Lhs, s.Rhs,
 				func(id pathID) []pathID { return eqPartitionSorted(preEq, id) },
@@ -4542,6 +4762,7 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 					if mapPrefixesSafe && !c.ctx.isPosNoLintSuppressed(idx.Pos()) {
 						mid := c.ctx.paths.intern(mapPath)
 						state.nonNilPaths[mid] = true
+						delete(state.knownNilPaths, mid)
 						if state.findAlias(mapPath) < 0 {
 							state.indepNonNil[mid] = true
 						}
@@ -4549,12 +4770,14 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 					var rhsExpr ast.Expr
 					rhsNonNil := false
 					rhsIndep := false
+					rhsNil := false
 					if isDirect {
 						rhsExpr = s.Rhs[i]
 						rhsNonNil = rhsFlowNonNil[i]
 						rhsIndep = rhsIndepNonNil[i]
+						rhsNil = rhsKnownNil[i]
 					}
-					c.applyPostAssignLHS(lhs, rhsExpr, rhsNonNil, rhsIndep, preEq, state)
+					c.applyPostAssignLHS(lhs, rhsExpr, rhsNonNil, rhsIndep, rhsNil, preEq, state)
 					continue
 				}
 			}
@@ -4564,17 +4787,19 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 			var rhsExpr ast.Expr
 			rhsNonNil := false
 			rhsIndep := false
+			rhsNil := false
 			if isDirect {
 				rhsExpr = s.Rhs[i]
 				rhsNonNil = rhsFlowNonNil[i]
 				rhsIndep = rhsIndepNonNil[i]
+				rhsNil = rhsKnownNil[i]
 			}
-			c.applyPostAssignLHS(lhs, rhsExpr, rhsNonNil, rhsIndep, preEq, state)
+			c.applyPostAssignLHS(lhs, rhsExpr, rhsNonNil, rhsIndep, rhsNil, preEq, state)
 		}
 
 		if isDirect {
 			c.applyPostAssignClosuresAndAddrs(s.Lhs, rhsClosures, rhsAddrs, state)
-			recordBoolNilLinksForDirectAssignWithKnown(info, c.curScope, c.ctx.paths, preEq, s.Lhs, s.Rhs, preBoolLinks, preIndepKnown, &state.boolNilLinks)
+			recordBoolNilLinksForDirectAssignWithKnown(info, c.curScope, c.ctx.paths, preEq, s.Lhs, s.Rhs, preBoolLinks, preIndepKnown, preKnownNil, &state.boolNilLinks)
 			applyDirectCopyEqBindings(info, c.curScope, c.ctx.paths, preEq, s.Lhs, eqBindings, func(group []pathID, origins map[pathID]pathID) {
 				linkEqPartitionGroupWithOrigins(&state.eqAliases, group, origins, preEq)
 			})
@@ -4619,18 +4844,19 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 				if mapPrefixesSafe && !c.ctx.isPosNoLintSuppressed(idx.Pos()) {
 					mid := c.ctx.paths.intern(mapPath)
 					state.nonNilPaths[mid] = true
+					delete(state.knownNilPaths, mid)
 					if state.findAlias(mapPath) < 0 {
 						state.indepNonNil[mid] = true
 					}
 				}
-				c.applyPostAssignLHS(s.X, nil, false, false, preEq, state)
+				c.applyPostAssignLHS(s.X, nil, false, false, false, preEq, state)
 				return state.allStopped()
 			}
 		}
 		if c.collectExpr(s.X, true, dominates, state, false) {
 			return true
 		}
-		c.applyPostAssignLHS(s.X, nil, false, false, preEq, state)
+		c.applyPostAssignLHS(s.X, nil, false, false, false, preEq, state)
 		return state.allStopped()
 
 	case *ast.DeclStmt:
@@ -4643,6 +4869,14 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 			if !ok {
 				continue
 			}
+			if len(vs.Values) == 0 {
+				for _, name := range vs.Names {
+					if v, ok := isPtrOrMapVar(info, name); ok {
+						state.knownNilPaths[c.ctx.paths.bareVar(v)] = true
+					}
+				}
+				continue
+			}
 			for _, val := range vs.Values {
 				if c.collectExpr(val, true, dominates, state, false) {
 					return true
@@ -4652,13 +4886,16 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 				preBoolLinks := maps.Clone(state.boolNilLinks)
 				preEq := state.eqAliases.clone()
 				preIndepKnown := knownNonNilFromMap(c.ctx.paths, state.indepNonNil, c.ctx.pkgNonNilVars, preEq)
+				preKnownNil := knownNilFromMap(c.ctx.paths, state.knownNilPaths, preEq)
 				lhs := make([]ast.Expr, len(vs.Names))
 				rhsNonNil := make([]bool, len(vs.Values))
 				rhsIndep := make([]bool, len(vs.Values))
+				rhsNil := make([]bool, len(vs.Values))
 				for i, name := range vs.Names {
 					lhs[i] = name
 					rhsNonNil[i] = c.isExprFlowNonNil(vs.Values[i], state.nonNilPaths)
 					rhsIndep[i] = c.isExprFlowNonNil(vs.Values[i], state.indepNonNil)
+					rhsNil[i] = c.isExprFlowKnownNil(vs.Values[i], state.knownNilPaths)
 				}
 				eqBindings := collectDirectCopyEqBindings(
 					info, c.curScope, c.ctx.paths, preEq, lhs, vs.Values,
@@ -4677,6 +4914,9 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 						if rhsIndep[i] {
 							state.indepNonNil[id] = true
 						}
+						if rhsNil[i] && !rhsNonNil[i] {
+							state.knownNilPaths[id] = true
+						}
 					}
 					if lit := extractStructCompositeLit(info, vs.Values[i]); lit != nil {
 						if bp, ok := structAssignTargetPath(info, l); ok {
@@ -4685,7 +4925,7 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 						}
 					}
 				}
-				recordBoolNilLinksForDirectAssignWithKnown(info, c.curScope, c.ctx.paths, preEq, lhs, vs.Values, preBoolLinks, preIndepKnown, &state.boolNilLinks)
+				recordBoolNilLinksForDirectAssignWithKnown(info, c.curScope, c.ctx.paths, preEq, lhs, vs.Values, preBoolLinks, preIndepKnown, preKnownNil, &state.boolNilLinks)
 				applyDirectCopyEqBindings(info, c.curScope, c.ctx.paths, preEq, lhs, eqBindings, func(group []pathID, origins map[pathID]pathID) {
 					linkEqPartitionGroupWithOrigins(&state.eqAliases, group, origins, preEq)
 				})
@@ -4787,7 +5027,7 @@ func (c *postUseCollector) deriveTrackedAliases(lhs, rhs []ast.Expr, state *post
 		if isBlankIdent(unwrapParens(l)) {
 			continue
 		}
-		r := rhs[i]
+		r := unwrapTransparentPtrConv(info, rhs[i])
 		for _, src := range state.aliases {
 			if src.stopped {
 				continue
@@ -4876,7 +5116,7 @@ func (c *postUseCollector) snapshotPostAssignClosuresAndAddrs(
 	closures := make([][]*ast.FuncLit, len(rhs))
 	addrs := make([][]pathID, len(rhs))
 	for i, r := range rhs {
-		ur := unwrapParens(r)
+		ur := unwrapTransparentPtrConv(info, r)
 		switch e := ur.(type) {
 		case *ast.FuncLit:
 			closures[i] = []*ast.FuncLit{e}
@@ -4930,7 +5170,7 @@ func (c *postUseCollector) applyPostAssignClosuresAndAddrs(
 
 func (c *postUseCollector) applyPostAssignLHS(
 	lhs, rhsExpr ast.Expr,
-	rhsFlowNonNil, rhsIndepNonNil bool,
+	rhsFlowNonNil, rhsIndepNonNil, rhsKnownNil bool,
 	preEq eqPartition,
 	state *postFlowState,
 ) {
@@ -4961,6 +5201,7 @@ func (c *postUseCollector) applyPostAssignLHS(
 	rhsIndepProvenNonNil := rhsIndepNonNil || rhsGuaranteedNonNil
 	updateNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, lhs, rhsExpr, rhsProvenNonNil, writeTargets, starBases, state.nonNilPaths)
 	updateNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, lhs, rhsExpr, rhsIndepProvenNonNil, writeTargets, starBases, state.indepNonNil)
+	updateKnownNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, lhs, rhsExpr, rhsKnownNil && !rhsProvenNonNil, writeTargets, starBases, state.knownNilPaths)
 	killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, lhs, rhsExpr, state.boolNilLinks)
 	killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, lhs, rhsExpr, state.errLinks)
 	killEqPartitionForAssignLHS(info, scope, c.ctx.paths, lhs, &state.eqAliases)
@@ -5066,7 +5307,7 @@ func (c *postUseCollector) collectExprWithCalled(
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
-			c.collectInheritableClosure(x, state)
+			c.collectInheritableClosureWithArgs(x, nil, state)
 			return false
 		case *ast.CallExpr:
 			if isUnsafeCompileTimeCall(info, x) || isNonPanickingLenCapCall(info, x) {
@@ -5074,6 +5315,19 @@ func (c *postUseCollector) collectExprWithCalled(
 			}
 			if sel, ok := unwrapParens(x.Fun).(*ast.SelectorExpr); ok {
 				calledSels[sel] = true
+			}
+			if lit, isLit := unwrapParens(x.Fun).(*ast.FuncLit); isLit {
+				for _, arg := range x.Args {
+					if c.collectExprWithCalled(arg, localUncond, dominates, state, calledSels, false, skipErrorsAs) {
+						stopped = true
+						return false
+					}
+				}
+				c.collectInheritableClosureWithArgs(lit, x.Args, state)
+				if !deferTopCall || x != topCall {
+					c.applyCallInvalidation(x, state, nil, skipErrorsAs)
+				}
+				return false
 			}
 			if c.collectExprWithCalled(x.Fun, localUncond, dominates, state, calledSels, false, skipErrorsAs) {
 				stopped = true
@@ -5176,6 +5430,7 @@ func (c *postUseCollector) collectExprWithCalled(
 					if c.allStrictPointerPrefixesSafeInPostState(ev.path, state) && ev.panicking {
 						evID := c.ctx.paths.intern(ev.path)
 						state.nonNilPaths[evID] = true
+						delete(state.knownNilPaths, evID)
 						if state.findAlias(ev.path) < 0 {
 							state.indepNonNil[evID] = true
 						}
@@ -5214,6 +5469,7 @@ func (c *postUseCollector) collectExprWithCalled(
 					if c.allStrictPointerPrefixesSafeInPostState(gp, state) {
 						gpID := c.ctx.paths.intern(gp)
 						state.nonNilPaths[gpID] = true
+						delete(state.knownNilPaths, gpID)
 						if state.findAlias(gp) < 0 {
 							state.indepNonNil[gpID] = true
 						}
@@ -5302,30 +5558,109 @@ func (c *postUseCollector) collectExprWithCalled(
 	return stopped || state.allStopped()
 }
 
-func (c *postUseCollector) collectInheritableClosure(lit *ast.FuncLit, state *postFlowState) {
+func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, callArgs []ast.Expr, state *postFlowState) {
 	if lit == nil || lit.Body == nil || state.allStopped() {
 		return
 	}
 	info := c.ctx.pkg.TypesInfo
+	isSyncIIFE := hasSyncIIFE(c.curScope, lit)
+	paramBindings := matchDirectFuncLitParamArgs(info, lit.Type, callArgs)
+
+	canInheritVar := func(v *types.Var) bool {
+		return v != nil && !isPackageScopeVar(v) && canInheritVarInClosure(v, lit, c.activeLoops, c.curScope)
+	}
+	canInheritBarePath := func(id pathID) bool {
+		gp := c.ctx.paths.get(id)
+		return len(gp.segs) == 0 && canInheritVar(gp.root)
+	}
+
 	var inheritable []trackedAlias
 	var inheritablePaths []guardPath
+	addInheritable := func(a trackedAlias) {
+		if !containsGuardPath(inheritablePaths, a.path) {
+			inheritable = append(inheritable, a)
+			inheritablePaths = append(inheritablePaths, a.path)
+		}
+	}
+
 	for i := range state.aliases {
 		a := &state.aliases[i]
 		if a.stopped {
 			if a.stopReason == aliasStoppedByGuard || a.stopReason == aliasStoppedByReassign {
-				if stmtListHasUseAliases(info, lit.Body.List, []guardPath{a.path}, nil) ||
-					stmtListHasClosureOnlyUseAliases(info, lit.Body.List, []guardPath{a.path}) {
+				var checkPaths []guardPath
+				checkPaths = append(checkPaths, a.path)
+				for _, pb := range paramBindings {
+					arg := unwrapTransparentPtrConv(info, pb.arg)
+					if exprMatchesPath(info, arg, a.path) {
+						checkPaths = append(checkPaths, bareVarPath(pb.param))
+					} else if isSyncIIFE {
+						if srcBase, hasSrc := copySourceBasePath(info, arg); hasSrc && a.path.hasStrictPrefix(srcBase) {
+							if rebased, ok := bareVarPath(pb.param).appendSuffix(a.path, len(srcBase.segs)); ok && isPtrOrMapType(rebased.typ) {
+								checkPaths = append(checkPaths, rebased)
+							}
+						}
+					}
+				}
+				if stmtListHasUseAliases(info, lit.Body.List, checkPaths, nil) ||
+					stmtListHasClosureOnlyUseAliases(info, lit.Body.List, checkPaths) {
 					c.noteStoppedAliasUse(a)
 				}
 			}
 			continue
 		}
-		if len(a.path.segs) > 0 || a.path.root == nil || isPackageScopeVar(a.path.root) {
-			continue
+		if isSyncIIFE {
+			addInheritable(a.clone())
+		} else if len(a.path.segs) == 0 && a.path.root != nil && !isPackageScopeVar(a.path.root) &&
+			canInheritVarInClosure(a.path.root, lit, c.activeLoops, c.curScope) {
+			addInheritable(a.clone())
 		}
-		if canInheritVarInClosure(a.path.root, lit, c.activeLoops, c.curScope) {
-			inheritable = append(inheritable, a.clone())
-			inheritablePaths = append(inheritablePaths, a.path)
+		// Direct FuncLit invocation arguments are evaluated synchronously at the
+		// call/go/defer site under [R-COPY] regardless of later writes to the arg var.
+		for _, pb := range paramBindings {
+			arg := unwrapTransparentPtrConv(info, pb.arg)
+			if exprMatchesPath(info, arg, a.path) {
+				paramPath := bareVarPath(pb.param)
+				if isPtrOrMapType(paramPath.typ) {
+					addInheritable(trackedAlias{
+						path:        paramPath,
+						invalidated: a.invalidated,
+					})
+				}
+				continue
+			}
+			if !isSyncIIFE {
+				continue
+			}
+			srcBase, hasSrc := copySourceBasePath(info, arg)
+			if !hasSrc || !a.path.hasStrictPrefix(srcBase) {
+				continue
+			}
+			dstBase := bareVarPath(pb.param)
+			rebased, ok := dstBase.appendSuffix(a.path, len(srcBase.segs))
+			if !ok || !isPtrOrMapType(rebased.typ) {
+				continue
+			}
+			prefs := rebased.strictPointerPrefixes()
+			prefSafe := make([]bool, len(prefs))
+			for k, pref := range prefs {
+				switch {
+				case len(pref.segs) == 0:
+					if guaranteedNonNilOrigin(info, pb.arg) != "" {
+						prefSafe[k] = true
+					} else if isPointerType(srcBase.typ) {
+						prefSafe[k] = c.isPrefixSafeOnAlias(*a, srcBase)
+					}
+				default:
+					srcSegLen := len(srcBase.segs) + len(pref.segs)
+					prefSafe[k] = c.isPrefixSafeAtSegLen(*a, srcSegLen)
+				}
+			}
+			addInheritable(trackedAlias{
+				path:        rebased,
+				prefixes:    prefs,
+				prefixSafe:  prefSafe,
+				invalidated: a.invalidated,
+			})
 		}
 	}
 	if len(inheritable) == 0 {
@@ -5336,58 +5671,131 @@ func (c *postUseCollector) collectInheritableClosure(lit *ast.FuncLit, state *po
 		c.sawInheritableClosureUse = true
 	}
 
-	childNonNil := make(map[pathID]bool)
-	for id := range state.nonNilPaths {
-		gp := c.ctx.paths.get(id)
-		if len(gp.segs) == 0 && gp.root != nil && !isPackageScopeVar(gp.root) &&
-			canInheritVarInClosure(gp.root, lit, c.activeLoops, c.curScope) {
-			childNonNil[id] = true
-		}
-	}
-	childIndepNonNil := make(map[pathID]bool)
-	for id := range state.indepNonNil {
-		gp := c.ctx.paths.get(id)
-		if len(gp.segs) == 0 && gp.root != nil && !isPackageScopeVar(gp.root) &&
-			canInheritVarInClosure(gp.root, lit, c.activeLoops, c.curScope) {
-			childIndepNonNil[id] = true
-		}
-	}
-	canInheritVar := func(v *types.Var) bool {
-		return v != nil && !isPackageScopeVar(v) && canInheritVarInClosure(v, lit, c.activeLoops, c.curScope)
-	}
-	canInheritBarePath := func(id pathID) bool {
-		gp := c.ctx.paths.get(id)
-		return len(gp.segs) == 0 && canInheritVar(gp.root)
-	}
+	var childNonNil map[pathID]bool
+	var childIndepNonNil map[pathID]bool
+	var childKnownNil map[pathID]bool
 	var childBoolLinks map[*types.Var]*boolGuardLink
-	for v, link := range state.boolNilLinks {
-		if !canInheritVar(v) {
-			continue
-		}
-		if filtered := filterBoolGuardLink(c.ctx.paths, link, canInheritBarePath, canInheritVar); filtered != nil {
-			if childBoolLinks == nil {
-				childBoolLinks = make(map[*types.Var]*boolGuardLink)
-			}
-			childBoolLinks[v] = filtered
-		}
-	}
 	var childErrLinks map[pathID]*types.Var
-	for id, ev := range state.errLinks {
-		if canInheritBarePath(id) && canInheritVar(ev) {
-			if childErrLinks == nil {
-				childErrLinks = make(map[pathID]*types.Var)
+	var childEqAliases eqPartition
+	if isSyncIIFE {
+		childNonNil = maps.Clone(state.nonNilPaths)
+		if childNonNil == nil {
+			childNonNil = make(map[pathID]bool)
+		}
+		childIndepNonNil = maps.Clone(state.indepNonNil)
+		if childIndepNonNil == nil {
+			childIndepNonNil = make(map[pathID]bool)
+		}
+		childKnownNil = maps.Clone(state.knownNilPaths)
+		if childKnownNil == nil {
+			childKnownNil = make(map[pathID]bool)
+		}
+		childBoolLinks = maps.Clone(state.boolNilLinks)
+		childErrLinks = maps.Clone(state.errLinks)
+		childEqAliases = state.eqAliases.clone()
+	} else {
+		childNonNil = make(map[pathID]bool)
+		for id := range state.nonNilPaths {
+			if canInheritBarePath(id) {
+				childNonNil[id] = true
 			}
-			childErrLinks[id] = ev
+		}
+		childIndepNonNil = make(map[pathID]bool)
+		for id := range state.indepNonNil {
+			if canInheritBarePath(id) {
+				childIndepNonNil[id] = true
+			}
+		}
+		childKnownNil = make(map[pathID]bool)
+		for id := range state.knownNilPaths {
+			if canInheritBarePath(id) {
+				childKnownNil[id] = true
+			}
+		}
+		for v, link := range state.boolNilLinks {
+			if !canInheritVar(v) {
+				continue
+			}
+			if filtered := filterBoolGuardLink(c.ctx.paths, link, canInheritBarePath, canInheritVar); filtered != nil {
+				if childBoolLinks == nil {
+					childBoolLinks = make(map[*types.Var]*boolGuardLink)
+				}
+				childBoolLinks[v] = filtered
+			}
+		}
+		for id, ev := range state.errLinks {
+			if canInheritBarePath(id) && canInheritVar(ev) {
+				if childErrLinks == nil {
+					childErrLinks = make(map[pathID]*types.Var)
+				}
+				childErrLinks[id] = ev
+			}
+		}
+		// Policy [R-CLOSURE]: non-IIFE closures keep must-equal pairs (a, b)
+		// where BOTH a and b are inheritable captured bare locals.
+		childEqAliases = filterEqPartition(state.eqAliases, canInheritBarePath)
+	}
+
+	// Seed direct FuncLit call parameters into child flow state.
+	for _, pb := range paramBindings {
+		paramPath := bareVarPath(pb.param)
+		paramID := c.ctx.paths.bareVar(pb.param)
+		if isPtrOrMapType(paramPath.typ) {
+			if c.isExprFlowNonNil(pb.arg, state.nonNilPaths) {
+				childNonNil[paramID] = true
+			}
+			if c.isExprFlowNonNil(pb.arg, state.indepNonNil) {
+				childIndepNonNil[paramID] = true
+			}
+			if c.isExprFlowKnownNil(pb.arg, state.knownNilPaths) && !childNonNil[paramID] {
+				childKnownNil[paramID] = true
+			}
+		}
+		if isSyncIIFE {
+			if cl := extractStructCompositeLit(info, pb.arg); cl != nil {
+				markCompositeLitNonNilPaths(info, c.ctx.paths, paramPath, cl, childNonNil)
+				markCompositeLitNonNilPaths(info, c.ctx.paths, paramPath, cl, childIndepNonNil)
+			} else if srcBase, hasSrc := copySourceBasePath(info, pb.arg); hasSrc {
+				for id := range state.nonNilPaths {
+					if gp := c.ctx.paths.get(id); gp.hasStrictPrefix(srcBase) {
+						if rebased, ok := paramPath.appendSuffix(gp, len(srcBase.segs)); ok {
+							childNonNil[c.ctx.paths.intern(rebased)] = true
+						}
+					}
+				}
+				for id := range state.indepNonNil {
+					if gp := c.ctx.paths.get(id); gp.hasStrictPrefix(srcBase) {
+						if rebased, ok := paramPath.appendSuffix(gp, len(srcBase.segs)); ok {
+							childIndepNonNil[c.ctx.paths.intern(rebased)] = true
+						}
+					}
+				}
+			}
+		}
+		if src, srcOK := resolveEqCopyPath(info, pb.arg); srcOK &&
+			isPtrOrMapType(paramPath.typ) == isPtrOrMapType(src.typ) &&
+			isStructType(paramPath.typ) == isStructType(src.typ) {
+			if isSyncIIFE || (len(src.segs) == 0 && canInheritVar(src.root)) {
+				srcID := c.ctx.paths.intern(src)
+				preEq := childEqAliases.clone()
+				linkEqPartitionGroupWithOrigins(&childEqAliases, []pathID{paramID, srcID}, map[pathID]pathID{
+					paramID: srcID,
+					srcID:   srcID,
+				}, preEq)
+			}
 		}
 	}
+
 	closureState := &postFlowState{
-		aliases:      inheritable,
-		closures:     maps.Clone(state.closures),
-		addrAliases:  maps.Clone(state.addrAliases),
-		nonNilPaths:  childNonNil,
-		indepNonNil:  childIndepNonNil,
-		boolNilLinks: childBoolLinks,
-		errLinks:     childErrLinks,
+		aliases:       inheritable,
+		closures:      maps.Clone(state.closures),
+		addrAliases:   maps.Clone(state.addrAliases),
+		nonNilPaths:   childNonNil,
+		indepNonNil:   childIndepNonNil,
+		knownNilPaths: childKnownNil,
+		boolNilLinks:  childBoolLinks,
+		errLinks:      childErrLinks,
+		eqAliases:     childEqAliases,
 	}
 
 	savedScope := c.curScope
@@ -5531,6 +5939,11 @@ func (c *postUseCollector) invalidateByAddrPath(addrPath guardPath, state *postF
 			delete(state.indepNonNil, id)
 		}
 	}
+	for id := range state.knownNilPaths {
+		if pathInvalidatedByWriteTargets(c.ctx.paths.get(id), targets) {
+			delete(state.knownNilPaths, id)
+		}
+	}
 	for i := range state.aliases {
 		a := &state.aliases[i]
 		if a.stopped {
@@ -5640,6 +6053,12 @@ func (c *postUseCollector) invalidateStrictSubPathsByVar(targetVar *types.Var, s
 			delete(state.indepNonNil, id)
 		}
 	}
+	for id := range state.knownNilPaths {
+		gp := c.ctx.paths.get(id)
+		if gp.hasStrictPrefix(bare) || gp.usesIndexKeyPrefix(bare) {
+			delete(state.knownNilPaths, id)
+		}
+	}
 	for i := range state.aliases {
 		a := &state.aliases[i]
 		if a.stopped {
@@ -5679,6 +6098,11 @@ func (c *postUseCollector) applyCallInvalidation(
 	for id := range state.indepNonNil {
 		if mapMutationCallMayInvalidateTargetWithEq(info, c.ctx.paths, preEq, call, c.ctx.paths.get(id)) {
 			delete(state.indepNonNil, id)
+		}
+	}
+	for id := range state.knownNilPaths {
+		if mapMutationCallMayInvalidateTargetWithEq(info, c.ctx.paths, preEq, call, c.ctx.paths.get(id)) {
+			delete(state.knownNilPaths, id)
 		}
 	}
 	for i := range state.aliases {
@@ -5821,6 +6245,7 @@ func (c *postUseCollector) applyRangeHeaderInvalidation(rs *ast.RangeStmt, state
 		preEq := state.eqAliases.clone()
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, nil, false, state.nonNilPaths)
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, nil, false, state.indepNonNil)
+		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, nil, false, state.knownNilPaths)
 		killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, nil, state.boolNilLinks)
 		killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, nil, state.errLinks)
 		killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, &state.eqAliases)
@@ -5917,6 +6342,7 @@ func (c *postUseCollector) applyNodeInvalidationToState(
 				}
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, rhsExpr, isDirect && rhsNonNil, state.nonNilPaths)
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, rhsExpr, isDirect && rhsNonNil, state.indepNonNil)
+				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, rhsExpr, false, state.knownNilPaths)
 				killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, rhsExpr, state.boolNilLinks)
 				killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, l, rhsExpr, state.errLinks)
 				killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, &state.eqAliases)
@@ -5942,6 +6368,7 @@ func (c *postUseCollector) applyNodeInvalidationToState(
 			preEq := state.eqAliases.clone()
 			killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, x.X, nil, false, state.nonNilPaths)
 			killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, x.X, nil, false, state.indepNonNil)
+			killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, x.X, nil, false, state.knownNilPaths)
 			killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, x.X, nil, state.boolNilLinks)
 			killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, x.X, nil, state.errLinks)
 			killEqPartitionForAssignLHS(info, scope, c.ctx.paths, x.X, &state.eqAliases)
@@ -5982,21 +6409,25 @@ func (c *postUseCollector) computeLoopHeadState(
 	loop ast.Node,
 	bodyState *postFlowState,
 	includeRangeMapEntry bool,
-) (map[pathID]bool, map[pathID]bool, map[*types.Var]*boolGuardLink, map[pathID]*types.Var, eqPartition) {
+) (map[pathID]bool, map[pathID]bool, map[pathID]bool, map[*types.Var]*boolGuardLink, map[pathID]*types.Var, eqPartition) {
 	probe := &postFlowState{
-		closures:     bodyState.closures,
-		addrAliases:  bodyState.addrAliases,
-		nonNilPaths:  maps.Clone(bodyState.nonNilPaths),
-		indepNonNil:  maps.Clone(bodyState.indepNonNil),
-		boolNilLinks: maps.Clone(bodyState.boolNilLinks),
-		errLinks:     maps.Clone(bodyState.errLinks),
-		eqAliases:    bodyState.eqAliases.clone(),
+		closures:      bodyState.closures,
+		addrAliases:   bodyState.addrAliases,
+		nonNilPaths:   maps.Clone(bodyState.nonNilPaths),
+		indepNonNil:   maps.Clone(bodyState.indepNonNil),
+		knownNilPaths: maps.Clone(bodyState.knownNilPaths),
+		boolNilLinks:  maps.Clone(bodyState.boolNilLinks),
+		errLinks:      maps.Clone(bodyState.errLinks),
+		eqAliases:     bodyState.eqAliases.clone(),
 	}
 	if probe.nonNilPaths == nil {
 		probe.nonNilPaths = make(map[pathID]bool)
 	}
 	if probe.indepNonNil == nil {
 		probe.indepNonNil = make(map[pathID]bool)
+	}
+	if probe.knownNilPaths == nil {
+		probe.knownNilPaths = make(map[pathID]bool)
 	}
 	switch s := loop.(type) {
 	case *ast.ForStmt:
@@ -6009,13 +6440,14 @@ func (c *postUseCollector) computeLoopHeadState(
 				for _, mid := range expandEqPathsWithPrefixes(c.ctx.paths, probe.eqAliases, c.ctx.paths.intern(mapPath)) {
 					probe.nonNilPaths[mid] = true
 					probe.indepNonNil[mid] = true
+					delete(probe.knownNilPaths, mid)
 				}
 			}
 		}
 		c.applyRangeHeaderInvalidation(s, probe)
 		c.applyNodeInvalidationToState(s.Body, probe, false, false, nil, nil)
 	}
-	return probe.nonNilPaths, probe.indepNonNil, probe.boolNilLinks, probe.errLinks, probe.eqAliases
+	return probe.nonNilPaths, probe.indepNonNil, probe.knownNilPaths, probe.boolNilLinks, probe.errLinks, probe.eqAliases
 }
 
 // applyLoopBackEdgeInvalidation computes flow-sensitive back-edge and break-edge
@@ -6030,6 +6462,7 @@ func (c *postUseCollector) applyLoopBackEdgeInvalidation(
 	bodyState *postFlowState,
 	headNonNil map[pathID]bool,
 	headIndepNonNil map[pathID]bool,
+	headKnownNil map[pathID]bool,
 	headBoolLinks map[*types.Var]*boolGuardLink,
 	headErrLinks map[pathID]*types.Var,
 	headEq eqPartition,
@@ -6051,11 +6484,11 @@ func (c *postUseCollector) applyLoopBackEdgeInvalidation(
 		c:          c,
 		base:       bodyState,
 		loopLabel:  loopLabel,
-		backEdge:   newLoopDirtyState(bodyState, nil, nil, nil, nil, eqPartition{}),
-		breakEdge:  newLoopDirtyState(bodyState, nil, nil, nil, nil, eqPartition{}),
+		backEdge:   newLoopDirtyState(bodyState, nil, nil, nil, nil, nil, eqPartition{}),
+		breakEdge:  newLoopDirtyState(bodyState, nil, nil, nil, nil, nil, eqPartition{}),
 		breakStack: []loopBreakTarget{{label: loopLabel, collector: loopBreakCol}},
 	}
-	cur := newLoopDirtyState(bodyState, headNonNil, headIndepNonNil, headBoolLinks, headErrLinks, headEq)
+	cur := newLoopDirtyState(bodyState, headNonNil, headIndepNonNil, headKnownNil, headBoolLinks, headErrLinks, headEq)
 
 	switch s := loop.(type) {
 	case *ast.ForStmt:
@@ -6120,12 +6553,13 @@ func (c *postUseCollector) applyPostLoopDirtyToState(
 	state *postFlowState,
 	headNonNil map[pathID]bool,
 	headIndepNonNil map[pathID]bool,
+	headKnownNil map[pathID]bool,
 	headBoolLinks map[*types.Var]*boolGuardLink,
 	headErrLinks map[pathID]*types.Var,
 	headEq eqPartition,
 ) {
 	info := c.ctx.pkg.TypesInfo
-	postDirty := newLoopDirtyState(state, nil, nil, nil, nil, eqPartition{})
+	postDirty := newLoopDirtyState(state, nil, nil, nil, nil, nil, eqPartition{})
 	switch s := loop.(type) {
 	case *ast.ForStmt:
 		if s.Cond != nil {
@@ -6133,6 +6567,7 @@ func (c *postUseCollector) applyPostLoopDirtyToState(
 				condFalseD := sim.backEdge.clone()
 				condFalseD.nonNilPaths = maps.Clone(headNonNil)
 				condFalseD.indepNonNil = maps.Clone(headIndepNonNil)
+				condFalseD.knownNilPaths = maps.Clone(headKnownNil)
 				condFalseD.boolNilLinks = maps.Clone(headBoolLinks)
 				condFalseD.errLinks = maps.Clone(headErrLinks)
 				condFalseD.eqAliases = headEq.clone()
@@ -6145,20 +6580,23 @@ func (c *postUseCollector) applyPostLoopDirtyToState(
 		postDirty.mergeDirtyOr(sim.breakEdge)
 		state.nonNilPaths = maps.Clone(headNonNil)
 		state.indepNonNil = maps.Clone(headIndepNonNil)
+		state.knownNilPaths = maps.Clone(headKnownNil)
 		state.boolNilLinks = maps.Clone(headBoolLinks)
 		state.errLinks = maps.Clone(headErrLinks)
 		state.eqAliases = headEq.clone()
 		if s.Cond != nil && !sim.sawBreak {
 			indepErrLinks := maps.Clone(state.errLinks)
 			indepEq := state.eqAliases.clone()
-			applyCondNonNilPaths(info, c.ctx.paths, s.Cond, false, state.indepNonNil, state.boolNilLinks, indepErrLinks, &indepEq, c.ctx.pkgNonNilVars)
-			applyCondNonNilPaths(info, c.ctx.paths, s.Cond, false, state.nonNilPaths, state.boolNilLinks, state.errLinks, &state.eqAliases, c.ctx.pkgNonNilVars)
+			indepKnownNil := maps.Clone(state.knownNilPaths)
+			applyCondNonNilPaths(info, c.ctx.paths, s.Cond, false, state.indepNonNil, indepKnownNil, state.boolNilLinks, indepErrLinks, &indepEq, c.ctx.pkgNonNilVars)
+			applyCondNonNilPaths(info, c.ctx.paths, s.Cond, false, state.nonNilPaths, state.knownNilPaths, state.boolNilLinks, state.errLinks, &state.eqAliases, c.ctx.pkgNonNilVars)
 		}
 	case *ast.RangeStmt:
 		postDirty.mergeDirtyOr(sim.backEdge)
 		postDirty.mergeDirtyOr(sim.breakEdge)
 		state.nonNilPaths = maps.Clone(headNonNil)
 		state.indepNonNil = maps.Clone(headIndepNonNil)
+		state.knownNilPaths = maps.Clone(headKnownNil)
 		state.boolNilLinks = maps.Clone(headBoolLinks)
 		state.errLinks = maps.Clone(headErrLinks)
 		state.eqAliases = headEq.clone()
@@ -6176,37 +6614,43 @@ type loopBreakTarget struct {
 }
 
 type loopDirtyState struct {
-	aliasDirty   []bool
-	prefixDirty  [][]bool
-	nonNilPaths  map[pathID]bool
-	indepNonNil  map[pathID]bool
-	boolNilLinks map[*types.Var]*boolGuardLink
-	errLinks     map[pathID]*types.Var
-	eqAliases    eqPartition
+	aliasDirty    []bool
+	prefixDirty   [][]bool
+	nonNilPaths   map[pathID]bool
+	indepNonNil   map[pathID]bool
+	knownNilPaths map[pathID]bool
+	boolNilLinks  map[*types.Var]*boolGuardLink
+	errLinks      map[pathID]*types.Var
+	eqAliases     eqPartition
 }
 
 func newLoopDirtyState(
 	state *postFlowState,
 	nonNilPaths map[pathID]bool,
 	indepNonNil map[pathID]bool,
+	knownNilPaths map[pathID]bool,
 	boolNilLinks map[*types.Var]*boolGuardLink,
 	errLinks map[pathID]*types.Var,
 	eqAliases eqPartition,
 ) *loopDirtyState {
 	out := &loopDirtyState{
-		aliasDirty:   make([]bool, len(state.aliases)),
-		prefixDirty:  make([][]bool, len(state.aliases)),
-		nonNilPaths:  maps.Clone(nonNilPaths),
-		indepNonNil:  maps.Clone(indepNonNil),
-		boolNilLinks: maps.Clone(boolNilLinks),
-		errLinks:     maps.Clone(errLinks),
-		eqAliases:    eqAliases.clone(),
+		aliasDirty:    make([]bool, len(state.aliases)),
+		prefixDirty:   make([][]bool, len(state.aliases)),
+		nonNilPaths:   maps.Clone(nonNilPaths),
+		indepNonNil:   maps.Clone(indepNonNil),
+		knownNilPaths: maps.Clone(knownNilPaths),
+		boolNilLinks:  maps.Clone(boolNilLinks),
+		errLinks:      maps.Clone(errLinks),
+		eqAliases:     eqAliases.clone(),
 	}
 	if out.nonNilPaths == nil {
 		out.nonNilPaths = make(map[pathID]bool)
 	}
 	if out.indepNonNil == nil {
 		out.indepNonNil = make(map[pathID]bool)
+	}
+	if out.knownNilPaths == nil {
+		out.knownNilPaths = make(map[pathID]bool)
 	}
 	for i, a := range state.aliases {
 		if len(a.prefixes) > 0 {
@@ -6218,19 +6662,23 @@ func newLoopDirtyState(
 
 func (d *loopDirtyState) clone() *loopDirtyState {
 	out := &loopDirtyState{
-		aliasDirty:   slices.Clone(d.aliasDirty),
-		prefixDirty:  make([][]bool, len(d.prefixDirty)),
-		nonNilPaths:  maps.Clone(d.nonNilPaths),
-		indepNonNil:  maps.Clone(d.indepNonNil),
-		boolNilLinks: maps.Clone(d.boolNilLinks),
-		errLinks:     maps.Clone(d.errLinks),
-		eqAliases:    d.eqAliases.clone(),
+		aliasDirty:    slices.Clone(d.aliasDirty),
+		prefixDirty:   make([][]bool, len(d.prefixDirty)),
+		nonNilPaths:   maps.Clone(d.nonNilPaths),
+		indepNonNil:   maps.Clone(d.indepNonNil),
+		knownNilPaths: maps.Clone(d.knownNilPaths),
+		boolNilLinks:  maps.Clone(d.boolNilLinks),
+		errLinks:      maps.Clone(d.errLinks),
+		eqAliases:     d.eqAliases.clone(),
 	}
 	if out.nonNilPaths == nil {
 		out.nonNilPaths = make(map[pathID]bool)
 	}
 	if out.indepNonNil == nil {
 		out.indepNonNil = make(map[pathID]bool)
+	}
+	if out.knownNilPaths == nil {
+		out.knownNilPaths = make(map[pathID]bool)
 	}
 	for i, p := range d.prefixDirty {
 		out.prefixDirty[i] = slices.Clone(p)
@@ -6257,6 +6705,7 @@ func (d *loopDirtyState) mergeOr(paths *pathTable, other *loopDirtyState) {
 	d.errLinks = joinErrLinks(d.errLinks, other.errLinks, d.nonNilPaths, other.nonNilPaths)
 	d.nonNilPaths = intersectNonNilPaths(d.nonNilPaths, other.nonNilPaths)
 	d.indepNonNil = intersectNonNilPaths(d.indepNonNil, other.indepNonNil)
+	d.knownNilPaths = intersectNonNilPaths(d.knownNilPaths, other.knownNilPaths)
 	d.eqAliases = intersectEqPartitions(d.eqAliases, other.eqAliases)
 }
 
@@ -6296,6 +6745,7 @@ func (sim *loopBackEdgeSim) probeInto(d *loopDirtyState, fn func(*postFlowState)
 	probe := sim.base.clone()
 	probe.nonNilPaths = maps.Clone(d.nonNilPaths)
 	probe.indepNonNil = maps.Clone(d.indepNonNil)
+	probe.knownNilPaths = maps.Clone(d.knownNilPaths)
 	probe.boolNilLinks = maps.Clone(d.boolNilLinks)
 	probe.errLinks = maps.Clone(d.errLinks)
 	probe.eqAliases = d.eqAliases.clone()
@@ -6308,6 +6758,7 @@ func (sim *loopBackEdgeSim) probeInto(d *loopDirtyState, fn func(*postFlowState)
 	fn(probe)
 	d.nonNilPaths = probe.nonNilPaths
 	d.indepNonNil = probe.indepNonNil
+	d.knownNilPaths = probe.knownNilPaths
 	d.boolNilLinks = probe.boolNilLinks
 	d.errLinks = probe.errLinks
 	d.eqAliases = probe.eqAliases
@@ -6340,8 +6791,9 @@ func (sim *loopBackEdgeSim) applyCondDirty(cond ast.Expr, condTrue bool, d *loop
 	info := sim.c.ctx.pkg.TypesInfo
 	eqL := eqLookupFromPartition(d.eqAliases)
 	knownBaseline := knownNonNilFromMap(sim.c.ctx.paths, d.nonNilPaths, sim.c.ctx.pkgNonNilVars, d.eqAliases)
+	knownNil := knownNilFromMap(sim.c.ctx.paths, d.knownNilPaths, d.eqAliases)
 	impliedNonNil := make(map[pathID]bool)
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, sim.c.ctx.paths, d.boolNilLinks, knownBaseline, eqL) {
+	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, sim.c.ctx.paths, d.boolNilLinks, knownBaseline, knownNil, eqL) {
 		for _, mid := range expandEqPathsWithPrefixes(sim.c.ctx.paths, d.eqAliases, sim.c.ctx.paths.intern(gp)) {
 			impliedNonNil[mid] = true
 		}
@@ -6362,8 +6814,9 @@ func (sim *loopBackEdgeSim) applyCondDirty(cond ast.Expr, condTrue bool, d *loop
 	impliedErrorsAs := collectCondImpliedErrorsAsTargets(info, cond, condTrue, d.boolNilLinks)
 	indepErrLinks := maps.Clone(d.errLinks)
 	indepEq := d.eqAliases.clone()
-	applyCondNonNilPaths(info, sim.c.ctx.paths, cond, condTrue, d.indepNonNil, d.boolNilLinks, indepErrLinks, &indepEq, sim.c.ctx.pkgNonNilVars)
-	applyCondNonNilPaths(info, sim.c.ctx.paths, cond, condTrue, d.nonNilPaths, d.boolNilLinks, d.errLinks, &d.eqAliases, sim.c.ctx.pkgNonNilVars)
+	indepKnownNil := maps.Clone(d.knownNilPaths)
+	applyCondNonNilPaths(info, sim.c.ctx.paths, cond, condTrue, d.indepNonNil, indepKnownNil, d.boolNilLinks, indepErrLinks, &indepEq, sim.c.ctx.pkgNonNilVars)
+	applyCondNonNilPaths(info, sim.c.ctx.paths, cond, condTrue, d.nonNilPaths, d.knownNilPaths, d.boolNilLinks, d.errLinks, &d.eqAliases, sim.c.ctx.pkgNonNilVars)
 	if len(mayMatchAllErrorsAs) > 0 {
 		sim.probeInto(d, func(probe *postFlowState) {
 			for _, ptrVar := range mayMatchAllErrorsAs {
@@ -6377,7 +6830,10 @@ func (sim *loopBackEdgeSim) applyCondDirty(cond ast.Expr, condTrue bool, d *loop
 	for _, ptrVar := range impliedErrorsAs {
 		impliedNonNil[sim.c.ctx.paths.bareVar(ptrVar)] = true
 	}
-	if pairs := collectCondEqualPointerPairs(info, cond, condTrue); len(pairs) > 0 {
+	for _, pairs := range [][][2]guardPath{
+		collectCondEqualPointerPairs(info, cond, condTrue),
+		collectCondUnequalPointerPairs(info, cond, condTrue),
+	} {
 		for _, pair := range pairs {
 			for _, side := range pair {
 				for _, mid := range expandEqPathsWithPrefixes(sim.c.ctx.paths, d.eqAliases, sim.c.ctx.paths.intern(side)) {
@@ -6493,19 +6949,24 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 		}
 		var rhsFlowNonNil []bool
 		var rhsIndepNonNil []bool
+		var rhsKnownNil []bool
 		var preBoolLinks map[*types.Var]*boolGuardLink
 		var preIndepKnown func(guardPath) bool
+		var preKnownNil func(guardPath) bool
 		preEq := d.eqAliases.clone()
 		var eqBindings []directCopyEqBinding
 		if isDirect {
 			rhsFlowNonNil = make([]bool, len(s.Rhs))
 			rhsIndepNonNil = make([]bool, len(s.Rhs))
+			rhsKnownNil = make([]bool, len(s.Rhs))
 			for i, rhs := range s.Rhs {
 				rhsFlowNonNil[i] = sim.c.isExprFlowNonNil(rhs, d.nonNilPaths)
 				rhsIndepNonNil[i] = sim.c.isExprFlowNonNil(rhs, d.indepNonNil)
+				rhsKnownNil[i] = sim.c.isExprFlowKnownNil(rhs, d.knownNilPaths)
 			}
 			preBoolLinks = maps.Clone(d.boolNilLinks)
 			preIndepKnown = knownNonNilFromMap(sim.c.ctx.paths, d.indepNonNil, sim.c.ctx.pkgNonNilVars, preEq)
+			preKnownNil = knownNilFromMap(sim.c.ctx.paths, d.knownNilPaths, preEq)
 			eqBindings = collectDirectCopyEqBindings(
 				info, scope, sim.c.ctx.paths, preEq, s.Lhs, s.Rhs,
 				func(id pathID) []pathID { return eqPartitionSorted(preEq, id) },
@@ -6516,10 +6977,12 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			var rhsExpr ast.Expr
 			rhsNonNil := false
 			rhsIndep := false
+			rhsNil := false
 			if isDirect {
 				rhsExpr = s.Rhs[i]
 				rhsNonNil = rhsFlowNonNil[i]
 				rhsIndep = rhsIndepNonNil[i]
+				rhsNil = rhsKnownNil[i]
 				if isEscapingAssignLHS(lhs) {
 					sim.probeInto(d, func(probe *postFlowState) {
 						sim.c.applyEscapingExprInvalidation(rhsExpr, probe)
@@ -6542,6 +7005,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			rhsLit := extractStructCompositeLit(info, rhsExpr)
 			updateNonNilPathsForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, lhs, rhsExpr, rhsNonNil, writeTargets, starBases, d.nonNilPaths)
 			updateNonNilPathsForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, lhs, rhsExpr, rhsIndep, writeTargets, starBases, d.indepNonNil)
+			updateKnownNilPathsForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, lhs, rhsExpr, rhsNil && !rhsNonNil, writeTargets, starBases, d.knownNilPaths)
 			killBoolNilLinksForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, lhs, rhsExpr, d.boolNilLinks)
 			killErrLinksForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, lhs, rhsExpr, d.errLinks)
 			killEqPartitionForAssignLHS(info, scope, sim.c.ctx.paths, lhs, &d.eqAliases)
@@ -6581,7 +7045,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			}
 		}
 		if isDirect {
-			recordBoolNilLinksForDirectAssignWithKnown(info, scope, sim.c.ctx.paths, preEq, s.Lhs, s.Rhs, preBoolLinks, preIndepKnown, &d.boolNilLinks)
+			recordBoolNilLinksForDirectAssignWithKnown(info, scope, sim.c.ctx.paths, preEq, s.Lhs, s.Rhs, preBoolLinks, preIndepKnown, preKnownNil, &d.boolNilLinks)
 			applyDirectCopyEqBindings(info, scope, sim.c.ctx.paths, preEq, s.Lhs, eqBindings, func(group []pathID, origins map[pathID]pathID) {
 				linkEqPartitionGroupWithOrigins(&d.eqAliases, group, origins, preEq)
 			})
@@ -6603,6 +7067,14 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			if !ok {
 				continue
 			}
+			if len(vs.Values) == 0 {
+				for _, name := range vs.Names {
+					if v, ok := isPtrOrMapVar(info, name); ok {
+						d.knownNilPaths[sim.c.ctx.paths.bareVar(v)] = true
+					}
+				}
+				continue
+			}
 			for _, val := range vs.Values {
 				sim.applyNodeDirty(val, d)
 			}
@@ -6610,13 +7082,16 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 				preBoolLinks := maps.Clone(d.boolNilLinks)
 				preEq := d.eqAliases.clone()
 				preIndepKnown := knownNonNilFromMap(sim.c.ctx.paths, d.indepNonNil, sim.c.ctx.pkgNonNilVars, preEq)
+				preKnownNil := knownNilFromMap(sim.c.ctx.paths, d.knownNilPaths, preEq)
 				lhs := make([]ast.Expr, len(vs.Names))
 				rhsNonNil := make([]bool, len(vs.Values))
 				rhsIndep := make([]bool, len(vs.Values))
+				rhsNil := make([]bool, len(vs.Values))
 				for i, val := range vs.Values {
 					lhs[i] = vs.Names[i]
 					rhsNonNil[i] = sim.c.isExprFlowNonNil(val, d.nonNilPaths)
 					rhsIndep[i] = sim.c.isExprFlowNonNil(val, d.indepNonNil)
+					rhsNil[i] = sim.c.isExprFlowKnownNil(val, d.knownNilPaths)
 				}
 				eqBindings := collectDirectCopyEqBindings(
 					info, scope, sim.c.ctx.paths, preEq, lhs, vs.Values,
@@ -6632,6 +7107,9 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 						if rhsIndep[i] {
 							d.indepNonNil[id] = true
 						}
+						if rhsNil[i] && !rhsNonNil[i] {
+							d.knownNilPaths[id] = true
+						}
 					}
 					if lit := extractStructCompositeLit(info, vs.Values[i]); lit != nil {
 						if bp, ok := structAssignTargetPath(info, name); ok {
@@ -6640,7 +7118,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 						}
 					}
 				}
-				recordBoolNilLinksForDirectAssignWithKnown(info, scope, sim.c.ctx.paths, preEq, lhs, vs.Values, preBoolLinks, preIndepKnown, &d.boolNilLinks)
+				recordBoolNilLinksForDirectAssignWithKnown(info, scope, sim.c.ctx.paths, preEq, lhs, vs.Values, preBoolLinks, preIndepKnown, preKnownNil, &d.boolNilLinks)
 				applyDirectCopyEqBindings(info, scope, sim.c.ctx.paths, preEq, lhs, eqBindings, func(group []pathID, origins map[pathID]pathID) {
 					linkEqPartitionGroupWithOrigins(&d.eqAliases, group, origins, preEq)
 				})
@@ -6901,10 +7379,6 @@ func nodeHasUnprotectedUse(info *types.Info, node ast.Node, target guardPath) bo
 
 func stmtListExitsEarly(info *types.Info, stmts []ast.Stmt) bool {
 	return stmtListExitsEarlyMode(info, stmts, true)
-}
-
-func stmtListExitsWithoutContinue(info *types.Info, stmts []ast.Stmt) bool {
-	return stmtListExitsEarlyMode(info, stmts, false)
 }
 
 func stmtListExitsEarlyMode(info *types.Info, stmts []ast.Stmt, countContinue bool) bool {
@@ -7785,18 +8259,226 @@ func classifyFailedClosureCaptureWrites(
 	return hasExplicitNil, hasNonNilWrite
 }
 
+func hasSyncIIFE(scope *funcScopeInfo, lit *ast.FuncLit) bool {
+	if scope == nil || lit == nil {
+		return false
+	}
+	_, ok := scope.syncIIFEs[lit]
+	return ok
+}
+
+type funcLitParamArg struct {
+	param *types.Var
+	arg   ast.Expr
+}
+
+// matchDirectFuncLitParamArgs pairs each named non-variadic parameter of fnType
+// with its corresponding call-site argument expression, skipping blank/unnamed
+// parameters, variadic `...` parameters, and single-argument multi-return
+// tuple forwarding calls (Policy [R-CLOSURE]).
+func matchDirectFuncLitParamArgs(info *types.Info, fnType *ast.FuncType, args []ast.Expr) []funcLitParamArg {
+	if info == nil || fnType == nil || fnType.Params == nil || len(args) == 0 {
+		return nil
+	}
+	if len(args) == 1 {
+		if _, isTuple := info.TypeOf(args[0]).(*types.Tuple); isTuple {
+			return nil
+		}
+	}
+	var out []funcLitParamArg
+	argIdx := 0
+	for _, field := range fnType.Params.List {
+		if _, isEllipsis := field.Type.(*ast.Ellipsis); isEllipsis {
+			break
+		}
+		if len(field.Names) == 0 {
+			argIdx++
+			continue
+		}
+		for _, name := range field.Names {
+			if argIdx >= len(args) {
+				return out
+			}
+			arg := args[argIdx]
+			argIdx++
+			if name == nil || name.Name == "_" {
+				continue
+			}
+			v, ok := info.Defs[name].(*types.Var)
+			if !ok {
+				v, ok = info.ObjectOf(name).(*types.Var)
+			}
+			if ok && v != nil && v.Type() != nil {
+				out = append(out, funcLitParamArg{param: v, arg: arg})
+			}
+		}
+	}
+	return out
+}
+
+// seedDirectFuncLitParamFacts initializes each parameter of a directly invoked
+// FuncLit (`func(params){...}(args)`, `go func(params){...}(args)`,
+// `defer func(params){...}(args)`) from its corresponding call-site argument
+// under [R-COPY] (Policy [R-CLOSURE]).
+func seedDirectFuncLitParamFacts(
+	ctx *fileGuardCtx,
+	lit *ast.FuncLit,
+	args []ast.Expr,
+	enclosingFacts map[pathID]ptrFacts,
+	childFacts map[pathID]ptrFacts,
+	isSyncIIFE bool,
+) {
+	if lit == nil || len(args) == 0 {
+		return
+	}
+	info := ctx.pkg.TypesInfo
+	bindings := matchDirectFuncLitParamArgs(info, lit.Type, args)
+	if len(bindings) == 0 {
+		return
+	}
+	canInheritVar := func(v *types.Var) bool {
+		return v != nil && !isPackageScopeVar(v) && canInheritVarInClosure(v, lit, ctx.activeLoops, ctx.funcScope)
+	}
+	canInheritBarePath := func(id pathID) bool {
+		gp := ctx.paths.get(id)
+		return len(gp.segs) == 0 && canInheritVar(gp.root)
+	}
+	preBoolLinks := factsBoolNilLinks(ctx.paths, enclosingFacts)
+	preKnownNonNil := knownNonNilFromFacts(ctx, enclosingFacts)
+	preKnownNil := knownNilFromFacts(ctx, enclosingFacts)
+	depthOK := func(gp guardPath) bool {
+		return len(gp.segs) == 0 || effectivePathDepth(ctx, gp, enclosingFacts) <= maxTrackedPathDepth
+	}
+	for _, pb := range bindings {
+		paramPath := bareVarPath(pb.param)
+		paramID := ctx.paths.bareVar(pb.param)
+		if isPtrOrMapType(pb.param.Type()) {
+			argFact := evalAssignRHSFact(ctx, enclosingFacts, pb.arg)
+			if isSyncIIFE {
+				argFact.closureLits, argFact.addrTargets = evalAssignRHSClosuresAndAddrs(ctx, enclosingFacts, pb.arg)
+			}
+			if !argFact.isEmpty() {
+				childFacts[paramID] = argFact
+			}
+		} else if basic, isBasic := pb.param.Type().Underlying().(*types.Basic); isBasic && basic.Info()&types.IsBoolean != 0 {
+			if link := extractBoolGuardLinkWithKnown(info, pb.arg, ctx.paths, preBoolLinks, depthOK, preKnownNonNil, preKnownNil); link != nil {
+				if !isSyncIIFE {
+					link = filterBoolGuardLink(ctx.paths, link, canInheritBarePath, canInheritVar)
+				}
+				if link != nil {
+					pf := childFacts[paramID]
+					pf.boolLink = link
+					childFacts[paramID] = pf
+				}
+			}
+		} else if isSyncIIFE {
+			cl, addrs := evalAssignRHSClosuresAndAddrs(ctx, enclosingFacts, pb.arg)
+			if len(cl) > 0 || len(addrs) > 0 {
+				pf := childFacts[paramID]
+				pf.closureLits = cl
+				pf.addrTargets = addrs
+				childFacts[paramID] = pf
+			}
+		}
+
+		if isSyncIIFE {
+			if cl := extractStructCompositeLit(info, pb.arg); cl != nil {
+				propagateStructLitFields(ctx, childFacts, enclosingFacts, paramPath, cl)
+			} else if st := newStructElemType(info, pb.arg); st != nil {
+				markZeroStructFieldsNilEvidence(ctx, childFacts, paramPath, st)
+			} else if srcBase, hasSrc := copySourceBasePath(info, pb.arg); hasSrc {
+				srcDepth := effectivePathDepth(ctx, srcBase, enclosingFacts)
+				if srcDepth <= maxTrackedPathDepth {
+					srcExported := pathOriginExported(ctx, srcBase, enclosingFacts)
+					if srcBase.isMapLookup() {
+						srcDepth = 0
+						srcExported = false
+					}
+					if !isPtrOrMapType(paramPath.typ) && (srcDepth > 0 || srcExported) {
+						pf := childFacts[paramID]
+						pf.originExported = srcExported
+						pf.accumulatedDepth = srcDepth
+						childFacts[paramID] = pf
+					}
+					rebaseSubPathFacts(ctx, childFacts, enclosingFacts, paramPath, srcBase)
+				}
+			}
+		}
+
+		if src, srcOK := resolveEqCopyPath(info, pb.arg); srcOK &&
+			isPtrOrMapType(paramPath.typ) == isPtrOrMapType(src.typ) &&
+			isStructType(paramPath.typ) == isStructType(src.typ) &&
+			(len(src.segs) == 0 || effectivePathDepth(ctx, src, enclosingFacts) <= maxTrackedPathDepth) {
+			if isSyncIIFE || (len(src.segs) == 0 && canInheritVar(src.root)) {
+				srcID := ctx.paths.intern(src)
+				preEq := eqPartitionFromFacts(childFacts)
+				linkEqGroupWithOrigins(childFacts, []pathID{paramID, srcID}, map[pathID]pathID{
+					paramID: srcID,
+					srcID:   srcID,
+				}, preEq)
+			}
+		}
+	}
+}
+
 // seedClosureFacts computes the initial fact map for a nested FuncLit from its
-// enclosing facts, inheriting non-nil and active companion links for bare local
-// variables satisfying all three closure-inheritance invariants, dropping
-// must-equal copy-alias links on closure entry (Policy [R-CLOSURE]), and
-// applying post-creation write nil-evidence injection/downgrade when
-// inheritance fails (Policy [R-CLOSURE] / [R-DOWNGRADE]).
+// enclosing facts:
+//   - Direct synchronous IIFEs inherit ALL active enclosing tracked-path facts
+//     (depth 0..3, including compound paths and stable map lookups), companion
+//     links, and the full active must-equal partition inline (Policy [R-CLOSURE]).
+//   - Non-IIFE closures (`go`, `defer`, stored) inherit non-nil facts, companion
+//     links, and must-equal pairs (a, b) where both a and b are captured bare
+//     locals satisfying invariants 1..3, dropping compound-path and
+//     non-inheritable pairs, and applying post-creation write nil-evidence
+//     injection/downgrade when inheritance fails.
+//   - Direct FuncLit invocations with arguments (`func(params){...}(args)`,
+//     `go func(params){...}(args)`, `defer func(params){...}(args)`) bind each
+//     parameter from its call-site argument under [R-COPY].
 func seedClosureFacts(
 	ctx *fileGuardCtx,
 	lit *ast.FuncLit,
+	callArgs []ast.Expr,
 	enclosingFacts map[pathID]ptrFacts,
+	isSyncIIFE bool,
 ) map[pathID]ptrFacts {
 	child := make(map[pathID]ptrFacts)
+	if isSyncIIFE {
+		for id, pf := range enclosingFacts {
+			if isProvenNonNil(pf) {
+				child[id] = ptrFacts{
+					inheritedNonNil:  true,
+					originExported:   pf.originExported,
+					accumulatedDepth: pf.accumulatedDepth,
+					closureLits:      slices.Clone(pf.closureLits),
+					addrTargets:      slices.Clone(pf.addrTargets),
+					eqAliases:        slices.Clone(pf.eqAliases),
+					eqDiverged:       clonePeerDiverged(pf.eqDiverged),
+				}
+				continue
+			}
+			childPF := ptrFacts{
+				fromErrVar:       pf.fromErrVar,
+				fromAsTypeOk:     pf.fromAsTypeOk,
+				fromCommaOk:      pf.fromCommaOk,
+				boolLink:         pf.boolLink,
+				knownNil:         pf.knownNil,
+				localNilEvidence: pf.localNilEvidence,
+				originExported:   pf.originExported,
+				accumulatedDepth: pf.accumulatedDepth,
+				closureLits:      slices.Clone(pf.closureLits),
+				addrTargets:      slices.Clone(pf.addrTargets),
+				eqAliases:        slices.Clone(pf.eqAliases),
+				eqDiverged:       clonePeerDiverged(pf.eqDiverged),
+			}
+			if !childPF.isEmpty() {
+				child[id] = childPF
+			}
+		}
+		seedDirectFuncLitParamFacts(ctx, lit, callArgs, enclosingFacts, child, true)
+		seedNamedResultNilEvidence(ctx, lit.Type, child)
+		return child
+	}
+
 	seenBareVars := make(map[*types.Var]bool)
 	canInheritVar := func(v *types.Var) bool {
 		return v != nil && !isPackageScopeVar(v) && canInheritVarInClosure(v, lit, ctx.activeLoops, ctx.funcScope)
@@ -7804,6 +8486,21 @@ func seedClosureFacts(
 	canInheritBarePath := func(id pathID) bool {
 		gp := ctx.paths.get(id)
 		return len(gp.segs) == 0 && canInheritVar(gp.root)
+	}
+	filterInheritableEq := func(peers []pathID, diverged []eqPeerDiverged) ([]pathID, []eqPeerDiverged) {
+		if len(peers) == 0 {
+			return nil, nil
+		}
+		var kept []pathID
+		for _, peer := range peers {
+			if canInheritBarePath(peer) {
+				kept = append(kept, peer)
+			}
+		}
+		if len(kept) == 0 {
+			return nil, nil
+		}
+		return kept, filterPeerDiverged(diverged, kept)
 	}
 	for id, pf := range enclosingFacts {
 		gp := ctx.paths.get(id)
@@ -7816,12 +8513,15 @@ func seedClosureFacts(
 		canInheritTarget := len(gp.segs) == 0 && canInheritVarInClosure(gp.root, lit, ctx.activeLoops, ctx.funcScope)
 		if isProvenNonNil(pf) {
 			if canInheritTarget {
+				keptEq, keptDiv := filterInheritableEq(pf.eqAliases, pf.eqDiverged)
 				child[id] = ptrFacts{
 					inheritedNonNil:  true,
 					originExported:   pf.originExported,
 					accumulatedDepth: pf.accumulatedDepth,
 					closureLits:      slices.Clone(pf.closureLits),
 					addrTargets:      slices.Clone(pf.addrTargets),
+					eqAliases:        keptEq,
+					eqDiverged:       keptDiv,
 				}
 				continue
 			}
@@ -7842,9 +8542,11 @@ func seedClosureFacts(
 		childPF.originExported = pf.originExported
 		childPF.accumulatedDepth = pf.accumulatedDepth
 		if canInheritTarget {
+			childPF.knownNil = pf.knownNil
 			childPF.localNilEvidence = pf.localNilEvidence
 			childPF.closureLits = slices.Clone(pf.closureLits)
 			childPF.addrTargets = slices.Clone(pf.addrTargets)
+			childPF.eqAliases, childPF.eqDiverged = filterInheritableEq(pf.eqAliases, pf.eqDiverged)
 			if canInheritVar(pf.fromErrVar) {
 				childPF.fromErrVar = pf.fromErrVar
 			}
@@ -7894,6 +8596,7 @@ func seedClosureFacts(
 			}
 		}
 	}
+	seedDirectFuncLitParamFacts(ctx, lit, callArgs, enclosingFacts, child, false)
 	seedNamedResultNilEvidence(ctx, lit.Type, child)
 	return child
 }
@@ -7902,7 +8605,7 @@ func seedNamedResultNilEvidence(ctx *fileGuardCtx, fnType *ast.FuncType, facts m
 	namedResults, _ := collectNamedResultVars(ctx.pkg.TypesInfo, fnType)
 	for nr := range namedResults {
 		if isPtrOrMapType(nr.Type()) {
-			facts[ctx.paths.bareVar(nr)] = ptrFacts{localNilEvidence: true}
+			facts[ctx.paths.bareVar(nr)] = ptrFacts{localNilEvidence: true, knownNil: true}
 		}
 	}
 }
@@ -7916,10 +8619,10 @@ func canInheritVarInClosure(
 	if scope == nil || v == nil || lit == nil {
 		return false
 	}
-	// Policy §4: synchronous IIFEs are exempt from invariants 1 & 2; only
-	// invariant 3 (never address-taken in any enclosing scope) applies.
+	// Policy [R-CLOSURE]: direct synchronous IIFEs execute inline at their
+	// call site and inherit all active call-site facts.
 	if _, isDirectSyncIIFE := scope.syncIIFEs[lit]; isDirectSyncIIFE {
-		return !isVarAddrTaken(scope, v)
+		return true
 	}
 	isDirectSyncStored := scope.syncStoredLits[lit]
 	isDirectDeferOnly := scope.deferOnlyLits[lit]
@@ -7994,6 +8697,9 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 				escaping = isEscapingAssignLHS(s.Lhs[i])
 			}
 			applyClosureCallsInExpr(ctx, facts, rhs, callSiteNormal)
+			if escaping {
+				applyEscapingClosureExpr(ctx, facts, rhs)
+			}
 			invalidateAddrTakenVars(ctx, facts, rhs, escaping)
 		}
 		for _, lhs := range s.Lhs {
@@ -8033,7 +8739,7 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 			if len(vs.Values) == 0 {
 				for _, name := range vs.Names {
 					if v, ok := isPtrOrMapVar(info, name); ok {
-						facts[ctx.paths.bareVar(v)] = ptrFacts{localNilEvidence: true}
+						facts[ctx.paths.bareVar(v)] = ptrFacts{localNilEvidence: true, knownNil: true}
 					} else if v, ok := info.ObjectOf(name).(*types.Var); ok && v.Type() != nil {
 						if st, isStruct := v.Type().Underlying().(*types.Struct); isStruct {
 							markZeroStructFieldsNilEvidence(ctx, facts, bareVarPath(v), st)
@@ -8209,6 +8915,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 	if isDirectAssign {
 		preBoolLinks = factsBoolNilLinks(ctx.paths, facts)
 		preKnownNonNil := knownNonNilFromFacts(ctx, facts)
+		preKnownNil := knownNilFromFacts(ctx, facts)
 		depthOK := func(gp guardPath) bool {
 			return len(gp.segs) == 0 || effectivePathDepth(ctx, gp, facts) <= maxTrackedPathDepth
 		}
@@ -8221,7 +8928,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			rhsSnapshots[i] = evalAssignRHSFact(ctx, facts, r)
 			rhsClosures[i], rhsAddrs[i] = evalAssignRHSClosuresAndAddrs(ctx, facts, r)
 			if bv, isBool := isBoolVar(info, lhs[i]); isBool {
-				if link := extractBoolGuardLinkWithKnown(info, r, ctx.paths, preBoolLinks, depthOK, preKnownNonNil); link != nil {
+				if link := extractBoolGuardLinkWithKnown(info, r, ctx.paths, preBoolLinks, depthOK, preKnownNonNil, preKnownNil); link != nil {
 					pendingBoolLinks = append(pendingBoolLinks, pendingBoolNilLink{
 						boolVar: bv,
 						link:    link,
@@ -8351,7 +9058,7 @@ func evalAssignRHSClosuresAndAddrs(
 	rhs ast.Expr,
 ) ([]*ast.FuncLit, []pathID) {
 	info := ctx.pkg.TypesInfo
-	ur := unwrapParens(rhs)
+	ur := unwrapTransparentPtrConv(info, rhs)
 	switch e := ur.(type) {
 	case *ast.FuncLit:
 		return []*ast.FuncLit{e}, nil
@@ -8379,8 +9086,9 @@ func evalAssignRHSFact(ctx *fileGuardCtx, facts map[pathID]ptrFacts, rhs ast.Exp
 		return ptrFacts{nonNilOrigin: reason}
 	}
 	if isExplicitNilExpr(info, rhs) {
-		return ptrFacts{localNilEvidence: true}
+		return ptrFacts{localNilEvidence: true, knownNil: true}
 	}
+	rhs = unwrapTransparentPtrConv(info, rhs)
 	srcPath, st := resolveGuardPath(info, rhs)
 	if st != pathOK {
 		if isMapLookupExpr(info, rhs) {
@@ -8433,16 +9141,17 @@ func copyDirectPtrFact(srcPF ptrFacts) ptrFacts {
 	case srcPF.dereferenced:
 		dst.dereferenced = true
 	}
+	dst.knownNil = srcPF.knownNil && !isProvenNonNil(dst)
 	dst.localNilEvidence = srcPF.localNilEvidence
 	dst.originExported = srcPF.originExported
 	return dst
 }
 
 func copySourceBasePath(info *types.Info, rhs ast.Expr) (guardPath, bool) {
-	rhs = unwrapParens(rhs)
+	rhs = unwrapTransparentPtrConv(info, rhs)
 	switch e := rhs.(type) {
 	case *ast.StarExpr:
-		bp, st := decomposePath(info, e.X)
+		bp, st := decomposePath(info, unwrapTransparentPtrConv(info, e.X))
 		return bp, st == pathOK && isPointerType(bp.typ)
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
@@ -10034,8 +10743,9 @@ func applyClosureWritesToEnclosingFactsVisited(
 				pf.boolLink = nil
 				changed = true
 			}
-			if !isProvenNonNil(pf) && pf.localNilEvidence {
+			if !isProvenNonNil(pf) && (pf.localNilEvidence || pf.knownNil) {
 				pf.localNilEvidence = false
+				pf.knownNil = false
 				changed = true
 			}
 			if changed {
@@ -10083,188 +10793,20 @@ const (
 	callSiteGo
 )
 
-// killEqPartitionForNode unlinks from eq every path (or prefix/container/index-key
-// peer) written or invalidated anywhere inside node (including deferred calls,
-// called closures, escaping addresses, and container mutations).
-func killEqPartitionForNode(
-	ctx *fileGuardCtx,
-	scope *funcScopeInfo,
-	node ast.Node,
-	eq *eqPartition,
-	baseClosures map[pathID][]*ast.FuncLit,
-	baseAddrs map[pathID][]pathID,
-) {
-	if node == nil || eq == nil || eq.isEmpty() {
-		return
-	}
-	info := ctx.pkg.TypesInfo
-	localClosures, localAddrs := collectScopedClosuresAndAddrs(ctx, node, baseClosures, baseAddrs)
-	visited := make(map[*ast.FuncLit]bool)
-
-	var walkNode func(ast.Node)
-	var walkLit func(*ast.FuncLit)
-	var killEscapingExpr func(ast.Expr)
-
-	walkLit = func(subLit *ast.FuncLit) {
-		if subLit == nil || subLit.Body == nil || visited[subLit] {
-			return
-		}
-		visited[subLit] = true
-		walkNode(subLit.Body)
-	}
-
-	killEscapingExpr = func(expr ast.Expr) {
-		if expr == nil || eq.isEmpty() {
-			return
-		}
-		ast.Inspect(expr, func(en ast.Node) bool {
-			if en == nil || eq.isEmpty() {
-				return false
-			}
-			switch xe := en.(type) {
-			case *ast.FuncLit:
-				walkLit(xe)
-				return false
-			case *ast.UnaryExpr:
-				if xe.Op == token.AND {
-					if gp, st := decomposePath(info, xe.X); st == pathOK {
-						killEqPartitionForAddrPath(ctx.paths, gp, eq)
-					}
-				}
-			case *ast.SelectorExpr:
-				if gp, ok := exprImplicitlyTakesAddr(info, xe); ok {
-					killEqPartitionForAddrPath(ctx.paths, gp, eq)
-				}
-				if sp, st := decomposePath(info, xe); st == pathOK {
-					sid := ctx.paths.intern(sp)
-					for _, tid := range localAddrs[sid] {
-						killEqPartitionForAddrPath(ctx.paths, ctx.paths.get(tid), eq)
-					}
-					for _, subLit := range localClosures[sid] {
-						walkLit(subLit)
-					}
-				}
-			case *ast.Ident:
-				if v, ok := info.ObjectOf(xe).(*types.Var); ok {
-					sid := ctx.paths.bareVar(v)
-					for _, tid := range localAddrs[sid] {
-						killEqPartitionForAddrPath(ctx.paths, ctx.paths.get(tid), eq)
-					}
-					for _, subLit := range localClosures[sid] {
-						walkLit(subLit)
-					}
-				}
-			}
-			return true
-		})
-	}
-
-	walkNode = func(root ast.Node) {
-		if root == nil || eq.isEmpty() {
-			return
-		}
-		ast.Inspect(root, func(n ast.Node) bool {
-			if n == nil || eq.isEmpty() {
-				return false
-			}
-			switch x := n.(type) {
-			case *ast.FuncLit:
-				return false
-			case *ast.AssignStmt:
-				isDirect := len(x.Lhs) == len(x.Rhs) && (x.Tok == token.ASSIGN || x.Tok == token.DEFINE)
-				for i, l := range x.Lhs {
-					killEqPartitionForAssignLHS(info, scope, ctx.paths, l, eq)
-					if isDirect && isEscapingAssignLHS(l) {
-						killEscapingExpr(x.Rhs[i])
-					}
-				}
-			case *ast.IncDecStmt:
-				killEqPartitionForAssignLHS(info, scope, ctx.paths, x.X, eq)
-			case *ast.RangeStmt:
-				for _, l := range []ast.Expr{x.Key, x.Value} {
-					if l != nil {
-						killEqPartitionForAssignLHS(info, scope, ctx.paths, l, eq)
-					}
-				}
-			case *ast.CallExpr:
-				killEqPartitionForContainerMutation(info, ctx.paths, x, eq)
-				if gp, ok := exprImplicitlyTakesAddr(info, x.Fun); ok {
-					killEqPartitionForAddrPath(ctx.paths, gp, eq)
-				}
-				fun := unwrapParens(x.Fun)
-				if subLit, ok := fun.(*ast.FuncLit); ok {
-					walkLit(subLit)
-				} else if fp, st := decomposePath(info, fun); st == pathOK {
-					fid := ctx.paths.intern(fp)
-					for _, subLit := range localClosures[fid] {
-						walkLit(subLit)
-					}
-					for _, tid := range localAddrs[fid] {
-						killEqPartitionForAddrPath(ctx.paths, ctx.paths.get(tid), eq)
-					}
-				}
-				if len(x.Args) == 2 && isErrorsAsTargetAddr(info, x, x.Args[1]) {
-					walkNode(x.Fun)
-					walkNode(x.Args[0])
-					if targetVar := matchErrorsAsTarget(info, x); targetVar != nil {
-						unlinkEqPartition(eq, ctx.paths.bareVar(targetVar))
-						killEqPartitionForStrictSubPaths(ctx.paths, targetVar, eq)
-					}
-					return false
-				}
-				for _, arg := range x.Args {
-					killEscapingExpr(arg)
-				}
-			case *ast.CompositeLit:
-				for _, elt := range x.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok {
-						killEscapingExpr(kv.Value)
-					} else {
-						killEscapingExpr(elt)
-					}
-				}
-			case *ast.SendStmt:
-				killEscapingExpr(x.Value)
-			case *ast.ReturnStmt:
-				for _, r := range x.Results {
-					killEscapingExpr(r)
-				}
-			}
-			return true
-		})
-	}
-	walkNode(node)
-}
-
-// applySyncIIFEFacts evaluates a direct synchronous IIFE (`func() { ... }()`)
-// against a clone of the current facts using CFG statement flow and adopts the
-// joined exit state back into facts for enclosing/captured paths (Policy §4),
-// preserving caller must-equal links untouched by the IIFE.
-func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, facts map[pathID]ptrFacts) {
+// applySyncIIFEFacts evaluates a direct synchronous IIFE (`func(params){...}(args)`)
+// against a clone of the current facts using CFG statement flow (keeping the
+// active must-equal partition intact upon entry and seeding call-site parameters
+// under [R-COPY]) and adopts the joined exit state back into facts for
+// enclosing/captured paths (Policy [R-CLOSURE]).
+func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, args []ast.Expr, facts map[pathID]ptrFacts) {
 	if lit == nil || lit.Body == nil || facts == nil || ctx.activeSyncIIFEs[lit] {
 		return
 	}
 	ctx.activeSyncIIFEs[lit] = true
 	defer delete(ctx.activeSyncIIFEs, lit)
 
-	savedEq := eqPartitionFromFacts(facts)
-	var baseClosures map[pathID][]*ast.FuncLit
-	var baseAddrs map[pathID][]pathID
-	if !savedEq.isEmpty() {
-		baseClosures = make(map[pathID][]*ast.FuncLit)
-		baseAddrs = make(map[pathID][]pathID)
-		for id, pf := range facts {
-			if len(pf.closureLits) > 0 {
-				baseClosures[id] = slices.Clone(pf.closureLits)
-			}
-			if len(pf.addrTargets) > 0 {
-				baseAddrs[id] = slices.Clone(pf.addrTargets)
-			}
-		}
-	}
-
 	iifeFacts := maps.Clone(facts)
-	dropAllEqAliases(iifeFacts)
+	seedDirectFuncLitParamFacts(ctx, lit, args, facts, iifeFacts, true)
 	seedNamedResultNilEvidence(ctx, lit.Type, iifeFacts)
 
 	savedScope := ctx.funcScope
@@ -10318,10 +10860,6 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, facts map[pathID]pt
 		invalidateMapMutationCall(ctx, joined, call)
 	}
 
-	if !savedEq.isEmpty() {
-		killEqPartitionForNode(ctx, iifeScope, lit.Body, &savedEq, baseClosures, baseAddrs)
-	}
-
 	keepCapturedVar := func(v *types.Var) bool {
 		return v != nil && isCapturedVarForLit(v, lit)
 	}
@@ -10353,10 +10891,6 @@ func applySyncIIFEFacts(ctx *fileGuardCtx, lit *ast.FuncLit, facts map[pathID]pt
 				facts[id] = pf
 			}
 		}
-	}
-
-	if !savedEq.isEmpty() {
-		mergeEqPartitionIntoFacts(facts, savedEq)
 	}
 }
 
@@ -10398,7 +10932,7 @@ func applyClosureCallsInExpr(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr 
 				if kind == callSiteGo && x == topCall {
 					applyClosureWritesToEnclosingFacts(ctx, lit, facts)
 				} else {
-					applySyncIIFEFacts(ctx, lit, facts)
+					applySyncIIFEFacts(ctx, lit, x.Args, facts)
 				}
 			} else if fp, st := decomposePath(info, fun); st == pathOK {
 				for _, lit := range slices.Clone(facts[ctx.paths.intern(fp)].closureLits) {
@@ -10687,8 +11221,9 @@ func downgradePathToUnknown(ctx *fileGuardCtx, facts map[pathID]ptrFacts, target
 func downgradeSubPathNilEvidence(ctx *fileGuardCtx, facts map[pathID]ptrFacts, target guardPath) {
 	for id, pf := range facts {
 		gp := ctx.paths.get(id)
-		if gp.hasStrictPrefix(target) && pf.localNilEvidence {
+		if gp.hasStrictPrefix(target) && (pf.localNilEvidence || pf.knownNil) {
 			pf.localNilEvidence = false
+			pf.knownNil = false
 			if pf.isEmpty() {
 				delete(facts, id)
 			} else {
@@ -10709,6 +11244,7 @@ func markPathDereferenced(ctx *fileGuardCtx, facts map[pathID]ptrFacts, gp guard
 	for _, aliasID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, id) {
 		pf := facts[aliasID]
 		pf.dereferenced = true
+		pf.knownNil = false
 		facts[aliasID] = pf
 	}
 }
@@ -10894,24 +11430,48 @@ func knownNonNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func(gua
 	}
 }
 
+func knownNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func(guardPath) bool {
+	if len(facts) == 0 {
+		return nil
+	}
+	return func(gp guardPath) bool {
+		if gp.root == nil {
+			return false
+		}
+		id := ctx.paths.intern(gp)
+		if facts[id].knownNil {
+			return true
+		}
+		for _, mid := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, id) {
+			if facts[mid].knownNil {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr, condTrue bool) {
 	info := ctx.pkg.TypesInfo
 	boolLinks := factsBoolNilLinks(ctx.paths, facts)
 	knownNonNil := knownNonNilFromFacts(ctx, facts)
+	knownNil := knownNilFromFacts(ctx, facts)
 	eqL := eqLookupFromFacts(facts)
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, ctx.paths, boolLinks, knownNonNil, eqL) {
+	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, true, ctx.paths, boolLinks, knownNonNil, knownNil, eqL) {
 		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
 			pf := facts[memberID]
 			pf.nilGuarded = true
+			pf.knownNil = false
 			pf.localNilEvidence = false
 			facts[memberID] = pf
 		}
 	}
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, false, ctx.paths, boolLinks, nil, eqLookup{}) {
+	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, false, ctx.paths, boolLinks, nil, knownNil, eqL) {
 		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
 			pf := facts[memberID]
 			facts[memberID] = ptrFacts{
 				boolLink:         pf.boolLink,
+				knownNil:         true,
 				localNilEvidence: true,
 				originExported:   pf.originExported,
 				accumulatedDepth: pf.accumulatedDepth,
@@ -10933,6 +11493,7 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 		id := ctx.paths.bareVar(ptrVar)
 		pf := facts[id]
 		pf.errorsAsGuarded = true
+		pf.knownNil = false
 		pf.localNilEvidence = false
 		facts[id] = pf
 	}
@@ -10944,6 +11505,7 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 		if pf.fromErrVar != nil && slices.Contains(impliedErrNil, pf.fromErrVar) {
 			pf.errGuarded = true
 			pf.fromErrVar = nil
+			pf.knownNil = false
 			pf.localNilEvidence = false
 			changed = true
 			errGuardedIDs = append(errGuardedIDs, id)
@@ -10951,12 +11513,14 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 		if pf.fromAsTypeOk != nil && condImpliesBoolVar(info, cond, pf.fromAsTypeOk, condTrue) {
 			pf.errorsAsGuarded = true
 			pf.fromAsTypeOk = nil
+			pf.knownNil = false
 			pf.localNilEvidence = false
 			changed = true
 			asTypeGuardedIDs = append(asTypeGuardedIDs, id)
 		}
 		if pf.fromCommaOk != nil && condImpliesBoolVar(info, cond, pf.fromCommaOk, condTrue) {
 			pf.fromCommaOk = nil
+			pf.knownNil = false
 			pf.localNilEvidence = false
 			changed = true
 		}
@@ -10975,6 +11539,7 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 			}
 			ppf := facts[memberID]
 			ppf.errGuarded = true
+			ppf.knownNil = false
 			ppf.localNilEvidence = false
 			facts[memberID] = ppf
 		}
@@ -10986,6 +11551,7 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 			}
 			ppf := facts[memberID]
 			ppf.errorsAsGuarded = true
+			ppf.knownNil = false
 			ppf.localNilEvidence = false
 			facts[memberID] = ppf
 		}
@@ -11004,6 +11570,7 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 						pf := facts[memberID]
 						if !isProvenNonNil(pf) {
 							pf.nilGuarded = true
+							pf.knownNil = false
 							pf.localNilEvidence = false
 							facts[memberID] = pf
 							changed = true
@@ -11014,6 +11581,7 @@ func applyCondFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr,
 						pf := facts[memberID]
 						if !isProvenNonNil(pf) {
 							pf.nilGuarded = true
+							pf.knownNil = false
 							pf.localNilEvidence = false
 							facts[memberID] = pf
 							changed = true
@@ -11032,7 +11600,7 @@ func collectCondImpliedPaths(
 	paths *pathTable,
 	boolLinks map[*types.Var]*boolGuardLink,
 ) []guardPath {
-	return collectCondImpliedPathsWithKnown(info, expr, condTrue, wantNonNil, paths, boolLinks, nil, eqLookup{})
+	return collectCondImpliedPathsWithKnown(info, expr, condTrue, wantNonNil, paths, boolLinks, nil, nil, eqLookup{})
 }
 
 func collectCondImpliedPathsWithKnown(
@@ -11042,14 +11610,15 @@ func collectCondImpliedPathsWithKnown(
 	paths *pathTable,
 	boolLinks map[*types.Var]*boolGuardLink,
 	knownNonNil func(guardPath) bool,
+	knownNil func(guardPath) bool,
 	eqL eqLookup,
 ) []guardPath {
 	expr = unwrapParens(expr)
-	isKnown := func(gp guardPath, local []guardPath) bool {
+	isKnownBy := func(gp guardPath, local []guardPath, pred func(guardPath) bool) bool {
 		if containsGuardPath(local, gp) {
 			return true
 		}
-		if knownNonNil != nil && knownNonNil(gp) {
+		if pred != nil && pred(gp) {
 			return true
 		}
 		if paths != nil && eqL.peers != nil {
@@ -11058,12 +11627,18 @@ func collectCondImpliedPathsWithKnown(
 				if mp.root == nil {
 					continue
 				}
-				if containsGuardPath(local, mp) || (knownNonNil != nil && knownNonNil(mp)) {
+				if containsGuardPath(local, mp) || (pred != nil && pred(mp)) {
 					return true
 				}
 			}
 		}
 		return false
+	}
+	isKnown := func(gp guardPath, local []guardPath) bool {
+		return isKnownBy(gp, local, knownNonNil)
+	}
+	isKnownNil := func(gp guardPath, local []guardPath) bool {
+		return isKnownBy(gp, local, knownNil)
 	}
 
 	switch e := expr.(type) {
@@ -11096,14 +11671,27 @@ func collectCondImpliedPathsWithKnown(
 		return out
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			return collectCondImpliedPathsWithKnown(info, e.X, !condTrue, wantNonNil, paths, boolLinks, knownNonNil, eqL)
+			return collectCondImpliedPathsWithKnown(info, e.X, !condTrue, wantNonNil, paths, boolLinks, knownNonNil, knownNil, eqL)
 		}
 	case *ast.BinaryExpr:
 		if (condTrue && e.Op == token.LAND) || (!condTrue && e.Op == token.LOR) {
-			left := collectCondImpliedPathsWithKnown(info, e.X, condTrue, wantNonNil, paths, boolLinks, knownNonNil, eqL)
-			right := collectCondImpliedPathsWithKnown(info, e.Y, condTrue, wantNonNil, paths, boolLinks, knownNonNil, eqL)
+			left := collectCondImpliedPathsWithKnown(info, e.X, condTrue, wantNonNil, paths, boolLinks, knownNonNil, knownNil, eqL)
+			right := collectCondImpliedPathsWithKnown(info, e.Y, condTrue, wantNonNil, paths, boolLinks, knownNonNil, knownNil, eqL)
 			out := appendUniquePaths(left, right)
 			if wantNonNil {
+				// Unequal-edge known-nil transfer (Policy §4 / F1-01):
+				// e.g., `q == nil && p != q` or `!(q != nil || p == q)`.
+				if unequalPairs := collectCondUnequalPointerPairs(info, e, condTrue); len(unequalPairs) > 0 {
+					localNil := collectCondImpliedPathsWithKnown(info, e, condTrue, false, paths, boolLinks, nil, knownNil, eqL)
+					for _, pair := range unequalPairs {
+						if isKnownNil(pair[0], localNil) && !containsGuardPath(out, pair[1]) {
+							out = append(out, pair[1])
+						}
+						if isKnownNil(pair[1], localNil) && !containsGuardPath(out, pair[0]) {
+							out = append(out, pair[0])
+						}
+					}
+				}
 				if pairs := collectCondEqualPointerPairs(info, e, condTrue); len(pairs) > 0 {
 					changed := true
 					for changed {
@@ -11121,15 +11709,31 @@ func collectCondImpliedPathsWithKnown(
 						}
 					}
 				}
+			} else if pairs := collectCondEqualPointerPairs(info, e, condTrue); len(pairs) > 0 {
+				changed := true
+				for changed {
+					changed = false
+					for _, pair := range pairs {
+						aKnown := isKnownNil(pair[0], out)
+						bKnown := isKnownNil(pair[1], out)
+						if aKnown && !containsGuardPath(out, pair[1]) {
+							out = append(out, pair[1])
+							changed = true
+						} else if bKnown && !containsGuardPath(out, pair[0]) {
+							out = append(out, pair[0])
+							changed = true
+						}
+					}
+				}
 			}
 			return out
 		}
 		if (condTrue && e.Op == token.LOR) || (!condTrue && e.Op == token.LAND) {
-			left := collectCondImpliedPathsWithKnown(info, e.X, condTrue, wantNonNil, paths, boolLinks, knownNonNil, eqL)
+			left := collectCondImpliedPathsWithKnown(info, e.X, condTrue, wantNonNil, paths, boolLinks, knownNonNil, knownNil, eqL)
 			if len(left) == 0 {
 				return nil
 			}
-			right := collectCondImpliedPathsWithKnown(info, e.Y, condTrue, wantNonNil, paths, boolLinks, knownNonNil, eqL)
+			right := collectCondImpliedPathsWithKnown(info, e.Y, condTrue, wantNonNil, paths, boolLinks, knownNonNil, knownNil, eqL)
 			if len(right) == 0 {
 				return nil
 			}
@@ -11145,7 +11749,7 @@ func collectCondImpliedPathsWithKnown(
 		case token.EQL, token.NEQ:
 			if other, val, isBoolConst := matchBoolConstComparison(info, e); isBoolConst {
 				wantTrue := (condTrue == (e.Op == token.EQL)) == val
-				return collectCondImpliedPathsWithKnown(info, other, wantTrue, wantNonNil, paths, boolLinks, knownNonNil, eqL)
+				return collectCondImpliedPathsWithKnown(info, other, wantTrue, wantNonNil, paths, boolLinks, knownNonNil, knownNil, eqL)
 			}
 			var out []guardPath
 			wantOp := token.EQL
@@ -11184,6 +11788,27 @@ func collectCondImpliedPathsWithKnown(
 						if isKnown(rp, out) && !containsGuardPath(out, lp) {
 							out = append(out, lp)
 						}
+					}
+				}
+				// Unequal-edge `p != q` (whenTrue of `!=`, whenFalse of `==`):
+				// if either operand is known-nil, the other is proven non-nil (F1-01).
+				if (condTrue && e.Op == token.NEQ) || (!condTrue && e.Op == token.EQL) {
+					if lp, rp, ok := matchPointerEqualPair(info, e); ok {
+						if isKnownNil(lp, nil) && !containsGuardPath(out, rp) {
+							out = append(out, rp)
+						}
+						if isKnownNil(rp, nil) && !containsGuardPath(out, lp) {
+							out = append(out, lp)
+						}
+					}
+				}
+			} else if (condTrue && e.Op == token.EQL) || (!condTrue && e.Op == token.NEQ) {
+				if lp, rp, ok := matchPointerEqualPair(info, e); ok {
+					if isKnownNil(lp, out) && !containsGuardPath(out, rp) {
+						out = append(out, rp)
+					}
+					if isKnownNil(rp, out) && !containsGuardPath(out, lp) {
+						out = append(out, lp)
 					}
 				}
 			}
@@ -11395,6 +12020,34 @@ func collectCondEqualPointerPairs(info *types.Info, expr ast.Expr, condTrue bool
 				return collectCondEqualPointerPairs(info, other, wantTrue)
 			}
 			if (condTrue && e.Op == token.EQL) || (!condTrue && e.Op == token.NEQ) {
+				if lp, rp, ok := matchPointerEqualPair(info, e); ok {
+					return [][2]guardPath{{lp, rp}}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func collectCondUnequalPointerPairs(info *types.Info, expr ast.Expr, condTrue bool) [][2]guardPath {
+	expr = unwrapParens(expr)
+	switch e := expr.(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			return collectCondUnequalPointerPairs(info, e.X, !condTrue)
+		}
+	case *ast.BinaryExpr:
+		if (condTrue && e.Op == token.LAND) || (!condTrue && e.Op == token.LOR) {
+			left := collectCondUnequalPointerPairs(info, e.X, condTrue)
+			right := collectCondUnequalPointerPairs(info, e.Y, condTrue)
+			return append(left, right...)
+		}
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			if other, val, isBoolConst := matchBoolConstComparison(info, e); isBoolConst {
+				wantTrue := (condTrue == (e.Op == token.EQL)) == val
+				return collectCondUnequalPointerPairs(info, other, wantTrue)
+			}
+			if (condTrue && e.Op == token.NEQ) || (!condTrue && e.Op == token.EQL) {
 				if lp, rp, ok := matchPointerEqualPair(info, e); ok {
 					return [][2]guardPath{{lp, rp}}
 				}
@@ -11717,12 +12370,59 @@ func condImpliesBoolVar(info *types.Info, expr ast.Expr, target *types.Var, cond
 	return false
 }
 
+// boolConstValue evaluates strictly predeclared boolean literal expressions
+// (`true`, `false`, parens, `!`, and literal-only `&&`/`||`/`==`/`!=` of those),
+// intentionally refusing named boolean constants such as `const debug = false`
+// per Policy §4.
 func boolConstValue(info *types.Info, expr ast.Expr) (bool, bool) {
-	if info == nil {
+	if info == nil || expr == nil {
 		return false, false
 	}
-	if tv, ok := info.Types[unwrapParens(expr)]; ok && tv.Value != nil && tv.Value.Kind() == constant.Bool {
-		return constant.BoolVal(tv.Value), true
+	switch e := unwrapParens(expr).(type) {
+	case *ast.Ident:
+		if e.Name != "true" && e.Name != "false" {
+			return false, false
+		}
+		c, ok := info.Uses[e].(*types.Const)
+		if !ok || c.Pkg() != nil || c.Val() == nil || c.Val().Kind() != constant.Bool {
+			return false, false
+		}
+		return constant.BoolVal(c.Val()), true
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			v, ok := boolConstValue(info, e.X)
+			if !ok {
+				return false, false
+			}
+			return !v, true
+		}
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.LAND:
+			lv, lok := boolConstValue(info, e.X)
+			rv, rok := boolConstValue(info, e.Y)
+			if lok && rok {
+				return lv && rv, true
+			}
+		case token.LOR:
+			lv, lok := boolConstValue(info, e.X)
+			rv, rok := boolConstValue(info, e.Y)
+			if lok && rok {
+				return lv || rv, true
+			}
+		case token.EQL:
+			lv, lok := boolConstValue(info, e.X)
+			rv, rok := boolConstValue(info, e.Y)
+			if lok && rok {
+				return lv == rv, true
+			}
+		case token.NEQ:
+			lv, lok := boolConstValue(info, e.X)
+			rv, rok := boolConstValue(info, e.Y)
+			if lok && rok {
+				return lv != rv, true
+			}
+		}
 	}
 	return false, false
 }
@@ -11730,7 +12430,7 @@ func boolConstValue(info *types.Info, expr ast.Expr) (bool, bool) {
 // condImpliesPathNilState reports whether expr evaluating to condTrue
 // guarantees target path is non-nil (wantNonNil=true) or nil (wantNonNil=false).
 func condImpliesPathNilState(info *types.Info, expr ast.Expr, target guardPath, condTrue, wantNonNil bool) bool {
-	implied := collectCondImpliedPathsWithKnown(info, expr, condTrue, wantNonNil, nil, nil, nil, eqLookup{})
+	implied := collectCondImpliedPathsWithKnown(info, expr, condTrue, wantNonNil, nil, nil, nil, nil, eqLookup{})
 	return containsGuardPath(implied, target)
 }
 
@@ -11797,6 +12497,62 @@ func propagateEqualPairsInBranchFacts(
 	}
 }
 
+func propagateUnequalPairsInBranchFacts(
+	paths *pathTable,
+	equalPairs, unequalPairs [][2]guardPath,
+	bf *boolBranchFacts,
+	depthOK func(guardPath) bool,
+	knownNil func(guardPath) bool,
+) {
+	if paths == nil || len(unequalPairs) == 0 {
+		return
+	}
+	isNil := func(gp guardPath) bool {
+		if slices.Contains(bf.knownNil, paths.intern(gp)) {
+			return true
+		}
+		return knownNil != nil && knownNil(gp)
+	}
+	if len(equalPairs) > 0 {
+		changed := true
+		for changed {
+			changed = false
+			for _, pair := range equalPairs {
+				aNil := isNil(pair[0])
+				bNil := isNil(pair[1])
+				if aNil && (depthOK == nil || depthOK(pair[1])) {
+					id := paths.intern(pair[1])
+					if !slices.Contains(bf.knownNil, id) {
+						bf.knownNil = append(bf.knownNil, id)
+						changed = true
+					}
+				}
+				if bNil && (depthOK == nil || depthOK(pair[0])) {
+					id := paths.intern(pair[0])
+					if !slices.Contains(bf.knownNil, id) {
+						bf.knownNil = append(bf.knownNil, id)
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	for _, pair := range unequalPairs {
+		if isNil(pair[0]) && (depthOK == nil || depthOK(pair[1])) {
+			id := paths.intern(pair[1])
+			if !slices.Contains(bf.nonNil, id) {
+				bf.nonNil = append(bf.nonNil, id)
+			}
+		}
+		if isNil(pair[1]) && (depthOK == nil || depthOK(pair[0])) {
+			id := paths.intern(pair[0])
+			if !slices.Contains(bf.nonNil, id) {
+				bf.nonNil = append(bf.nonNil, id)
+			}
+		}
+	}
+}
+
 func extractBoolGuardLinkWithKnown(
 	info *types.Info,
 	expr ast.Expr,
@@ -11804,6 +12560,7 @@ func extractBoolGuardLinkWithKnown(
 	boolLinks map[*types.Var]*boolGuardLink,
 	depthOK func(guardPath) bool,
 	knownNonNil func(guardPath) bool,
+	knownNil func(guardPath) bool,
 ) *boolGuardLink {
 	if expr == nil || paths == nil {
 		return nil
@@ -11826,7 +12583,7 @@ func extractBoolGuardLinkWithKnown(
 
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
-			sub := extractBoolGuardLinkWithKnown(info, e.X, paths, boolLinks, depthOK, knownNonNil)
+			sub := extractBoolGuardLinkWithKnown(info, e.X, paths, boolLinks, depthOK, knownNonNil, knownNil)
 			return sub.swapped()
 		}
 
@@ -11838,8 +12595,8 @@ func extractBoolGuardLinkWithKnown(
 	case *ast.BinaryExpr:
 		switch e.Op {
 		case token.LAND:
-			lhs := extractBoolGuardLinkWithKnown(info, e.X, paths, boolLinks, depthOK, knownNonNil)
-			rhs := extractBoolGuardLinkWithKnown(info, e.Y, paths, boolLinks, depthOK, knownNonNil)
+			lhs := extractBoolGuardLinkWithKnown(info, e.X, paths, boolLinks, depthOK, knownNonNil, knownNil)
+			rhs := extractBoolGuardLinkWithKnown(info, e.Y, paths, boolLinks, depthOK, knownNonNil, knownNil)
 			var lT, lF, rT, rF boolBranchFacts
 			if lhs != nil {
 				lT, lF = lhs.whenTrue, lhs.whenFalse
@@ -11848,14 +12605,18 @@ func extractBoolGuardLinkWithKnown(
 				rT, rF = rhs.whenTrue, rhs.whenFalse
 			}
 			wt := unionBoolBranchFacts(lT, rT)
-			if pairs := collectCondEqualPointerPairs(info, e, true); len(pairs) > 0 {
-				propagateEqualPairsInBranchFacts(paths, pairs, &wt, depthOK, knownNonNil)
+			eqPairs := collectCondEqualPointerPairs(info, e, true)
+			if uneqPairs := collectCondUnequalPointerPairs(info, e, true); len(uneqPairs) > 0 {
+				propagateUnequalPairsInBranchFacts(paths, eqPairs, uneqPairs, &wt, depthOK, knownNil)
+			}
+			if len(eqPairs) > 0 {
+				propagateEqualPairsInBranchFacts(paths, eqPairs, &wt, depthOK, knownNonNil)
 			}
 			return newBoolGuardLink(paths, wt, intersectBoolBranchFacts(lF, rF))
 
 		case token.LOR:
-			lhs := extractBoolGuardLinkWithKnown(info, e.X, paths, boolLinks, depthOK, knownNonNil)
-			rhs := extractBoolGuardLinkWithKnown(info, e.Y, paths, boolLinks, depthOK, knownNonNil)
+			lhs := extractBoolGuardLinkWithKnown(info, e.X, paths, boolLinks, depthOK, knownNonNil, knownNil)
+			rhs := extractBoolGuardLinkWithKnown(info, e.Y, paths, boolLinks, depthOK, knownNonNil, knownNil)
 			var lT, lF, rT, rF boolBranchFacts
 			if lhs != nil {
 				lT, lF = lhs.whenTrue, lhs.whenFalse
@@ -11864,14 +12625,18 @@ func extractBoolGuardLinkWithKnown(
 				rT, rF = rhs.whenTrue, rhs.whenFalse
 			}
 			wf := unionBoolBranchFacts(lF, rF)
-			if pairs := collectCondEqualPointerPairs(info, e, false); len(pairs) > 0 {
-				propagateEqualPairsInBranchFacts(paths, pairs, &wf, depthOK, knownNonNil)
+			eqPairs := collectCondEqualPointerPairs(info, e, false)
+			if uneqPairs := collectCondUnequalPointerPairs(info, e, false); len(uneqPairs) > 0 {
+				propagateUnequalPairsInBranchFacts(paths, eqPairs, uneqPairs, &wf, depthOK, knownNil)
+			}
+			if len(eqPairs) > 0 {
+				propagateEqualPairsInBranchFacts(paths, eqPairs, &wf, depthOK, knownNonNil)
 			}
 			return newBoolGuardLink(paths, intersectBoolBranchFacts(lT, rT), wf)
 
 		case token.EQL, token.NEQ:
 			if other, val, isBoolConst := matchBoolConstComparison(info, e); isBoolConst {
-				sub := extractBoolGuardLinkWithKnown(info, other, paths, boolLinks, depthOK, knownNonNil)
+				sub := extractBoolGuardLinkWithKnown(info, other, paths, boolLinks, depthOK, knownNonNil, knownNil)
 				if (e.Op == token.EQL) != val {
 					return sub.swapped()
 				}
@@ -11921,19 +12686,29 @@ func extractBoolGuardLinkWithKnown(
 					}
 				}
 			}
-			if knownNonNil != nil {
-				if lp, rp, matched := matchPointerEqualPair(info, e); matched {
-					var side *boolBranchFacts
-					if e.Op == token.EQL {
-						side = &wt
-					} else {
-						side = &wf
-					}
+			if lp, rp, matched := matchPointerEqualPair(info, e); matched {
+				var eqSide, uneqSide *boolBranchFacts
+				if e.Op == token.EQL {
+					eqSide, uneqSide = &wt, &wf
+				} else {
+					eqSide, uneqSide = &wf, &wt
+				}
+				if knownNonNil != nil {
 					if knownNonNil(lp) && (depthOK == nil || depthOK(rp)) {
-						side.nonNil = append(side.nonNil, paths.intern(rp))
+						eqSide.nonNil = append(eqSide.nonNil, paths.intern(rp))
 					}
 					if knownNonNil(rp) && (depthOK == nil || depthOK(lp)) {
-						side.nonNil = append(side.nonNil, paths.intern(lp))
+						eqSide.nonNil = append(eqSide.nonNil, paths.intern(lp))
+					}
+				}
+				if knownNil != nil {
+					if knownNil(lp) && (depthOK == nil || depthOK(rp)) {
+						eqSide.knownNil = append(eqSide.knownNil, paths.intern(rp))
+						uneqSide.nonNil = append(uneqSide.nonNil, paths.intern(rp))
+					}
+					if knownNil(rp) && (depthOK == nil || depthOK(lp)) {
+						eqSide.knownNil = append(eqSide.knownNil, paths.intern(lp))
+						uneqSide.nonNil = append(uneqSide.nonNil, paths.intern(lp))
 					}
 				}
 			}
@@ -11999,7 +12774,7 @@ func isExplicitNilExpr(info *types.Info, expr ast.Expr) bool {
 }
 
 func guaranteedNonNilOrigin(info *types.Info, expr ast.Expr) string {
-	expr = unwrapParens(expr)
+	expr = unwrapTransparentPtrConv(info, expr)
 	switch e := expr.(type) {
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
@@ -12017,6 +12792,9 @@ func guaranteedNonNilOrigin(info *types.Info, expr ast.Expr) string {
 		}
 		if isBuiltinMakeMapCall(info, e) {
 			return "make(map...) allocation"
+		}
+		if isNonEmptySliceToArrayPtrConv(info, e) {
+			return "slice-to-array-pointer conversion"
 		}
 		if ctor := nonNilConstructorName(info, e); ctor != "" {
 			return "non-nil constructor " + ctor
@@ -12361,21 +13139,71 @@ func nodeMentionsPath(info *types.Info, node ast.Node, target guardPath) bool {
 }
 
 // stmtListHasClosureOnlyUseAliases reports whether any alias (or a copy/alias
-// of it) is dereferenced/written inside a nested FuncLit anywhere in stmts.
+// of it, including parameters bound by direct FuncLit invocations) is
+// dereferenced/written inside a nested FuncLit anywhere in stmts.
 func stmtListHasClosureOnlyUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPath) bool {
 	cur := slices.Clone(aliases)
 	for _, stmt := range stmts {
 		found := false
+		nonSyncCalls := make(map[*ast.CallExpr]bool)
 		ast.Inspect(stmt, func(n ast.Node) bool {
 			if n == nil || found {
 				return false
 			}
-			lit, ok := n.(*ast.FuncLit)
-			if !ok || lit.Body == nil {
-				return true
-			}
-			if stmtListHasUseAliases(info, lit.Body.List, cur, nil) {
-				found = true
+			switch x := n.(type) {
+			case *ast.GoStmt:
+				if x.Call != nil {
+					nonSyncCalls[x.Call] = true
+				}
+			case *ast.DeferStmt:
+				if x.Call != nil {
+					nonSyncCalls[x.Call] = true
+				}
+			case *ast.CallExpr:
+				if lit, ok := unwrapParens(x.Fun).(*ast.FuncLit); ok && lit.Body != nil {
+					litAliases := slices.Clone(cur)
+					allowSubPaths := !nonSyncCalls[x]
+					for _, pb := range matchDirectFuncLitParamArgs(info, lit.Type, x.Args) {
+						arg := unwrapTransparentPtrConv(info, pb.arg)
+						paramPath := bareVarPath(pb.param)
+						for _, ap := range cur {
+							if exprMatchesPath(info, arg, ap) && isPtrOrMapType(paramPath.typ) {
+								if !containsGuardPath(litAliases, paramPath) {
+									litAliases = append(litAliases, paramPath)
+								}
+								continue
+							}
+							if allowSubPaths {
+								if srcBase, hasSrc := copySourceBasePath(info, arg); hasSrc && ap.hasStrictPrefix(srcBase) {
+									if rebased, ok := paramPath.appendSuffix(ap, len(srcBase.segs)); ok && isPtrOrMapType(rebased.typ) && !containsGuardPath(litAliases, rebased) {
+										litAliases = append(litAliases, rebased)
+									}
+								}
+							}
+						}
+					}
+					if stmtListHasUseAliases(info, lit.Body.List, litAliases, nil) ||
+						stmtListHasClosureOnlyUseAliases(info, lit.Body.List, litAliases) {
+						found = true
+						return false
+					}
+					for _, arg := range x.Args {
+						if stmtListHasClosureOnlyUseAliases(info, []ast.Stmt{&ast.ExprStmt{X: arg}}, cur) {
+							found = true
+							return false
+						}
+					}
+					return false
+				}
+			case *ast.FuncLit:
+				if x.Body == nil {
+					return false
+				}
+				if stmtListHasUseAliases(info, x.Body.List, cur, nil) ||
+					stmtListHasClosureOnlyUseAliases(info, x.Body.List, cur) {
+					found = true
+					return false
+				}
 				return false
 			}
 			return true
@@ -12607,9 +13435,13 @@ func classifyUnsupportedGuard(
 			return "non-return-exit"
 		}
 		aliases := eqAliasPaths(ctx, gp, facts)
-		if !stmtListExitsWithoutContinue(info, trailing) {
-			if reason := classifyEnclosingGuardUse(ctx, stmt, aliases, stmtListExitsEarly(info, trailing)); reason != "" {
+		if len(ctx.continuationStack) > 0 || len(ctx.enclosingLoops) > 0 || len(ctx.breakStack) > 0 {
+			postRes := collectPostGuardUses(ctx, trailing, gp, facts)
+			if reason := classifyPostResEnclosingUse(ctx, stmt, postRes); reason != "" {
 				return reason
+			}
+			if postRes.sawUntrackedControlFlow {
+				return unsupportedUntrackedControlFlow
 			}
 		}
 		if stmtListMentionsAnyPathOrPrefix(info, trailing, aliases) {

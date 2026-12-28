@@ -180,6 +180,14 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if _, err := SampleReportFindings(nil, DefaultGate5Seed, 10); err == nil {
 			t.Fatalf("SampleReportFindings(nil) = nil error, want error")
 		}
+		strictRep := &Report{
+			Target:   "pgx",
+			Strict:   true,
+			Findings: []Finding{{File: "conn.go", Line: 1, Col: 5, Category: "NG001", Message: "strict-finding"}},
+		}
+		if _, err := SampleReportFindings(strictRep, DefaultGate5Seed, 10); err == nil || !strings.Contains(err.Error(), "strict-mode") {
+			t.Fatalf("SampleReportFindings(strict) err = %v, want strict-mode error", err)
+		}
 	})
 
 	t.Run("empty inputs, zero sample size, and validation errors", func(t *testing.T) {
@@ -199,6 +207,14 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		}
 		if _, err := SampleFindings([]*Report{nonEmptyRep, nil}, DefaultGate5Seed, 5); err == nil {
 			t.Errorf("SampleFindings(nil element) = nil error, want error")
+		}
+		strictEmptyRep := &Report{Target: "strict-empty", Strict: true}
+		if _, err := SampleFindings([]*Report{strictEmptyRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
+			t.Errorf("SampleFindings(strict empty) err = %v, want strict-mode error", err)
+		}
+		strictMixedRep := &Report{Target: "strict-cobra", Strict: true, Findings: []Finding{{File: "cmd.go", Line: 1}}}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, strictMixedRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
+			t.Errorf("SampleFindings(mixed default+strict) err = %v, want strict-mode error", err)
 		}
 	})
 }
@@ -362,7 +378,10 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"zero nonEmptyLOC", 10, 0, makeLabels(10, 0, 0, 0), "nonEmptyLOC"},
 			{"negative nonEmptyLOC", 10, -5, makeLabels(10, 0, 0, 0), "nonEmptyLOC"},
 			{"more labels than findings", 5, 1000, makeLabels(6, 0, 0, 0), "exceeds totalFindings"},
-			{"empty labels with positive findings", 5, 1000, nil, "labels must not be empty"},
+			{"empty labels with positive findings", 5, 1000, nil, "minimum required Gate 5 sample size"},
+			{"undersized 1-label sample for 5000 findings", 5000, 1000000, []AuditLabel{AuditAccepted}, "minimum required Gate 5 sample size"},
+			{"undersized 99-label sample for 5000 findings", 5000, 1000000, makeLabels(99, 0, 0, 0), "minimum required Gate 5 sample size"},
+			{"undersized 29-label sample for 30 findings", 30, 5000, makeLabels(29, 0, 0, 0), "minimum required Gate 5 sample size"},
 			{"invalid label value", 2, 1000, []AuditLabel{AuditAccepted, AuditLabel("bogus")}, "invalid Gate 5 audit label"},
 		}
 		for _, tc := range errCases {

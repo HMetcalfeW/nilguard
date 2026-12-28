@@ -595,13 +595,23 @@ func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathI
 		return
 	}
 	ast.Inspect(node, func(n ast.Node) bool {
-		lit, ok := n.(*ast.FuncLit)
-		if !ok {
-			return true
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if lit, ok := unwrapParens(x.Fun).(*ast.FuncLit); ok {
+				for _, arg := range x.Args {
+					scanExprFuncLits(ctx, arg, enclosingFacts)
+				}
+				isDefer := ctx.funcScope != nil && ctx.funcScope.deferStoredLits[lit]
+				isSyncIIFE := ctx.funcScope == nil || hasSyncIIFE(ctx.funcScope, lit)
+				scanFuncLitWithCall(ctx, lit, x.Args, enclosingFacts, isDefer, isSyncIIFE)
+				return false
+			}
+		case *ast.FuncLit:
+			isDefer := ctx.funcScope != nil && ctx.funcScope.deferStoredLits[x]
+			scanFuncLitWithCall(ctx, x, nil, enclosingFacts, isDefer, false)
+			return false
 		}
-		isDefer := ctx.funcScope != nil && ctx.funcScope.deferStoredLits[lit]
-		scanFuncLitWithDefer(ctx, lit, enclosingFacts, isDefer)
-		return false
+		return true
 	})
 }
 
@@ -610,20 +620,27 @@ func scanDeferCallFuncLits(ctx *fileGuardCtx, call *ast.CallExpr, enclosingFacts
 		return
 	}
 	if lit, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
-		scanFuncLitWithDefer(ctx, lit, enclosingFacts, true)
 		for _, arg := range call.Args {
 			scanExprFuncLits(ctx, arg, enclosingFacts)
 		}
+		scanFuncLitWithCall(ctx, lit, call.Args, enclosingFacts, true, false)
 		return
 	}
 	scanExprFuncLits(ctx, call, enclosingFacts)
 }
 
-func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts map[pathID]ptrFacts, isDefer bool) {
+func scanFuncLitWithCall(
+	ctx *fileGuardCtx,
+	lit *ast.FuncLit,
+	callArgs []ast.Expr,
+	enclosingFacts map[pathID]ptrFacts,
+	isDefer bool,
+	isSyncIIFE bool,
+) {
 	if lit == nil || lit.Body == nil {
 		return
 	}
-	childFacts := seedClosureFacts(ctx, lit, enclosingFacts)
+	childFacts := seedClosureFacts(ctx, lit, callArgs, enclosingFacts, isSyncIIFE)
 
 	savedScope := ctx.funcScope
 	savedDeferScope := ctx.deferEnclosingScope
@@ -1239,6 +1256,7 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 				if !isProvenNonNil(pf) {
 					pf.nonNilOrigin = "map range body entry"
 				}
+				pf.knownNil = false
 				pf.localNilEvidence = false
 				loopFacts[memberID] = pf
 			}
