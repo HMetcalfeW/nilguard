@@ -753,7 +753,10 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestingPointerType(nil) {
 		t.Error("isTestingPointerType(nil) should be false")
 	}
-	if implementsError(nil) || isBoolType(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) {
+	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
+		t.Error("assert helpers should return false/nil for nil")
+	}
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isInterfaceType(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -6786,6 +6789,725 @@ func typedNilComparisonVariants(p1, p2, p3, p4, p5, p6, p7 *S) {
 				CategoryUnguardedPointer, // typedNilComparisonVariants res2 ((*MyErr)(nil))
 				CategoryUnguardedPointer, // typedNilComparisonVariants res3 (error((*MyErr)(nil)))
 				CategoryIncompleteGuard,  // typedNilComparisonVariants res5
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestResolveSelfWrittenTaintDeterminism(t *testing.T) {
+	src := `package selfwrite
+
+type S struct{ X int }
+
+type Holder struct {
+	init func()
+	fn   func()
+}
+
+func (h *Holder) run() {
+	if h != nil && h.fn != nil {
+		h.fn()
+	}
+}
+
+func chainedSelfWriteVarsKills(p *S) {
+	if p == nil {
+		return
+	}
+	var a, b func()
+	setup := func() {
+		a = func() {
+			b = func() { p = nil }
+		}
+		a()
+		b()
+	}
+	setup()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func chainedSelfWriteStructFieldsDeterministic(p *S) {
+	if p == nil {
+		return
+	}
+	var h Holder
+	setup := func() {
+		h.init = func() {
+			h.fn = func() { p = nil }
+		}
+		h.init()
+		h.run()
+	}
+	setup()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func chainedSelfWriteReturnedClosureKills(p *S) {
+	if p == nil {
+		return
+	}
+	var a, b func()
+	makeRun := func() func() {
+		a = func() {
+			b = func() { p = nil }
+		}
+		return func() {
+			a()
+			b()
+		}
+	}
+	fn := makeRun()
+	_ = p.X
+	fn()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func chainedSelfWriteFactoryReturnKills(p *S) {
+	if p == nil {
+		return
+	}
+	var a func() func()
+	var b func()
+	setup := func() {
+		a = func() func() {
+			return func() {
+				b = func() { p = nil }
+			}
+		}
+		f := a()
+		f()
+		b()
+	}
+	setup()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+`
+	dir := writeTestFiles(t, map[string]string{"selfwrite/selfwrite.go": src})
+	for iter := range 10 {
+		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "selfwrite")
+		if len(results) != 1 {
+			t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
+		}
+		diags := results[0].Diagnostics
+		if len(diags) != 4 {
+			t.Fatalf("iter %d: got %d diagnostics (%+v), want 4", iter, len(diags), diags)
+		}
+		for i, d := range diags {
+			if d.Category != CategoryIncompleteGuard {
+				t.Errorf("iter %d diag[%d] %q category = %q, want %q", iter, i, d.Message, d.Category, CategoryIncompleteGuard)
+			}
+		}
+	}
+}
+
+func TestRev10SurgicalReviewFixes(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+type Assertions struct{}
+func New(_ TestingT) *Assertions            { return &Assertions{} }
+func True(_ TestingT, _ bool, _ ...any)     {}
+func False(_ TestingT, _ bool, _ ...any)    {}
+func NotNil(_ TestingT, _ any, _ ...any)    {}
+func Nil(_ TestingT, _ any, _ ...any)       {}
+func (*Assertions) True(_ bool, _ ...any)   {}
+func (*Assertions) False(_ bool, _ ...any)  {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+type Assertions struct{}
+func New(_ TestingT) *Assertions                   { return &Assertions{} }
+func True(_ TestingT, _ bool, _ ...any) bool       { return true }
+func False(_ TestingT, _ bool, _ ...any) bool      { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool      { return true }
+func Nil(_ TestingT, _ any, _ ...any) bool         { return true }
+func Equal(_ TestingT, _, _ any, _ ...any) bool    { return true }
+func (*Assertions) True(_ bool, _ ...any) bool     { return true }
+func (*Assertions) False(_ bool, _ ...any) bool    { return true }
+func (*Assertions) NotNil(_ any, _ ...any) bool    { return true }
+func (*Assertions) Nil(_ any, _ ...any) bool       { return true }
+`,
+		"flow1rev10/flow1rev10.go": `package flow1rev10
+
+import (
+	"compress/gzip"
+	"io"
+	"log"
+	"os"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+
+type PanicHandler struct{}
+
+func (h *PanicHandler) handlePanic() { _ = recover() }
+
+type DB struct{ Host string }
+
+type Cfg struct {
+	DB  *DB
+	Ptr *int
+}
+
+type EmbeddedPtr struct {
+	*DB
+}
+
+type Srv struct {
+	fn func()
+}
+
+func (s *Srv) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *Srv) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+type Other struct{}
+
+func (o *Other) Ping() {}
+
+type Holder struct {
+	srv   *Srv
+	other *Other
+}
+
+func (h *Holder) Reset() {
+	if h != nil && h.srv != nil {
+		h.srv.Reset()
+	}
+}
+
+type SingleHolder struct {
+	srv *Srv
+}
+
+func keep(_ **S)                 {}
+func get() **S                   { return nil }
+func runAll(_ *SingleHolder)     {}
+func runSlice(_ []*Srv)          {}
+func runMap(_ map[string]*Srv)   {}
+func runArr(_ [1]*Srv)           {}
+func resetInt(_ **S) int         { return 0 }
+func passthrough(pp **S) **S     { return pp }
+func useTwo(_, _ int)            {}
+func usePtrInt(_ **S, _ int)     {}
+func openFile() (*os.File, error) { return nil, nil }
+
+// --- Finding 2: deferCallMayRecover allows user methods, keeps stdlib methods non-recovering ---
+
+func deferUserMethodMayRecover(t *testing.T, s *PanicHandler, bad bool, gz *gzip.Writer, body io.ReadCloser) {
+	// User method defer recovers conditional panic -> p may remain nil.
+	var p1 *S
+	func() {
+		if s != nil {
+			defer s.handlePanic()
+		}
+		if bad {
+			panic("x")
+		}
+		p1 = &S{}
+	}()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// User method defer recovers unconditional panic -> continuation stays reachable.
+	var p2 *S
+	func() {
+		if s != nil {
+			defer s.handlePanic()
+		}
+		panic("x")
+	}()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Known non-recovering stdlib defers stay clean (os.File.Close, sync.Mutex.Unlock, gzip.Writer.Close, io.Closer.Close).
+	var mu sync.Mutex
+	var ok1 *S
+	func() {
+		f, err := openFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		ok1 = &S{}
+	}()
+	_ = ok1.X
+
+	var ok2 *S
+	func() {
+		defer mu.Unlock()
+		if bad {
+			log.Fatal("fatal")
+		}
+		ok2 = &S{}
+	}()
+	_ = ok2.X
+
+	var ok3 *S
+	func() {
+		if gz != nil {
+			defer gz.Close()
+		}
+		if body != nil {
+			defer body.Close()
+		}
+		if bad {
+			panic("unrecovered")
+		}
+		ok3 = &S{}
+	}()
+	_ = ok3.X
+}
+
+// --- Finding 3: explicit recover defer meets pre-node state for all runtime panic ops ---
+
+func explicitRecoverRuntimePanicsAndControls(
+	xs []int,
+	arr [3]int,
+	arrPtr *[3]int,
+	str string,
+	i, a, b int,
+	f1, f2 float64,
+	x any,
+	m map[string]int,
+	k string,
+	ch chan int,
+	cfg *Cfg,
+	ep *EmbeddedPtr,
+	r io.Reader,
+) {
+	// 1. Slice indexing.
+	var p1 *S
+	func() {
+		defer func() { _ = recover() }()
+		n := xs[i]
+		p1 = &S{X: n}
+	}()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// 2. Single-value type assertion.
+	var p2 *S
+	func() {
+		defer func() { _ = recover() }()
+		n := x.(int)
+		p2 = &S{X: n}
+	}()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// 3. Integer division / remainder by non-constant divisor.
+	var p3 *S
+	func() {
+		defer func() { _ = recover() }()
+		n := a / b
+		p3 = &S{X: n}
+	}()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	var p3b *S
+	func() {
+		defer func() { _ = recover() }()
+		n := a
+		n /= b
+		p3b = &S{X: n}
+	}()
+	_ = p3b.X // want "pointer \"p3b\" is used in this function but never nil-checked"
+
+	// 4. Map write (assign and inc/dec).
+	var p4 *S
+	func() {
+		defer func() { _ = recover() }()
+		m[k] = 1
+		p4 = &S{}
+	}()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	var p4b *S
+	func() {
+		defer func() { _ = recover() }()
+		m[k]++
+		p4b = &S{}
+	}()
+	_ = p4b.X // want "pointer \"p4b\" is used in this function but never nil-checked"
+
+	// 5. Channel send.
+	var p5 *S
+	func() {
+		defer func() { _ = recover() }()
+		ch <- 1
+		p5 = &S{}
+	}()
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	// 6. Compound pointer deref (cfg.DB.Host, *cfg.Ptr, embedded ptr).
+	var p6 *S
+	func() {
+		defer func() { _ = recover() }()
+		if cfg != nil {
+			_ = cfg.DB.Host
+		}
+		p6 = &S{}
+	}()
+	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+
+	var p6b *S
+	func() {
+		defer func() { _ = recover() }()
+		if cfg != nil {
+			_ = *cfg.Ptr
+		}
+		p6b = &S{}
+	}()
+	_ = p6b.X // want "pointer \"p6b\" is used in this function but never nil-checked"
+
+	var p6c *S
+	func() {
+		defer func() { _ = recover() }()
+		if ep != nil {
+			_ = ep.Host
+		}
+		p6c = &S{}
+	}()
+	_ = p6c.X // want "pointer \"p6c\" is used in this function but never nil-checked"
+
+	// 7. Slice expression, string/array/array-ptr index, close, non-const make, slice-to-array conv, interface method val.
+	var p7 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = xs[a:b]
+		p7 = &S{}
+	}()
+	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+
+	var p8 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = str[i]
+		p8 = &S{}
+	}()
+	_ = p8.X // want "pointer \"p8\" is used in this function but never nil-checked"
+
+	var p9 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = arr[i]
+		p9 = &S{}
+	}()
+	_ = p9.X // want "pointer \"p9\" is used in this function but never nil-checked"
+
+	var p10 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = arrPtr[0]
+		p10 = &S{}
+	}()
+	_ = p10.X // want "pointer \"p10\" is used in this function but never nil-checked"
+
+	var p11 *S
+	func() {
+		defer func() { _ = recover() }()
+		close(ch)
+		p11 = &S{}
+	}()
+	_ = p11.X // want "pointer \"p11\" is used in this function but never nil-checked"
+
+	var p12 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = make([]int, i)
+		p12 = &S{}
+	}()
+	_ = p12.X // want "pointer \"p12\" is used in this function but never nil-checked"
+
+	var p13 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = [2]int(xs)
+		p13 = &S{}
+	}()
+	_ = p13.X // want "pointer \"p13\" is used in this function but never nil-checked"
+
+	var p14 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = r.Read
+		p14 = &S{}
+	}()
+	_ = p14.X // want "pointer \"p14\" is used in this function but never nil-checked"
+
+	var p15 *S
+	func() {
+		defer func() { _ = recover() }()
+		select {
+		case ch <- 1:
+		}
+		p15 = &S{}
+	}()
+	_ = p15.X // want "pointer \"p15\" is used in this function but never nil-checked"
+
+	var p16 *S
+	func() {
+		defer func() { _ = recover() }()
+		for _, m[k] = range xs {
+		}
+		p16 = &S{}
+	}()
+	_ = p16.X // want "pointer \"p16\" is used in this function but never nil-checked"
+
+	// Clean controls: comma-ok type assert, type switch, map read, constant div/rem,
+	// float div, copy, constant non-neg make, constant array index, pure assign.
+	var ok1 *S
+	func() {
+		defer func() { _ = recover() }()
+		v, ok := x.(int)
+		_ = v
+		_ = ok
+		switch x.(type) {
+		case int:
+		}
+		mv := m[k]
+		_ = mv
+		d1 := a / 2
+		d2 := a % 2
+		d3 := f1 / f2
+		_ = d1 + d2
+		_ = d3
+		dst := make([]int, 0, 4)
+		_ = copy(dst, xs)
+		_ = make(map[string]int)
+		_ = make(chan int, 1)
+		_ = arr[0]
+		ok1 = &S{}
+	}()
+	_ = ok1.X
+}
+
+// --- Finding 4: monotone killIndirectWrite with explicit unknownAddrHolder ---
+
+func monotoneKillIndirectWriteVariants(a, b, a2, b2, a3, b3 *S, paramPP **S, c bool) {
+	// Repro: merge {&a} with get() -> {&a, unknown} -> *pp = nil kills b too.
+	keep(&b)
+	if a == nil || b == nil {
+		return
+	}
+	pp := &a
+	if c {
+		pp = get()
+	}
+	if pp != nil {
+		*pp = nil
+	}
+	_ = b.X // want "pointer \"b\" has a nil check that may not cover this use"
+
+	// Parameter pp merged with {&a2} also triggers fallback and kills b2.
+	keep(&b2)
+	if a2 == nil || b2 == nil {
+		return
+	}
+	if c {
+		paramPP = &a2
+	}
+	if paramPP != nil {
+		*paramPP = nil
+	}
+	_ = b2.X // want "pointer \"b2\" has a nil check that may not cover this use"
+
+	// Negative control: pp only holds &a3, so *pp = nil does NOT kill b3.
+	keep(&b3)
+	if a3 == nil || b3 == nil {
+		return
+	}
+	pp3 := &a3
+	*pp3 = nil
+	_ = b3.X
+}
+
+// --- Finding 5: descendant alias reads + composite-literal per-field & container aliases ---
+
+func descendantAliasReadsAndCompositeLiterals(p1, p2, p3, p4, p5, p6, p7 *S, srv1, srv2, srv3, srv4, srv5, srv6, srv7 *Srv, other *Other) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil || p7 == nil ||
+		srv1 == nil || srv2 == nil || srv3 == nil || srv4 == nil || srv5 == nil || srv6 == nil || srv7 == nil || other == nil {
+		return
+	}
+
+	// 1. Field assign then root method call h.Reset().
+	h1 := &Holder{}
+	h1.srv = srv1
+	srv1.OnReset(func() { p1 = nil })
+	p1 = &S{}
+	h1.Reset()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// 2. Keyed pointer-to-struct composite literal.
+	h2 := &Holder{srv: srv2}
+	srv2.OnReset(func() { p2 = nil })
+	p2 = &S{}
+	h2.Reset()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// 3. Positional struct composite literal passed to runAll(&h).
+	h3 := SingleHolder{srv3}
+	srv3.OnReset(func() { p3 = nil })
+	p3 = &S{}
+	runAll(&h3)
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// 4. Slice composite literal passed to runSlice(hs).
+	hs4 := []*Srv{srv4}
+	srv4.OnReset(func() { p4 = nil })
+	p4 = &S{}
+	runSlice(hs4)
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// 5. Map and array composite literals.
+	hm5 := map[string]*Srv{"a": srv5}
+	srv5.OnReset(func() { p5 = nil })
+	p5 = &S{}
+	runMap(hm5)
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	ha6 := [1]*Srv{srv6}
+	srv6.OnReset(func() { p6 = nil })
+	p6 = &S{}
+	runArr(ha6)
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+
+	// 6. Negative control: sibling field h.other.Ping() stays clean.
+	h7 := &Holder{srv: srv7, other: other}
+	srv7.OnReset(func() { p7 = nil })
+	p7 = &S{}
+	h7.other.Ping()
+	_ = p7.X
+}
+
+// --- Finding 6: walkExprDirectAddrs stops at nested calls whose result cannot hold addresses ---
+
+func nestedCallDirectAddrNoDuplicate(p, q *S) {
+	if p == nil || q == nil {
+		return
+	}
+	// resetInt returns int (cannot hold addr) -> reports ONCE (F1-19), NOT twice!
+	useTwo(resetInt(&p), p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X
+
+	// Positive control: passthrough returns **S -> outer call still kills q!
+	usePtrInt(passthrough(&q), q.X) // want "pointer \"q\" has a nil check that may not cover this use"
+	_ = q.X                         // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+// --- Finding 7: bare statement-level assert.* excluded from qualifying nil checks (NG001) ---
+
+func bareAssertExcludedFromNilChecks(t *testing.T, p1, p2, p3, p4, p5, p6, p7, p8, p9 *S) {
+	// Bare package assert.True / assert.False / assert.Equal -> NG001.
+	assert.True(t, p1 != nil)
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	assert.False(t, p2 == nil)
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	assert.Equal(t, true, p3 != nil)
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	// Bare (*assert.Assertions) methods -> NG001.
+	a := assert.New(t)
+	a.True(p4 != nil)
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	// Post-use bare assert.True / assert.False -> NG001 (not NG004).
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+	assert.True(t, p5 != nil)
+
+	// Bare assert.True with short-circuit: inner p6.X is safe, subsequent use is NG001.
+	assert.True(t, p6 != nil && p6.X > 0)
+	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+
+	// Bare assert.True with unguarded deref before nil compare in same stmt -> NG001.
+	assert.True(t, p7.X > 0 && p7 != nil) // want "pointer \"p7\" is used in this function but never nil-checked"
+
+	// Conditional if assert.True(...) and require.True(...) STILL qualify as nil checks!
+	_ = p8.X // want "pointer \"p8\" has a nil check that may not cover this use"
+	if assert.True(t, p8 != nil) {
+		_ = p8.X
+	}
+
+	_ = p9.X // want "pointer \"p9\" has a nil check that may not cover this use"
+	require.True(t, p9 != nil)
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev10")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				CategoryUnguardedPointer, // deferUserMethodMayRecover p1
+				CategoryUnguardedPointer, // deferUserMethodMayRecover p2
+				CategoryUnguardedPointer, // explicitRecover p1 slice index
+				CategoryUnguardedPointer, // explicitRecover p2 type assert
+				CategoryUnguardedPointer, // explicitRecover p3 int div
+				CategoryUnguardedPointer, // explicitRecover p3b int div assign
+				CategoryUnguardedPointer, // explicitRecover p4 map write
+				CategoryUnguardedPointer, // explicitRecover p4b map inc
+				CategoryUnguardedPointer, // explicitRecover p5 chan send
+				CategoryUnguardedPointer, // explicitRecover p6 cfg.DB.Host
+				CategoryUnguardedPointer, // explicitRecover p6b *cfg.Ptr
+				CategoryUnguardedPointer, // explicitRecover p6c embedded ptr
+				CategoryUnguardedPointer, // explicitRecover p7 slice expr
+				CategoryUnguardedPointer, // explicitRecover p8 string index
+				CategoryUnguardedPointer, // explicitRecover p9 array index
+				CategoryUnguardedPointer, // explicitRecover p10 array ptr index
+				CategoryUnguardedPointer, // explicitRecover p11 close
+				CategoryUnguardedPointer, // explicitRecover p12 make
+				CategoryUnguardedPointer, // explicitRecover p13 slice-to-array conv
+				CategoryUnguardedPointer, // explicitRecover p14 iface method val
+				CategoryUnguardedPointer, // explicitRecover p15 select send
+				CategoryUnguardedPointer, // explicitRecover p16 range map write
+				CategoryIncompleteGuard,  // monotoneKillIndirectWriteVariants b
+				CategoryIncompleteGuard,  // monotoneKillIndirectWriteVariants b2
+				CategoryIncompleteGuard,  // descendantAliasReadsAndCompositeLiterals p1
+				CategoryIncompleteGuard,  // descendantAliasReadsAndCompositeLiterals p2
+				CategoryIncompleteGuard,  // descendantAliasReadsAndCompositeLiterals p3
+				CategoryIncompleteGuard,  // descendantAliasReadsAndCompositeLiterals p4
+				CategoryIncompleteGuard,  // descendantAliasReadsAndCompositeLiterals p5
+				CategoryIncompleteGuard,  // descendantAliasReadsAndCompositeLiterals p6
+				CategoryIncompleteGuard,  // nestedCallDirectAddrNoDuplicate p (once!)
+				CategoryIncompleteGuard,  // nestedCallDirectAddrNoDuplicate q #1
+				CategoryIncompleteGuard,  // nestedCallDirectAddrNoDuplicate q #2
+				CategoryUnguardedPointer, // bareAssert p1
+				CategoryUnguardedPointer, // bareAssert p2
+				CategoryUnguardedPointer, // bareAssert p3
+				CategoryUnguardedPointer, // bareAssert p4
+				CategoryUnguardedPointer, // bareAssert p5
+				CategoryUnguardedPointer, // bareAssert p6
+				CategoryUnguardedPointer, // bareAssert p7
+				CategoryIncompleteGuard,  // conditional assert.True p8
+				CategoryIncompleteGuard,  // require.True p9
 			}
 			diags := results[0].Diagnostics
 			if len(diags) != len(wantCats) {

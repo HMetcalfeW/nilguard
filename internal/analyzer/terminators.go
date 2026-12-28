@@ -263,6 +263,40 @@ func isTestifyNewCall(info *types.Info, call *ast.CallExpr) bool {
 	return isPkgFunc(fn, testifyRequirePkg, "New") || isPkgFunc(fn, testifyAssertPkg, "New")
 }
 
+// isTestifyAssertCall reports whether call invokes any function or
+// (*Assertions) method from github.com/stretchr/testify/assert.
+func isTestifyAssertCall(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil {
+		return false
+	}
+	fn, _ := calleeFunc(info, call)
+	if fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	if stripVendor(fn.Pkg().Path()) != testifyAssertPkg {
+		return false
+	}
+	sig, _ := fn.Type().(*types.Signature)
+	if sig != nil && sig.Recv() != nil {
+		return hasNamedType(sig.Recv().Type(), testifyAssertPkg, "Assertions")
+	}
+	return true
+}
+
+// bareTestifyAssertCall returns the call expression if n is a bare
+// statement-level testify assert.* call (*ast.ExprStmt), or nil otherwise.
+func bareTestifyAssertCall(info *types.Info, n ast.Node) *ast.CallExpr {
+	es, ok := n.(*ast.ExprStmt)
+	if !ok {
+		return nil
+	}
+	call, ok := unwrapParen(es.X).(*ast.CallExpr)
+	if !ok || !isTestifyAssertCall(info, call) {
+		return nil
+	}
+	return call
+}
+
 // errorsAsTarget checks whether call is errors.As(err, &target) where target
 // is a pointer variable identifier, and returns that identifier.
 func errorsAsTarget(info *types.Info, call *ast.CallExpr) *ast.Ident {

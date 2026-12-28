@@ -377,10 +377,10 @@ func bareAssertNoErrorDoesNotGuard(t *testing.T) {
 
 func bareAssertTrueFalseDoNotGuard(t *testing.T, p, q *S) {
 	assert.True(t, p != nil)
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
 
 	assert.False(t, q == nil)
-	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
 }
 
 func requireTrueFalseWrongPolarity(t *testing.T, p, q *S) {

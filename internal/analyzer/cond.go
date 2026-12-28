@@ -134,8 +134,10 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 	}
 	if isPointerIdent(f.info, id) {
 		if pid, found := f.paths.lookupVar(obj); found {
-			whenTrue.priorNilCheck.set(pid)
-			whenFalse.priorNilCheck.set(pid)
+			if !f.suppressPriorNilCheck {
+				whenTrue.priorNilCheck.set(pid)
+				whenFalse.priorNilCheck.set(pid)
+			}
 			if op == token.NEQ {
 				whenTrue.setProvenNonNil(pid)
 				whenFalse.revokeAndMarkKnownNil(pid)
@@ -230,8 +232,10 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool, recorde
 	case testifyAssertNotNil:
 		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
 			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
-				whenTrue.priorNilCheck.set(pid)
-				whenFalse.priorNilCheck.set(pid)
+				if !f.suppressPriorNilCheck {
+					whenTrue.priorNilCheck.set(pid)
+					whenFalse.priorNilCheck.set(pid)
+				}
 				whenTrue.setProvenNonNil(pid)
 				whenFalse.revokeAndMarkKnownNil(pid)
 			}
@@ -241,8 +245,10 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, emit bool, recorde
 			if obj := f.info.ObjectOf(id); obj != nil {
 				if isPointerIdent(f.info, id) {
 					if pid, ok := f.paths.lookupVar(obj); ok {
-						whenTrue.priorNilCheck.set(pid)
-						whenFalse.priorNilCheck.set(pid)
+						if !f.suppressPriorNilCheck {
+							whenTrue.priorNilCheck.set(pid)
+							whenFalse.priorNilCheck.set(pid)
+						}
 						whenFalse.setProvenNonNil(pid)
 						whenTrue.revokeAndMarkKnownNil(pid)
 					}
@@ -389,6 +395,9 @@ func isDirectPtrMethodVal(info *types.Info, selExpr *ast.SelectorExpr) bool {
 }
 
 func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState) {
+	if f.suppressPriorNilCheck {
+		return
+	}
 	var id *ast.Ident
 	if isNilExpr(f.info, rhs) {
 		id = unwrapPtrIdent(f.info, lhs)
