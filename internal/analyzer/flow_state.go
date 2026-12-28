@@ -206,87 +206,37 @@ type flowState struct {
 }
 
 type writeTaint struct {
-	mut          bitSet
-	nonNilWrites bitSet
-	refs         bitSet
-	retRefs      bitSet
-	starWrites   bitSet
-	writes       closureWriteMap
-	returns      *holderTaint
-	addrs        bitSet
-	addrRefs     bitSet
+	holderTaint
+	addrs    bitSet
+	addrRefs bitSet
 }
 
 func (w writeTaint) isEmpty() bool {
-	return w.mut.isEmpty() &&
-		w.nonNilWrites.isEmpty() &&
-		w.refs.isEmpty() &&
-		w.retRefs.isEmpty() &&
-		w.starWrites.isEmpty() &&
-		len(w.writes) == 0 &&
-		(w.returns == nil || w.returns.isEmpty()) &&
-		w.addrs.isEmpty() &&
-		w.addrRefs.isEmpty()
+	return w.holderTaint.isEmpty() && w.addrs.isEmpty() && w.addrRefs.isEmpty()
 }
 
 func (w writeTaint) hasClosureTaint() bool {
-	return !w.mut.isEmpty() ||
-		!w.nonNilWrites.isEmpty() ||
-		!w.refs.isEmpty() ||
-		!w.retRefs.isEmpty() ||
-		!w.starWrites.isEmpty() ||
-		len(w.writes) > 0 ||
-		(w.returns != nil && !w.returns.isEmpty())
+	return !w.holderTaint.isEmpty()
 }
 
 func (w writeTaint) clone() writeTaint {
 	return writeTaint{
-		mut:          w.mut.clone(),
-		nonNilWrites: w.nonNilWrites.clone(),
-		refs:         w.refs.clone(),
-		retRefs:      w.retRefs.clone(),
-		starWrites:   w.starWrites.clone(),
-		writes:       cloneWriteMap(w.writes),
-		returns:      cloneHolderTaintPtr(w.returns),
-		addrs:        w.addrs.clone(),
-		addrRefs:     w.addrRefs.clone(),
+		holderTaint: w.holderTaint.clone(),
+		addrs:       w.addrs.clone(),
+		addrRefs:    w.addrRefs.clone(),
 	}
 }
 
 func (w writeTaint) equal(other writeTaint) bool {
-	return w.mut.equal(other.mut) &&
-		w.nonNilWrites.equal(other.nonNilWrites) &&
-		w.refs.equal(other.refs) &&
-		w.retRefs.equal(other.retRefs) &&
-		w.starWrites.equal(other.starWrites) &&
-		writeMapsEqual(w.writes, other.writes) &&
-		holderTaintPtrsEqual(w.returns, other.returns) &&
+	return w.holderTaint.equal(other.holderTaint) &&
 		w.addrs.equal(other.addrs) &&
 		w.addrRefs.equal(other.addrRefs)
 }
 
 func (w *writeTaint) union(other writeTaint) {
-	w.mut.union(other.mut)
-	w.nonNilWrites.union(other.nonNilWrites)
-	w.refs.union(other.refs)
-	w.retRefs.union(other.retRefs)
-	w.starWrites.union(other.starWrites)
-	unionWriteMap(&w.writes, other.writes)
-	unionHolderTaintPtr(&w.returns, other.returns)
+	w.holderTaint.union(other.holderTaint)
 	w.addrs.union(other.addrs)
 	w.addrRefs.union(other.addrRefs)
-}
-
-func (w writeTaint) holderTaint() holderTaint {
-	return holderTaint{
-		mut:          w.mut,
-		nonNilWrites: w.nonNilWrites,
-		refs:         w.refs,
-		retRefs:      w.retRefs,
-		starWrites:   w.starWrites,
-		writes:       w.writes,
-		returns:      w.returns,
-	}
 }
 
 type closureWriteMap map[holderKey]writeTaint
@@ -457,25 +407,10 @@ func capHolderTaint(t holderTaint, maxRetDepth, maxWriteDepth int) holderTaint {
 }
 
 func capWriteTaint(w writeTaint, maxRetDepth, maxWriteDepth int) writeTaint {
-	capped := capHolderTaint(holderTaint{
-		mut:          w.mut,
-		nonNilWrites: w.nonNilWrites,
-		refs:         w.refs,
-		retRefs:      w.retRefs,
-		starWrites:   w.starWrites,
-		writes:       w.writes,
-		returns:      w.returns,
-	}, maxRetDepth, maxWriteDepth)
 	return writeTaint{
-		mut:          capped.mut,
-		nonNilWrites: capped.nonNilWrites,
-		refs:         capped.refs,
-		retRefs:      capped.retRefs,
-		starWrites:   capped.starWrites,
-		writes:       capped.writes,
-		returns:      capped.returns,
-		addrs:        w.addrs.clone(),
-		addrRefs:     w.addrRefs.clone(),
+		holderTaint: capHolderTaint(w.holderTaint, maxRetDepth, maxWriteDepth),
+		addrs:       w.addrs.clone(),
+		addrRefs:    w.addrRefs.clone(),
 	}
 }
 
@@ -1367,20 +1302,9 @@ func remapWriteMap(
 	var out closureWriteMap
 	for k, wt := range src {
 		remapped := writeTaint{
-			mut:          remapMutSet(wt.mut, srcMut, dstMut),
-			nonNilWrites: remapMutSet(wt.nonNilWrites, srcMut, dstMut),
-			refs:         remapRefSet(wt.refs, srcRef, dstRef),
-			retRefs:      remapRefSet(wt.retRefs, srcRef, dstRef),
-			starWrites:   remapStarSet(wt.starWrites, srcStar, dstStar),
-			writes:       remapWriteMap(wt.writes, srcMut, srcRef, srcStar, dstMut, dstRef, dstStar),
-			addrs:        remapMutSet(wt.addrs, srcMut, dstMut),
-			addrRefs:     remapRefSet(wt.addrRefs, srcRef, dstRef),
-		}
-		if wt.returns != nil {
-			r := remapHolderTaint(*wt.returns, srcMut, srcRef, srcStar, dstMut, dstRef, dstStar)
-			if !r.isEmpty() {
-				remapped.returns = &r
-			}
+			holderTaint: remapHolderTaint(wt.holderTaint, srcMut, srcRef, srcStar, dstMut, dstRef, dstStar),
+			addrs:       remapMutSet(wt.addrs, srcMut, dstMut),
+			addrRefs:    remapRefSet(wt.addrRefs, srcRef, dstRef),
 		}
 		addWriteTaint(&out, k, remapped)
 	}

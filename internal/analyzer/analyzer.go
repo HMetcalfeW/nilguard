@@ -174,10 +174,12 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 			return false
 		}
 		var parentKills *enclosingKillSummary
+		var funcLit *ast.FuncLit
 		if fl, ok := n.(*ast.FuncLit); ok {
+			funcLit = fl
 			parentKills = enclosingKills[fl]
 		}
-		res := checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills)
+		res := checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills, funcLit)
 		pending = append(pending, res.diags...)
 		if res.childKills != nil {
 			for _, child := range res.childLits {

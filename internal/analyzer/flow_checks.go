@@ -40,6 +40,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 	var funcLits []*ast.FuncLit
 	skipNilCompare := make(map[*ast.BinaryExpr]bool)
 	skipAssertCall := make(map[*ast.CallExpr]bool)
+	nonSyncCalls := make(map[*ast.CallExpr]bool)
 	fv := newFuncVarTracker(f)
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
@@ -56,9 +57,22 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			}
 			funcLits = append(funcLits, x)
 			return false
+		case *ast.GoStmt:
+			if x.Call != nil {
+				nonSyncCalls[x.Call] = true
+			}
+		case *ast.DeferStmt:
+			if x.Call != nil {
+				nonSyncCalls[x.Call] = true
+			}
 		case *ast.CallExpr:
 			if isUnsafeNoEvalCall(f.info, x) {
 				return false
+			}
+			if !nonSyncCalls[x] {
+				if lit, ok := unwrapParen(x.Fun).(*ast.FuncLit); ok {
+					f.markSyncIIFELit(lit)
+				}
 			}
 			if addr, _ := errorsAsAddrAndTarget(f.info, x); addr != nil {
 				f.errorsAsAddrExprs[addr] = true
@@ -198,17 +212,79 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 }
 
 // buildPkgAndAddrTakenKnownNilTargets precomputes the bitSet of tracked
-// pointer pathIDs whose underlying variable is package-scope or address-taken,
-// so real calls and goroutine/channel operations can clear stale knownNil
-// facts on externally reachable pointers in O(1) when empty.
+// pointer pathIDs whose underlying variable is externally reachable (package
+// global, address-taken, written by a non-IIFE closure, or captured from an
+// enclosing function inside a FuncLit), so real calls and goroutine/channel
+// operations can clear stale knownNil facts in O(1) when empty.
 func (f *funcFlow) buildPkgAndAddrTakenKnownNilTargets() {
 	var bs bitSet
 	for id, obj := range f.paths.objs {
-		if isPackageGlobalVar(obj) || f.addrTakenSet[obj] {
+		if isPackageGlobalVar(obj) || f.addrTakenSet[obj] || f.closureWrittenSet[obj] || f.capturedOuterSet[obj] {
+			bs.set(pathID(id))
+			continue
+		}
+		if f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] {
+			f.recordCapturedOuterObj(obj)
 			bs.set(pathID(id))
 		}
 	}
 	f.pkgAndAddrTakenKnownNilTargets = bs
+}
+
+func (f *funcFlow) recordFuncTypeDefs(ft *ast.FuncType) {
+	if ft == nil || f.info == nil {
+		return
+	}
+	recordFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				if name.Name == "_" {
+					continue
+				}
+				if obj := f.info.Defs[name]; obj != nil {
+					if f.funcSigDefs == nil {
+						f.funcSigDefs = make(map[types.Object]bool)
+					}
+					f.funcSigDefs[obj] = true
+				}
+			}
+		}
+	}
+	recordFields(ft.Params)
+	recordFields(ft.Results)
+}
+
+func (f *funcFlow) markSyncIIFELit(lit *ast.FuncLit) {
+	if lit == nil {
+		return
+	}
+	if f.syncIIFELits == nil {
+		f.syncIIFELits = make(map[*ast.FuncLit]bool)
+	}
+	f.syncIIFELits[lit] = true
+}
+
+func (f *funcFlow) recordClosureWrittenObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.closureWrittenSet == nil {
+		f.closureWrittenSet = make(map[types.Object]bool)
+	}
+	f.closureWrittenSet[obj] = true
+}
+
+func (f *funcFlow) recordCapturedOuterObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.capturedOuterSet == nil {
+		f.capturedOuterSet = make(map[types.Object]bool)
+	}
+	f.capturedOuterSet[obj] = true
 }
 
 func (f *funcFlow) recordAddrTakenObj(obj types.Object) {

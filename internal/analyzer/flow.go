@@ -27,10 +27,15 @@ type funcFlow struct {
 
 	// Prescan AST indexes and control-flow parent metadata.
 	hasTrackedUse                  bool
+	isFuncLit                      bool
+	funcSigDefs                    map[types.Object]bool
 	hasNilCheck                    map[types.Object]bool
 	errorsAsAddrExprs              map[*ast.UnaryExpr]bool
 	addrTakenObjs                  []types.Object
 	addrTakenSet                   map[types.Object]bool
+	syncIIFELits                   map[*ast.FuncLit]bool
+	closureWrittenSet              map[types.Object]bool
+	capturedOuterSet               map[types.Object]bool
 	pkgAndAddrTakenKnownNilTargets bitSet
 	caseToSwitch                   map[*ast.CaseClause]*ast.SwitchStmt
 	caseToTypeSwitch               map[*ast.CaseClause]*ast.TypeSwitchStmt
@@ -230,12 +235,17 @@ func checkFuncWithCache(
 	inCgoFile bool,
 	typeCaches *flowTypeCaches,
 	enclosing *enclosingKillSummary,
+	funcLit *ast.FuncLit,
 ) funcFlowResult {
 	if body == nil || pass == nil || pass.TypesInfo == nil {
 		return funcFlowResult{}
 	}
 
 	f := newFuncFlow(pass, pass.TypesInfo, cfgOpts, noLint, fileIndex, inCgoFile, typeCaches)
+	if funcLit != nil {
+		f.isFuncLit = true
+		f.recordFuncTypeDefs(funcLit.Type)
+	}
 
 	if enclosing != nil {
 		for _, obj := range enclosing.addrTakenObjs {
@@ -803,9 +813,13 @@ func (f *funcFlow) classifyBranch(blk *cfg.Block) blockBranchKind {
 func (f *funcFlow) applyBlockEntry(blk *cfg.Block, state *flowState, emit bool) int {
 	switch blk.Kind {
 	case cfg.KindRangeLoop, cfg.KindRangeDone:
-		if rs, ok := blk.Stmt.(*ast.RangeStmt); ok && f.isRangeOverFunc(rs) {
-			f.applyInvokedTaint(f.exprTaint(rs.X, *state), state, nil)
-			f.clearEscapedKnownNil(state)
+		if rs, ok := blk.Stmt.(*ast.RangeStmt); ok {
+			if f.isRangeOverFunc(rs) {
+				f.applyInvokedTaint(f.exprTaint(rs.X, *state), state, nil)
+				f.clearEscapedKnownNil(state)
+			} else if f.isRangeOverChan(rs) {
+				f.clearEscapedKnownNil(state)
+			}
 		}
 		return 0
 
@@ -1776,7 +1790,7 @@ func (f *funcFlow) collectRealCallsInOrder(expr ast.Expr) []*ast.CallExpr {
 // applySingleCallSideEffects commits the side effects of a single real call
 // (direct IIFE exit-state adoption, receiver tainting, address-holder kills,
 // closure kills/writes, and clearing escaped knownNil facts) once in place on state.
-func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowState, recorded map[types.Object]bool) {
+func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowState, argMask phasedArgMask, recorded map[types.Object]bool) {
 	if call == nil || !state.reachable {
 		return
 	}
@@ -1785,8 +1799,18 @@ func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowSta
 		return
 	}
 	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) && f.iifeDepth < 4 {
-		if f.applyDirectIIFE(call, lit, state, recorded) {
-			return
+		if argMask.nonNil.isEmpty() && argMask.knownNil.isEmpty() {
+			if f.applyDirectIIFE(call, lit, state, recorded) {
+				return
+			}
+		} else {
+			argState := state.clone()
+			argState.nonNil.andNot(argMask.nonNil)
+			argState.policyTrusted.andNot(argMask.nonNil)
+			argState.knownNil.andNot(argMask.knownNil)
+			if f.applyDirectIIFEWithArgState(call, lit, state, argState, recorded) {
+				return
+			}
 		}
 	}
 	f.applyCallEffects(call, state, recorded)
@@ -1800,9 +1824,10 @@ func (f *funcFlow) applyCallEffects(call *ast.CallExpr, state *flowState, record
 }
 
 // clearEscapedKnownNil clears knownNil (and nil-alias links) on tracked
-// package-scope variables and address-taken locals after any real call,
-// goroutine launch, or channel synchronization that may assign them non-nil
-// without leaving unescaped bare locals affected.
+// package-scope variables, address-taken locals, closure-written locals, and
+// captured outer variables after any real call, goroutine launch, or channel
+// synchronization that may assign them non-nil without leaving unescaped bare
+// locals affected.
 func (f *funcFlow) clearEscapedKnownNil(state *flowState) {
 	if !state.reachable || f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
 		return

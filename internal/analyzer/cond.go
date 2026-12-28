@@ -348,33 +348,33 @@ func (f *funcFlow) evalCallCalleeRemaining(e *ast.CallExpr, state *flowState, em
 	f.evalRemainingOps(e.Fun, state, emit, recorded)
 }
 
-func (f *funcFlow) evalCallCalleeAndArgs(e *ast.CallExpr, args []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
+func (f *funcFlow) evalCallCalleeAndArgs(e *ast.CallExpr, args []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) phasedArgMask {
 	if e == nil || !state.reachable {
-		return
+		return phasedArgMask{}
 	}
 	if !f.exprHasRealCall(e.Fun) && !f.anyExprHasRealCall(args) {
 		f.evalCallCallee(e, state, emit, recorded)
 		for _, arg := range args {
 			if !state.reachable {
-				return
+				return phasedArgMask{}
 			}
 			f.evalExpr(arg, state, emit, recorded)
 		}
-		return
+		return phasedArgMask{}
 	}
 	all := make([]ast.Expr, 0, 1+len(args))
 	all = append(all, e.Fun)
 	all = append(all, args...)
-	f.evalPhasedExprs(all, e, state, emit, recorded)
+	return f.evalPhasedExprs(all, e, state, emit, recorded)
 }
 
 func (f *funcFlow) evalCallExpr(e *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool, runCall bool) {
 	if e == nil || !state.reachable || isUnsafeNoEvalCall(f.info, e) {
 		return
 	}
-	f.evalCallCalleeAndArgs(e, e.Args, state, emit, recorded)
+	argMask := f.evalCallCalleeAndArgs(e, e.Args, state, emit, recorded)
 	if runCall && state.reachable {
-		f.applySingleCallSideEffects(e, state, recorded)
+		f.applySingleCallSideEffects(e, state, argMask, recorded)
 	}
 }
 
@@ -493,34 +493,47 @@ func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit
 	f.evalPhasedExprs(exprs, nil, state, emit, recorded)
 }
 
+// phasedArgMask records pointer proofs introduced or transiently killed during
+// Phase 1 of an unsequenced operand list so direct-IIFE parameter binding does
+// not copy sibling-argument proofs onto unsequenced identifier arguments.
+type phasedArgMask struct {
+	nonNil   bitSet
+	knownNil bitSet
+}
+
 // phasedEval coordinates Go-spec two-phase evaluation for an unsequenced
 // operand list (call arguments, binary/composite/index/slice/return/send
 // operands, and assignment LHS/RHS expressions):
 //   - Phase 1 executes sequenced operations left-to-right while tracking every
 //     transient pointer kill and direct Phase-1 dereference proof.
-//   - Phase 2 checks remaining unsequenced dereferences with only pointers
-//     that were already non-nil before Phase 1 (or unconditionally proved by a
-//     direct Phase-1 dereference), remained non-nil through Phase 1, and were
-//     never killed at any point during Phase 1 — hiding all Phase-1 inits and
+//   - Phase 2 checks remaining unsequenced dereferences and comparisons with
+//     only pointers whose nonNil/knownNil facts already held before Phase 1
+//     (or were unconditionally proved by a direct Phase-1 dereference),
+//     remained valid through Phase 1, and were never killed at any point during
+//     Phase 1 — hiding all Phase-1 inits, Phase-1 nil assignments, and
 //     transient kills uniformly across all slots.
 //   - Finalization reverts Phase-2 post-report proofs for pointers that Phase 1
 //     ended with killed, and restores pointers that Phase 1 ended with non-nil
-//     for subsequent statements.
+//     or known-nil for subsequent statements.
 type phasedEval struct {
 	preNonNil   bitSet
+	preKnownNil bitSet
 	killed      bitSet
 	derefed     bitSet
 	prevKilled  *bitSet
 	prevDerefed *bitSet
 	phase1EndNN bitSet
+	phase1EndKN bitSet
 	hiddenNN    bitSet
 	hiddenPT    bitSet
+	hiddenKN    bitSet
 	phase2PreNN bitSet
 }
 
-func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) {
+func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) phasedArgMask {
 	pe := phasedEval{
 		preNonNil:   state.nonNil.clone(),
+		preKnownNil: state.knownNil.clone(),
 		prevKilled:  f.phase1Killed,
 		prevDerefed: f.phase1Derefed,
 	}
@@ -536,7 +549,7 @@ func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) {
 		pe.prevKilled.union(pe.killed)
 	}
 	if !state.reachable {
-		return
+		return phasedArgMask{}
 	}
 
 	pe.phase1EndNN = state.nonNil.clone()
@@ -550,8 +563,17 @@ func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) {
 	pe.hiddenPT = state.policyTrusted.clone()
 	pe.hiddenPT.intersect(pe.hiddenNN)
 
+	pe.phase1EndKN = state.knownNil.clone()
+	availableKN := pe.preKnownNil.clone()
+	availableKN.intersect(pe.phase1EndKN)
+	availableKN.andNot(pe.killed)
+
+	pe.hiddenKN = pe.phase1EndKN.clone()
+	pe.hiddenKN.andNot(availableKN)
+
 	state.nonNil.andNot(pe.hiddenNN)
 	state.policyTrusted.andNot(pe.hiddenNN)
+	state.knownNil.andNot(pe.hiddenKN)
 	pe.phase2PreNN = state.nonNil.clone()
 
 	// Suspend enclosing Phase-1 trackers during Phase 2 so dereferences checked
@@ -561,7 +583,7 @@ func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) {
 	f.phase1Derefed = nil
 	phase2()
 	if !state.reachable {
-		return
+		return phasedArgMask{}
 	}
 
 	if pe.prevDerefed != nil {
@@ -588,10 +610,23 @@ func (f *funcFlow) runPhasedEval(state *flowState, phase1, phase2 func()) {
 			state.setProvenNonNil(pid)
 		}
 	})
+	pe.hiddenKN.forEach(func(pid pathID) {
+		if !state.nonNil.has(pid) {
+			state.knownNil.set(pid)
+		}
+	})
+
+	mask := phasedArgMask{
+		nonNil:   pe.hiddenNN.clone(),
+		knownNil: pe.hiddenKN.clone(),
+	}
+	mask.nonNil.union(pe.killed)
+	mask.knownNil.union(pe.killed)
+	return mask
 }
 
-func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
-	f.runPhasedEval(state, func() {
+func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) phasedArgMask {
+	return f.runPhasedEval(state, func() {
 		for _, expr := range exprs {
 			if !state.reachable {
 				return

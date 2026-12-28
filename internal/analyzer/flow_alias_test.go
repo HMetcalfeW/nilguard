@@ -2477,6 +2477,176 @@ func unescapedLocalStillFlagsDirectDeref(p *S) {
 	}
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
+
+func rangeOverChanClearsEscapedKnownNil(q1, q2, q3 *S, ch chan int) {
+	if cur == nil {
+		for range ch {
+			if q1 != cur {
+				_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+			}
+		}
+	}
+	if cur == nil {
+		for v := range ch {
+			_ = v
+			if q2 != cur {
+				_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+			}
+		}
+	}
+	if cur == nil {
+		for range ch {
+		}
+		if q3 != cur {
+			_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+type NamedChan chan struct{}
+
+type NamedChanConstraint interface {
+	NamedChan
+}
+
+func genericChanRangeClearsEscapedKnownNil[C ~chan int | ~<-chan int](ch C, q1, q2 *S) {
+	if cur == nil {
+		for v := range ch {
+			_ = v
+			if q1 != cur {
+				_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+			}
+		}
+	}
+	if cur == nil {
+		for range ch {
+		}
+		if q2 != cur {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func genericNamedChanRangeClearsEscapedKnownNil[C NamedChanConstraint](ch C, q *S) {
+	if cur == nil {
+		for range ch {
+			if q != cur {
+				_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+			}
+		}
+	}
+}
+
+func genericSliceRangePreservesEscapedKnownNil[T ~[]int](xs T, q *S) {
+	if cur == nil {
+		for range xs {
+			if q != cur {
+				_ = q.X
+			}
+		}
+	}
+}
+
+func closureWrittenLocalClearedOnCall(register func(func()), fire func(), q *S) {
+	var p *S
+	register(func() { p = &S{} })
+	if p == nil {
+		fire()
+		if q != p {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func goClosureWrittenLocalClearedOnChanRecv(ch chan struct{}, q *S) {
+	var p *S
+	go func() {
+		p = &S{}
+		ch <- struct{}{}
+	}()
+	if p == nil {
+		<-ch
+		if q != p {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func closureWrittenViaNestedIIFECleared(register func(func()), fire func(), q1, q2 *S) {
+	var p1, p2 *S
+	func() {
+		register(func() { p1 = &S{} })
+	}()
+	if p1 == nil {
+		fire()
+		if q1 != p1 {
+			_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+		}
+	}
+	register(func() { p2 = &S{} })
+	if p2 == nil {
+		func() {
+			fire()
+		}()
+		if q2 != p2 {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func capturedOuterLocalClearedInsideFuncLit(register func(func()), fire func(), q1, q2 *S) {
+	var p *S
+	register(func() {
+		if p == nil {
+			fire()
+			if q1 != p {
+				_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+			}
+		}
+	})
+	register(func() {
+		func() {
+			if p == nil {
+				fire()
+				if q2 != p {
+					_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+				}
+			}
+		}()
+	})
+	p = &S{}
+}
+
+func syncIIFEAndFuncLitLocalPositiveControls(cond bool, q1, q2, q3 *S) {
+	var p *S
+	func() {
+		if cond {
+			p = &S{}
+		}
+	}()
+	if p == nil {
+		log.Print("x")
+		if q1 != p {
+			_ = q1.X
+		}
+	}
+	fn := func(param *S) {
+		var local *S
+		if param == nil {
+			log.Print("x")
+			if q2 != param {
+				_ = q2.X
+			}
+		}
+		if local == nil {
+			log.Print("x")
+			if q3 != local {
+				_ = q3.X
+			}
+		}
+	}
+	fn(nil)
+}
 `,
 	}
 	runFlowPackageBothModes(t, files, "escknownnil")

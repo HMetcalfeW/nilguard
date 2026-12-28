@@ -63,6 +63,25 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}
+	for obj := range f.closureWrittenSet {
+		sub.recordClosureWrittenObj(obj)
+	}
+	for obj := range f.capturedOuterSet {
+		sub.recordCapturedOuterObj(obj)
+	}
+	if f.isFuncLit {
+		sub.isFuncLit = true
+		sub.recordFuncTypeDefs(lit.Type)
+		if sub.funcSigDefs == nil {
+			sub.funcSigDefs = make(map[types.Object]bool, len(f.localDefs)+len(f.funcSigDefs))
+		}
+		for obj := range f.localDefs {
+			sub.funcSigDefs[obj] = true
+		}
+		for obj := range f.funcSigDefs {
+			sub.funcSigDefs[obj] = true
+		}
+	}
 	for obj := range f.recoverVars {
 		sub.markRecoverVar(obj)
 	}
@@ -271,10 +290,11 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		return false
 	}
 	sub := entry.sub
-	if recorded != nil || f.phase1Killed != nil {
+	if recorded != nil || f.phase1Killed != nil || f.recordedMut != nil {
+		prevRecordedMut := sub.recordedMut
 		sub.recordedMut = make(map[types.Object]bool)
 		defer func() {
-			sub.recordedMut = nil
+			sub.recordedMut = prevRecordedMut
 		}()
 	}
 	subEntry := f.remapStateToSub(*state, sub)
@@ -490,8 +510,12 @@ func (f *funcFlow) applyIIFEDefers(
 				argState := *exit
 				if len(dc.Args) > 0 {
 					blk := entry.g.Blocks[plan.deferBlock[a]]
-					regState := f.transferBlockPrefix(blk, inStates[blk.Index], plan.deferNodeIdx[a]+1)
+					regState := f.transferBlockPrefix(blk, inStates[blk.Index], plan.deferNodeIdx[a])
+					argMask := f.evalCallCalleeAndArgs(dc, dc.Args, &regState, false, nil)
 					argState = regState.clone()
+					argState.nonNil.andNot(argMask.nonNil)
+					argState.policyTrusted.andNot(argMask.nonNil)
+					argState.knownNil.andNot(argMask.knownNil)
 					mergedHolders := meetFlowState(regState, *exit)
 					argState.holderMutates = mergedHolders.holderMutates
 					argState.holderNonNilWrites = mergedHolders.holderNonNilWrites
@@ -1455,12 +1479,21 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 			markKilled(obj)
 		}
 	}
-	if recorded != nil {
+	if recorded != nil || f.recordedMut != nil {
+		recordObj := func(obj types.Object) {
+			if obj == nil || localDefs[obj] {
+				return
+			}
+			if recorded != nil {
+				recorded[obj] = true
+			}
+			if f.recordedMut != nil {
+				f.recordedMut[obj] = true
+			}
+		}
 		recordMutSet := func(bs bitSet) {
 			bs.forEach(func(id pathID) {
-				if obj := f.mutVars.objOf(id); obj != nil {
-					recorded[obj] = true
-				}
+				recordObj(f.mutVars.objOf(id))
 			})
 		}
 		recordMutSet(f.closureMutates[lit])
@@ -1468,13 +1501,11 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 		for id, obj := range f.paths.objs {
 			pid := pathID(id)
 			if state.nonNil.has(pid) != newNonNil.has(pid) || state.knownNil.has(pid) != newKnownNil.has(pid) {
-				recorded[obj] = true
+				recordObj(obj)
 			}
 		}
 		for obj := range sub.recordedMut {
-			if !localDefs[obj] {
-				recorded[obj] = true
-			}
+			recordObj(obj)
 		}
 	}
 
@@ -1973,7 +2004,7 @@ func (f *funcFlow) resolveLocalWriteTaint(
 	localToOuter map[holderKey]map[holderKey]bool,
 	retDepth, writeDepth int,
 ) writeTaint {
-	ct := f.resolveLocalHolderTaint(wt.holderTaint(), exit, localDefs, localToOuter, retDepth, writeDepth)
+	ct := f.resolveLocalHolderTaint(wt.holderTaint, exit, localDefs, localToOuter, retDepth, writeDepth)
 	addrs := wt.addrs.clone()
 	var addrRefs bitSet
 	wt.addrRefs.forEach(func(id pathID) {
@@ -1997,14 +2028,8 @@ func (f *funcFlow) resolveLocalWriteTaint(
 		}
 	})
 	return writeTaint{
-		mut:          ct.mut,
-		nonNilWrites: ct.nonNilWrites,
-		refs:         ct.refs,
-		retRefs:      ct.retRefs,
-		starWrites:   ct.starWrites,
-		writes:       ct.writes,
-		returns:      ct.returns,
-		addrs:        addrs,
-		addrRefs:     addrRefs,
+		holderTaint: ct,
+		addrs:       addrs,
+		addrRefs:    addrRefs,
 	}
 }

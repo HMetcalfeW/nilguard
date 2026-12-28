@@ -1674,3 +1674,61 @@ func phase1DerefedMustSemanticsAcrossLogicalBranches(c bool) {
 	}
 	runFlowPackageBothModes(t, files, "sameslot")
 }
+
+func TestPhase1KnownNilHiding(t *testing.T) {
+	files := map[string]string{
+		"p1knownnil/p1knownnil.go": `package p1knownnil
+
+type S struct {
+	X int
+}
+
+func pureInt() int { return 1 }
+
+func phase1NilAssignHiddenDuringPhase2(p, r *S) {
+	q := &S{}
+	_, ok := func() int { q = nil; return 0 }(), p != q
+	if ok {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	if r != q {
+		_ = r.X
+	}
+}
+
+func phase1NilAssignHiddenReversedOrder(p, r *S) {
+	q := &S{}
+	ok, _ := p != q, func() int { q = nil; return 0 }()
+	if ok {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	if r != q {
+		_ = r.X
+	}
+}
+
+func phase1TransientNonNilThenNilHiddenDuringPhase2(p, r *S) {
+	var q *S
+	if q == nil {
+		ok, _, _ := p != q, func() int { q = &S{}; return 0 }(), func() int { q = nil; return 0 }()
+		if ok {
+			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		}
+		if r != q {
+			_ = r.X
+		}
+	}
+}
+
+func preExistingKnownNilWithPureSiblingPositiveControl(p, q *S) {
+	if q == nil {
+		_, ok := pureInt(), p != q
+		if ok {
+			_ = p.X
+		}
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "p1knownnil")
+}

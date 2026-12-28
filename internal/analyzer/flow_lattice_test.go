@@ -20,7 +20,7 @@ import (
 )
 
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
-	return checkFuncWithCache(pass, body, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil).diags
+	return checkFuncWithCache(pass, body, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil).diags
 }
 
 type mapImporter struct {
@@ -718,13 +718,17 @@ func TestFlowStateLattice(t *testing.T) {
 	}
 
 	// Verify deep write/return chains collapse conservatively at depth cap.
-	deepLeaf := writeTaint{mut: mutC, returns: &holderTaint{mut: mutB, writes: closureWriteMap{kErr: {mut: mutA}}}}
+	deepLeaf := writeTaint{holderTaint: holderTaint{mut: mutC, returns: &holderTaint{mut: mutB, writes: closureWriteMap{kErr: {holderTaint: holderTaint{mut: mutA}}}}}}
 	deepNested := holderTaint{
 		writes: closureWriteMap{
 			kOk: {
-				writes: closureWriteMap{
-					kOkStore: {
-						writes: closureWriteMap{kOkLog: deepLeaf},
+				holderTaint: holderTaint{
+					writes: closureWriteMap{
+						kOkStore: {
+							holderTaint: holderTaint{
+								writes: closureWriteMap{kOkLog: deepLeaf},
+							},
+						},
 					},
 				},
 			},
@@ -733,7 +737,7 @@ func TestFlowStateLattice(t *testing.T) {
 			returns: &holderTaint{
 				returns: &holderTaint{
 					mut:    mutC,
-					writes: closureWriteMap{kErr: {mut: mutA}},
+					writes: closureWriteMap{kErr: {holderTaint: holderTaint{mut: mutA}}},
 				},
 			},
 		},
@@ -745,7 +749,7 @@ func TestFlowStateLattice(t *testing.T) {
 	if capped.returns == nil || capped.returns.returns == nil || !capped.returns.returns.mut.has(2) || capped.returns.returns.returns != nil {
 		t.Fatalf("capHolderTaint failed to collapse deep returns: %+v", capped.returns)
 	}
-	zeroCapped := capHolderTaint(holderTaint{returns: &holderTaint{writes: closureWriteMap{kErr: {mut: mutA}}}}, 0, 0)
+	zeroCapped := capHolderTaint(holderTaint{returns: &holderTaint{writes: closureWriteMap{kErr: {holderTaint: holderTaint{mut: mutA}}}}}, 0, 0)
 	if !zeroCapped.mut.has(0) || zeroCapped.returns != nil || len(zeroCapped.writes) != 0 {
 		t.Fatalf("capHolderTaint(0, 0) failed to collapse return writes: %+v", zeroCapped)
 	}
@@ -1372,7 +1376,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			base: defaultBase,
 			set: func(s *flowState) {
 				s.holderWrites = map[holderKey]closureWriteMap{
-					kHolder: {kHolder2: {mut: makeHiSet(hiBitA)}},
+					kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(hiBitA)}}},
 				}
 			},
 			mutate: func(s *flowState) {
@@ -1381,8 +1385,8 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				s.holderWrites[kHolder][kHolder2] = wt
 			},
 			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderWrites: map[holderKey]closureWriteMap{kHolder: {kHolder2: {mut: makeHiSet(0)}}}}
-				b := flowState{reachable: true, holderWrites: map[holderKey]closureWriteMap{kHolder: {kHolder2: {mut: makeHiSet(1)}}}}
+				a := flowState{reachable: true, holderWrites: map[holderKey]closureWriteMap{kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(0)}}}}}
+				b := flowState{reachable: true, holderWrites: map[holderKey]closureWriteMap{kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(1)}}}}}
 				m := meetFlowState(a, b)
 				if !m.holderWrites[kHolder][kHolder2].mut.has(0) || !m.holderWrites[kHolder][kHolder2].mut.has(1) {
 					t.Fatalf("meetFlowState holderWrites = %+v", m.holderWrites)
@@ -1390,7 +1394,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			},
 			setForRemap: func(s *flowState) {
 				s.holderWrites = map[holderKey]closureWriteMap{
-					kHolder: {kHolder2: {mut: makeZeroSet()}},
+					kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeZeroSet()}}},
 				}
 			},
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
@@ -1405,7 +1409,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			},
 			seedSummary: func(enc *enclosingKillSummary) {
 				enc.holderWrites = map[holderKey]closureWriteMap{
-					kHolder: {kHolder2: {mut: makeZeroSet()}},
+					kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeZeroSet()}}},
 				}
 			},
 			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
@@ -1679,6 +1683,448 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("seedEnclosingKills dropped holder field %q", fieldName)
 				}
 				spec.verifySeed(t, dst, child)
+			}
+		})
+	}
+
+	// Exhaustive reflection coverage over every field of holderTaint across
+	// isEmpty, clone, equal, union, absorb (resolveTaintFixpoint), capHolderTaint,
+	// and remapHolderTaint.
+	type holderTaintFieldSpec struct {
+		set          func(ht *holderTaint)
+		setAlt       func(ht *holderTaint)
+		mutate       func(ht *holderTaint)
+		setForIDs    func(ht *holderTaint)
+		verifyAbsorb func(t *testing.T, got holderTaint)
+		verifyRemap  func(t *testing.T, got holderTaint, dst *funcFlow)
+	}
+
+	htSpecs := map[string]holderTaintFieldSpec{
+		"mut": {
+			set:       func(ht *holderTaint) { ht.mut = makeHiSet(hiBitA) },
+			setAlt:    func(ht *holderTaint) { ht.mut = makeHiSet(hiBitB) },
+			mutate:    func(ht *holderTaint) { ht.mut.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) { ht.mut = makeZeroSet() },
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.mut.has(0) {
+					t.Fatalf("absorb dropped holderTaint.mut: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.mut.has(id) || got.mut.has(0) {
+					t.Fatalf("remapHolderTaint mut = %+v, want bit %d only", got.mut, id)
+				}
+			},
+		},
+		"nonNilWrites": {
+			set:       func(ht *holderTaint) { ht.nonNilWrites = makeHiSet(hiBitA) },
+			setAlt:    func(ht *holderTaint) { ht.nonNilWrites = makeHiSet(hiBitB) },
+			mutate:    func(ht *holderTaint) { ht.nonNilWrites.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) { ht.nonNilWrites = makeZeroSet() },
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.nonNilWrites.has(0) {
+					t.Fatalf("absorb dropped holderTaint.nonNilWrites: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.nonNilWrites.has(id) || got.nonNilWrites.has(0) {
+					t.Fatalf("remapHolderTaint nonNilWrites = %+v, want bit %d only", got.nonNilWrites, id)
+				}
+			},
+		},
+		"refs": {
+			set:       func(ht *holderTaint) { ht.refs = makeHiSet(hiBitA) },
+			setAlt:    func(ht *holderTaint) { ht.refs = makeHiSet(hiBitB) },
+			mutate:    func(ht *holderTaint) { ht.refs.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) { ht.refs = makeZeroSet() },
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.refs.has(0) {
+					t.Fatalf("absorb dropped holderTaint.refs: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id := dst.refKeys.internKey(kHolder); id != 1 || !got.refs.has(id) || got.refs.has(0) {
+					t.Fatalf("remapHolderTaint refs = %+v, want bit %d only", got.refs, id)
+				}
+			},
+		},
+		"retRefs": {
+			set:       func(ht *holderTaint) { ht.retRefs = makeHiSet(hiBitA) },
+			setAlt:    func(ht *holderTaint) { ht.retRefs = makeHiSet(hiBitB) },
+			mutate:    func(ht *holderTaint) { ht.retRefs.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) { ht.retRefs = makeZeroSet() },
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.retRefs.has(0) {
+					t.Fatalf("absorb dropped holderTaint.retRefs: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id := dst.refKeys.internKey(kHolder); id != 1 || !got.retRefs.has(id) || got.retRefs.has(0) {
+					t.Fatalf("remapHolderTaint retRefs = %+v, want bit %d only", got.retRefs, id)
+				}
+			},
+		},
+		"starWrites": {
+			set:       func(ht *holderTaint) { ht.starWrites = makeHiSet(hiBitA) },
+			setAlt:    func(ht *holderTaint) { ht.starWrites = makeHiSet(hiBitB) },
+			mutate:    func(ht *holderTaint) { ht.starWrites.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) { ht.starWrites = makeZeroSet() },
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.starWrites.has(0) {
+					t.Fatalf("absorb dropped holderTaint.starWrites: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id := dst.starKeys.internKey(skTarget); id != 1 || !got.starWrites.has(id) || got.starWrites.has(0) {
+					t.Fatalf("remapHolderTaint starWrites = %+v, want bit %d only", got.starWrites, id)
+				}
+			},
+		},
+		"writes": {
+			set: func(ht *holderTaint) {
+				ht.writes = closureWriteMap{kHolder2: {holderTaint: holderTaint{mut: makeHiSet(hiBitA)}}}
+			},
+			setAlt: func(ht *holderTaint) {
+				ht.writes = closureWriteMap{kHolder2: {holderTaint: holderTaint{mut: makeHiSet(hiBitB)}}}
+			},
+			mutate: func(ht *holderTaint) {
+				wt := ht.writes[kHolder2]
+				wt.mut.set(hiBitB)
+				ht.writes[kHolder2] = wt
+			},
+			setForIDs: func(ht *holderTaint) {
+				ht.writes = closureWriteMap{kHolder2: {holderTaint: holderTaint{mut: makeZeroSet()}}}
+			},
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.writes[kHolder2].mut.has(0) {
+					t.Fatalf("absorb dropped holderTaint.writes: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.writes[kHolder2].mut.has(id) || got.writes[kHolder2].mut.has(0) {
+					t.Fatalf("remapHolderTaint writes = %+v, want bit %d only", got.writes, id)
+				}
+			},
+		},
+		"returns": {
+			set:    func(ht *holderTaint) { ht.returns = &holderTaint{mut: makeHiSet(hiBitA)} },
+			setAlt: func(ht *holderTaint) { ht.returns = &holderTaint{mut: makeHiSet(hiBitB)} },
+			mutate: func(ht *holderTaint) { ht.returns.mut.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) {
+				ht.returns = &holderTaint{mut: makeZeroSet()}
+			},
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if got.returns == nil || !got.returns.mut.has(0) {
+					t.Fatalf("absorb dropped holderTaint.returns: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || got.returns == nil || !got.returns.mut.has(id) || got.returns.mut.has(0) {
+					t.Fatalf("remapHolderTaint returns = %+v, want bit %d only", got.returns, id)
+				}
+			},
+		},
+	}
+
+	htRT := reflect.TypeOf(holderTaint{})
+	if len(htSpecs) != htRT.NumField() {
+		t.Fatalf("holderTaint has %d fields, exhaustiveness spec has %d (wire any added/removed field in isEmpty, clone, equal, union, absorb, capHolderTaint, remapHolderTaint, and this test)", htRT.NumField(), len(htSpecs))
+	}
+	for i := range htRT.NumField() {
+		fieldName := htRT.Field(i).Name
+		spec, ok := htSpecs[fieldName]
+		if !ok {
+			t.Fatalf("holderTaint field %q is missing from TestFlowStateFieldExhaustiveness", fieldName)
+		}
+		t.Run("holderTaint/"+fieldName, func(t *testing.T) {
+			var zero, perturbed, alt holderTaint
+			spec.set(&perturbed)
+			spec.setAlt(&alt)
+
+			if !zero.isEmpty() || perturbed.isEmpty() {
+				t.Fatalf("isEmpty() failed for holderTaint.%s", fieldName)
+			}
+			if zero.equal(perturbed) || perturbed.equal(zero) {
+				t.Fatalf("equal() failed to distinguish holderTaint.%s", fieldName)
+			}
+			orig := perturbed.clone()
+			if !orig.equal(perturbed) {
+				t.Fatalf("clone() did not preserve holderTaint.%s", fieldName)
+			}
+			cloned := orig.clone()
+			spec.mutate(&cloned)
+			if orig.equal(cloned) {
+				t.Fatalf("mutating cloned holderTaint.%s did not diverge", fieldName)
+			}
+			if !orig.equal(perturbed) {
+				t.Fatalf("mutating cloned holderTaint.%s aliased original", fieldName)
+			}
+
+			var merged holderTaint
+			merged.union(perturbed)
+			if !merged.equal(perturbed) {
+				t.Fatalf("union() did not preserve holderTaint.%s", fieldName)
+			}
+			spec.mutate(&merged)
+			if !orig.equal(perturbed) {
+				t.Fatalf("union() aliased source holderTaint.%s", fieldName)
+			}
+			combined := perturbed.clone()
+			combined.union(alt)
+			if combined.equal(perturbed) || combined.equal(alt) {
+				t.Fatalf("union() failed to combine distinct values for holderTaint.%s", fieldName)
+			}
+
+			srcFlow := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			srcFlow.mutVars.internVar(vPtr)
+			srcFlow.refKeys.internKey(kHolder)
+			srcFlow.starKeys.internKey(skTarget)
+
+			var idVal holderTaint
+			spec.setForIDs(&idVal)
+			absorbed := srcFlow.resolveTaintFixpoint(idVal, taintFixpointConfig{}).out
+			if reflect.ValueOf(absorbed).FieldByName(fieldName).IsZero() {
+				t.Fatalf("resolveTaintFixpoint/absorb dropped holderTaint.%s", fieldName)
+			}
+			spec.verifyAbsorb(t, absorbed)
+
+			capped := capHolderTaint(perturbed, maxReturnTaintDepth, maxWriteTaintDepth)
+			if reflect.ValueOf(capped).FieldByName(fieldName).IsZero() {
+				t.Fatalf("capHolderTaint dropped holderTaint.%s", fieldName)
+			}
+			spec.mutate(&capped)
+			if !orig.equal(perturbed) {
+				t.Fatalf("capHolderTaint aliased original holderTaint.%s", fieldName)
+			}
+
+			dstFlow := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			dstFlow.mutVars.internVar(vDummy)
+			dstFlow.refKeys.internKey(kDummy)
+			dstFlow.starKeys.internKey(skDummy)
+			remapped := remapHolderTaint(idVal, srcFlow.mutVars, srcFlow.refKeys, srcFlow.starKeys, dstFlow.mutVars, dstFlow.refKeys, dstFlow.starKeys)
+			if reflect.ValueOf(remapped).FieldByName(fieldName).IsZero() {
+				t.Fatalf("remapHolderTaint dropped holderTaint.%s", fieldName)
+			}
+			spec.verifyRemap(t, remapped, dstFlow)
+		})
+	}
+
+	// Exhaustive reflection coverage over every field of writeTaint (including
+	// its embedded holderTaint) across isEmpty, hasClosureTaint, clone, equal,
+	// union, capWriteTaint, and remapWriteMap.
+	type writeTaintFieldSpec struct {
+		expectClosureTaint bool
+		set                func(wt *writeTaint)
+		setAlt             func(wt *writeTaint)
+		mutate             func(wt *writeTaint)
+		setForIDs          func(wt *writeTaint)
+		verifyRemap        func(t *testing.T, got writeTaint, dst *funcFlow)
+	}
+
+	wtSpecs := map[string]writeTaintFieldSpec{
+		"holderTaint": {
+			expectClosureTaint: true,
+			set:                func(wt *writeTaint) { wt.mut = makeHiSet(hiBitA) },
+			setAlt:             func(wt *writeTaint) { wt.mut = makeHiSet(hiBitB) },
+			mutate:             func(wt *writeTaint) { wt.mut.set(hiBitB) },
+			setForIDs:          func(wt *writeTaint) { wt.mut = makeZeroSet() },
+			verifyRemap: func(t *testing.T, got writeTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.mut.has(id) || got.mut.has(0) {
+					t.Fatalf("remapWriteMap holderTaint.mut = %+v, want bit %d only", got.mut, id)
+				}
+			},
+		},
+		"addrs": {
+			expectClosureTaint: false,
+			set:                func(wt *writeTaint) { wt.addrs = makeHiSet(hiBitA) },
+			setAlt:             func(wt *writeTaint) { wt.addrs = makeHiSet(hiBitB) },
+			mutate:             func(wt *writeTaint) { wt.addrs.set(hiBitB) },
+			setForIDs:          func(wt *writeTaint) { wt.addrs = makeZeroSet() },
+			verifyRemap: func(t *testing.T, got writeTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.addrs.has(id) || got.addrs.has(0) {
+					t.Fatalf("remapWriteMap addrs = %+v, want bit %d only", got.addrs, id)
+				}
+			},
+		},
+		"addrRefs": {
+			expectClosureTaint: false,
+			set:                func(wt *writeTaint) { wt.addrRefs = makeHiSet(hiBitA) },
+			setAlt:             func(wt *writeTaint) { wt.addrRefs = makeHiSet(hiBitB) },
+			mutate:             func(wt *writeTaint) { wt.addrRefs.set(hiBitB) },
+			setForIDs:          func(wt *writeTaint) { wt.addrRefs = makeZeroSet() },
+			verifyRemap: func(t *testing.T, got writeTaint, dst *funcFlow) {
+				if id := dst.refKeys.internKey(kHolder); id != 1 || !got.addrRefs.has(id) || got.addrRefs.has(0) {
+					t.Fatalf("remapWriteMap addrRefs = %+v, want bit %d only", got.addrRefs, id)
+				}
+			},
+		},
+	}
+
+	wtRT := reflect.TypeOf(writeTaint{})
+	if wtRT.NumField() == 0 || !wtRT.Field(0).Anonymous || wtRT.Field(0).Type != htRT {
+		t.Fatalf("writeTaint must embed holderTaint as its first anonymous field")
+	}
+	if len(wtSpecs) != wtRT.NumField() {
+		t.Fatalf("writeTaint has %d fields, exhaustiveness spec has %d (wire any added/removed field in isEmpty, clone, equal, union, capWriteTaint, remapWriteMap, and this test)", wtRT.NumField(), len(wtSpecs))
+	}
+	for i := range wtRT.NumField() {
+		fieldName := wtRT.Field(i).Name
+		spec, ok := wtSpecs[fieldName]
+		if !ok {
+			t.Fatalf("writeTaint field %q is missing from TestFlowStateFieldExhaustiveness", fieldName)
+		}
+		t.Run("writeTaint/"+fieldName, func(t *testing.T) {
+			var zero, perturbed, alt writeTaint
+			spec.set(&perturbed)
+			spec.setAlt(&alt)
+
+			if !zero.isEmpty() || perturbed.isEmpty() {
+				t.Fatalf("isEmpty() failed for writeTaint.%s", fieldName)
+			}
+			if got := perturbed.hasClosureTaint(); got != spec.expectClosureTaint {
+				t.Fatalf("hasClosureTaint() for writeTaint.%s = %v, want %v", fieldName, got, spec.expectClosureTaint)
+			}
+			if zero.equal(perturbed) || perturbed.equal(zero) {
+				t.Fatalf("equal() failed to distinguish writeTaint.%s", fieldName)
+			}
+			orig := perturbed.clone()
+			if !orig.equal(perturbed) {
+				t.Fatalf("clone() did not preserve writeTaint.%s", fieldName)
+			}
+			cloned := orig.clone()
+			spec.mutate(&cloned)
+			if orig.equal(cloned) {
+				t.Fatalf("mutating cloned writeTaint.%s did not diverge", fieldName)
+			}
+			if !orig.equal(perturbed) {
+				t.Fatalf("mutating cloned writeTaint.%s aliased original", fieldName)
+			}
+
+			var merged writeTaint
+			merged.union(perturbed)
+			if !merged.equal(perturbed) {
+				t.Fatalf("union() did not preserve writeTaint.%s", fieldName)
+			}
+			spec.mutate(&merged)
+			if !orig.equal(perturbed) {
+				t.Fatalf("union() aliased source writeTaint.%s", fieldName)
+			}
+			combined := perturbed.clone()
+			combined.union(alt)
+			if combined.equal(perturbed) || combined.equal(alt) {
+				t.Fatalf("union() failed to combine distinct values for writeTaint.%s", fieldName)
+			}
+
+			capped := capWriteTaint(perturbed, maxReturnTaintDepth, maxWriteTaintDepth)
+			if reflect.ValueOf(capped).FieldByName(fieldName).IsZero() {
+				t.Fatalf("capWriteTaint dropped writeTaint.%s", fieldName)
+			}
+			spec.mutate(&capped)
+			if !orig.equal(perturbed) {
+				t.Fatalf("capWriteTaint aliased original writeTaint.%s", fieldName)
+			}
+
+			srcFlow := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			srcFlow.mutVars.internVar(vPtr)
+			srcFlow.refKeys.internKey(kHolder)
+			srcFlow.starKeys.internKey(skTarget)
+
+			dstFlow := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			dstFlow.mutVars.internVar(vDummy)
+			dstFlow.refKeys.internKey(kDummy)
+			dstFlow.starKeys.internKey(skDummy)
+
+			var idVal writeTaint
+			spec.setForIDs(&idVal)
+			remappedMap := remapWriteMap(closureWriteMap{kHolder: idVal}, srcFlow.mutVars, srcFlow.refKeys, srcFlow.starKeys, dstFlow.mutVars, dstFlow.refKeys, dstFlow.starKeys)
+			remappedWT, ok := remappedMap[kHolder]
+			if !ok || reflect.ValueOf(remappedWT).FieldByName(fieldName).IsZero() {
+				t.Fatalf("remapWriteMap dropped writeTaint.%s: %+v", fieldName, remappedMap)
+			}
+			spec.verifyRemap(t, remappedWT, dstFlow)
+		})
+	}
+}
+
+func TestTypeMayBeChan(t *testing.T) {
+	src := `package chantypes
+
+type NamedCh chan int
+type AliasCh = <-chan string
+type NamedChConstraint interface {
+	NamedCh
+}
+type UnionChConstraint interface {
+	~chan int | ~<-chan int
+}
+type SliceConstraint interface {
+	~[]int
+}
+
+var (
+	vInt   int
+	vSlice []int
+	vMap   map[string]int
+	vAny   any
+	vCh    chan int
+	vRCh   <-chan int
+	vNCh   NamedCh
+	vACh   AliasCh
+)
+
+func genUnion[C UnionChConstraint](c C)  { _ = c }
+func genNamed[C NamedChConstraint](c C)  { _ = c }
+func genDirect[C chan int](c C)          { _ = c }
+func genSlice[S SliceConstraint](s S)    { _ = s }
+func genAny[T any](x T)                  { _ = x }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "chantypes.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("chantypes", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+	varType := func(name string) types.Type {
+		t.Helper()
+		obj := pkg.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("missing symbol %q", name)
+		}
+		return obj.Type()
+	}
+	paramType := func(fnName string) types.Type {
+		t.Helper()
+		sig := varType(fnName).(*types.Signature)
+		return sig.TypeParams().At(0)
+	}
+
+	tests := []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{name: "nil", typ: nil, want: false},
+		{name: "int", typ: varType("vInt"), want: false},
+		{name: "slice", typ: varType("vSlice"), want: false},
+		{name: "map", typ: varType("vMap"), want: false},
+		{name: "any", typ: varType("vAny"), want: false},
+		{name: "chan int", typ: varType("vCh"), want: true},
+		{name: "<-chan int", typ: varType("vRCh"), want: true},
+		{name: "named chan", typ: varType("vNCh"), want: true},
+		{name: "alias chan", typ: varType("vACh"), want: true},
+		{name: "type param union chan", typ: paramType("genUnion"), want: true},
+		{name: "type param named chan", typ: paramType("genNamed"), want: true},
+		{name: "type param direct chan", typ: paramType("genDirect"), want: true},
+		{name: "type param slice", typ: paramType("genSlice"), want: false},
+		{name: "type param any", typ: paramType("genAny"), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeMayBeChan(tc.typ); got != tc.want {
+				t.Errorf("typeMayBeChan(%v) = %v, want %v", tc.typ, got, tc.want)
 			}
 		})
 	}

@@ -92,11 +92,11 @@ func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
 	selfRef.set(sub.refKeys.internKey(holderKey{root: localSelf}))
 	writes := closureWriteMap{
 		{root: localBox, fields: "cb"}: {
-			refs:     innerRef,
-			addrRefs: localPPRef,
+			holderTaint: holderTaint{refs: innerRef},
+			addrRefs:    localPPRef,
 		},
 		{root: localSelf}: {
-			mut: qSet,
+			holderTaint: holderTaint{mut: qSet},
 		},
 	}
 	var resetRefs bitSet
@@ -1349,6 +1349,155 @@ func nonRecoveringCounterpart(p *S) {
 `,
 	}
 	runFlowPackageBothModes(t, files, "f118guard")
+}
+
+func TestNestedIIFERecordedMutPropagation(t *testing.T) {
+	files := map[string]string{
+		"nestediifemut/nestediifemut.go": `package nestediifemut
+
+type S struct {
+	X int
+	Y int
+}
+
+func twoLevelNestedIIFEStoredClosureKillsOkLink(p *S, b bool) {
+	reset := func() { p = nil }
+	ok, _ := p != nil && b, func() int { func() { reset() }(); return 0 }()
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func threeLevelNestedIIFEStoredClosureKillsOkLink(p *S, b bool) {
+	reset := func() { p = nil }
+	ok, _ := p != nil && b, func() int { func() { func() { reset() }() }(); return 0 }()
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func nestedIIFEDeferStoredClosureKillsOkLink(p *S, b bool) {
+	reset := func() { p = nil }
+	ok, _ := p != nil && b, func() int {
+		defer func() {
+			func() { reset() }()
+		}()
+		return 0
+	}()
+	if ok {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func nestedIIFEPhase1TransientKillThenReinit(p1, p2 *S) {
+	if p1 != nil {
+		reset1 := func() { p1 = nil }
+		_ = p1.X + func() int { func() { reset1() }(); return 0 }() + func() int { p1 = &S{}; return 0 }() // want "pointer \"p1\" has a nil check that may not cover this use"
+		_ = p1.Y
+	}
+	if p2 != nil {
+		reset2 := func() { p2 = nil }
+		_ = p2.X + func() int { func() { func() { reset2() }() }(); return 0 }() + func() int { p2 = &S{}; return 0 }() // want "pointer \"p2\" has a nil check that may not cover this use"
+		_ = p2.Y
+	}
+}
+
+func nestedIIFENonNilWriteClosureKillsTrueNilLink(p, q *S, b bool) {
+	set := func() { p = &S{} }
+	ok, _ := p == nil && b, func() int { func() { set() }(); return 0 }()
+	if ok {
+		if q != p {
+			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func nestedIIFEUnrelatedMutationPositiveControl(p *S, b bool) {
+	ok, _ := p != nil && b, func() int {
+		func() {
+			var tmp *S
+			tmp = nil
+			_ = tmp
+		}()
+		return 0
+	}()
+	if ok {
+		_ = p.X
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "nestediifemut")
+}
+
+func TestIIFESiblingArgMutationIsolation(t *testing.T) {
+	files := map[string]string{
+		"iifesibarg/iifesibarg.go": `package iifesibarg
+
+type S struct {
+	X int
+}
+
+func pureInt() int { return 1 }
+
+func siblingArgInitDoesNotProveParam(q *S) {
+	var p *S
+	func(a *S, _ int) { p = a }(q, func() int { q = &S{}; return 0 }())
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = q.X
+}
+
+func siblingArgInitReversedOrderDoesNotProveParam(q *S) {
+	var p *S
+	func(_ int, a *S) { p = a }(func() int { q = &S{}; return 0 }(), q)
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = q.X
+}
+
+func siblingArgTransientKillThenReinitDoesNotProveParam() {
+	q := &S{}
+	var p *S
+	func(a *S, _, _ int) { p = a }(
+		q,
+		func() int { q = nil; return 0 }(),
+		func() int { q = &S{}; return 0 }(),
+	)
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = q.X
+}
+
+func siblingArgNilAssignDoesNotProveParamKnownNil(r *S) {
+	q := &S{}
+	var ok bool
+	func(a *S, _ int) { ok = r != a }(q, func() int { q = nil; return 0 }())
+	if ok {
+		_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+	}
+}
+
+func deferredIIFESiblingArgInitDoesNotProveParam(q *S) {
+	var p *S
+	func() {
+		defer func(a *S, _ int) { p = a }(q, func() int { q = &S{}; return 0 }())
+	}()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = q.X
+}
+
+func guardedParamWithPureAndAtomicSiblingPositiveControls() {
+	q1 := &S{}
+	var p1 *S
+	func(a *S, _ int) { p1 = a }(q1, pureInt())
+	_ = p1.X
+
+	q2 := &S{}
+	var p2 *S
+	func(a *S, _ int) { p2 = a }(q2, func() int { q2 = nil; q2 = &S{}; return 0 }())
+	_ = p2.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "iifesibarg")
 }
 
 func BenchmarkFlowNestedIIFEAndClosures(b *testing.B) {
