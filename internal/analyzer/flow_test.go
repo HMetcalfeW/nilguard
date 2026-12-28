@@ -8307,3 +8307,811 @@ func testifyPostTargetArgsKill(t *testing.T, p1, p2, p3, p4, p5 *S) {
 		})
 	}
 }
+
+func TestRev12SurgicalReviewFixes(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+type Assertions struct{}
+func New(_ TestingT) *Assertions                     { return &Assertions{} }
+func True(_ TestingT, _ bool, _ ...any)              {}
+func False(_ TestingT, _ bool, _ ...any)             {}
+func NotNil(_ TestingT, _ any, _ ...any)             {}
+func NotNilf(_ TestingT, _ any, _ string, _ ...any)  {}
+func Nil(_ TestingT, _ any, _ ...any)                {}
+func NoError(_ TestingT, _ error, _ ...any)          {}
+func (*Assertions) NotNil(_ any, _ ...any)           {}
+func (*Assertions) Nil(_ any, _ ...any)              {}
+func (*Assertions) NoError(_ error, _ ...any)        {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+type Assertions struct{}
+func New(_ TestingT) *Assertions                         { return &Assertions{} }
+func True(_ TestingT, _ bool, _ ...any) bool             { return true }
+func False(_ TestingT, _ bool, _ ...any) bool            { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool            { return true }
+func Nil(_ TestingT, _ any, _ ...any) bool               { return true }
+func NoError(_ TestingT, _ error, _ ...any) bool         { return true }
+func (*Assertions) NotNil(_ any, _ ...any) bool          { return true }
+func (*Assertions) Nil(_ any, _ ...any) bool             { return true }
+func (*Assertions) NoError(_ error, _ ...any) bool       { return true }
+`,
+		"flow1rev12/flow1rev12.go": `package flow1rev12
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X, Y int }
+
+type Srv struct {
+	fn func()
+}
+
+func (s *Srv) OnReset(fn func()) {
+	if s != nil {
+		s.fn = fn
+	}
+}
+
+func (s *Srv) Reset() {
+	if s != nil && s.fn != nil {
+		s.fn()
+	}
+}
+
+type Other struct{}
+
+func (o *Other) Ping() {}
+
+type Holder struct {
+	srv   *Srv
+	other *Other
+}
+
+func (h *Holder) Reset() {
+	if h != nil && h.srv != nil {
+		h.srv.Reset()
+	}
+}
+
+type Box struct {
+	pp **S
+}
+
+func (b *Box) SetPP(pp **S) {
+	if b != nil {
+		b.pp = pp
+	}
+}
+
+func (b *Box) Clear() {
+	if b != nil && b.pp != nil {
+		*b.pp = nil
+	}
+}
+
+type Node struct {
+	next *Node
+	fn   func()
+}
+
+func (n *Node) OnReset(fn func()) {
+	if n != nil {
+		n.fn = fn
+	}
+}
+
+func (n *Node) Reset() {
+	if n != nil && n.fn != nil {
+		n.fn()
+	}
+}
+
+type IfaceKey struct {
+	K any
+}
+
+type ArrPtrConstraint interface {
+	~*[3]int
+}
+
+func open() (*S, error)  { return &S{}, nil }
+func resetInt(_ **S) int { return 0 }
+func mutateAny(_ any)    {}
+func runAny(v any) {
+	if fn, ok := v.(func()); ok {
+		fn()
+	}
+}
+
+// --- Finding 1: adoptIIFEExitState materializes localDefs refs/retRefs/aliases ---
+
+func iifeLocalDefsMaterialization(
+	p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15 *S,
+	other *Other,
+) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil ||
+		p7 == nil || p8 == nil || p9 == nil || p10 == nil || p11 == nil || p12 == nil || p13 == nil ||
+		p14 == nil || p15 == nil || other == nil {
+		return
+	}
+	var h3, h5, h6, h10a, h10b, h12, h15 Holder
+	var outerN Node
+
+	// Repro (a): local closure referenced by outer closure.
+	var reset1 func()
+	func() {
+		inner := func() { p1 = nil }
+		reset1 = func() { inner() }
+	}()
+	p1 = &S{}
+	reset1()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Repro (b): IIFE parameter referenced by outer closure.
+	var reset2 func()
+	func(fn func()) {
+		reset2 = func() { fn() }
+	}(func() { p2 = nil })
+	p2 = &S{}
+	reset2()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Repro (c): outer struct field aliased to local holder.
+	func() {
+		srv := &Srv{}
+		h3.srv = srv
+		srv.OnReset(func() { p3 = nil })
+	}()
+	p3 = &S{}
+	h3.Reset()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Multi-hop closure chain inside IIFE.
+	var reset4 func()
+	func() {
+		inner1 := func() { p4 = nil }
+		inner2 := func() { inner1() }
+		reset4 = func() { inner2() }
+	}()
+	p4 = &S{}
+	reset4()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// Multi-hop alias chain inside IIFE.
+	func() {
+		srv1 := &Srv{}
+		srv2 := srv1
+		h5.srv = srv2
+		srv1.OnReset(func() { p5 = nil })
+	}()
+	p5 = &S{}
+	h5.Reset()
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Combo: local closure ref inside local struct alias.
+	func() {
+		inner := func() { p6 = nil }
+		srv := &Srv{}
+		h6.srv = srv
+		srv.OnReset(func() { inner() })
+	}()
+	p6 = &S{}
+	h6.Reset()
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+
+	// Returned closure factory referencing local closure.
+	var makeReset7 func() func()
+	func() {
+		inner := func() { p7 = nil }
+		makeReset7 = func() func() { return inner }
+	}()
+	fn7 := makeReset7()
+	p7 = &S{}
+	fn7()
+	_ = p7.X // want "pointer \"p7\" has a nil check that may not cover this use"
+
+	// Bound method value on local Box carrying addrHolders.
+	var clear8 func()
+	func() {
+		b := &Box{}
+		clear8 = b.Clear
+		b.SetPP(&p8)
+	}()
+	p8 = &S{}
+	clear8()
+	_ = p8.X // want "pointer \"p8\" has a nil check that may not cover this use"
+
+	// Surviving outer ref preserved through dropped IIFE parameter.
+	var g9 func()
+	var reset9 func()
+	func(fn func()) {
+		reset9 = func() { fn() }
+	}(func() { g9() })
+	g9 = func() { p9 = nil }
+	p9 = &S{}
+	reset9()
+	_ = p9.X // want "pointer \"p9\" has a nil check that may not cover this use"
+
+	// Sibling outer aliases linked through dropped local alias chain.
+	func() {
+		srv1 := &Srv{}
+		srv2 := srv1
+		h10a.srv = srv2
+		h10b.srv = srv1
+	}()
+	h10a.srv.OnReset(func() { p10 = nil })
+	p10 = &S{}
+	h10b.Reset()
+	_ = p10.X // want "pointer \"p10\" has a nil check that may not cover this use"
+
+	// Cyclic local alias graph inside IIFE terminates cleanly and catches kill.
+	func() {
+		n1 := &Node{}
+		n2 := &Node{}
+		n1.next = n2
+		n2.next = n1
+		outerN.next = n1
+		n2.OnReset(func() { p11 = nil })
+	}()
+	p11 = &S{}
+	outerN.Reset()
+	_ = p11.X // want "pointer \"p11\" has a nil check that may not cover this use"
+
+	// Negative control 1: sub-path precision preserved (h12.other stays clean).
+	h12.other = other
+	func() {
+		srv := &Srv{}
+		h12.srv = srv
+		srv.OnReset(func() { p12 = nil })
+	}()
+	p12 = &S{}
+	h12.other.Ping()
+	_ = p12.X
+
+	// Negative control 2: unreferenced local closure dropped cleanly.
+	var reset13 func()
+	func() {
+		inner := func() { p13 = nil }
+		_ = inner
+		reset13 = func() {}
+	}()
+	p13 = &S{}
+	reset13()
+	_ = p13.X
+
+	// Local factory invoked via retRef inside outer closure.
+	var run14 func()
+	func() {
+		makeInner := func() func() { return func() { p14 = nil } }
+		run14 = func() { makeInner()() }
+	}()
+	p14 = &S{}
+	run14()
+	_ = p14.X // want "pointer \"p14\" has a nil check that may not cover this use"
+
+	// Outer closure writing to dropped local struct aliased by h15.srv.
+	var setup15 func()
+	func() {
+		srv := &Srv{}
+		h15.srv = srv
+		setup15 = func() {
+			if srv != nil {
+				srv.fn = func() { p15 = nil }
+			}
+		}
+	}()
+	setup15()
+	p15 = &S{}
+	h15.Reset()
+	_ = p15.X // want "pointer \"p15\" has a nil check that may not cover this use"
+}
+
+// --- Finding 2: testify post-target args evaluated once on pre-refinement state ---
+
+func testifyPostArgsPolicyTrustedAndKills(t *testing.T, p1, p2, p3, p4, p5, p6, p7, p8, p9 *S) {
+	// Repro 1: PolicyTrusted res with require.NotNil message arg dereferencing res.X stays clean.
+	res1, err1 := open()
+	require.NoError(t, err1)
+	require.NotNil(t, res1, "x=%d", res1.X)
+	_ = res1.Y
+
+	// Repro 2: PolicyTrusted res with if assert.NotNil message arg dereferencing res.X stays clean.
+	res2, err2 := open()
+	require.NoError(t, err2)
+	if assert.NotNil(t, res2, "x=%d", res2.X) {
+		_ = res2.Y
+	}
+
+	// PolicyTrusted res with require.True / require.False / if assert.True stays clean.
+	res3, err3 := open()
+	require.NoError(t, err3)
+	require.True(t, res3 != nil, "x=%d", res3.X)
+	require.False(t, res3 == nil, "x=%d", res3.X)
+	if assert.True(t, res3 != nil, "x=%d", res3.X) {
+		_ = res3.Y
+	}
+
+	// Unguarded require.NotNil(t, p1, p1.X) still reports on p1.X (and deduplicates after).
+	require.NotNil(t, p1, p1.X) // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p1.Y
+
+	// Unguarded require.True(t, p2 != nil, "x=%d", p2.X) still reports on p2.X.
+	require.True(t, p2 != nil, "x=%d", p2.X) // want "pointer \"p2\" has a nil check that may not cover this use"
+	_ = p2.Y
+
+	// Guarded p3 killed by postArg resetInt(&p3) must NOT stay non-nil.
+	if p3 == nil {
+		return
+	}
+	require.NotNil(t, p3, resetInt(&p3))
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Unguarded p4 mutated by postArg resetInt(&p4) must NOT be refined non-nil.
+	require.NotNil(t, p4, resetInt(&p4))
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// require.True / require.False with postArg mutation must NOT refine target.
+	require.True(t, p5 != nil, resetInt(&p5))
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	require.False(t, p6 == nil, resetInt(&p6))
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+
+	// IIFE calling closure in postArgs on unguarded p7 must skip refining p7.
+	fn7 := func() { p7 = nil }
+	require.NotNil(t, p7, func() int { fn7(); return 0 }())
+	_ = p7.X // want "pointer \"p7\" has a nil check that may not cover this use"
+
+	// Unguarded res4 dereferenced in require.NoError message args before NoError runs still reports.
+	res4, err4 := open()
+	require.NoError(t, err4, "x=%d", res4.X) // want "pointer \"res4\" is used in this function but never nil-checked"
+	_ = res4.Y
+
+	// Guarded p8 dereferenced in require.True condition with unsequenced sibling kill in postArgs.
+	if p8 == nil {
+		return
+	}
+	require.True(t, p8.X > 0, resetInt(&p8)) // want "pointer \"p8\" has a nil check that may not cover this use"
+
+	// Pointer equality in require.True invalidated when rhs q is mutated in postArgs.
+	q := &S{}
+	require.True(t, p9 == q, resetInt(&q))
+	_ = p9.X // want "pointer \"p9\" is used in this function but never nil-checked"
+}
+
+// --- Finding 3: type-switch default clause implicit variable seeded ---
+
+func typeSwitchDefaultClauseSeeding(p1, p2, p3, p4, p5, p6 *S) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil {
+		return
+	}
+
+	// Repro 1: case + default clause.
+	var x1 any = &p1
+	switch v := x1.(type) {
+	case int:
+		_ = v
+	default:
+		mutateAny(v)
+	}
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Repro 2: sole-clause default.
+	var x2 any = &p2
+	switch v := x2.(type) {
+	default:
+		mutateAny(v)
+	}
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Closure taint in default clause.
+	var x3 any = func() { p3 = nil }
+	switch v := x3.(type) {
+	case int:
+		_ = v
+	default:
+		runAny(v)
+	}
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Ref-holder alias in default clause.
+	srv4 := &Srv{}
+	var x4 any = srv4
+	switch v := x4.(type) {
+	case int:
+		_ = v
+	default:
+		srv4.OnReset(func() { p4 = nil })
+		p4 = &S{}
+		runAny(v)
+	}
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	// Negative control: default clause reads v without mutating.
+	var x5 any = &p5
+	switch v := x5.(type) {
+	case int:
+		_ = v
+	default:
+		_ = v
+	}
+	_ = p5.X
+
+	// Type-switch default inside an IIFE.
+	func() {
+		var x6 any = &p6
+		switch v := x6.(type) {
+		case int:
+			_ = v
+		default:
+			mutateAny(v)
+		}
+	}()
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+}
+
+// --- Finding 4: map composite literal & 2-var range over *[N]T under explicit recover() ---
+
+func explicitRecoverMapLitAndArrayPtrRange[AP ArrPtrConstraint](
+	x any,
+	ik IfaceKey,
+	arrPtr *[3]int,
+	emptyArrPtr *[0]int,
+	valArr [3]int,
+	gArrPtr AP,
+) {
+	// 4(a): Map composite literals with interface-containing keys.
+	var p1 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = map[any]int{x: 1}
+		p1 = &S{}
+	}()
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	var p2 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = map[IfaceKey]int{ik: 1}
+		p2 = &S{}
+	}()
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	var p3 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = map[any]int{[]int{1}: 1}
+		p3 = &S{}
+	}()
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+
+	var p4 *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = map[string]map[any]int{"a": {x: 1}}
+		p4 = &S{}
+	}()
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+
+	// 4(b): 2-var range over possibly-nil *[N]T (N > 0).
+	var p5 *S
+	func() {
+		defer func() { _ = recover() }()
+		for _, v := range arrPtr {
+			_ = v
+		}
+		p5 = &S{}
+	}()
+	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+
+	var p6 *S
+	func() {
+		defer func() { _ = recover() }()
+		for i, v := range arrPtr {
+			_, _ = i, v
+		}
+		p6 = &S{}
+	}()
+	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+
+	var p7 *S
+	func() {
+		defer func() { _ = recover() }()
+		for _, v := range gArrPtr {
+			_ = v
+		}
+		p7 = &S{}
+	}()
+	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+
+	// Clean controls for both 4(a) and 4(b).
+	var ok *S
+	func() {
+		defer func() { _ = recover() }()
+		_ = map[string]int{"a": 1}
+		_ = map[any]int{}
+		_ = map[any]int{nil: 1, "lit": 2, 42: 3}
+		for i := range arrPtr {
+			_ = i
+		}
+		for i, _ := range arrPtr {
+			_ = i
+		}
+		for range arrPtr {
+		}
+		for _, v := range emptyArrPtr {
+			_ = v
+		}
+		if arrPtr != nil {
+			for _, v := range arrPtr {
+				_ = v
+			}
+		}
+		nonNilArr := &[3]int{1, 2, 3}
+		for _, v := range nonNilArr {
+			_ = v
+		}
+		for _, v := range &[3]int{1, 2, 3} {
+			_ = v
+		}
+		for _, v := range valArr {
+			_ = v
+		}
+		ok = &S{}
+	}()
+	_ = ok.X
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev12")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				// Finding 1
+				CategoryIncompleteGuard, // p1 repro (a)
+				CategoryIncompleteGuard, // p2 repro (b)
+				CategoryIncompleteGuard, // p3 repro (c)
+				CategoryIncompleteGuard, // p4 multi-hop closure chain
+				CategoryIncompleteGuard, // p5 multi-hop alias chain
+				CategoryIncompleteGuard, // p6 local closure ref inside local alias
+				CategoryIncompleteGuard, // p7 returned closure factory
+				CategoryIncompleteGuard, // p8 bound method value on local Box
+				CategoryIncompleteGuard, // p9 surviving outer ref via dropped param
+				CategoryIncompleteGuard, // p10 sibling outer aliases via dropped local
+				CategoryIncompleteGuard, // p11 cyclic local alias graph
+				CategoryIncompleteGuard, // p14 local factory retRef
+				CategoryIncompleteGuard, // p15 outer closure write to aliased local
+				// Finding 2
+				CategoryIncompleteGuard,  // p1 require.NotNil(t, p1, p1.X)
+				CategoryIncompleteGuard,  // p2 require.True(t, p2 != nil, "x=%d", p2.X)
+				CategoryIncompleteGuard,  // p3 guarded require.NotNil + resetInt(&p3)
+				CategoryIncompleteGuard,  // p4 unguarded require.NotNil + resetInt(&p4)
+				CategoryIncompleteGuard,  // p5 require.True + resetInt(&p5)
+				CategoryIncompleteGuard,  // p6 require.False + resetInt(&p6)
+				CategoryIncompleteGuard,  // p7 IIFE calling closure in postArgs
+				CategoryUnguardedPointer, // res4 require.NoError(t, err4, "x=%d", res4.X)
+				CategoryIncompleteGuard,  // p8 require.True(t, p8.X > 0, resetInt(&p8))
+				CategoryUnguardedPointer, // p9 require.True(t, p9 == q, resetInt(&q))
+				// Finding 3
+				CategoryIncompleteGuard, // p1 case + default
+				CategoryIncompleteGuard, // p2 sole-clause default
+				CategoryIncompleteGuard, // p3 closure taint in default
+				CategoryIncompleteGuard, // p4 ref-holder alias in default
+				CategoryIncompleteGuard, // p6 default inside IIFE
+				// Finding 4
+				CategoryUnguardedPointer, // p1 map[any]int{x: 1}
+				CategoryUnguardedPointer, // p2 map[IfaceKey]int{ik: 1}
+				CategoryUnguardedPointer, // p3 map[any]int{[]int{1}: 1}
+				CategoryUnguardedPointer, // p4 nested map[string]map[any]int
+				CategoryUnguardedPointer, // p5 for _, v := range arrPtr
+				CategoryUnguardedPointer, // p6 for i, v := range arrPtr
+				CategoryUnguardedPointer, // p7 generic for _, v := range gArrPtr
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
+	pkg := types.NewPackage("example.com/iifetest", "iifetest")
+	intTyp := types.Typ[types.Int]
+	newVar := func(name string) *types.Var {
+		return types.NewVar(token.NoPos, pkg, name, intTyp)
+	}
+
+	outerP := newVar("p")
+	outerQ := newVar("q")
+	outerReset := newVar("reset")
+	outerRun := newVar("run")
+	outerH := newVar("h")
+	outerH2 := newVar("h2")
+	outerBox := newVar("outerBox")
+	outerExt := newVar("ext")
+
+	localInner := newVar("inner")
+	localFactory := newVar("factory")
+	localSrv1 := newVar("srv1")
+	localSrv2 := newVar("srv2")
+	localBox := newVar("localBox")
+	localSelf := newVar("self")
+	localPP := newVar("localPP")
+
+	localDefs := map[types.Object]bool{
+		localInner:   true,
+		localFactory: true,
+		localSrv1:    true,
+		localSrv2:    true,
+		localBox:     true,
+		localSelf:    true,
+		localPP:      true,
+	}
+
+	parent := &funcFlow{
+		paths:               newPathTable(),
+		mutVars:             newPathTable(),
+		refKeys:             newHolderKeyTable(),
+		closureMutates:      make(map[*ast.FuncLit]bitSet),
+		closureNonNilWrites: make(map[*ast.FuncLit]bitSet),
+	}
+	sub := &funcFlow{
+		paths:               newPathTable(),
+		mutVars:             newPathTable(),
+		refKeys:             newHolderKeyTable(),
+		closureMutates:      make(map[*ast.FuncLit]bitSet),
+		closureNonNilWrites: make(map[*ast.FuncLit]bitSet),
+	}
+
+	pID := sub.mutVars.internVar(outerP)
+	qID := sub.mutVars.internVar(outerQ)
+	var pSet, qSet bitSet
+	pSet.set(pID)
+	qSet.set(qID)
+
+	exit := flowState{reachable: true}
+	var extRef bitSet
+	extRef.set(sub.refKeys.internKey(holderKey{root: outerExt}))
+	exit.addHolderTaint(holderKey{root: localInner}, holderTaint{mut: pSet, refs: extRef})
+
+	var innerRef bitSet
+	innerRef.set(sub.refKeys.internKey(holderKey{root: localInner}))
+	exit.addHolderTaint(holderKey{root: localFactory}, holderTaint{
+		returns: &holderTaint{refs: innerRef},
+	})
+
+	var factoryRef, localPPRef bitSet
+	factoryRef.set(sub.refKeys.internKey(holderKey{root: localFactory}))
+	localPPRef.set(sub.refKeys.internKey(holderKey{root: localPP}))
+	exit.addAddrHolders(holderKey{root: localPP}, qSet)
+
+	var outerBoxAlias bitSet
+	outerBoxAlias.set(sub.refKeys.internKey(holderKey{root: outerBox}))
+	exit.addHolderAliases(holderKey{root: localBox}, outerBoxAlias)
+
+	var selfRef bitSet
+	selfRef.set(sub.refKeys.internKey(holderKey{root: localSelf}))
+	writes := closureWriteMap{
+		{root: localBox, fields: "cb"}: {
+			refs:     innerRef,
+			addrRefs: localPPRef,
+		},
+		{root: localSelf}: {
+			mut: qSet,
+		},
+	}
+	var resetRefs bitSet
+	resetRefs.union(innerRef)
+	resetRefs.union(selfRef)
+	exit.addHolderTaint(holderKey{root: outerReset}, holderTaint{
+		refs:   resetRefs,
+		writes: writes,
+	})
+	exit.addHolderTaint(holderKey{root: outerRun}, holderTaint{
+		retRefs: factoryRef,
+	})
+
+	var srv1Ref, srv2Ref bitSet
+	srv1Ref.set(sub.refKeys.internKey(holderKey{root: localSrv1}))
+	srv2Ref.set(sub.refKeys.internKey(holderKey{root: localSrv2}))
+	exit.addHolderAliases(holderKey{root: localSrv2}, srv1Ref)
+	exit.addHolderAliases(holderKey{root: outerH, fields: "srv"}, srv2Ref)
+	exit.addHolderAliases(holderKey{root: outerH2, fields: "srv"}, srv1Ref)
+	exit.addHolderTaint(holderKey{root: localSrv1}, holderTaint{mut: pSet})
+	exit.addAddrHolders(holderKey{root: localSrv1}, qSet)
+
+	state := flowState{reachable: true}
+	parent.adoptIIFEExitState(exit, sub, localDefs, nil, &state, nil)
+
+	for i := range parent.refKeys.keys {
+		if k, ok := parent.refKeys.keyOf(pathID(i)); ok && localDefs[k.root] {
+			t.Fatalf("localDefs key %v leaked into parent.refKeys", k)
+		}
+	}
+	checkNoLocalKeys := func(name string, m map[holderKey]bitSet) {
+		for k := range m {
+			if localDefs[k.root] {
+				t.Fatalf("localDefs key %v leaked into %s", k, name)
+			}
+		}
+	}
+	checkNoLocalKeys("holderMutates", state.holderMutates)
+	checkNoLocalKeys("holderNonNilWrites", state.holderNonNilWrites)
+	checkNoLocalKeys("holderRefs", state.holderRefs)
+	checkNoLocalKeys("holderRetRefs", state.holderRetRefs)
+	checkNoLocalKeys("addrHolders", state.addrHolders)
+	checkNoLocalKeys("holderAliases", state.holderAliases)
+	for k, wm := range state.holderWrites {
+		if localDefs[k.root] {
+			t.Fatalf("localDefs key %v leaked into holderWrites", k)
+		}
+		for wk := range wm {
+			if localDefs[wk.root] {
+				t.Fatalf("localDefs write target %v leaked into holderWrites[%v]", wk, k)
+			}
+		}
+	}
+	for k := range state.holderReturns {
+		if localDefs[k.root] {
+			t.Fatalf("localDefs key %v leaked into holderReturns", k)
+		}
+	}
+
+	parentPID, ok := parent.mutVars.lookupVar(outerP)
+	if !ok {
+		t.Fatalf("outerP missing from parent.mutVars")
+	}
+	parentQID, ok := parent.mutVars.lookupVar(outerQ)
+	if !ok {
+		t.Fatalf("outerQ missing from parent.mutVars")
+	}
+	if !state.holderMutates[holderKey{root: outerReset}].has(parentPID) ||
+		!state.holderMutates[holderKey{root: outerReset}].has(parentQID) {
+		t.Fatalf("outerReset missing materialized p/q mutations: %v", state.holderMutates[holderKey{root: outerReset}])
+	}
+	extID, ok := parent.refKeys.byKey[holderKey{root: outerExt}]
+	if !ok || !state.holderRefs[holderKey{root: outerReset}].has(extID) {
+		t.Fatalf("outerReset missing surviving outerExt ref")
+	}
+	if !state.holderMutates[holderKey{root: outerRun}].has(parentPID) {
+		t.Fatalf("outerRun missing materialized retRef mutation on p")
+	}
+	cbWrite := state.holderWrites[holderKey{root: outerReset}][holderKey{root: outerBox, fields: "cb"}]
+	if !cbWrite.mut.has(parentPID) || !cbWrite.addrs.has(parentQID) {
+		t.Fatalf("outerReset write to outerBox.cb missing materialized mut/addrs: %+v", cbWrite)
+	}
+	if !state.holderMutates[holderKey{root: outerH, fields: "srv"}].has(parentPID) ||
+		!state.addrHolders[holderKey{root: outerH, fields: "srv"}].has(parentQID) {
+		t.Fatalf("h.srv missing materialized taint/addrs from srv2->srv1")
+	}
+	h2SrvID, ok := parent.refKeys.byKey[holderKey{root: outerH2, fields: "srv"}]
+	if !ok || !state.holderAliases[holderKey{root: outerH, fields: "srv"}].has(h2SrvID) {
+		t.Fatalf("h.srv missing sibling alias to h2.srv")
+	}
+
+	stateNoLocals := flowState{reachable: true}
+	parent.adoptIIFEExitState(exit, sub, nil, nil, &stateNoLocals, nil)
+	if !stateNoLocals.holderMutates[holderKey{root: localSrv1}].has(parentPID) {
+		t.Fatalf("empty localDefs fast path failed to remap holderMutates")
+	}
+}
