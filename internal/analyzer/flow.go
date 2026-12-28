@@ -299,7 +299,7 @@ func checkFuncWithCache(
 		}
 	}
 
-	rpo := computeRPO(g)
+	rpo := f.computeRPO(g)
 	if len(f.hasNilCheck) > 0 || len(f.directFuncLits) > 0 {
 		f.preds = f.buildPredecessors(g, rpo)
 		f.buildLoopReassigned(g, rpo)
@@ -809,8 +809,10 @@ func (f *funcFlow) recordNilCheckIdent(id *ast.Ident) {
 }
 
 // computeRPO computes the reverse post-order traversal of blocks reachable
-// from g.Blocks[0] using an explicit stack (safe for deeply nested CFGs).
-func computeRPO(g *cfg.CFG) []*cfg.Block {
+// from g.Blocks[0] over the effective CFG (routing guaranteed-first-iter loop
+// entries via resolveEdgeTarget) using an explicit stack (safe for deeply
+// nested CFGs).
+func (f *funcFlow) computeRPO(g *cfg.CFG) []*cfg.Block {
 	type frame struct {
 		blk *cfg.Block
 		idx int
@@ -827,9 +829,10 @@ func computeRPO(g *cfg.CFG) []*cfg.Block {
 		if top.idx < len(top.blk.Succs) {
 			succ := top.blk.Succs[top.idx]
 			top.idx++
-			if !visited[succ.Index] {
-				visited[succ.Index] = true
-				stack = append(stack, frame{blk: succ})
+			target := f.resolveEdgeTarget(top.blk, succ)
+			if !visited[target.Index] {
+				visited[target.Index] = true
+				stack = append(stack, frame{blk: target})
 			}
 			continue
 		}
@@ -2041,7 +2044,6 @@ func (f *funcFlow) evalAssignOperandsPhased(
 		}
 	}
 
-	prePhase1NonNil := out.nonNil.clone()
 	var lastKillIdx map[pathID]int
 	var firstInitIdx map[pathID]int
 	recordPhase1 := func(beforeNonNil bitSet, slotMut map[types.Object]bool, idx int) {
@@ -2055,7 +2057,8 @@ func (f *funcFlow) evalAssignOperandsPhased(
 					lastKillIdx = make(map[pathID]int)
 				}
 				lastKillIdx[pid] = idx
-			} else if !prePhase1NonNil.has(pid) && !beforeNonNil.has(pid) {
+				delete(firstInitIdx, pid)
+			} else if !beforeNonNil.has(pid) {
 				if firstInitIdx == nil {
 					firstInitIdx = make(map[pathID]int)
 				}
@@ -2106,8 +2109,8 @@ func (f *funcFlow) evalAssignOperandsPhased(
 	// Phase 2: check remaining unsequenced dereferences across RHS then LHS.
 	postPhase1NonNil := out.nonNil.clone()
 	var provedAtIdx map[pathID]int
-	runPhase2Slot := func(idx int, run func()) {
-		hiddenNN, hiddenPT := hideLaterPhase1Inits(out, firstInitIdx, idx)
+	runPhase2Slot := func(initHideIdx, proveIdx int, run func()) {
+		hiddenNN, hiddenPT := hideLaterPhase1Inits(out, firstInitIdx, initHideIdx)
 		beforeNonNil := out.nonNil.clone()
 		run()
 		if len(lastKillIdx) > 0 && out.reachable {
@@ -2119,7 +2122,7 @@ func (f *funcFlow) evalAssignOperandsPhased(
 					provedAtIdx = make(map[pathID]int)
 				}
 				added.forEach(func(pid pathID) {
-					provedAtIdx[pid] = idx
+					provedAtIdx[pid] = proveIdx
 				})
 			}
 		}
@@ -2134,7 +2137,8 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			continue
 		}
 		slot := rhsEffects[i]
-		runPhase2Slot(len(lhs)+i, func() {
+		rhsIdx := len(lhs) + i
+		runPhase2Slot(rhsIdx, rhsIdx, func() {
 			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
 				if !f.exprHasSequencedOp(r) {
 					preSlot := out.clone()
@@ -2165,7 +2169,11 @@ func (f *funcFlow) evalAssignOperandsPhased(
 		if !out.reachable {
 			return
 		}
-		runPhase2Slot(len(lhs)+len(rhs)+i, func() {
+		// Use the source LHS slot index i when hiding Phase-1 inits (reading
+		// an LHS base pointer is unsequenced with LHS/RHS calls), while
+		// keeping len(lhs)+len(rhs)+i for provedAtIdx so post-store dedup is
+		// preserved.
+		runPhase2Slot(i, len(lhs)+len(rhs)+i, func() {
 			f.evalRemainingOps(l, out, emit, lhsEffects)
 		})
 	}

@@ -1794,3 +1794,107 @@ func directIIFEDeferCancelAndLocalCleanupSafe(parent context.Context, err error)
 	}()
 	_ = cfg3.X
 }
+
+func doWork() {}
+
+func guaranteedFirstIterLoopBeforeErrAndOkLinkDiamondsSafe(err error) {
+	res1, err1 := open()
+	if res1 != nil {
+		for i := 0; i < 3; i++ {
+			doWork()
+		}
+		defer res1.Close()
+	}
+	if err1 != nil {
+		return
+	}
+	_ = res1.X
+
+	res2, err2 := open()
+	if res2 != nil {
+		for range 3 {
+			doWork()
+		}
+		defer res2.Close()
+	}
+	if err2 != nil {
+		return
+	}
+	_ = res2.X
+
+	res3, err3 := open()
+	if res3 != nil {
+		for i := 0; i < 3; i++ {
+			doWork()
+		}
+		defer res3.Close()
+	}
+	if err3 == nil && res3.X > 0 {
+		doWork()
+	}
+
+	var target1 *MyErr
+	ok1 := errors.As(err, &target1)
+	if target1 != nil {
+		for i := 0; i < 3; i++ {
+			doWork()
+		}
+	}
+	if ok1 {
+		_ = target1.Msg
+	}
+
+	var target2 *MyErr
+	ok2 := errors.As(err, &target2)
+	if target2 != nil {
+		for range 3 {
+			doWork()
+		}
+	}
+	if !ok2 {
+		return
+	}
+	_ = target2.Msg
+
+	var adopted *S
+	func() {
+		res4, err4 := open()
+		if res4 != nil {
+			for i := 0; i < 3; i++ {
+				doWork()
+			}
+			defer res4.Close()
+		}
+		if err4 != nil {
+			adopted = &S{}
+			return
+		}
+		_ = res4.X
+		adopted = res4
+	}()
+	_ = adopted.X
+
+	func() {
+		res5, err5 := open()
+		if res5 != nil {
+			for range 3 {
+				doWork()
+			}
+			defer res5.Close()
+		}
+		if err5 == nil && res5.X > 0 {
+			doWork()
+		}
+
+		var target3 *MyErr
+		ok3 := errors.As(err, &target3)
+		if target3 != nil {
+			for i := 0; i < 3; i++ {
+				doWork()
+			}
+		}
+		if ok3 {
+			_ = target3.Msg
+		}
+	}()
+}

@@ -116,7 +116,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	})
 	var rpo []*cfg.Block
 	if g != nil && len(g.Blocks) > 0 {
-		rpo = computeRPO(g)
+		rpo = sub.computeRPO(g)
 	}
 	entry := &iifeCacheEntry{
 		sub:                   sub,
@@ -1809,247 +1809,20 @@ func (f *funcFlow) resolveLocalHolderTaintWithWrites(
 	if t.isEmpty() {
 		return holderTaint{}
 	}
-	var out holderTaint
-	var visitedRefs, visitedRetRefs bitSet
-	var localStarWrites bitSet
-	var refWork, retRefWork []pathID
-	var ownWrites closureWriteMap
-	matchWrites := cloneWriteMap(inheritedWrites)
-
-	addOrEnqueueRef := func(id pathID) {
-		key, ok := f.refKeys.keyOf(id)
-		if !ok || key.isZero() {
-			return
-		}
-		if !localDefs[key.root] {
-			out.refs.set(id)
-			return
-		}
-		if !visitedRefs.has(id) {
-			visitedRefs.set(id)
-			refWork = append(refWork, id)
-		}
-	}
-	addOrEnqueueRetRef := func(id pathID) {
-		key, ok := f.refKeys.keyOf(id)
-		if !ok || key.isZero() {
-			return
-		}
-		if !localDefs[key.root] {
-			out.retRefs.set(id)
-			return
-		}
-		if !visitedRetRefs.has(id) {
-			visitedRetRefs.set(id)
-			retRefWork = append(retRefWork, id)
-		}
-	}
-	addOrRecordStarWrite := func(id pathID) {
-		if f.starKeys == nil {
-			return
-		}
-		sk, ok := f.starKeys.keyOf(id)
-		if !ok || sk.ref.isZero() {
-			return
-		}
-		if !localDefs[sk.ref.root] {
-			out.starWrites.set(id)
-			return
-		}
-		localStarWrites.set(id)
-	}
-	addReverseOuterRefs := func(dst *bitSet, localTarget holderKey) {
-		forEachReverseOuterKey(localToOuter, localTarget, func(k holderKey) {
-			dst.set(f.refKeys.internKey(k))
-		})
-	}
-
-	var absorbDirect func(src holderTaint)
-	absorbDirect = func(src holderTaint) {
-		out.mut.union(src.mut)
-		out.nonNilWrites.union(src.nonNilWrites)
-		src.refs.forEach(addOrEnqueueRef)
-		src.retRefs.forEach(addOrEnqueueRetRef)
-		src.starWrites.forEach(addOrRecordStarWrite)
-		if len(src.writes) > 0 {
-			if writeDepth <= 0 {
-				var cMut, cNNW, cRefs, cRetRefs, cStarWrites bitSet
-				collapseWritesInto(&cMut, &cNNW, &cRefs, &cRetRefs, &cStarWrites, src.writes)
-				out.mut.union(cMut)
-				out.nonNilWrites.union(cNNW)
-				cRefs.forEach(addOrEnqueueRef)
-				cRetRefs.forEach(addOrEnqueueRetRef)
-				cStarWrites.forEach(addOrRecordStarWrite)
-			} else {
-				unionWriteMap(&ownWrites, src.writes)
-				unionWriteMap(&matchWrites, src.writes)
-			}
-		}
-		if src.returns != nil && !src.returns.isEmpty() {
-			if retDepth <= 0 {
-				flat := flattenReturnsIntoDirect(holderTaint{returns: src.returns})
-				absorbDirect(flat)
-			} else {
-				unionHolderTaintPtr(&out.returns, src.returns)
-			}
-		}
-	}
-
-	absorbDirect(t)
-
-	type writeEntry struct {
-		target          holderKey
-		expandedTargets []holderKey
-		wt              writeTaint
-	}
-	for {
-		for len(refWork) > 0 || len(retRefWork) > 0 {
-			for len(refWork) > 0 {
-				id := refWork[len(refWork)-1]
-				refWork = refWork[:len(refWork)-1]
-				key, ok := f.refKeys.keyOf(id)
-				if !ok || key.isZero() {
-					continue
-				}
-				var keyAddrs bitSet
-				f.collectMethodValAliasedAddrHolders(exit, key, &keyAddrs)
-				out.mut.union(f.withoutUnknownAddr(keyAddrs))
-
-				for _, target := range f.expandAliasedReadTargets(key, exit) {
-					if !localDefs[target.root] {
-						out.refs.set(f.refKeys.internKey(target))
-						continue
-					}
-					var targetTaint holderTaint
-					exit.collectOverlappingHolderTaint(target, &targetTaint)
-					absorbDirect(targetTaint)
-					addReverseOuterRefs(&out.refs, target)
-				}
-			}
-			for len(retRefWork) > 0 {
-				id := retRefWork[len(retRefWork)-1]
-				retRefWork = retRefWork[:len(retRefWork)-1]
-				key, ok := f.refKeys.keyOf(id)
-				if !ok || key.isZero() {
-					continue
-				}
-				for _, target := range f.expandAliasedReadTargets(key, exit) {
-					if !localDefs[target.root] {
-						out.retRefs.set(f.refKeys.internKey(target))
-						continue
-					}
-					var targetTaint holderTaint
-					exit.collectOverlappingHolderTaint(target, &targetTaint)
-					if targetTaint.returns != nil && !targetTaint.returns.isEmpty() {
-						absorbDirect(*targetTaint.returns)
-					}
-					targetTaint.refs.forEach(addOrEnqueueRetRef)
-					addReverseOuterRefs(&out.retRefs, target)
-				}
-			}
-		}
-
-		if len(matchWrites) == 0 {
-			break
-		}
-
-		// Snapshot accumulated writes and re-resolve ALL refs/retRefs (including
-		// already-visited local refs) against them to a monotone fixpoint before
-		// localDefs are dropped so multi-level local write chains (a -> b -> c)
-		// resolve completely and deterministically.
-		entries := make([]writeEntry, 0, len(matchWrites))
-		for wTarget, wt := range matchWrites {
-			if wTarget.isZero() || wt.isEmpty() {
-				continue
-			}
-			entries = append(entries, writeEntry{
-				target:          wTarget,
-				expandedTargets: f.expandAliasedTargets(wTarget, exit),
-				wt:              wt,
-			})
-		}
-		if len(entries) == 0 {
-			break
-		}
-
-		prevMut := out.mut.clone()
-		prevNonNil := out.nonNilWrites.clone()
-		prevRefs := out.refs.clone()
-		prevRetRefs := out.retRefs.clone()
-		prevStarWrites := out.starWrites.clone()
-		prevLocalStarWrites := localStarWrites.clone()
-		prevVisitedRefs := visitedRefs.clone()
-		prevVisitedRetRefs := visitedRetRefs.clone()
-		prevOwnWrites := cloneWriteMap(ownWrites)
-		prevMatchWrites := cloneWriteMap(matchWrites)
-		prevReturns := cloneHolderTaintPtr(out.returns)
-
-		var allRefs bitSet
-		allRefs.union(visitedRefs)
-		allRefs.union(out.refs)
-		allRefs.forEach(func(vid pathID) {
-			vk, ok := f.refKeys.keyOf(vid)
-			if !ok || vk.isZero() {
-				return
-			}
-			readTargets := f.expandAliasedReadTargets(vk, exit)
-			for _, e := range entries {
-				if !holderKeyListsOverlap(readTargets, e.expandedTargets) {
-					continue
-				}
-				wt := e.wt
-				absorbDirect(holderTaint{
-					mut:          wt.mut,
-					nonNilWrites: wt.nonNilWrites,
-					refs:         wt.refs,
-					retRefs:      wt.retRefs,
-					starWrites:   wt.starWrites,
-					writes:       wt.writes,
-					returns:      wt.returns,
-				})
-				if !wt.addrs.isEmpty() && holderKeyListHasPrefix(readTargets, e.expandedTargets) {
-					out.mut.union(f.withoutUnknownAddr(wt.addrs))
-				}
-			}
-		})
-
-		var allRetRefs bitSet
-		allRetRefs.union(visitedRetRefs)
-		allRetRefs.union(out.retRefs)
-		allRetRefs.forEach(func(vid pathID) {
-			vk, ok := f.refKeys.keyOf(vid)
-			if !ok || vk.isZero() {
-				return
-			}
-			readTargets := f.expandAliasedReadTargets(vk, exit)
-			for _, e := range entries {
-				if !holderKeyListsOverlap(readTargets, e.expandedTargets) {
-					continue
-				}
-				wt := e.wt
-				if wt.returns != nil && !wt.returns.isEmpty() {
-					absorbDirect(*wt.returns)
-				}
-				wt.refs.forEach(addOrEnqueueRetRef)
-			}
-		})
-
-		changed := len(refWork) > 0 || len(retRefWork) > 0 ||
-			!out.mut.equal(prevMut) ||
-			!out.nonNilWrites.equal(prevNonNil) ||
-			!out.refs.equal(prevRefs) ||
-			!out.retRefs.equal(prevRetRefs) ||
-			!out.starWrites.equal(prevStarWrites) ||
-			!localStarWrites.equal(prevLocalStarWrites) ||
-			!visitedRefs.equal(prevVisitedRefs) ||
-			!visitedRetRefs.equal(prevVisitedRetRefs) ||
-			!writeMapsEqual(ownWrites, prevOwnWrites) ||
-			!writeMapsEqual(matchWrites, prevMatchWrites) ||
-			!holderTaintPtrsEqual(out.returns, prevReturns)
-		if !changed {
-			break
-		}
-	}
+	res := f.resolveTaintFixpoint(t, taintFixpointConfig{
+		state:             exit,
+		hasState:          true,
+		inheritedWrites:   inheritedWrites,
+		includeWriteAddrs: true,
+		localDefs:         localDefs,
+		localToOuter:      localToOuter,
+		retDepth:          retDepth,
+		writeDepth:        writeDepth,
+	})
+	out := res.out
+	ownWrites := out.writes
+	matchWrites := res.matchWrites
+	localStarWrites := res.localStarWrites
 
 	if !localStarWrites.isEmpty() && f.starKeys != nil {
 		localStarWrites.forEach(func(id pathID) {
@@ -2165,15 +1938,7 @@ func (f *funcFlow) resolveLocalWriteTaint(
 	localToOuter map[holderKey]map[holderKey]bool,
 	retDepth, writeDepth int,
 ) writeTaint {
-	ct := f.resolveLocalHolderTaint(holderTaint{
-		mut:          wt.mut,
-		nonNilWrites: wt.nonNilWrites,
-		refs:         wt.refs,
-		retRefs:      wt.retRefs,
-		starWrites:   wt.starWrites,
-		writes:       wt.writes,
-		returns:      wt.returns,
-	}, exit, localDefs, localToOuter, retDepth, writeDepth)
+	ct := f.resolveLocalHolderTaint(wt.holderTaint(), exit, localDefs, localToOuter, retDepth, writeDepth)
 	addrs := wt.addrs.clone()
 	var addrRefs bitSet
 	wt.addrRefs.forEach(func(id pathID) {

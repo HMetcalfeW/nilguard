@@ -277,6 +277,18 @@ func (w *writeTaint) union(other writeTaint) {
 	w.addrRefs.union(other.addrRefs)
 }
 
+func (w writeTaint) holderTaint() holderTaint {
+	return holderTaint{
+		mut:          w.mut,
+		nonNilWrites: w.nonNilWrites,
+		refs:         w.refs,
+		retRefs:      w.retRefs,
+		starWrites:   w.starWrites,
+		writes:       w.writes,
+		returns:      w.returns,
+	}
+}
+
 type closureWriteMap map[holderKey]writeTaint
 
 type holderTaint struct {

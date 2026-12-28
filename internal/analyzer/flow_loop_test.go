@@ -1586,6 +1586,101 @@ func errLinkLoopKnownNilEntry(t *testing.T) {
 		_ = res4.X // want "pointer \"res4\" has a nil check that may not cover this use"
 		res4, err4 = open()
 	}
+
+	// Guaranteed-first-iter loop starting with knownNil res still reports NG004.
+	res5, err5 := open()
+	if res5 == nil {
+		for i := 0; i < 3; i++ {
+			if err5 == nil && res5.X > 0 { // want "pointer \"res5\" has a nil check that may not cover this use"
+				use()
+			}
+			res5, err5 = open()
+		}
+	}
+}
+
+// Guaranteed-first-iter loops inside a diamond branch converge before the join
+// block in effective RPO (both in normal functions and direct IIFEs).
+func guaranteedFirstIterLoopDiamondSafe() {
+	res1, err1 := open()
+	if res1 != nil {
+		for i := 0; i < 3; i++ {
+			use()
+		}
+		defer res1.Close()
+	}
+	if err1 != nil {
+		return
+	}
+	_ = res1.X
+
+	res2, err2 := open()
+	if res2 != nil {
+		for range 3 {
+			use()
+		}
+		defer res2.Close()
+	}
+	if err2 != nil {
+		return
+	}
+	_ = res2.X
+
+	res3, err3 := open()
+	if res3 != nil {
+		for i := 0; i < 3; i++ {
+			use()
+		}
+		defer res3.Close()
+	}
+	if err3 == nil && res3.X > 0 {
+		use()
+	}
+
+	var adopted *S
+	func() {
+		res4, err4 := open()
+		if res4 != nil {
+			for i := 0; i < 3; i++ {
+				use()
+			}
+			defer res4.Close()
+		}
+		if err4 != nil {
+			adopted = &S{}
+			return
+		}
+		_ = res4.X
+		adopted = res4
+	}()
+	_ = adopted.X
+
+	func() {
+		res5, err5 := open()
+		if res5 != nil {
+			for range 3 {
+				use()
+			}
+			defer res5.Close()
+		}
+		if err5 != nil {
+			return
+		}
+		_ = res5.X
+	}()
+
+	func() {
+		res6, err6 := open()
+		if res6 != nil {
+			for i := 0; i < 3; i++ {
+				use()
+			}
+			defer res6.Close()
+		}
+		if err6 == nil && res6.X > 0 {
+			use()
+		}
+	}()
 }
 
 // Multi-block http.Client.Do style diamonds stay clean both standalone and in a loop.
@@ -1663,6 +1758,63 @@ func okAndFalseOkLoopKnownNilEntry(m map[string]*S, k string) {
 			missing = !ok2
 		}
 	}
+}
+
+func okLinkGuaranteedFirstIterLoopDiamondSafe(m map[string]*S, k string) {
+	v1, ok1 := m[k]
+	if v1 != nil {
+		for i := 0; i < 3; i++ {
+			use()
+		}
+	}
+	if ok1 {
+		_ = v1.X
+	}
+
+	v2, ok2 := m[k]
+	if v2 != nil {
+		for i := 0; i < 3; i++ {
+			use()
+		}
+	}
+	if !ok2 {
+		return
+	}
+	_ = v2.X
+
+	v3, ok3 := m[k]
+	if v3 != nil {
+		for range 3 {
+			use()
+		}
+	}
+	if !ok3 {
+		return
+	}
+	_ = v3.X
+
+	func() {
+		v4, ok4 := m[k]
+		if v4 != nil {
+			for i := 0; i < 3; i++ {
+				use()
+			}
+		}
+		if ok4 {
+			_ = v4.X
+		}
+
+		v5, ok5 := m[k]
+		if v5 != nil {
+			for range 3 {
+				use()
+			}
+		}
+		if !ok5 {
+			return
+		}
+		_ = v5.X
+	}()
 }
 `,
 	}

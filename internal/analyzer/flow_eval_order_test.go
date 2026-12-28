@@ -1390,12 +1390,18 @@ func TestSameSlotUnsequencedBinaryOperands(t *testing.T) {
 	files := map[string]string{
 		"sameslot/sameslot.go": `package sameslot
 
-type S struct{ X, Y int }
+type S struct {
+	X   int
+	Y   int
+	Arr [2]int
+}
 
-func resetInt(_ **S) int { return 0 }
-func pureFunc() int      { return 1 }
-func idInt(v int) int    { return v }
-func useInt(_ int)       {}
+func resetInt(_ **S) int         { return 0 }
+func pureFunc() int              { return 1 }
+func idInt(v int) int            { return v }
+func useInt(_ int)               {}
+func useThree(_, _, _ int)       {}
+func useFive(_, _, _, _, _ int)  {}
 
 func assignRHSSameSlotUnsequencedInit() {
 	var p1 *S
@@ -1481,6 +1487,57 @@ func sameSlotSequencedNegativeControls(s4, s5, s6 *S) {
 	var s7 *S
 	if func() bool { s7 = &S{}; return false }() || s7.X > 0 {
 		_ = s7.Y
+	}
+
+	if s4 != nil {
+		s4.X = pureFunc()
+		_ = s4.Y
+	}
+
+	if s5 != nil {
+		s5.X = 1
+		_ = s5.Y
+	}
+
+	if s6 != nil {
+		s6.Arr[pureFunc()] = 1
+		_ = s6.Y
+	}
+}
+
+func lhsUnsequencedInitAndKillThenReinit(q1, q2, q3, q4 *S) {
+	// LHS field deref unsequenced with RHS initializing IIFE.
+	var p1 *S
+	p1.X = func() int { p1 = &S{}; return 0 }() // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.Y
+
+	// LHS array-index deref unsequenced with index initializing IIFE.
+	var p2 *S
+	p2.Arr[func() int { p2 = &S{}; return 0 }()] = 1 // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.Y
+
+	// Kill-then-reinit across call arguments (evalPhasedExprs).
+	if q1 != nil {
+		useThree(resetInt(&q1), q1.X, func() int { q1 = &S{}; return 0 }()) // want "pointer \"q1\" has a nil check that may not cover this use"
+		_ = q1.Y
+	}
+
+	// Kill-then-reinit across multi-RHS assignment (evalAssignOperandsPhased).
+	if q2 != nil {
+		_, _, _ = resetInt(&q2), q2.X, func() int { q2 = &S{}; return 0 }() // want "pointer \"q2\" has a nil check that may not cover this use"
+		_ = q2.Y
+	}
+
+	// Kill-then-reinit with LHS deref.
+	if q3 != nil {
+		q3.X, _ = resetInt(&q3), func() int { q3 = &S{}; return 0 }() // want "pointer \"q3\" has a nil check that may not cover this use"
+		_ = q3.Y
+	}
+
+	// Repeated kill-then-reinit resets firstInitIdx on the second kill.
+	if q4 != nil {
+		useFive(resetInt(&q4), func() int { q4 = &S{}; return 0 }(), resetInt(&q4), q4.X, func() int { q4 = &S{}; return 0 }()) // want "pointer \"q4\" has a nil check that may not cover this use"
+		_ = q4.Y
 	}
 }
 `,

@@ -472,7 +472,6 @@ func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit
 }
 
 func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, state *flowState, emit bool, recorded map[types.Object]bool) {
-	prePhase1NonNil := state.nonNil.clone()
 	var lastKillIdx map[pathID]int
 	var firstInitIdx map[pathID]int
 	for i, expr := range exprs {
@@ -498,7 +497,8 @@ func (f *funcFlow) evalPhasedExprs(exprs []ast.Expr, callCallee *ast.CallExpr, s
 					lastKillIdx = make(map[pathID]int)
 				}
 				lastKillIdx[pid] = i
-			} else if !prePhase1NonNil.has(pid) && !beforeP1.has(pid) {
+				delete(firstInitIdx, pid)
+			} else if !beforeP1.has(pid) {
 				if firstInitIdx == nil {
 					firstInitIdx = make(map[pathID]int)
 				}

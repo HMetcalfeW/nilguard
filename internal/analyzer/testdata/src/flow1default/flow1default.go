@@ -105,3 +105,40 @@ func mapOkPolicyTrustedMergedWithErrLink(cache map[string]*S, k string) error {
 	_ = v.X
 	return nil
 }
+
+func doWorkDefault() {}
+
+func okLinkGuaranteedFirstIterLoopDiamondSafe(m map[string]*S, k string) {
+	v1, ok1 := m[k]
+	if v1 != nil {
+		for i := 0; i < 3; i++ {
+			doWorkDefault()
+		}
+	}
+	if ok1 {
+		_ = v1.X
+	}
+
+	v2, ok2 := m[k]
+	if v2 != nil {
+		for range 3 {
+			doWorkDefault()
+		}
+	}
+	if !ok2 {
+		return
+	}
+	_ = v2.X
+
+	func() {
+		v3, ok3 := m[k]
+		if v3 != nil {
+			for i := 0; i < 3; i++ {
+				doWorkDefault()
+			}
+		}
+		if ok3 {
+			_ = v3.X
+		}
+	}()
+}
