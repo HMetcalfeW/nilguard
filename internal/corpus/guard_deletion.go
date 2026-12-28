@@ -555,6 +555,20 @@ func scanFileGuards(
 }
 
 func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
+	savedSuppressed := ctx.funcSuppressed
+	savedEndLine := ctx.funcEndLine
+	savedSpans := ctx.nestedLitSpans
+	defer func() {
+		ctx.funcScope = nil
+		ctx.deferEnclosingScope = nil
+		ctx.funcSuppressed = savedSuppressed
+		ctx.funcEndLine = savedEndLine
+		ctx.nestedLitSpans = savedSpans
+		ctx.breakStack = nil
+		ctx.enclosingLoops = nil
+		ctx.continuationStack = nil
+	}()
+
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, fn.Type, fn.Body, nil)
 	ctx.deferEnclosingScope = nil
 	ctx.funcSuppressed = ctx.noLint.hasFunc(fn)
@@ -569,10 +583,6 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	seedExportedParamOrigins(ctx, fn, initFacts)
 	seedNamedResultNilEvidence(ctx, fn.Type, initFacts)
 	scanStmtListGuards(ctx, fn.Body.List, initFacts)
-	ctx.funcScope = nil
-	ctx.breakStack = nil
-	ctx.enclosingLoops = nil
-	ctx.continuationStack = nil
 }
 
 func scanExprFuncLits(ctx *fileGuardCtx, node ast.Node, enclosingFacts map[pathID]ptrFacts) {

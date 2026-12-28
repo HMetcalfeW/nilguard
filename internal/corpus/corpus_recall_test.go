@@ -46,6 +46,7 @@ type testFlowState struct {
 	scope       *funcScopeInfo
 	activeLoops map[ast.Node]bool
 	breakStack  []*testFlowBreakCollector
+	boolLinks   map[*types.Var]boolNilLink
 }
 
 type testFlowBreakCollector struct {
@@ -172,11 +173,18 @@ func intersectTestFlowCheckedList(list []map[pathID]bool) map[pathID]bool {
 	return merged
 }
 
-func applyTestFlowCondChecked(info *types.Info, pt *pathTable, cond ast.Expr, condTrue bool, checked map[pathID]bool) {
-	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, true) {
+func applyTestFlowCondChecked(
+	info *types.Info,
+	pt *pathTable,
+	cond ast.Expr,
+	condTrue bool,
+	checked map[pathID]bool,
+	boolLinks map[*types.Var]boolNilLink,
+) {
+	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, true, pt, boolLinks) {
 		checked[pt.intern(gp)] = true
 	}
-	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, false) {
+	for _, gp := range collectCondImpliedPaths(info, cond, condTrue, false, pt, boolLinks) {
 		delete(checked, pt.intern(gp))
 	}
 }
@@ -204,45 +212,59 @@ func walkTestFlowStmts(
 			checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.Cond, checked, hadGuard)
 			if gp, _, ok := matchGuardIf(info, s); ok {
 				if s.Body != nil {
+					savedLinks := st.boolLinks
+					st.boolLinks = maps.Clone(savedLinks)
 					thenChecked := maps.Clone(checked)
-					applyTestFlowCondChecked(info, pt, s.Cond, true, thenChecked)
+					applyTestFlowCondChecked(info, pt, s.Cond, true, thenChecked, st.boolLinks)
 					walkTestFlowStmts(st, s.Body.List, thenChecked, hadGuard)
+					st.boolLinks = savedLinks
 				}
 				id := pt.intern(gp)
 				checked[id] = true
 				hadGuard[id] = true
 				continue
 			}
+			baseLinks := st.boolLinks
 			thenChecked := maps.Clone(checked)
-			applyTestFlowCondChecked(info, pt, s.Cond, true, thenChecked)
+			thenLinks := maps.Clone(baseLinks)
+			applyTestFlowCondChecked(info, pt, s.Cond, true, thenChecked, thenLinks)
 			thenExits := false
 			if s.Body != nil {
+				st.boolLinks = thenLinks
 				thenExits = walkTestFlowStmts(st, s.Body.List, thenChecked, hadGuard)
+				thenLinks = st.boolLinks
 			}
 			elseChecked := maps.Clone(checked)
-			applyTestFlowCondChecked(info, pt, s.Cond, false, elseChecked)
+			elseLinks := maps.Clone(baseLinks)
+			applyTestFlowCondChecked(info, pt, s.Cond, false, elseChecked, elseLinks)
 			elseExits := false
 			if s.Else != nil {
+				st.boolLinks = elseLinks
 				switch e := s.Else.(type) {
 				case *ast.BlockStmt:
 					elseExits = walkTestFlowStmts(st, e.List, elseChecked, hadGuard)
 				case *ast.IfStmt:
 					elseExits = walkTestFlowStmts(st, []ast.Stmt{e}, elseChecked, hadGuard)
 				}
+				elseLinks = st.boolLinks
 			}
 			switch {
 			case thenExits && elseExits:
+				st.boolLinks = baseLinks
 				exited = true
 			case thenExits:
 				clear(checked)
 				maps.Copy(checked, elseChecked)
+				st.boolLinks = elseLinks
 			case elseExits:
 				clear(checked)
 				maps.Copy(checked, thenChecked)
+				st.boolLinks = thenLinks
 			default:
 				merged := intersectTestFlowChecked(thenChecked, elseChecked)
 				clear(checked)
 				maps.Copy(checked, merged)
+				st.boolLinks = intersectBoolNilLinks(thenLinks, elseLinks)
 			}
 
 		case *ast.AssignStmt:
@@ -252,7 +274,9 @@ func walkTestFlowStmts(
 			}
 			isDirect := (s.Tok == token.ASSIGN || s.Tok == token.DEFINE) && len(s.Lhs) == len(s.Rhs)
 			rhsChecked := make([]bool, len(s.Rhs))
+			var preBoolLinks map[*types.Var]boolNilLink
 			if isDirect {
+				preBoolLinks = maps.Clone(st.boolLinks)
 				for i, rhs := range s.Rhs {
 					if guaranteedNonNilOrigin(info, rhs) != "" {
 						rhsChecked[i] = true
@@ -267,17 +291,61 @@ func walkTestFlowStmts(
 						checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.X, checked, hadGuard)
 						checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.Index, checked, hadGuard)
 						reportTestFlowUse(pass, tf, noLint, cfg, pt, mp, idx.Pos(), true, checked, hadGuard)
+						var rhsExpr ast.Expr
+						if isDirect {
+							rhsExpr = s.Rhs[i]
+						}
+						killBoolNilLinksForAssignLHS(info, st.scope, pt, lhs, rhsExpr, st.boolLinks)
 						continue
 					}
 				}
 				checkTestFlowExpr(pass, tf, noLint, cfg, pt, lhs, checked, hadGuard)
 				invalidateTestFlowLHS(info, pt, lhs, checked)
+				var rhsExpr ast.Expr
+				if isDirect {
+					rhsExpr = s.Rhs[i]
+				}
+				killBoolNilLinksForAssignLHS(info, st.scope, pt, lhs, rhsExpr, st.boolLinks)
 				if gp, pst := resolveGuardPath(info, lhs); pst == pathOK {
 					id := pt.intern(gp)
 					if isDirect && rhsChecked[i] {
 						checked[id] = true
 					} else {
 						delete(checked, id)
+					}
+				}
+			}
+			if isDirect {
+				recordBoolNilLinksForDirectAssign(info, st.scope, pt, s.Lhs, s.Rhs, preBoolLinks, &st.boolLinks)
+			}
+
+		case *ast.DeclStmt:
+			if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, val := range vs.Values {
+						walkTestFlowFuncLits(st, checked, val, true)
+						checkTestFlowExpr(pass, tf, noLint, cfg, pt, val, checked, hadGuard)
+					}
+					if len(vs.Names) == len(vs.Values) && len(vs.Values) > 0 {
+						preBoolLinks := maps.Clone(st.boolLinks)
+						lhs := make([]ast.Expr, len(vs.Names))
+						for i, name := range vs.Names {
+							lhs[i] = name
+							if guaranteedNonNilOrigin(info, vs.Values[i]) != "" {
+								if gp, pst := resolveGuardPath(info, name); pst == pathOK {
+									checked[pt.intern(gp)] = true
+								}
+							} else if srcGP, pst := resolveGuardPath(info, vs.Values[i]); pst == pathOK && checked[pt.intern(srcGP)] {
+								if dstGP, dstSt := resolveGuardPath(info, name); dstSt == pathOK {
+									checked[pt.intern(dstGP)] = true
+								}
+							}
+						}
+						recordBoolNilLinksForDirectAssign(info, st.scope, pt, lhs, vs.Values, preBoolLinks, &st.boolLinks)
 					}
 				}
 			}
@@ -288,16 +356,19 @@ func walkTestFlowStmts(
 					checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.X, checked, hadGuard)
 					checkTestFlowExpr(pass, tf, noLint, cfg, pt, idx.Index, checked, hadGuard)
 					reportTestFlowUse(pass, tf, noLint, cfg, pt, mp, idx.Pos(), true, checked, hadGuard)
+					killBoolNilLinksForAssignLHS(info, st.scope, pt, s.X, nil, st.boolLinks)
 					continue
 				}
 			}
 			checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.X, checked, hadGuard)
 			invalidateTestFlowLHS(info, pt, s.X, checked)
+			killBoolNilLinksForAssignLHS(info, st.scope, pt, s.X, nil, st.boolLinks)
 
 		case *ast.ExprStmt:
 			walkTestFlowFuncLits(st, checked, s.X, true)
 			checkTestFlowExpr(pass, tf, noLint, cfg, pt, s.X, checked, hadGuard)
-			invalidateTestFlowAddrTaken(info, pt, s.X, checked)
+			invalidateTestFlowAddrTaken(info, pt, s.X, checked, st.boolLinks)
+			invalidateTestFlowContainerMutation(info, pt, s.X, checked, st.boolLinks)
 			if isTerminatingCall(info, s.X) {
 				exited = true
 			}
@@ -351,9 +422,9 @@ func walkTestFlowStmts(
 						checkTestFlowExpr(pass, tf, noLint, cfg, pt, expr, remaining, hadGuard)
 						matchChecked := maps.Clone(remaining)
 						cond := switchCaseCondExpr(s.Tag, expr)
-						applyTestFlowCondChecked(info, pt, cond, true, matchChecked)
+						applyTestFlowCondChecked(info, pt, cond, true, matchChecked, st.boolLinks)
 						matchEdges = append(matchEdges, matchChecked)
-						applyTestFlowCondChecked(info, pt, cond, false, remaining)
+						applyTestFlowCondChecked(info, pt, cond, false, remaining, st.boolLinks)
 					}
 					caseEntries[idx] = intersectTestFlowCheckedList(matchEdges)
 				}
@@ -446,15 +517,43 @@ func invalidateTestFlowLHS(info *types.Info, pt *pathTable, lhs ast.Expr, checke
 	}
 }
 
-func invalidateTestFlowAddrTaken(info *types.Info, pt *pathTable, expr ast.Expr, checked map[pathID]bool) {
+func invalidateTestFlowAddrTaken(
+	info *types.Info,
+	pt *pathTable,
+	expr ast.Expr,
+	checked map[pathID]bool,
+	boolLinks map[*types.Var]boolNilLink,
+) {
 	ast.Inspect(expr, func(n ast.Node) bool {
 		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.AND {
 			if gp, st := resolveGuardPath(info, u.X); st == pathOK {
 				delete(checked, pt.intern(gp))
 			}
+			if gp, st := decomposePath(info, u.X); st == pathOK {
+				killBoolNilLinksForAddrPath(pt, gp, boolLinks)
+			}
 		}
 		return true
 	})
+}
+
+func invalidateTestFlowContainerMutation(
+	info *types.Info,
+	pt *pathTable,
+	expr ast.Expr,
+	checked map[pathID]bool,
+	boolLinks map[*types.Var]boolNilLink,
+) {
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	for id := range checked {
+		if mapMutationCallMayInvalidateTarget(info, call, pt.get(id)) {
+			delete(checked, id)
+		}
+	}
+	killBoolNilLinksForContainerMutation(info, pt, call, boolLinks)
 }
 
 func checkTestFlowExpr(
@@ -8260,5 +8359,965 @@ func IneligibleNewExprStructCopy() string {
 				}
 			}
 		})
+	})
+}
+
+func TestOpusFinalFourFindings(t *testing.T) {
+	t.Run("Finding 1: depth-4+ copy falls back to (default-trusted, 0) so depth 1..3 extensions stay eligible", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/deepfallback\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package deepfallback
+
+type TooDeep struct{ Name string }
+type Extra struct{ TooDeep *TooDeep }
+type Leaf struct{ Extra *Extra }
+type Sub struct{ Leaf *Leaf }
+type Owner struct {
+	Name string
+	Sub  *Sub
+}
+type D struct{ Owner *Owner }
+type C struct{ D *D }
+type B struct{ C *C }
+type Root struct{ B *B }
+
+func DeepCopySubExtensionsEligible(root *Root) string {
+	if root == nil || root.B == nil || root.B.C == nil || root.B.C.D == nil {
+		return ""
+	}
+	owner := root.B.C.D.Owner
+	if owner == nil {
+		return ""
+	}
+	if owner.Sub == nil {
+		return ""
+	}
+	if owner.Sub.Leaf == nil {
+		return ""
+	}
+	if owner.Sub.Leaf.Extra == nil {
+		return ""
+	}
+	if owner.Sub.Leaf.Extra.TooDeep == nil {
+		return ""
+	}
+	return owner.Sub.Leaf.Extra.TooDeep.Name
+}
+
+func DeepCopyReassignVarAndParallel(root, alt *Root) string {
+	if root == nil || root.B == nil || root.B.C == nil || root.B.C.D == nil || alt == nil {
+		return ""
+	}
+	var v1 = root.B.C.D.Owner
+	if v1 == nil {
+		return ""
+	}
+	if v1.Sub == nil {
+		return ""
+	}
+	_ = v1.Sub.Leaf
+
+	var v2 *Owner
+	v2 = root.B.C.D.Owner
+	if v2 == nil {
+		return ""
+	}
+	if v2.Sub == nil {
+		return ""
+	}
+	_ = v2.Sub.Leaf
+
+	v3, shallow := root.B.C.D.Owner, alt.B
+	if v3 == nil {
+		return ""
+	}
+	if v3.Sub == nil {
+		return ""
+	}
+	_ = v3.Sub.Leaf
+
+	if shallow == nil {
+		return ""
+	}
+	if shallow.C == nil {
+		return ""
+	}
+	if shallow.C.D == nil {
+		return ""
+	}
+	// shallow has accumulated depth 1; shallow.C.D.Owner is 1+3=4 -> path-too-deep.
+	if shallow.C.D.Owner == nil {
+		return ""
+	}
+	return shallow.C.D.Owner.Name
+}
+
+func AccumulatedDepth4CopyResetsToZero(root *Root) string {
+	if root == nil || root.B == nil {
+		return ""
+	}
+	mid := root.B.C // depth 2
+	if mid == nil || mid.D == nil {
+		return ""
+	}
+	// mid.D.Owner has accumulated depth 2+2=4 -> owner falls back to (default-trusted, 0).
+	owner := mid.D.Owner
+	if owner == nil {
+		return ""
+	}
+	if owner.Sub == nil {
+		return ""
+	}
+	_ = owner.Sub.Leaf
+	return owner.Name
+}
+
+func ValueStructCopyFromDepth4ResetsToZero(root *Root) *Leaf {
+	if root == nil || root.B == nil || root.B.C == nil || root.B.C.D == nil || root.B.C.D.Owner == nil {
+		return nil
+	}
+	val := *root.B.C.D.Owner
+	if val.Sub == nil {
+		return nil
+	}
+	return val.Sub.Leaf
+}
+
+func Depth3CopyStillAccumulates(root *Root) string {
+	if root == nil || root.B == nil || root.B.C == nil {
+		return ""
+	}
+	d := root.B.C.D // depth 3
+	if d == nil {
+		return ""
+	}
+	// d.Owner has accumulated depth 3+1=4 -> path-too-deep.
+	if d.Owner == nil {
+		return ""
+	}
+	return d.Owner.Name
+}
+`)
+		targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(deepfallback): %v", err)
+		}
+		// path-too-deep:
+		//   1. DeepCopySubExtensionsEligible: owner.Sub.Leaf.Extra.TooDeep (depth 4 from owner)
+		//   2. DeepCopyReassignVarAndParallel: shallow.C.D.Owner (1+3=4)
+		//   3. Depth3CopyStillAccumulates: d.Owner (3+1=4)
+		if unsupported["path-too-deep"] != 3 {
+			t.Fatalf("deepfallback unsupported = %v, want path-too-deep=3; targets=%+v; ineligible=%+v",
+				unsupported, targets, ineligible)
+		}
+
+		wantPointers := map[string]int{
+			"owner":                2, // DeepCopySubExtensionsEligible + AccumulatedDepth4CopyResetsToZero
+			"owner.Sub":            2, // DeepCopySubExtensionsEligible + AccumulatedDepth4CopyResetsToZero
+			"owner.Sub.Leaf":       1,
+			"owner.Sub.Leaf.Extra": 1,
+			"v1":                   1,
+			"v1.Sub":               1,
+			"v2":                   1,
+			"v2.Sub":               1,
+			"v3":                   1,
+			"v3.Sub":               1,
+			"shallow":              1,
+			"shallow.C":            1,
+			"shallow.C.D":          1,
+			"val.Sub":              1,
+			"d":                    1,
+		}
+		gotPointers := make(map[string]int)
+		for _, gt := range targets {
+			gotPointers[gt.site.Pointer]++
+		}
+		for ptr, wantCount := range wantPointers {
+			if gotPointers[ptr] != wantCount {
+				t.Errorf("deepfallback eligible count for %q = %d, want %d; all=%v", ptr, gotPointers[ptr], wantCount, gotPointers)
+			}
+		}
+		if len(targets) != 17 {
+			t.Fatalf("deepfallback targets len = %d, want 17; got=%+v", len(targets), targets)
+		}
+
+		// End-to-end oracle verification with flow-aware strict analyzer.
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(deepfallback): %v", err)
+		}
+		if rep.TotalGuards != 17 || rep.Detected != 17 || rep.Missed != 0 || rep.Errors != 0 || rep.BaselineConflicts != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("deepfallback oracle report = Total:%d Detected:%d Missed:%d Errors:%d Conflicts:%d Recall:%.2f; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.BaselineConflicts, rep.RecallRate, rep.Results)
+		}
+	})
+
+	t.Run("Finding 2: clear(slice) invalidates slice elements in forward, post-guard, loop, and generic paths", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/clearslice\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package clearslice
+
+type Item struct{ X int }
+
+// (a) Second guard after clear(items) MUST be Eligible and Detected.
+func ClearSliceReopensGuard(items []*Item, i int) int {
+	if items[i] == nil {
+		return 0
+	}
+	clear(items)
+	if items[i] == nil {
+		return 0
+	}
+	return items[i].X
+}
+
+// (b) Single guard invalidated by clear(items) before deref: postUse is invalidated,
+//     so end-to-end baseline reporting classifies it Ineligible with 0 BaselineConflicts.
+func ClearSliceInvalidatesBeforeUse(items []*Item) int {
+	if items[0] == nil {
+		return 0
+	}
+	clear(items)
+	return items[0].X
+}
+
+// (c) []map[string]*Item: clear(ms) invalidates both ms[0] and ms[0]["k"],
+//     whereas clear(ms[0]) preserves ms[0] header itself.
+func ClearSliceOfMapsReopensMapGuard(ms []map[string]*Item) {
+	if ms[0] == nil {
+		return
+	}
+	clear(ms)
+	if ms[0] == nil {
+		return
+	}
+	ms[0]["k"] = &Item{X: 1}
+}
+
+func ClearSliceOfMapsInvalidatesBeforeWrite(ms []map[string]*Item) {
+	if ms[0] == nil {
+		return
+	}
+	clear(ms)
+	ms[0]["k"] = &Item{X: 1}
+}
+
+func ClearSliceOfMapsReopensNestedElemGuard(ms []map[string]*Item) int {
+	if ms[0]["k"] == nil {
+		return 0
+	}
+	clear(ms)
+	if ms[0]["k"] == nil {
+		return 0
+	}
+	return ms[0]["k"].X
+}
+
+func ClearInnerMapPreservesSliceElemHeader(ms []map[string]*Item) {
+	if ms[0] == nil {
+		return
+	}
+	clear(ms[0])
+	ms[0]["k"] = &Item{X: 1}
+}
+
+// (d) Generic ~[]*Item constraint with builtin clear(items).
+func ClearGenericSliceReopensGuard[S ~[]*Item](items S, i int) int {
+	if items[i] == nil {
+		return 0
+	}
+	clear(items)
+	if items[i] == nil {
+		return 0
+	}
+	return items[i].X
+}
+
+func ClearGenericSliceInvalidatesBeforeUse[S ~[]*Item](items S) int {
+	if items[0] == nil {
+		return 0
+	}
+	clear(items)
+	return items[0].X
+}
+
+// (e) Loop back-edge invalidation via clear(items).
+func ClearSliceInLoopInvalidatesBackEdge(items []*Item, n int) int {
+	if items[0] == nil {
+		return 0
+	}
+	sum := 0
+	for i := 0; i < n; i++ {
+		sum += items[0].X
+		clear(items)
+	}
+	return sum
+}
+
+// (f) Shadowed clear := func([]*Item){} MUST NOT invalidate items[...].
+func ShadowedClearDoesNotReopenGuard(items []*Item, i int) int {
+	clear := func([]*Item) {}
+	if items[i] == nil {
+		return 0
+	}
+	clear(items)
+	if items[i] == nil {
+		return 0
+	}
+	return items[i].X
+}
+
+func ShadowedClearDoesNotInvalidateBeforeUse(items []*Item) int {
+	clear := func([]*Item) {}
+	if items[0] == nil {
+		return 0
+	}
+	clear(items)
+	return items[0].X
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(clearslice): %v", err)
+		}
+
+		targetsByLine := make(map[int]guardTarget, len(targets))
+		for _, gt := range targets {
+			targetsByLine[gt.site.Line] = gt
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		// Reopened guards + preserved guards that must stay clean (invalidated == false).
+		for _, tc := range []struct {
+			name string
+			line int
+			ptr  string
+		}{
+			{"ClearSliceReopensGuard second", 11, "items[i]"},
+			{"ClearSliceOfMapsReopensMapGuard second", 34, "ms[0]"},
+			{"ClearSliceOfMapsReopensNestedElemGuard second", 53, `ms[0]["k"]`},
+			{"ClearInnerMapPreservesSliceElemHeader", 60, "ms[0]"},
+			{"ClearGenericSliceReopensGuard second", 73, "items[i]"},
+			{"ShadowedClearDoesNotInvalidateBeforeUse", 115, "items[0]"},
+		} {
+			gt, ok := targetsByLine[tc.line]
+			if !ok {
+				t.Errorf("%s (line %d) missing from targets; targets=%+v; ineligible=%+v", tc.name, tc.line, targets, ineligible)
+				continue
+			}
+			if gt.site.Pointer != tc.ptr {
+				t.Errorf("%s (line %d) pointer = %q, want %q", tc.name, tc.line, gt.site.Pointer, tc.ptr)
+			}
+			if gt.allPostUsesInvalidated() {
+				t.Errorf("%s (line %d) allPostUsesInvalidated = true, want false; postUses=%+v", tc.name, tc.line, gt.postUses)
+			}
+		}
+
+		// Invalidated-before-use guards must have allPostUsesInvalidated() == true.
+		for _, tc := range []struct {
+			name string
+			line int
+		}{
+			{"ClearSliceInvalidatesBeforeUse", 20},
+			{"ClearSliceOfMapsInvalidatesBeforeWrite", 41},
+			{"ClearGenericSliceInvalidatesBeforeUse", 80},
+			{"ClearSliceInLoopInvalidatesBackEdge", 89},
+		} {
+			gt, ok := targetsByLine[tc.line]
+			if !ok {
+				t.Errorf("%s (line %d) missing from targets; targets=%+v; ineligible=%+v", tc.name, tc.line, targets, ineligible)
+				continue
+			}
+			if !gt.allPostUsesInvalidated() {
+				t.Errorf("%s (line %d) allPostUsesInvalidated = false, want true; postUses=%+v", tc.name, tc.line, gt.postUses)
+			}
+		}
+
+		// ShadowedClearDoesNotReopenGuard second guard MUST remain Ineligible ("already guarded").
+		if got := ineligByLine[107]; got != "already guarded by dominating nil check" {
+			t.Errorf("ShadowedClearDoesNotReopenGuard second guard (line 107) reason = %q, want already guarded by dominating nil check (all=%+v)", got, ineligible)
+		}
+
+		// End-to-end oracle test with flow-aware analyzer (excluding loop case from baseline check
+		// since newTestFlowAnalyzer does not unroll ForStmt bodies).
+		tmpE2E := t.TempDir()
+		writeTestFile(t, filepath.Join(tmpE2E, "go.mod"), "module example.com/clearslicee2e\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmpE2E, "sample.go"), `package clearslicee2e
+
+type Item struct{ X int }
+
+func ClearSliceReopensGuard(items []*Item, i int) int {
+	if items[i] == nil {
+		return 0
+	}
+	clear(items)
+	if items[i] == nil {
+		return 0
+	}
+	return items[i].X
+}
+
+func ClearSliceInvalidatesBeforeUse(items []*Item) int {
+	if items[0] == nil {
+		return 0
+	}
+	clear(items)
+	return items[0].X
+}
+
+func ClearSliceOfMapsReopensMapGuard(ms []map[string]*Item) {
+	if ms[0] == nil {
+		return
+	}
+	clear(ms)
+	if ms[0] == nil {
+		return
+	}
+	ms[0]["k"] = &Item{X: 1}
+}
+
+func ClearSliceOfMapsInvalidatesBeforeWrite(ms []map[string]*Item) {
+	if ms[0] == nil {
+		return
+	}
+	clear(ms)
+	ms[0]["k"] = &Item{X: 1}
+}
+
+func ClearInnerMapPreservesSliceElemHeader(ms []map[string]*Item) {
+	if ms[0] == nil {
+		return
+	}
+	clear(ms[0])
+	ms[0]["k"] = &Item{X: 1}
+}
+
+func ClearGenericSliceReopensGuard[S ~[]*Item](items S, i int) int {
+	if items[i] == nil {
+		return 0
+	}
+	clear(items)
+	if items[i] == nil {
+		return 0
+	}
+	return items[i].X
+}
+
+func ClearGenericSliceInvalidatesBeforeUse[S ~[]*Item](items S) int {
+	if items[0] == nil {
+		return 0
+	}
+	clear(items)
+	return items[0].X
+}
+
+func ShadowedClearDoesNotReopenGuard(items []*Item, i int) int {
+	clear := func([]*Item) {}
+	if items[i] == nil {
+		return 0
+	}
+	clear(items)
+	if items[i] == nil {
+		return 0
+	}
+	return items[i].X
+}
+
+func ShadowedClearDoesNotInvalidateBeforeUse(items []*Item) int {
+	clear := func([]*Item) {}
+	if items[0] == nil {
+		return 0
+	}
+	clear(items)
+	return items[0].X
+}
+`)
+		rep, err := runGuardDeletionPackages(tmpE2E, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(clearslicee2e): %v", err)
+		}
+		// 5 eligible guards:
+		//   1. ClearSliceReopensGuard second (line 10)
+		//   2. ClearSliceOfMapsReopensMapGuard second (line 29)
+		//   3. ClearInnerMapPreservesSliceElemHeader (line 44)
+		//   4. ClearGenericSliceReopensGuard second (line 56)
+		//   5. ShadowedClearDoesNotInvalidateBeforeUse (line 84)
+		// All 3 invalidated-before-use guards (ClearSliceInvalidatesBeforeUse,
+		// ClearSliceOfMapsInvalidatesBeforeWrite, ClearGenericSliceInvalidatesBeforeUse)
+		// must become Ineligible ("already reported in baseline") with 0 BaselineConflicts!
+		if rep.TotalGuards != 5 || rep.Detected != 5 || rep.Missed != 0 || rep.Errors != 0 || rep.BaselineConflicts != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("clearslicee2e oracle report = Total:%d Detected:%d Missed:%d Errors:%d Conflicts:%d Recall:%.2f; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.BaselineConflicts, rep.RecallRate, rep.Results, rep.IneligibleGuards)
+		}
+		baselineIneligCount := 0
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason == "already reported in baseline" {
+				baselineIneligCount++
+			}
+		}
+		if baselineIneligCount != 3 {
+			t.Errorf("clearslicee2e baseline-ineligible count = %d, want 3; ineligible=%+v", baselineIneligCount, rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 3: scanFuncDecl does not leak funcSuppressed to subsequent package-level var closures", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/nolintleak\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package nolintleak
+
+type User struct{ ID int }
+
+//nolint:nilguard
+func SuppressedFunc(p *User) int {
+	if p == nil {
+		return 0
+	}
+	return p.ID
+}
+
+var h = func(p *User) int {
+	if p == nil {
+		return 0
+	}
+	return p.ID
+}
+
+//nolint:nilguard
+var suppressedH = func(p *User) int {
+	if p == nil {
+		return 0
+	}
+	return p.ID
+}
+
+var h2 = func(p *User) int {
+	if p == nil {
+		return 0
+	}
+	return p.ID
+}
+`)
+		rep, err := RunGuardDeletion(tmp, nilguard.Config{Strict: true, DisableNoLint: false})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(nolintleak, DisableNoLint=false): %v", err)
+		}
+		// h (line 14) and h2 (line 29) MUST NOT be suppressed; SuppressedFunc (line 7)
+		// and suppressedH (line 22) MUST remain Ineligible ("suppressed by nolint").
+		if rep.TotalGuards != 2 || rep.Detected != 2 || rep.Missed != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("nolintleak DisableNoLint=false report = Total:%d Detected:%d Missed:%d Errors:%d Ineligible:%d; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Ineligible, rep.Results, rep.IneligibleGuards)
+		}
+		if rep.Ineligible != 2 {
+			t.Fatalf("nolintleak Ineligible = %d, want 2; got=%+v", rep.Ineligible, rep.IneligibleGuards)
+		}
+		for _, ig := range rep.IneligibleGuards {
+			if ig.Reason != "suppressed by nolint" {
+				t.Errorf("nolintleak ineligible %+v reason = %q, want suppressed by nolint", ig.Site, ig.Reason)
+			}
+		}
+		gotLines := []int{rep.Results[0].Site.Line, rep.Results[1].Site.Line}
+		if !slices.Equal(gotLines, []int{14, 29}) {
+			t.Errorf("nolintleak eligible lines = %v, want [14 29]", gotLines)
+		}
+	})
+
+	t.Run("Finding 4: bool-stored nil comparisons guard paths and invalidate on bool/target mutation", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/boolnil\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package boolnil
+
+type User struct{ X int }
+
+func other() bool   { return true }
+func next() *User   { return &User{X: 1} }
+func mutateB(*bool) {}
+
+func IneligibleValidNotNil(p *User) int {
+	valid := p != nil
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 14: Ineligible (already guarded)
+		return 0
+	}
+	return p.X
+}
+
+func IneligibleIsNil(p *User) int {
+	isNil := p == nil
+	if isNil {
+		return 0
+	}
+	if p == nil { // line 25: Ineligible (already guarded)
+		return 0
+	}
+	return p.X
+}
+
+func IneligibleVarTypedNilNegatedAndBoolConsts(p *User) int {
+	var valid = !(p == (*User)(nil))
+	if valid == false {
+		return 0
+	}
+	if p == nil { // line 36: Ineligible (already guarded)
+		return 0
+	}
+	return p.X
+}
+
+func IneligibleBoolConstNeqTrueAndTrueBranch(p *User) int {
+	valid := (p != nil)
+	if valid != true {
+		return 0
+	}
+	if valid == true {
+		if p == nil { // line 48: Ineligible (already guarded)
+			return 0
+		}
+		return p.X
+	}
+	return 0
+}
+
+func IneligibleExactJoinMatch(c bool, p *User) int {
+	var valid bool
+	if c {
+		valid = p != nil
+	} else {
+		valid = !(p == nil)
+	}
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 66: Ineligible (exact match preserved across join)
+		return 0
+	}
+	return p.X
+}
+
+func IneligibleRedundantBeforeBoolGuard(p *User) int {
+	if p == nil { // line 73: Ineligible (subsequent deref independently guarded by !valid)
+		return 0
+	}
+	valid := p != nil
+	if !valid {
+		return 0
+	}
+	return p.X
+}
+
+func EligibleBoolOverwritten(p *User) int {
+	valid := p != nil
+	valid = other()
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 89: Eligible (bool overwritten)
+		return 0
+	}
+	return p.X
+}
+
+func EligibleTargetOverwritten(p *User) int {
+	valid := p != nil
+	p = next()
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 101: Eligible (target overwritten)
+		return 0
+	}
+	return p.X
+}
+
+func EligibleJoinMismatchDropsLink(c bool, p, q *User) int {
+	var valid bool
+	if c {
+		valid = p != nil
+	} else {
+		valid = q != nil
+	}
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 117: Eligible (join mismatch drops link)
+		return 0
+	}
+	return p.X
+}
+
+func EligibleJoinPolarityMismatchDropsLink(c bool, p *User) int {
+	var valid bool
+	if c {
+		valid = p != nil
+	} else {
+		valid = p == nil
+	}
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 133: Eligible (polarity mismatch drops link)
+		return 0
+	}
+	return p.X
+}
+
+func EligibleParallelAssignTargetOverwritten(p *User) int {
+	var valid bool
+	p, valid = next(), p != nil
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 145: Eligible (p overwritten in same parallel assign)
+		return 0
+	}
+	return p.X
+}
+
+func EligibleClearSliceInvalidatesBoolLink(items []*User, i int) int {
+	valid := items[i] != nil
+	clear(items)
+	if !valid {
+		return 0
+	}
+	if items[i] == nil { // line 157: Eligible (clear(items) invalidated link)
+		return 0
+	}
+	return items[i].X
+}
+
+func EligibleAddrTakenBoolMutated(p *User) int {
+	valid := p != nil
+	mutateB(&valid)
+	if !valid {
+		return 0
+	}
+	if p == nil { // line 169: Eligible (mutateB(&valid) invalidated link)
+		return 0
+	}
+	return p.X
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(boolnil): %v", err)
+		}
+
+		gotEligibleLines := make([]int, 0, len(targets))
+		for _, gt := range targets {
+			gotEligibleLines = append(gotEligibleLines, gt.site.Line)
+		}
+		wantEligibleLines := []int{89, 101, 117, 133, 145, 157, 169}
+		if !slices.Equal(gotEligibleLines, wantEligibleLines) {
+			t.Fatalf("boolnil eligible lines = %v, want %v; targets=%+v; ineligible=%+v",
+				gotEligibleLines, wantEligibleLines, targets, ineligible)
+		}
+
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, line := range []int{14, 25, 36, 48, 66} {
+			if got := ineligByLine[line]; got != "already guarded by dominating nil check" {
+				t.Errorf("boolnil line %d ineligible reason = %q, want already guarded by dominating nil check (all=%+v)",
+					line, got, ineligible)
+			}
+		}
+		if got := ineligByLine[73]; got != "subsequent dereference independently nil-guarded" {
+			t.Errorf("boolnil line 73 ineligible reason = %q, want subsequent dereference independently nil-guarded (all=%+v)",
+				got, ineligible)
+		}
+
+		// End-to-end oracle test with flow-aware analyzer.
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, newTestFlowAnalyzer)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(boolnil): %v", err)
+		}
+		if rep.TotalGuards != 7 || rep.Detected != 7 || rep.Missed != 0 || rep.Errors != 0 || rep.BaselineConflicts != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("boolnil oracle report = Total:%d Detected:%d Missed:%d Errors:%d Conflicts:%d Recall:%.2f; results=%+v; ineligible=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.BaselineConflicts, rep.RecallRate, rep.Results, rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Finding 2 & 4 edge cases: generic delete, bool-link copy/closure/star/aliased-nonnil/errors.As/loop", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/booledges\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), `package booledges
+
+import "errors"
+
+type Inner struct{ V int }
+type Box struct{ U *Inner }
+type MyErr struct{ Inner *Inner }
+
+func (e *MyErr) Error() string { return "err" }
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+func mutateB(*bool) {}
+
+func DeleteGenericMapReopensGuard[M ~map[string]*Inner](m M, k string) int {
+	if m[k] == nil {
+		return 0
+	}
+	delete(m, k)
+	if m[k] == nil { // Eligible
+		return 0
+	}
+	return m[k].V
+}
+
+func BoolCopyNegationAndConstLHS(p *Inner) int {
+	v1 := (p == nil) == false
+	v2 := !v1
+	if false != v2 {
+		return 0
+	}
+	if p == nil { // Ineligible (already guarded via copied/negated bool)
+		return 0
+	}
+	return p.V
+}
+
+func ClosureInheritsBoolNilLink(p *Inner) func() int {
+	valid := p != nil
+	return func() int {
+		if !valid {
+			return 0
+		}
+		if p == nil { // Ineligible (inherited companion bool link)
+			return 0
+		}
+		return p.V
+	}
+}
+
+func IndirectStarWriteToBoolInvalidates(p *Inner) int {
+	valid := p != nil
+	bp := &valid
+	*bp = false
+	if !valid {
+		return 0
+	}
+	if p == nil { // Eligible (*bp = false invalidated valid)
+		return 0
+	}
+	return p.V
+}
+
+func AliasedNonNilFieldWriteClearsBoolLink(a, b *Box) int {
+	if a == nil || b == nil {
+		return 0
+	}
+	valid := a.U != nil
+	b.U = &Inner{V: 1}
+	if !valid {
+		return 0
+	}
+	if a.U == nil { // Eligible (aliased write cleared companion bool link)
+		return 0
+	}
+	return a.U.V
+}
+
+func AliasedNonNilSliceWriteClearsBoolLink(items []*Inner, i, j int) int {
+	valid := items[i] != nil
+	items[j] = &Inner{V: 1}
+	if !valid {
+		return 0
+	}
+	if items[i] == nil { // Eligible (aliased slice write cleared companion bool link)
+		return 0
+	}
+	return items[i].V
+}
+
+func AliasedNonNilStarWriteClearsBoolLink(p *Inner) int {
+	q := &p
+	valid := p != nil
+	*q = &Inner{V: 1}
+	if !valid {
+		return 0
+	}
+	if p == nil { // Eligible (*q = &Inner{} cleared companion bool link)
+		return 0
+	}
+	return p.V
+}
+
+func PostGuardBoolInvalidatedByAddrAndErrorsAs(p *Inner, t *MyErr, err error) int {
+	if p == nil { // Eligible: post-guard valid is invalidated by mutateB(&valid)
+		return 0
+	}
+	valid := p != nil
+	mutateB(&valid)
+	if !valid {
+		return 0
+	}
+	_ = p.V
+
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil { // Eligible: post-guard okInner is invalidated by errors.As(err, &t)
+		return 0
+	}
+	okInner := t.Inner != nil
+	_ = errors.As(err, &t)
+	if !okInner {
+		return 0
+	}
+	return t.Inner.V
+}
+
+func LoopBackEdgeGuardedByBool(n *Node) int {
+	if n == nil { // Eligible and clean (invalidated=false because !ok guards back-edge)
+		return 0
+	}
+	sum := 0
+	for {
+		sum += n.Val
+		n = n.Next
+		var ok = n != nil
+		if !ok {
+			return sum
+		}
+	}
+}
+`)
+		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets(booledges): %v", err)
+		}
+
+		byPtr := make(map[string]int)
+		for _, gt := range targets {
+			byPtr[gt.site.Pointer]++
+		}
+		if len(targets) != 9 {
+			t.Fatalf("booledges targets len = %d, want 9; targets=%+v; ineligible=%+v", len(targets), targets, ineligible)
+		}
+		// Verify LoopBackEdgeGuardedByBool (n) is NOT marked invalidated.
+		for _, gt := range targets {
+			if gt.site.Pointer == "n" && gt.allPostUsesInvalidated() {
+				t.Errorf("LoopBackEdgeGuardedByBool n unexpectedly invalidated; postUses=%+v", gt.postUses)
+			}
+		}
+		// Verify BoolCopyNegationAndConstLHS and ClosureInheritsBoolNilLink are Ineligible ("already guarded").
+		guardedCount := 0
+		for _, ig := range ineligible {
+			if ig.Reason == "already guarded by dominating nil check" {
+				guardedCount++
+			}
+		}
+		if guardedCount != 2 {
+			t.Errorf("booledges already-guarded ineligible count = %d, want 2; ineligible=%+v", guardedCount, ineligible)
+		}
 	})
 }
