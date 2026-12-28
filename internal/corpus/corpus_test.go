@@ -1532,18 +1532,87 @@ func TestRunGuardDeletion(t *testing.T) {
 				t.Errorf("unexpected reason for %+v: %q", ig.Site, ig.Reason)
 			}
 		}
-		// UnsafeSizeofPlusRealDeref (it.V), RangeDerefTwoVars (*p), and
-		// RangeFieldSliceIndexOnly (h.Slice) must be detected.
+		// On v0.1.0 analyzer, RangeDerefTwoVars (*p at line 65) and
+		// RangeFieldSliceIndexOnly (h.Slice at line 76) must be detected at their
+		// exact dereference locations, while UnsafeSizeofPlusRealDeref reports at
+		// unevaluated unsafe.Sizeof(*it) (line 45) instead of it.V (line 46) and
+		// must NOT be falsely credited as detected.
 		detectedPtrs := make(map[string]bool)
 		for _, r := range rep.Results {
 			if r.Detected {
 				detectedPtrs[r.Site.Pointer] = true
 			}
 		}
-		for _, ptr := range []string{"it", "p", "h"} {
+		for _, ptr := range []string{"p", "h"} {
 			if !detectedPtrs[ptr] {
 				t.Errorf("expected guard on %q in array_guards to be detected; results=%+v", ptr, rep.Results)
 			}
+		}
+		if detectedPtrs["it"] {
+			t.Errorf("v0.1.0 diagnostic at unevaluated unsafe.Sizeof(*it) must not match post-use it.V; results=%+v", rep.Results)
+		}
+
+		// Verify with an independent oracle that all 7 eligible array_guards sites
+		// (including UnsafeSizeofPlusRealDeref at it.V line 46, array index/slice/range,
+		// and RangeDerefWithBodyDeref at p[i] line 55) match exact postUse locations.
+		type arrayOracleRule struct {
+			guardLine int
+			diagLine  int
+			diagCol   int
+			target    string
+		}
+		arrayRules := []arrayOracleRule{
+			{guardLine: 17, diagLine: 20, diagCol: 9, target: "p"},
+			{guardLine: 24, diagLine: 27, diagCol: 9, target: "p"},
+			{guardLine: 31, diagLine: 35, diagCol: 20, target: "p"}, // RangeStmt altCol on `p`
+			{guardLine: 42, diagLine: 46, diagCol: 13, target: "it"},
+			{guardLine: 50, diagLine: 55, diagCol: 10, target: "p"},
+			{guardLine: 61, diagLine: 65, diagCol: 20, target: "p"},
+			{guardLine: 72, diagLine: 76, diagCol: 17, target: "h"},
+		}
+		arrayOracle := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "array_guards_exact_oracle",
+				Doc:  "independent oracle reporting at exact panicking dereference sites in array_guards",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						mutatedLines := make(map[int]bool)
+						ast.Inspect(f, func(n ast.Node) bool {
+							if ifStmt, ok := n.(*ast.IfStmt); ok {
+								if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+									mutatedLines[tf.Line(ifStmt.Pos())] = true
+								}
+							}
+							return true
+						})
+						for _, r := range arrayRules {
+							if mutatedLines[r.guardLine] {
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(r.diagLine) + token.Pos(r.diagCol-1),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `unguarded use of "` + r.target + `"`,
+								})
+							}
+						}
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		oracleRep, err := runGuardDeletionPackages(filepath.Join("testdata", "array_guards"), []string{"./..."}, nilguard.Config{
+			Strict:        true,
+			DisableNoLint: true,
+		}, arrayOracle)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(array_guards, oracle): %v", err)
+		}
+		if oracleRep.TotalGuards != 7 || oracleRep.Detected != 7 || oracleRep.Missed != 0 || oracleRep.Errors != 0 {
+			t.Fatalf("array_guards oracle report = Total:%d Detected:%d Missed:%d Errors:%d; results=%+v",
+				oracleRep.TotalGuards, oracleRep.Detected, oracleRep.Missed, oracleRep.Errors, oracleRep.Results)
 		}
 	})
 
@@ -2294,11 +2363,17 @@ func OuterWithNestedLit(u *User) string {
 		}
 	})
 
-	t.Run("matchDeletionFindings enforces post-guard bounds and nested FuncLit exclusion", func(t *testing.T) {
+	t.Run("matchDeletionFindings enforces post-guard bounds, exact postUse locations, and nested FuncLit exclusion", func(t *testing.T) {
 		target := guardTarget{
 			site:        GuardSite{File: "a.go", Line: 10, Pointer: "u", Kind: "return"},
 			baseFile:    "a.go",
 			funcEndLine: 25,
+			postUses: []guardUseLoc{
+				{line: 14, col: 2},
+				{line: 16, col: 5},
+				{line: 18, col: 3},
+				{line: 23, col: 9, altCol: 19},
+			},
 			nestedLitSpans: []posSpan{
 				{startLine: 14, startCol: 10, endLine: 16, endCol: 2},
 				{startLine: 17, startCol: 5, endLine: 22, endCol: 2},
@@ -2360,6 +2435,26 @@ func OuterWithNestedLit(u *User) string {
 				want:    true,
 			},
 			{
+				name:    "post-guard altCol accepted",
+				finding: Finding{File: "a.go", Line: 23, Col: 19, Message: `pointer "u" unguarded`},
+				want:    true,
+			},
+			{
+				name:    "bogus col 1 on valid post-use line rejected",
+				finding: Finding{File: "a.go", Line: 23, Col: 1, Message: `pointer "u" unguarded`},
+				want:    false,
+			},
+			{
+				name:    "wrong column on valid post-use line rejected",
+				finding: Finding{File: "a.go", Line: 23, Col: 12, Message: `pointer "u" unguarded`},
+				want:    false,
+			},
+			{
+				name:    "wrong post-guard line not in postUses rejected",
+				finding: Finding{File: "a.go", Line: 24, Col: 9, Message: `pointer "u" unguarded`},
+				want:    false,
+			},
+			{
 				name:    "after function end rejected",
 				finding: Finding{File: "a.go", Line: 26, Col: 9, Message: `pointer "u" unguarded`},
 				want:    false,
@@ -2385,6 +2480,13 @@ func OuterWithNestedLit(u *User) string {
 				}
 			})
 		}
+
+		// Target with no recorded postUses must never match.
+		noPostUses := target
+		noPostUses.postUses = nil
+		if matched := matchDeletionFindings(Report{}, DiffReport{Added: []Finding{{File: "a.go", Line: 23, Col: 9, Message: `pointer "u" unguarded`}}}, noPostUses); len(matched) != 0 {
+			t.Errorf("matchDeletionFindings(empty postUses) = %+v, want empty", matched)
+		}
 	})
 
 	t.Run("reclassifying baseline NG004 into NG001 at same location is rejected", func(t *testing.T) {
@@ -2392,6 +2494,10 @@ func OuterWithNestedLit(u *User) string {
 			site:        GuardSite{File: "sub/a.go", Line: 10, Pointer: "u", Kind: "return"},
 			baseFile:    "a.go",
 			funcEndLine: 30,
+			postUses: []guardUseLoc{
+				{line: 20, col: 9},
+				{line: 22, col: 9},
+			},
 		}
 
 		baseline := Report{
@@ -2469,6 +2575,9 @@ func OuterWithNestedLit(u *User) string {
 			site:        GuardSite{File: "sub/handler.go", Line: 10, Pointer: "req", Kind: "return"},
 			baseFile:    "handler.go",
 			funcEndLine: 30,
+			postUses: []guardUseLoc{
+				{line: 15, col: 9},
+			},
 		}
 		baseline := Report{
 			Findings: []Finding{
@@ -2821,6 +2930,9 @@ func TestOptInLocalCorpus(t *testing.T) {
 	}
 
 	t.Run("gate5-sample", func(t *testing.T) {
+		if len(defaultReports) != len(specs) {
+			t.Fatalf("defaultReports len = %d, want %d (every manifest repo must contribute a report)", len(defaultReports), len(specs))
+		}
 		totalFindings := 0
 		totalLOC := 0
 		for _, rep := range defaultReports {
@@ -2836,14 +2948,17 @@ func TestOptInLocalCorpus(t *testing.T) {
 			t.Fatalf("SampleFindings() len = %d, want %d (totalFindings=%d)", len(sample), wantLen, totalFindings)
 		}
 		byRepo := make(map[string]int, len(defaultReports))
-		for _, sf := range sample {
+		var worksheet strings.Builder
+		for i, sf := range sample {
 			if !allowedRepos[sf.Repo] {
 				t.Errorf("SampledFinding.Repo = %q, want one of manifest repo names %v", sf.Repo, allowedRepos)
 			}
 			byRepo[sf.Repo]++
+			worksheet.WriteString("\n  ")
+			worksheet.WriteString(FormatSampledFinding(i, sf))
 		}
-		t.Logf("Gate 5 sample (seed=%d): sampled=%d / total=%d default findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v",
-			DefaultGate5Seed, len(sample), totalFindings, len(defaultReports), totalLOC, float64(totalLOC)/1000.0, byRepo)
+		t.Logf("Gate 5 sample (seed=%d): sampled=%d / total=%d default findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v%s",
+			DefaultGate5Seed, len(sample), totalFindings, len(defaultReports), totalLOC, float64(totalLOC)/1000.0, byRepo, worksheet.String())
 	})
 }
 

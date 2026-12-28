@@ -2279,6 +2279,9 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		if inExcludedNestedLitSpan(target.nestedLitSpans, target.allowedLitSpans, f.Line, f.Col) {
 			continue
 		}
+		if !matchesPostUseLocation(target, f.Line, f.Col) {
+			continue
+		}
 		if !matchesGuardTarget(f.Message, diagTarget, target) {
 			continue
 		}
@@ -2286,6 +2289,15 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		matched = append(matched, f)
 	}
 	return matched
+}
+
+func matchesPostUseLocation(target guardTarget, line, col int) bool {
+	for _, use := range target.postUses {
+		if use.line == line && (use.col == col || (use.altCol > 0 && use.altCol == col)) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesGuardTarget(msg, diagTarget string, target guardTarget) bool {

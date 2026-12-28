@@ -8367,7 +8367,7 @@ func IneligibleNewExprStructCopy() string {
 	})
 }
 
-func TestOpusFinalFourFindings(t *testing.T) {
+func TestDepthFallbackAndClosurePropagation(t *testing.T) {
 	t.Run("Finding 1: depth-4+ copy falls back to (default-trusted, 0) so depth 1..3 extensions stay eligible", func(t *testing.T) {
 		tmp := t.TempDir()
 		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/deepfallback\n\ngo 1.25\n")
@@ -9327,17 +9327,16 @@ func LoopBackEdgeGuardedByBool(n *Node) int {
 	})
 }
 
-func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
+func TestIndependentOracleMapProofsClosureAndChainDedup(t *testing.T) {
 	// Completely independent hand-written oracle with ZERO shared calls into
 	// matchGuardIf, selectorDerefs, canInheritVarInClosure,
 	// collectCondImpliedPaths, or guaranteedNonNilOrigin.
-	// Covers ALL 5 findings straight from docs/policy.md (F2-07, F2-20, F2-23,
-	// §5 chain dedup, [R-CLOSURE]/[R-DOWNGRADE]).
-	t.Run("Go 1.25 independent hand-written oracle for Findings 1-5", func(t *testing.T) {
+	// Covers F2-07, F2-20, F2-23, §5 chain dedup, and [R-CLOSURE]/[R-DOWNGRADE].
+	t.Run("Go 1.25 independent hand-written oracle for map proofs, closures, and chain dedup", func(t *testing.T) {
 		tmp := t.TempDir()
-		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus6\n\ngo 1.25\n")
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/mapclosureoracle\n\ngo 1.25\n")
 		src := strings.Join([]string{
-			`package opus6`,                          // 1
+			`package mapclosureoracle`,               // 1
 			``,                                       // 2
 			`import (`,                               // 3
 			`	"net/http"`,                            // 4
@@ -9711,7 +9710,7 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			`	h()`,            // 372
 			`}`,               // 373
 		}, "\n") + "\n"
-		writeTestFile(t, filepath.Join(tmp, "opus6.go"), src)
+		writeTestFile(t, filepath.Join(tmp, "mapclosureoracle.go"), src)
 
 		type oracleRule struct {
 			guardLine int // 0 means always emitted (baseline + mutated)
@@ -9755,7 +9754,7 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 
 		oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 			return &analysis.Analyzer{
-				Name: "opus6_handwritten_oracle",
+				Name: "map_closure_handwritten_oracle",
 				Doc:  "independent hand-written policy oracle for Findings 1-5",
 				Run: func(pass *analysis.Pass) (any, error) {
 					for _, f := range pass.Files {
@@ -9791,7 +9790,7 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 
 		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
 		if err != nil {
-			t.Fatalf("runGuardDeletionPackages(opus6): %v", err)
+			t.Fatalf("runGuardDeletionPackages(mapclosureoracle): %v", err)
 		}
 
 		wantEligibleLines := []int{
@@ -9806,12 +9805,12 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			gotEligibleLines = append(gotEligibleLines, res.Site.Line)
 		}
 		if !slices.Equal(gotEligibleLines, wantEligibleLines) {
-			t.Fatalf("opus6 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+			t.Fatalf("mapclosureoracle eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
 				gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 		}
 		if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
 			rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-			t.Fatalf("opus6 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			t.Fatalf("mapclosureoracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
 				rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
 		}
 
@@ -9839,11 +9838,11 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			gotIneligible[ig.Site.Line] = ig.Reason
 		}
 		if len(gotIneligible) != len(wantIneligible) {
-			t.Fatalf("opus6 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+			t.Fatalf("mapclosureoracle Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
 		}
 		for line, wantReason := range wantIneligible {
 			if got := gotIneligible[line]; got != wantReason {
-				t.Errorf("opus6 Ineligible line %d reason = %q, want %q", line, got, wantReason)
+				t.Errorf("mapclosureoracle Ineligible line %d reason = %q, want %q", line, got, wantReason)
 			}
 		}
 
@@ -9853,20 +9852,20 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 			"non-inheritable-closure-only-deref": 2, // lines 282, 296
 		}
 		if rep.Unsupported != 4 {
-			t.Fatalf("opus6 Unsupported = %d, want 4; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+			t.Fatalf("mapclosureoracle Unsupported = %d, want 4; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 		}
 		for reason, wantCount := range wantUnsupported {
 			if got := rep.UnsupportedByReason[reason]; got != wantCount {
-				t.Errorf("opus6 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+				t.Errorf("mapclosureoracle UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
 			}
 		}
 	})
 
 	t.Run("Go 1.21 independent oracle: body-declared local stays inheritable while header := loop var does not", func(t *testing.T) {
 		tmp := t.TempDir()
-		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus6go121\n\ngo 1.21\n")
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/mapclosurego121\n\ngo 1.21\n")
 		src := strings.Join([]string{
-			`package opus6go121`,                    // 1
+			`package mapclosurego121`,               // 1
 			``,                                      // 2
 			`type User struct{ X int }`,             // 3
 			`func norm(u *User) *User { return u }`, // 4
@@ -9900,7 +9899,7 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 
 		oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 			return &analysis.Analyzer{
-				Name: "opus6_go121_oracle",
+				Name: "map_closure_go121_oracle",
 				Doc:  "independent Go 1.21 loop-var closure oracle",
 				Run: func(pass *analysis.Pass) (any, error) {
 					for _, f := range pass.Files {
@@ -9932,26 +9931,26 @@ func TestIndependentHandWrittenOracleOpusSixFindings(t *testing.T) {
 
 		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
 		if err != nil {
-			t.Fatalf("runGuardDeletionPackages(opus6go121): %v", err)
+			t.Fatalf("runGuardDeletionPackages(mapclosurego121): %v", err)
 		}
 		if rep.TotalGuards != 1 || rep.Detected != 1 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 {
-			t.Fatalf("opus6go121 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d; results=%+v; ineligible=%+v; unsupported=%v",
+			t.Fatalf("mapclosurego121 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d; results=%+v; ineligible=%+v; unsupported=%v",
 				rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 		}
 		if rep.Results[0].Site.Line != 10 {
-			t.Errorf("opus6go121 eligible line = %d, want 10", rep.Results[0].Site.Line)
+			t.Errorf("mapclosurego121 eligible line = %d, want 10", rep.Results[0].Site.Line)
 		}
 		if rep.Unsupported != 1 || rep.UnsupportedByReason["non-inheritable-closure-only-deref"] != 1 {
-			t.Errorf("opus6go121 Unsupported = %d (%v), want 1 (non-inheritable-closure-only-deref=1)", rep.Unsupported, rep.UnsupportedByReason)
+			t.Errorf("mapclosurego121 Unsupported = %d (%v), want 1 (non-inheritable-closure-only-deref=1)", rep.Unsupported, rep.UnsupportedByReason)
 		}
 	})
 }
 
-func TestOpusSixFindingsEdgeCases(t *testing.T) {
+func TestMapProofsClosureAndEnclosingUseEdgeCases(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus6edges\n\ngo 1.25\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/mapclosureedges\n\ngo 1.25\n")
 	edgesSrc := strings.Join([]string{
-		`package opus6edges`,         // 1
+		`package mapclosureedges`,    // 1
 		``,                           // 2
 		`import (`,                   // 3
 		`	"errors"`,                  // 4
@@ -10282,7 +10281,7 @@ func TestOpusSixFindingsEdgeCases(t *testing.T) {
 
 	targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
 	if err != nil {
-		t.Fatalf("findGuardTargets(opus6edges): %v", err)
+		t.Fatalf("findGuardTargets(mapclosureedges): %v", err)
 	}
 
 	eligibleByLine := make(map[int]guardTarget, len(targets))
@@ -10371,7 +10370,7 @@ func TestOpusSixFindingsEdgeCases(t *testing.T) {
 
 	// EnclosingBlockUseViaEqAlias & NonPanickingUseViaEqAlias:
 	if unsupported["use-after-enclosing-block"] != 1 {
-		t.Errorf("opus6edges unsupported[use-after-enclosing-block] = %d, want 1 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
+		t.Errorf("mapclosureedges unsupported[use-after-enclosing-block] = %d, want 1 (all=%v)", unsupported["use-after-enclosing-block"], unsupported)
 	}
 	if ineligByLine[209] != "only used in non-panicking operation" {
 		t.Errorf("NonPanickingUseViaEqAlias m2@209 reason = %q, want only used in non-panicking operation", ineligByLine[209])
@@ -10420,7 +10419,7 @@ func TestOpusSixFindingsEdgeCases(t *testing.T) {
 	}
 }
 
-func TestOpusFinalFiveFindingsUnit(t *testing.T) {
+func TestClosureCFGReachabilityAndLoopControlFlow(t *testing.T) {
 	t.Run("Finding 1: CFG reachability for post-creation closure writes", func(t *testing.T) {
 		tmp := t.TempDir()
 		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/f1cfg\n\ngo 1.25\n")
@@ -11479,14 +11478,14 @@ func TestOpusFinalFiveFindingsUnit(t *testing.T) {
 	})
 }
 
-func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
+func TestIndependentOracleClosureCFGAndLoopControlFlow(t *testing.T) {
 	// Completely independent hand-written diagnostic-table oracle with ZERO
-	// shared calls into guard_eligibility.go, verifying all 5 surgical findings
-	// end-to-end (Eligible & Detected, Ineligible, and Unsupported buckets).
+	// shared calls into guard_eligibility.go, verifying closure CFG reachability,
+	// compound bool links, loop control flow, and IIFE alias preservation end-to-end.
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusfinal5\n\ngo 1.25\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/cfglooporacle\n\ngo 1.25\n")
 	src := strings.Join([]string{
-		`package opusfinal5`,                     // 1
+		`package cfglooporacle`,                  // 1
 		``,                                       // 2
 		`import "errors"`,                        // 3
 		``,                                       // 4
@@ -11640,7 +11639,7 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 		`	if valNeg == nil {`,                                             // 149: Eligible & Detected
 		`		return 0`,                                                      // 150
 		`	}`,                                                              // 151
-		`	return p.X + q.X + val.X + len(t.Msg) + len(tNeg.Msg) + valNeg.X`, // 152 (tNeg@45, valNeg@58)
+		`	return p.X + q.X + val.X + len(t.Msg) + len(tNeg.Msg) + valNeg.X`, // 152 (tNeg@46, valNeg@58)
 		`}`, // 153
 		``,  // 154
 		// --- Finding 4: Continue into ForStmt.Post + unclassified-use ---
@@ -11692,7 +11691,7 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 		`	return sum`,                              // 199
 		`}`,                                        // 200
 	}, "\n") + "\n"
-	writeTestFile(t, filepath.Join(tmp, "opusfinal5.go"), src)
+	writeTestFile(t, filepath.Join(tmp, "cfglooporacle.go"), src)
 
 	type oracleRule struct {
 		guardLine int
@@ -11706,7 +11705,7 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 		{guardLine: 38, diagLine: 43, diagCol: 8, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "p"`},
 		{guardLine: 69, diagLine: 72, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "p"`},
 		{guardLine: 97, diagLine: 100, diagCol: 9, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "p"`},
-		{guardLine: 140, diagLine: 152, diagCol: 45, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "tNeg"`},
+		{guardLine: 140, diagLine: 152, diagCol: 46, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "tNeg"`},
 		{guardLine: 149, diagLine: 152, diagCol: 58, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "valNeg"`},
 		{guardLine: 156, diagLine: 159, diagCol: 16, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "it"`},
 		{guardLine: 194, diagLine: 197, diagCol: 10, category: nilguard.CategoryUnguardedPointer, message: `unguarded use of pointer "u"`},
@@ -11714,8 +11713,8 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_final5_handwritten_oracle",
-			Doc:  "independent hand-written oracle for Opus final 5 findings",
+			Name: "cfg_loop_handwritten_oracle",
+			Doc:  "independent hand-written oracle for closure CFG reachability and loop control flow",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
 					tf := pass.Fset.File(f.Pos())
@@ -11750,7 +11749,7 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 
 	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
 	if err != nil {
-		t.Fatalf("runGuardDeletionPackages(opusfinal5): %v", err)
+		t.Fatalf("runGuardDeletionPackages(cfglooporacle): %v", err)
 	}
 
 	wantEligibleLines := []int{24, 38, 69, 97, 140, 149, 156, 194}
@@ -11759,12 +11758,12 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
 	}
 	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
-		t.Fatalf("opusfinal5 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+		t.Fatalf("cfglooporacle eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
 			gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 	}
 	if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
 		rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-		t.Fatalf("opusfinal5 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+		t.Fatalf("cfglooporacle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
 	}
 
@@ -11782,11 +11781,11 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 		gotIneligible[ig.Site.Line] = ig.Reason
 	}
 	if len(gotIneligible) != len(wantIneligible) {
-		t.Fatalf("opusfinal5 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+		t.Fatalf("cfglooporacle Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
 	}
 	for line, wantReason := range wantIneligible {
 		if got := gotIneligible[line]; got != wantReason {
-			t.Errorf("opusfinal5 Ineligible line %d reason = %q, want %q", line, got, wantReason)
+			t.Errorf("cfglooporacle Ineligible line %d reason = %q, want %q", line, got, wantReason)
 		}
 	}
 
@@ -11795,16 +11794,16 @@ func TestIndependentHandWrittenOracleOpusFinalFive(t *testing.T) {
 		unsupportedUnclassifiedUse:                1, // line 168
 	}
 	if rep.Unsupported != 2 {
-		t.Fatalf("opusfinal5 Unsupported = %d, want 2; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+		t.Fatalf("cfglooporacle Unsupported = %d, want 2; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
-			t.Errorf("opusfinal5 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+			t.Errorf("cfglooporacle UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
 		}
 	}
 }
 
-func TestOpusFinalFiveHelperEdgeCases(t *testing.T) {
+func TestBoolLinkAndCFGReachabilityHelperEdgeCases(t *testing.T) {
 	// Fast direct unit tests for helper algebra and CFG reachability edge cases.
 	pkg := types.NewPackage("example.com/helper", "helper")
 	intT := types.Typ[types.Int]
@@ -12007,17 +12006,17 @@ func f(xs []int, cond bool) {
 	}
 }
 
-// TestIndependentHandWrittenOracleOpusRound2 is an independent hand-written
+// TestIndependentOracleSubPathAliasAndSwitchJoins is an independent hand-written
 // oracle test (sharing zero helpers with guard_deletion.go, guard_eligibility.go,
-// or guard_paths.go) covering all 5 Opus 5.6 round-2 review findings plus the
-// PR #7 spec sync (`p == q` equal-edge transfer and `== true`/`== false`
-// normalization).
-func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
+// or guard_paths.go) covering sub-path alias writes, all 4 map-base proofs,
+// package-var index rejection, switch/select joins, `p == q` equal-edge transfer,
+// and `== true`/`== false` normalization.
+func TestIndependentOracleSubPathAliasAndSwitchJoins(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround2\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/subpathjoinoracle\n\ngo 1.24\n")
 
 	src := strings.Join([]string{
-		`package opusround2`,                // 1
+		`package subpathjoinoracle`,         // 1
 		``,                                  // 2
 		`import "errors"`,                   // 3
 		``,                                  // 4
@@ -12309,7 +12308,7 @@ func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
 		`	}`,                                    // 285
 		`}`,                                     // 286
 	}, "\n") + "\n"
-	writeTestFile(t, filepath.Join(tmp, "opusround2.go"), src)
+	writeTestFile(t, filepath.Join(tmp, "subpathjoinoracle.go"), src)
 
 	type oracleRule struct {
 		guardLine int
@@ -12336,8 +12335,8 @@ func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_round2_handwritten_oracle",
-			Doc:  "independent hand-written oracle for Opus round-2 findings + PR #7 sync",
+			Name: "subpath_join_handwritten_oracle",
+			Doc:  "independent hand-written oracle for sub-path alias writes, map proofs, and switch/select joins",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
 					tf := pass.Fset.File(f.Pos())
@@ -12372,7 +12371,7 @@ func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
 
 	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
 	if err != nil {
-		t.Fatalf("runGuardDeletionPackages(opusround2): %v", err)
+		t.Fatalf("runGuardDeletionPackages(subpathjoinoracle): %v", err)
 	}
 
 	wantEligibleLines := []int{25, 29, 36, 50, 64, 72, 79, 87, 94, 106, 158, 177, 280}
@@ -12381,12 +12380,12 @@ func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
 		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
 	}
 	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
-		t.Fatalf("opusround2 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+		t.Fatalf("subpathjoinoracle eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
 			gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 	}
 	if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
 		rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-		t.Fatalf("opusround2 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+		t.Fatalf("subpathjoinoracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
 	}
 
@@ -12413,11 +12412,11 @@ func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
 		gotIneligible[ig.Site.Line] = ig.Reason
 	}
 	if len(gotIneligible) != len(wantIneligible) {
-		t.Fatalf("opusround2 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+		t.Fatalf("subpathjoinoracle Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
 	}
 	for line, wantReason := range wantIneligible {
 		if got := gotIneligible[line]; got != wantReason {
-			t.Errorf("opusround2 Ineligible line %d reason = %q, want %q", line, got, wantReason)
+			t.Errorf("subpathjoinoracle Ineligible line %d reason = %q, want %q", line, got, wantReason)
 		}
 	}
 
@@ -12427,21 +12426,21 @@ func TestIndependentHandWrittenOracleOpusRound2(t *testing.T) {
 		"compound-condition":       2, // lines 260, 273
 	}
 	if rep.Unsupported != 5 {
-		t.Fatalf("opusround2 Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+		t.Fatalf("subpathjoinoracle Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
-			t.Errorf("opusround2 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+			t.Errorf("subpathjoinoracle UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
 		}
 	}
 }
 
-func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
+func TestSubPathAliasAndSwitchJoinEdgeCases(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround2edges\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/subpathjoinedges\n\ngo 1.24\n")
 
 	src := strings.Join([]string{
-		`package opusround2edges`,           // 1
+		`package subpathjoinedges`,          // 1
 		``,                                  // 2
 		`import "errors"`,                   // 3
 		``,                                  // 4
@@ -12907,12 +12906,12 @@ func TestOpusRound2UnitAndEdgeCases(t *testing.T) {
 	}
 }
 
-func TestOpusRound2DeepFlowAndLoopCoverage(t *testing.T) {
+func TestDeepFlowAndLoopBackEdgeCoverage(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround2deep\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/deepflowloop\n\ngo 1.24\n")
 
 	src := strings.Join([]string{
-		`package opusround2deep`,
+		`package deepflowloop`,
 		``,
 		`import "errors"`,
 		``,
@@ -13300,17 +13299,17 @@ func TestOpusRound2DeepFlowAndLoopCoverage(t *testing.T) {
 	}
 }
 
-// TestIndependentHandWrittenOracleOpusRound3 is an independent hand-written
-// oracle test (sharing zero helpers with guard_deletion.go, guard_eligibility.go,
-// or guard_paths.go) covering Opus 5.6 round-3 findings #1 (enclosing-block and
-// loop-back-edge uses before trailing-only Ineligible) and #4 (per-suffix
-// divergence tracking on struct-value copies).
-func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
+// TestIndependentOracleEnclosingUseAndStructDivergence is an independent
+// hand-written oracle test (sharing zero helpers with guard_deletion.go,
+// guard_eligibility.go, or guard_paths.go) covering enclosing-block and
+// loop-back-edge uses before trailing-only Ineligible and per-suffix
+// divergence tracking on struct-value copies.
+func TestIndependentOracleEnclosingUseAndStructDivergence(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround3\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/enclosingdivoracle\n\ngo 1.24\n")
 
 	src := strings.Join([]string{
-		`package opusround3`,                       // 1
+		`package enclosingdivoracle`,               // 1
 		``,                                         // 2
 		`type S struct{ Name string }`,             // 3
 		`func (s *S) Handle() {}`,                  // 4
@@ -13474,7 +13473,7 @@ func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
 		`	return cfg.Cache.Key`,     // 160
 		`}`,                         // 161
 	}, "\n") + "\n"
-	writeTestFile(t, filepath.Join(tmp, "opusround3.go"), src)
+	writeTestFile(t, filepath.Join(tmp, "enclosingdivoracle.go"), src)
 
 	type oracleRule struct {
 		guardLine int
@@ -13493,8 +13492,8 @@ func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_round3_handwritten_oracle",
-			Doc:  "independent hand-written oracle for Opus round-3 findings #1 and #4",
+			Name: "enclosing_div_handwritten_oracle",
+			Doc:  "independent hand-written oracle for enclosing-block uses and per-suffix struct divergence",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
 					tf := pass.Fset.File(f.Pos())
@@ -13529,7 +13528,7 @@ func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
 
 	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
 	if err != nil {
-		t.Fatalf("runGuardDeletionPackages(opusround3): %v", err)
+		t.Fatalf("runGuardDeletionPackages(enclosingdivoracle): %v", err)
 	}
 
 	wantEligibleLines := []int{104, 134, 138, 147, 157}
@@ -13538,12 +13537,12 @@ func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
 		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
 	}
 	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
-		t.Fatalf("opusround3 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+		t.Fatalf("enclosingdivoracle eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
 			gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 	}
 	if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
 		rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-		t.Fatalf("opusround3 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+		t.Fatalf("enclosingdivoracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
 	}
 
@@ -13557,11 +13556,11 @@ func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
 		gotIneligible[ig.Site.Line] = ig.Reason
 	}
 	if len(gotIneligible) != len(wantIneligible) {
-		t.Fatalf("opusround3 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+		t.Fatalf("enclosingdivoracle Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
 	}
 	for line, wantReason := range wantIneligible {
 		if got := gotIneligible[line]; got != wantReason {
-			t.Errorf("opusround3 Ineligible line %d reason = %q, want %q", line, got, wantReason)
+			t.Errorf("enclosingdivoracle Ineligible line %d reason = %q, want %q", line, got, wantReason)
 		}
 	}
 
@@ -13570,21 +13569,21 @@ func TestIndependentHandWrittenOracleOpusRound3(t *testing.T) {
 		"loop-back-edge-use":        2, // lines 51, 63
 	}
 	if rep.Unsupported != 5 {
-		t.Fatalf("opusround3 Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+		t.Fatalf("enclosingdivoracle Unsupported = %d, want 5; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
-			t.Errorf("opusround3 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+			t.Errorf("enclosingdivoracle UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
 		}
 	}
 }
 
-func TestOpusRound3EdgeCasesAndDivergenceAlgebra(t *testing.T) {
+func TestEnclosingUseAndDivergenceAlgebraEdgeCases(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround3edges\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/divergenceedges\n\ngo 1.24\n")
 
 	src := strings.Join([]string{
-		`package opusround3edges`,
+		`package divergenceedges`,
 		``,
 		`type S struct{ Name string }`,
 		`func (s *S) Handle() {}`,
@@ -13924,26 +13923,26 @@ func TestOpusRound3EdgeCasesAndDivergenceAlgebra(t *testing.T) {
 	}
 }
 
-// TestIndependentHandWrittenOracleOpusRound4 is an independent hand-written
-// oracle test (sharing zero helpers with guard_deletion.go, guard_eligibility.go,
-// or guard_paths.go) covering all 4 code-analysis fixes from Opus 5.6 round 4:
-//   - Finding 1: [R-CLOSURE] / F2-20 / F2-22 closure model (IIFE full inline
+// TestIndependentOracleClosureInheritanceConversionsAndBreaks is an independent
+// hand-written oracle test (sharing zero helpers with guard_deletion.go,
+// guard_eligibility.go, or guard_paths.go) covering:
+//   - [R-CLOSURE] / F2-20 / F2-22 closure model (IIFE full inline
 //     inheritance + kept eqAliases, non-IIFE inheritable bare-local eqAliases,
 //     compound/non-inheritable pair drops, and direct FuncLit param seeding for
 //     IIFE / go / defer).
-//   - Finding 2: classifyUnsupportedGuard routing break edges through
+//   - classifyUnsupportedGuard routing break edges through
 //     classifyEscapingBreakGuardUse even with zero intervening uses.
-//   - Finding 3: Transparent non-unsafe pointer conversions ((*U)(p), SPtr(p)),
+//   - Transparent non-unsafe pointer conversions ((*U)(p), SPtr(p)),
 //     non-transparent unsafe.Pointer conversions, and slice-to-array-pointer
 //     conversions ((*[N]T)(s) with N>0 vs N==0 vs nil).
-//   - Finding 5: cond() unequal-edge knownNil transfer (F1-01) and strict
+//   - cond() unequal-edge knownNil transfer (F1-01) and strict
 //     predeclared true/false literal-only constant folding.
-func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
+func TestIndependentOracleClosureInheritanceConversionsAndBreaks(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround4\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/closureconvoracle\n\ngo 1.24\n")
 
 	srcLines := []string{
-		`package opusround4`,
+		`package closureconvoracle`,
 		``,
 		`import "unsafe"`,
 		``,
@@ -14419,7 +14418,7 @@ func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
 		`func init() { sinkAny(loadUser) }`,
 	}
 	src := strings.Join(srcLines, "\n") + "\n"
-	writeTestFile(t, filepath.Join(tmp, "opusround4.go"), src)
+	writeTestFile(t, filepath.Join(tmp, "closureconvoracle.go"), src)
 
 	lineOf := func(marker string) int {
 		for i, line := range srcLines {
@@ -14502,8 +14501,8 @@ func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opusround4_handwritten_oracle",
-			Doc:  "independent hand-written policy oracle for Opus round 4 findings 1, 2, 3, and 5",
+			Name: "closure_conv_handwritten_oracle",
+			Doc:  "independent hand-written policy oracle for closure inheritance, pointer conversions, break routing, and unequal-edge transfer",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
 					tf := pass.Fset.File(f.Pos())
@@ -14538,7 +14537,7 @@ func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
 
 	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
 	if err != nil {
-		t.Fatalf("runGuardDeletionPackages(opusround4): %v", err)
+		t.Fatalf("runGuardDeletionPackages(closureconvoracle): %v", err)
 	}
 
 	gotEligibleLines := make([]int, 0, len(rep.Results))
@@ -14546,12 +14545,12 @@ func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
 		gotEligibleLines = append(gotEligibleLines, res.Site.Line)
 	}
 	if !slices.Equal(gotEligibleLines, wantEligibleLines) {
-		t.Fatalf("opusround4 eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+		t.Fatalf("closureconvoracle eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
 			gotEligibleLines, wantEligibleLines, rep.Results, rep.IneligibleGuards, rep.UnsupportedByReason)
 	}
 	if rep.TotalGuards != len(wantEligibleLines) || rep.Detected != len(wantEligibleLines) ||
 		rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
-		t.Fatalf("opusround4 report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+		t.Fatalf("closureconvoracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
 	}
 
@@ -14587,11 +14586,11 @@ func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
 		gotIneligible[ig.Site.Line] = ig.Reason
 	}
 	if len(gotIneligible) != len(wantIneligible) {
-		t.Fatalf("opusround4 Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+		t.Fatalf("closureconvoracle Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
 	}
 	for line, wantReason := range wantIneligible {
 		if got := gotIneligible[line]; got != wantReason {
-			t.Errorf("opusround4 Ineligible line %d (%q) reason = %q, want %q", line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+			t.Errorf("closureconvoracle Ineligible line %d (%q) reason = %q, want %q", line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
 		}
 	}
 
@@ -14601,21 +14600,21 @@ func TestIndependentHandWrittenOracleOpusRound4(t *testing.T) {
 		"untracked-subsequent-use":  1, // U:unsafe-outer-untracked
 	}
 	if rep.Unsupported != 6 {
-		t.Fatalf("opusround4 Unsupported = %d, want 6; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
+		t.Fatalf("closureconvoracle Unsupported = %d, want 6; byReason=%v", rep.Unsupported, rep.UnsupportedByReason)
 	}
 	for reason, wantCount := range wantUnsupported {
 		if got := rep.UnsupportedByReason[reason]; got != wantCount {
-			t.Errorf("opusround4 UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+			t.Errorf("closureconvoracle UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
 		}
 	}
 }
 
-func TestOpusRound4EdgeCasesAndParamSeeding(t *testing.T) {
+func TestClosureParamSeedingAndConversionEdgeCases(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround4edges\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/closureconvedges\n\ngo 1.24\n")
 
 	srcLines := []string{
-		`package opusround4edges`,
+		`package closureconvedges`,
 		``,
 		`type User struct {`,
 		`	X    int`,
@@ -14822,11 +14821,11 @@ func TestOpusRound4EdgeCasesAndParamSeeding(t *testing.T) {
 		`}`,
 	}
 	src := strings.Join(srcLines, "\n") + "\n"
-	writeTestFile(t, filepath.Join(tmp, "opusround4edges.go"), src)
+	writeTestFile(t, filepath.Join(tmp, "closureconvedges.go"), src)
 
 	targets, inelig, unsup, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
 	if err != nil {
-		t.Fatalf("findGuardTargets(opusround4edges): %v", err)
+		t.Fatalf("findGuardTargets(closureconvedges): %v", err)
 	}
 
 	lineOf := func(marker string) int {
@@ -14888,12 +14887,12 @@ func TestOpusRound4EdgeCasesAndParamSeeding(t *testing.T) {
 	}
 }
 
-func TestOpusRound5CompositeLitAndRangePropagation(t *testing.T) {
+func TestCompositeLitAndRangePropagationOracle(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround5complit\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/complitrange\n\ngo 1.24\n")
 
 	srcLines := []string{
-		`package opusround5complit`,
+		`package complitrange`,
 		``,
 		`import "net/http"`,
 		``,
@@ -15260,7 +15259,7 @@ func TestOpusRound5CompositeLitAndRangePropagation(t *testing.T) {
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_round5_complit_oracle",
+			Name: "complit_range_oracle",
 			Doc:  "independent hand-written policy oracle for composite-lit and range propagation",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
@@ -15280,8 +15279,13 @@ func TestOpusRound5CompositeLitAndRangePropagation(t *testing.T) {
 					for _, r := range rules {
 						gl := lineOf(r.guardMarker)
 						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.target+".")
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.target+".", diagLine, srcLines[diagLine-1])
+							}
 							pass.Report(analysis.Diagnostic{
-								Pos:      tf.LineStart(gl + r.diagOffset),
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
 								Category: r.category,
 								Message:  fmt.Sprintf("unguarded use of %q", r.target),
 							})
@@ -15366,12 +15370,12 @@ func TestOpusRound5CompositeLitAndRangePropagation(t *testing.T) {
 	}
 }
 
-func TestOpusRound5TrustedTypeOverrides(t *testing.T) {
+func TestTrustedTypeNilEvidenceOverridesOracle(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opusround5trusted\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/trustedoverrides\n\ngo 1.24\n")
 
 	srcLines := []string{
-		`package opusround5trusted`,
+		`package trustedoverrides`,
 		``,
 		`import "net/http"`,
 		``,
@@ -15584,7 +15588,7 @@ func TestOpusRound5TrustedTypeOverrides(t *testing.T) {
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_round5_trusted_oracle",
+			Name: "trusted_overrides_oracle",
 			Doc:  "independent hand-written policy oracle for trusted-type local nil-evidence overrides",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
@@ -15604,8 +15608,13 @@ func TestOpusRound5TrustedTypeOverrides(t *testing.T) {
 					for _, r := range rules {
 						gl := lineOf(r.guardMarker)
 						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.target+".")
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.target+".", diagLine, srcLines[diagLine-1])
+							}
 							pass.Report(analysis.Diagnostic{
-								Pos:      tf.LineStart(gl + r.diagOffset),
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
 								Category: r.category,
 								Message:  fmt.Sprintf("unguarded use of %q", r.target),
 							})
@@ -15674,9 +15683,9 @@ func TestOpusRound5TrustedTypeOverrides(t *testing.T) {
 	}
 }
 
-func TestOpusRound5CompositeLitPostUseAndInvalidation(t *testing.T) {
+func TestCompositeLitPostUseAndInvalidationOracle(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus_r5_post\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/complitpost\n\ngo 1.24\n")
 
 	srcLines := []string{
 		`package post`,
@@ -15925,14 +15934,14 @@ func TestOpusRound5CompositeLitPostUseAndInvalidation(t *testing.T) {
 		{"E:zero-arr-box", 3, "h.Boxes[0].Req"},
 		{"E:map-new-box-sub", 3, `m["a"].Sub`},
 		{"E:slice-new-box-sub", 3, "xs[0].Sub"},
-		{"E:empty-lits-surviving", 13, "v"},
+		{"E:empty-lits-surviving", 12, "v"},
 		{"E:post-range-invalidation", 27, "v"},
-		{"E:post-field-map-delete", 9, "v"},
+		{"E:post-field-map-delete", 8, "v"},
 	}
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_round5_post_oracle",
+			Name: "complit_post_oracle",
 			Doc:  "independent oracle for composite-lit post-use and invalidation",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
@@ -15952,8 +15961,13 @@ func TestOpusRound5CompositeLitPostUseAndInvalidation(t *testing.T) {
 					for _, r := range rules {
 						gl := lineOf(r.guardMarker)
 						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.target+".")
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.target+".", diagLine, srcLines[diagLine-1])
+							}
 							pass.Report(analysis.Diagnostic{
-								Pos:      tf.LineStart(gl + r.diagOffset),
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
 								Category: nilguard.CategoryUnguardedPointer,
 								Message:  fmt.Sprintf("unguarded use of %q", r.target),
 							})
@@ -16012,9 +16026,9 @@ func TestOpusRound5CompositeLitPostUseAndInvalidation(t *testing.T) {
 	}
 }
 
-func TestOpusRound5TrustedTypeOverridesExtended(t *testing.T) {
+func TestTrustedTypeOverridesExtendedOracle(t *testing.T) {
 	tmp := t.TempDir()
-	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/opus_r5_trusted_ext\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/trustedext\n\ngo 1.24\n")
 	if err := os.MkdirAll(filepath.Join(tmp, "internal", "stretchr", "testify", "require"), 0o755); err != nil {
 		t.Fatalf("mkdir require: %v", err)
 	}
@@ -16045,8 +16059,8 @@ func NotNil(t TestingT, obj any) bool { return obj != nil }
 		`	"errors"`,
 		`	"net/http"`,
 		``,
-		`	"example.com/opus_r5_trusted_ext/internal/stretchr/testify/assert"`,
-		`	"example.com/opus_r5_trusted_ext/internal/stretchr/testify/require"`,
+		`	"example.com/trustedext/internal/stretchr/testify/assert"`,
+		`	"example.com/trustedext/internal/stretchr/testify/require"`,
 		`)`,
 		``,
 		`type ReqHolder struct{ Req *http.Request }`,
@@ -16225,7 +16239,7 @@ func NotNil(t TestingT, obj any) bool { return obj != nil }
 
 	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
 		return &analysis.Analyzer{
-			Name: "opus_round5_trusted_ext_oracle",
+			Name: "trusted_ext_oracle",
 			Doc:  "independent oracle for extended trusted-type overrides",
 			Run: func(pass *analysis.Pass) (any, error) {
 				for _, f := range pass.Files {
@@ -16245,8 +16259,13 @@ func NotNil(t TestingT, obj any) bool { return obj != nil }
 					for _, r := range rules {
 						gl := lineOf(r.guardMarker)
 						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.target+".")
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.target+".", diagLine, srcLines[diagLine-1])
+							}
 							pass.Report(analysis.Diagnostic{
-								Pos:      tf.LineStart(gl + r.diagOffset),
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
 								Category: r.category,
 								Message:  fmt.Sprintf("unguarded use of %q", r.target),
 							})
@@ -16312,5 +16331,1195 @@ func NotNil(t TestingT, obj any) bool { return obj != nil }
 	}
 	if rep.Unsupported != 0 {
 		t.Errorf("trusted_overrides_ext Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestPointerReceiverAddrAliasAndSubPathDowngradeOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/ptrrecvalias\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package ptrrecvalias`,
+		``,
+		`import "net/http"`,
+		``,
+		`type DB struct{ Host string }`,
+		`type Config struct{ DB *DB }`,
+		`func (c *Config) Reset() { c.DB = nil }`,
+		``,
+		`type Inner struct{ DB *DB }`,
+		`func (in *Inner) Reset() { in.DB = nil }`,
+		`type OuterVal struct{ Inner }`,
+		``,
+		`type Server struct{ Req *http.Request }`,
+		`func (s *Server) init() { s.Req = newReq() }`,
+		`func (s Server) readOnly() {}`,
+		``,
+		`type OuterPtr struct {`,
+		`	*Server`,
+		`	OtherReq *http.Request`,
+		`}`,
+		``,
+		`func newReq() *http.Request { return nil }`,
+		`func register(fn func())    { _ = fn }`,
+		``,
+		// 1. F2-17 forward invalidation via pointer-receiver call on local address alias (q := &cfg; q.Reset()).
+		`func ForwardPtrRecvAddrAliasInvalidates(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:fwd-alias-first`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	q.Reset()`,
+		`	if cfg.DB == nil { // E:fwd-alias-second`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		// 2. F2-17 post-guard invalidation: baseline reports cfg.DB.Host (invalidated by q.Reset()) ->
+		// classified Ineligible (already reported in baseline), NOT BaselineConflict+Miss.
+		`func PostGuardPtrRecvAddrAliasInvalidates(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:post-alias-baseline`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	q.Reset()`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		// 3. Method value form (fn := q.Reset; fn()) forward and post-guard invalidation,
+		// plus negative control where method value is captured without calling or escaping.
+		`func ForwardMethodValueAliasInvalidates(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:fwd-mv-first`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	fn := q.Reset`,
+		`	fn()`,
+		`	if cfg.DB == nil { // E:fwd-mv-second`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		`func PostGuardMethodValueAliasInvalidates(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:post-mv-baseline`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	fn := q.Reset`,
+		`	fn()`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		`func UncalledMethodValueAliasDoesNotInvalidate(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:uncalled-mv-first`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	fn := q.Reset`,
+		`	_ = fn`,
+		`	if cfg.DB == nil { // I:uncalled-mv-second`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		`func EscapingMethodValueAliasInvalidates(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:escape-mv-first`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	register(q.Reset)`,
+		`	if cfg.DB == nil { // E:escape-mv-second`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		// 4. Promoted pointer-receiver method through address alias (OuterVal embeds Inner by value).
+		`func PromotedPtrRecvAliasInvalidates(outer OuterVal) string {`,
+		`	if outer.DB == nil { // I:promoted-first`,
+		`		return ""`,
+		`	}`,
+		`	q := &outer`,
+		`	q.Reset()`,
+		`	if outer.DB == nil { // E:promoted-second`,
+		`		return ""`,
+		`	}`,
+		`	return outer.DB.Host`,
+		`}`,
+		``,
+		`func PromotedPtrRecvPostGuardInvalidates(outer OuterVal) string {`,
+		`	if outer.DB == nil { // I:promoted-post-baseline`,
+		`		return ""`,
+		`	}`,
+		`	q := &outer`,
+		`	q.Reset()`,
+		`	return outer.DB.Host`,
+		`}`,
+		``,
+		// 5. Loop-body invalidation via invalidateMutatedVars on pointer-receiver alias call.
+		`func LoopBodyPtrRecvAliasInvalidates(cfg Config, n int) string {`,
+		`	if cfg.DB == nil { // I:loop-outer`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	var host string`,
+		`	for i := 0; i < n; i++ {`,
+		`		if cfg.DB == nil { // E:loop-inner`,
+		`			return ""`,
+		`		}`,
+		`		host = cfg.DB.Host`,
+		`		q.Reset()`,
+		`	}`,
+		`	return host`,
+		`}`,
+		``,
+		// 6. Closure capturing q and invoking q.Reset().
+		`func ClosurePtrRecvAliasInvalidates(cfg Config) string {`,
+		`	if cfg.DB == nil { // I:closure-alias-first`,
+		`		return ""`,
+		`	}`,
+		`	q := &cfg`,
+		`	run := func() { q.Reset() }`,
+		`	run()`,
+		`	if cfg.DB == nil { // E:closure-alias-second`,
+		`		return ""`,
+		`	}`,
+		`	return cfg.DB.Host`,
+		`}`,
+		``,
+		// 7. [R-DOWNGRADE] item 3: pointer-receiver s.init() downgrades sub-path nil-evidence
+		// on trusted-type fields (direct call, method value, eq-alias, promoted pointer field,
+		// closure, escaping method value), while value-receiver s.readOnly() does not.
+		`func DirectPtrRecvDowngradesSubPathNilEvidence() string {`,
+		`	s := &Server{}`,
+		`	s.init()`,
+		`	if s.Req == nil { // I:downgrade-direct`,
+		`		return ""`,
+		`	}`,
+		`	return s.Req.Method`,
+		`}`,
+		``,
+		`func MethodValuePtrRecvDowngradesSubPathNilEvidence() string {`,
+		`	s := &Server{}`,
+		`	fn := s.init`,
+		`	fn()`,
+		`	if s.Req == nil { // I:downgrade-mv`,
+		`		return ""`,
+		`	}`,
+		`	return s.Req.Method`,
+		`}`,
+		``,
+		`func EscapingMethodValueDowngradesSubPathNilEvidence() string {`,
+		`	s := &Server{}`,
+		`	register(s.init)`,
+		`	if s.Req == nil { // I:downgrade-escape`,
+		`		return ""`,
+		`	}`,
+		`	return s.Req.Method`,
+		`}`,
+		``,
+		`func EqAliasPtrRecvDowngradesSubPathNilEvidence() string {`,
+		`	s := &Server{}`,
+		`	alias := s`,
+		`	alias.init()`,
+		`	if s.Req == nil { // I:downgrade-eqalias`,
+		`		return ""`,
+		`	}`,
+		`	return s.Req.Method`,
+		`}`,
+		``,
+		`func PromotedPtrRecvDowngradesOnlyReceiverSubPaths() string {`,
+		`	o := &OuterPtr{Server: &Server{}}`,
+		`	o.init()`,
+		`	if o.Req == nil { // I:downgrade-promoted`,
+		`		return ""`,
+		`	}`,
+		`	if o.OtherReq == nil { // E:sibling-field-kept`,
+		`		return ""`,
+		`	}`,
+		`	return o.Req.Method + o.OtherReq.Method`,
+		`}`,
+		``,
+		`func ClosurePtrRecvDowngradesSubPathNilEvidence() string {`,
+		`	s := &Server{}`,
+		`	run := func() { s.init() }`,
+		`	run()`,
+		`	if s.Req == nil { // I:downgrade-closure`,
+		`		return ""`,
+		`	}`,
+		`	return s.Req.Method`,
+		`}`,
+		``,
+		`func ValueRecvDoesNotDowngradeNilEvidence() string {`,
+		`	s := Server{}`,
+		`	s.readOnly()`,
+		`	if s.Req == nil { // E:value-recv-control`,
+		`		return ""`,
+		`	}`,
+		`	return s.Req.Method`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "ptrrecvalias.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	// First check findGuardTargets directly to confirm post-guard invalidation flags.
+	rawTargets, _, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(ptrrecvalias): %v", err)
+	}
+	targetByLine := make(map[int]guardTarget, len(rawTargets))
+	for _, tgt := range rawTargets {
+		targetByLine[tgt.site.Line] = tgt
+	}
+	for _, m := range []string{"I:post-alias-baseline", "I:post-mv-baseline", "I:promoted-post-baseline"} {
+		ln := lineOf(m)
+		tgt, ok := targetByLine[ln]
+		if !ok {
+			t.Fatalf("expected post-guard target at line %d (%s) before baseline filtering", ln, m)
+		}
+		if !tgt.allPostUsesInvalidated() {
+			t.Errorf("line %d (%s) allPostUsesInvalidated() = false, want true (postUses=%+v)", ln, m, tgt.postUses)
+		}
+	}
+
+	// Independent oracle that reports baseline NG004 diagnostics on the three
+	// invalidated post-guard derefs and reports NG002 diagnostics on each
+	// eligible guard when mutated.
+	type baselineDiag struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+	}
+	baselineDiags := []baselineDiag{
+		{"I:post-alias-baseline", 5, "cfg.DB"},
+		{"I:post-mv-baseline", 6, "cfg.DB"},
+		{"I:promoted-post-baseline", 5, "outer.DB"},
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+		derefExpr   string
+		category    string
+	}
+	rules := []oracleRule{
+		{"E:fwd-alias-second", 3, "cfg.DB", "cfg.DB.Host", nilguard.CategoryUnguardedPath},
+		{"E:fwd-mv-second", 3, "cfg.DB", "cfg.DB.Host", nilguard.CategoryUnguardedPath},
+		{"E:escape-mv-second", 3, "cfg.DB", "cfg.DB.Host", nilguard.CategoryUnguardedPath},
+		{"E:promoted-second", 3, "outer.DB", "outer.DB.Host", nilguard.CategoryUnguardedPath},
+		{"E:loop-inner", 3, "cfg.DB", "cfg.DB.Host", nilguard.CategoryUnguardedPath},
+		{"E:closure-alias-second", 3, "cfg.DB", "cfg.DB.Host", nilguard.CategoryUnguardedPath},
+		{"E:sibling-field-kept", 3, "o.OtherReq", "o.OtherReq.Method", nilguard.CategoryUnguardedPath},
+		{"E:value-recv-control", 3, "s.Req", "s.Req.Method", nilguard.CategoryUnguardedPath},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "ptr_recv_alias_oracle",
+			Doc:  "independent oracle for pointer-receiver address aliases and sub-path downgrade",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, bd := range baselineDiags {
+						diagLine := lineOf(bd.guardMarker) + bd.diagOffset
+						colOff := strings.Index(srcLines[diagLine-1], bd.target+".")
+						if colOff < 0 {
+							t.Fatalf("baseline deref %q not found on line %d", bd.target+".", diagLine)
+						}
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
+							Category: nilguard.CategoryIncompleteGuard,
+							Message:  fmt.Sprintf("guard invalidated before use of %q", bd.target),
+						})
+					}
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.derefExpr)
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.derefExpr, diagLine, srcLines[diagLine-1])
+							}
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
+								Category: r.category,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(ptrrecvalias): %v", err)
+	}
+
+	wantEligible := make([]int, 0, len(rules))
+	for _, r := range rules {
+		wantEligible = append(wantEligible, lineOf(r.guardMarker))
+	}
+	slices.Sort(wantEligible)
+	gotEligible := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligible = append(gotEligible, res.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("ptrrecvalias eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("ptrrecvalias report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:fwd-alias-first"):        "subsequent dereference independently nil-guarded",
+		lineOf("I:post-alias-baseline"):    "already reported in baseline",
+		lineOf("I:fwd-mv-first"):           "subsequent dereference independently nil-guarded",
+		lineOf("I:post-mv-baseline"):       "already reported in baseline",
+		lineOf("I:uncalled-mv-first"):      "subsequent dereference independently nil-guarded",
+		lineOf("I:uncalled-mv-second"):     "already guarded by dominating nil check",
+		lineOf("I:escape-mv-first"):        "subsequent dereference independently nil-guarded",
+		lineOf("I:promoted-first"):         "subsequent dereference independently nil-guarded",
+		lineOf("I:promoted-post-baseline"): "already reported in baseline",
+		lineOf("I:loop-outer"):             "subsequent dereference independently nil-guarded",
+		lineOf("I:closure-alias-first"):    "subsequent dereference independently nil-guarded",
+		lineOf("I:downgrade-direct"):       "trusted type *net/http.Request",
+		lineOf("I:downgrade-mv"):           "trusted type *net/http.Request",
+		lineOf("I:downgrade-escape"):       "trusted type *net/http.Request",
+		lineOf("I:downgrade-eqalias"):      "trusted type *net/http.Request",
+		lineOf("I:downgrade-promoted"):     "trusted type *net/http.Request",
+		lineOf("I:downgrade-closure"):      "trusted type *net/http.Request",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("ptrrecvalias Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("ptrrecvalias Ineligible line %d (%q) reason = %q, want %q",
+				line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+		}
+	}
+	if rep.Unsupported != 0 {
+		t.Errorf("ptrrecvalias Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
+	}
+}
+
+func TestMatchDeletionFindingsExactPostUseLocationNegativeOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/exactpostloc\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package exactpostloc`,
+		``,
+		`type Leaf struct{ G int }`,
+		`type Node struct{ F *Leaf }`,
+		`func (n *Node) Ping() {}`,
+		``,
+		`func StarDeref(p *int) int {`,
+		`	if p == nil { // G:star`,
+		`		return 0`,
+		`	}`,
+		`	_ = p`,
+		`	return *p`,
+		`}`,
+		``,
+		`func FieldDeref(p *Node) *Leaf {`,
+		`	if p == nil { // G:field`,
+		`		return nil`,
+		`	}`,
+		`	_ = p`,
+		`	return p.F`,
+		`}`,
+		``,
+		`func ChainFieldDeref(p *Node) int {`,
+		`	if p == nil { // G:chain-root`,
+		`		return 0`,
+		`	}`,
+		`	if p.F == nil { // G:chain-field`,
+		`		return 0`,
+		`	}`,
+		`	_ = p.F`,
+		`	return p.F.G`,
+		`}`,
+		``,
+		`func MethodCallDeref(p *Node) {`,
+		`	if p == nil { // G:method`,
+		`		return`,
+		`	}`,
+		`	_ = p`,
+		`	p.Ping()`,
+		`}`,
+		``,
+		`func ArrayIndexDeref(a *[4]int) int {`,
+		`	if a == nil { // G:arr-index`,
+		`		return 0`,
+		`	}`,
+		`	_ = a`,
+		`	return a[0]`,
+		`}`,
+		``,
+		`func MapWriteDeref(m map[string]int) {`,
+		`	if m == nil { // G:map-write`,
+		`		return`,
+		`	}`,
+		`	_ = m`,
+		`	m["k"] = 1`,
+		`}`,
+		``,
+		`func ArrayRangeDeref(a *[4]int) int {`,
+		`	if a == nil { // G:arr-range`,
+		`		return 0`,
+		`	}`,
+		`	_ = a`,
+		`	sum := 0`,
+		`	for _, v := range a {`,
+		`		sum += v`,
+		`	}`,
+		`	return sum`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "exactpostloc.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type useRule struct {
+		guardMarker string
+		wrongLine   int // non-deref `_ = <target>` line
+		useLine     int
+		useToken    string // exact token where diagnostic reports
+		target      string
+	}
+	rules := []useRule{
+		{"G:star", lineOf("G:star") + 3, lineOf("G:star") + 4, "*p", "p"},
+		{"G:field", lineOf("G:field") + 3, lineOf("G:field") + 4, "p.F", "p"},
+		{"G:chain-root", lineOf("G:chain-root") + 6, lineOf("G:chain-root") + 3, "p.F", "p"},
+		{"G:chain-field", lineOf("G:chain-field") + 3, lineOf("G:chain-field") + 4, "p.F.G", "p.F"},
+		{"G:method", lineOf("G:method") + 3, lineOf("G:method") + 4, "p.Ping()", "p"},
+		{"G:arr-index", lineOf("G:arr-index") + 3, lineOf("G:arr-index") + 4, "a[0]", "a"},
+		{"G:map-write", lineOf("G:map-write") + 3, lineOf("G:map-write") + 4, `m["k"]`, "m"},
+		{"G:arr-range", lineOf("G:arr-range") + 3, lineOf("G:arr-range") + 5, "a {", "a"}, // exercises altCol on `range a`
+	}
+
+	makeOracle := func(mode string) func(nilguard.Config) (*analysis.Analyzer, error) {
+		return func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "exact_post_loc_" + mode,
+				Doc:  "oracle exercising exact postUse location matching",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						mutatedLines := make(map[int]bool)
+						ast.Inspect(f, func(n ast.Node) bool {
+							if ifStmt, ok := n.(*ast.IfStmt); ok {
+								if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+									mutatedLines[tf.Line(ifStmt.Pos())] = true
+								}
+							}
+							return true
+						})
+						for _, r := range rules {
+							if !mutatedLines[lineOf(r.guardMarker)] {
+								continue
+							}
+							var pos token.Pos
+							switch mode {
+							case "col1":
+								pos = tf.LineStart(r.useLine)
+							case "wrong_line":
+								colOff := strings.Index(srcLines[r.wrongLine-1], r.target)
+								pos = tf.LineStart(r.wrongLine) + token.Pos(colOff)
+							case "exact":
+								colOff := strings.Index(srcLines[r.useLine-1], r.useToken)
+								if colOff < 0 {
+									t.Fatalf("token %q not found on line %d (%q)", r.useToken, r.useLine, srcLines[r.useLine-1])
+								}
+								pos = tf.LineStart(r.useLine) + token.Pos(colOff)
+							}
+							pass.Report(analysis.Diagnostic{
+								Pos:      pos,
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+	}
+
+	t.Run("bogus col-1 diagnostics on deref lines do not count as detected", func(t *testing.T) {
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeOracle("col1"))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(col1): %v", err)
+		}
+		if rep.TotalGuards != len(rules) || rep.Detected != 0 || rep.Missed != len(rules) {
+			t.Fatalf("col1 report = Total:%d Detected:%d Missed:%d, want Total:%d Detected:0 Missed:%d; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, len(rules), len(rules), rep.Results)
+		}
+	})
+
+	t.Run("bogus diagnostics on non-deref post-guard lines do not count as detected", func(t *testing.T) {
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeOracle("wrong_line"))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(wrong_line): %v", err)
+		}
+		if rep.TotalGuards != len(rules) || rep.Detected != 0 || rep.Missed != len(rules) {
+			t.Fatalf("wrong_line report = Total:%d Detected:%d Missed:%d, want Total:%d Detected:0 Missed:%d; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, len(rules), len(rules), rep.Results)
+		}
+	})
+
+	t.Run("exact deref line/col and range altCol diagnostics achieve 100% recall", func(t *testing.T) {
+		rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeOracle("exact"))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(exact): %v", err)
+		}
+		if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 || rep.RecallRate != 1.0 {
+			t.Fatalf("exact report = Total:%d Detected:%d Missed:%d Recall:%.2f, want %d/%d; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.RecallRate, len(rules), len(rules), rep.Results)
+		}
+	})
+}
+
+func TestConditionlessForLoopPostBreakStatesOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/forloopbreak\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package forloopbreak`,
+		``,
+		`type Conn struct{ X int }`,
+		``,
+		`func dial() (*Conn, error) { return nil, nil }`,
+		`func done() bool           { return false }`,
+		`func doWork()              {}`,
+		``,
+		// 1. Condition-less retry loop reassigns c before every break -> outer guard Ineligible.
+		`func RetryLoopReassignsBeforeBreak(c *Conn) int {`,
+		`	if c == nil { // I:retry-reassign`,
+		`		return 0`,
+		`	}`,
+		`	for {`,
+		`		var err error`,
+		`		c, err = dial()`,
+		`		if err == nil {`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+		``,
+		// 2. Constant-true retry loop behaves identically to condition-less for {}.
+		`func ConstTrueRetryLoopReassignsBeforeBreak(c *Conn) int {`,
+		`	if c == nil { // I:const-true-retry`,
+		`		return 0`,
+		`	}`,
+		`	for true {`,
+		`		var err error`,
+		`		c, err = dial()`,
+		`		if err == nil {`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+		``,
+		// 3. Inner guard before every break: outer guard does NOT solely dominate c.X.
+		`func InnerGuardBeforeBreak(c *Conn) int {`,
+		`	if c == nil { // I:inner-guard-outer`,
+		`		return 0`,
+		`	}`,
+		`	for {`,
+		`		if c == nil { // I:inner-guard-inner`,
+		`			return 0`,
+		`		}`,
+		`		if done() {`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+		``,
+		// 4. Infinite loop with no break targeting it -> post-loop return c.X is unreachable.
+		`func UnreachablePostLoopNoBreak(c *Conn) int {`,
+		`	if c == nil { // U:unreachable-post`,
+		`		return 0`,
+		`	}`,
+		`	for {`,
+		`		doWork()`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+		``,
+		// 5. Labeled `break outer` from nested loop/switch: every break stops c.
+		`func LabeledBreakFromNestedSwitchAndLoop(c *Conn, mode int) int {`,
+		`	if c == nil { // I:labeled-all-stopped`,
+		`		return 0`,
+		`	}`,
+		`outer:`,
+		`	for {`,
+		`		switch mode {`,
+		`		case 1:`,
+		`			var err error`,
+		`			c, err = dial()`,
+		`			if err == nil {`,
+		`				break outer`,
+		`			}`,
+		`		default:`,
+		`			for i := 0; i < 3; i++ {`,
+		`				if c == nil { // I:labeled-inner-guard`,
+		`					return 0`,
+		`				}`,
+		`				if done() {`,
+		`					break outer`,
+		`				}`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+		``,
+		// 6. Positive control: labeled break where one break leaves c active (non-reassigned)
+		// and another sets c = &Conn{} -> outer guard stays Eligible & Detected.
+		`func LabeledBreakActivePathRemainsEligible(c *Conn, mode int) int {`,
+		`	if c == nil { // E:labeled-active-break`,
+		`		return 0`,
+		`	}`,
+		`outer:`,
+		`	for {`,
+		`		switch mode {`,
+		`		case 1:`,
+		`			c = &Conn{X: 1}`,
+		`			break outer`,
+		`		default:`,
+		`			break outer`,
+		`		}`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+		``,
+		// 7. Positive control: conditioned `for cond { ... }` may execute 0 times, so
+		// pre-loop c reaches return c.X cleanly when cond is false.
+		`func ConditionedForLoopSkipPathRemainsEligible(c *Conn, cond bool) int {`,
+		`	if c == nil { // E:conditioned-skip`,
+		`		return 0`,
+		`	}`,
+		`	for cond {`,
+		`		c = &Conn{X: 1}`,
+		`		if done() {`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return c.X`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "forloopbreak.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+	}
+	rules := []oracleRule{
+		{"E:labeled-active-break", 13, "c"},
+		{"E:conditioned-skip", 9, "c"},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "conditionless_for_break_oracle",
+			Doc:  "independent oracle for condition-less for-loop break-edge joins",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.target+".")
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.target+".", diagLine, srcLines[diagLine-1])
+							}
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(forloopbreak): %v", err)
+	}
+
+	wantEligible := []int{lineOf("E:labeled-active-break"), lineOf("E:conditioned-skip")}
+	gotEligible := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligible = append(gotEligible, res.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("forloopbreak eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(wantEligible) || rep.Detected != len(wantEligible) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("forloopbreak report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:retry-reassign"):      "reassigned before dereference",
+		lineOf("I:const-true-retry"):    "reassigned before dereference",
+		lineOf("I:inner-guard-outer"):   "subsequent dereference independently nil-guarded",
+		lineOf("I:labeled-all-stopped"): "subsequent dereference independently nil-guarded",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("forloopbreak Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("forloopbreak Ineligible line %d (%q) reason = %q, want %q",
+				line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+		}
+	}
+	wantUnsupported := map[string]int{
+		unsupportedUnclassifiedUse:  1, // U:unreachable-post
+		"use-after-enclosing-block": 2, // inner guards inside for {} whose post-use is return c.X after loop
+	}
+	if rep.Unsupported != 3 {
+		t.Fatalf("forloopbreak Unsupported = %d (%v), want 3", rep.Unsupported, rep.UnsupportedByReason)
+	}
+	for reason, wantCount := range wantUnsupported {
+		if got := rep.UnsupportedByReason[reason]; got != wantCount {
+			t.Errorf("forloopbreak UnsupportedByReason[%q] = %d, want %d (all=%v)", reason, got, wantCount, rep.UnsupportedByReason)
+		}
+	}
+}
+
+func TestTestifyRequirePostCallRefinementOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/reqrefine\n\ngo 1.24\n")
+	if err := os.MkdirAll(filepath.Join(tmp, "internal", "stretchr", "testify", "require"), 0o755); err != nil {
+		t.Fatalf("mkdir require: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "internal", "stretchr", "testify", "assert"), 0o755); err != nil {
+		t.Fatalf("mkdir assert: %v", err)
+	}
+	writeTestFile(t, filepath.Join(tmp, "internal", "stretchr", "testify", "require", "require.go"), `package require
+
+type TestingT interface{}
+
+type Assertions struct{ t TestingT }
+
+func New(t TestingT) *Assertions { return &Assertions{t: t} }
+
+func NotNil(t TestingT, obj any, msgAndArgs ...any) {}
+func NotNilf(t TestingT, obj any, msg string, args ...any) {}
+func Nil(t TestingT, obj any, msgAndArgs ...any) {}
+func Nilf(t TestingT, obj any, msg string, args ...any) {}
+func NoError(t TestingT, err error, msgAndArgs ...any) {}
+func NoErrorf(t TestingT, err error, msg string, args ...any) {}
+func True(t TestingT, val bool, msgAndArgs ...any) {}
+func Truef(t TestingT, val bool, msg string, args ...any) {}
+func False(t TestingT, val bool, msgAndArgs ...any) {}
+func Falsef(t TestingT, val bool, msg string, args ...any) {}
+
+func (a *Assertions) NotNil(obj any, msgAndArgs ...any) {}
+func (a *Assertions) NotNilf(obj any, msg string, args ...any) {}
+func (a *Assertions) Nil(obj any, msgAndArgs ...any) {}
+func (a *Assertions) Nilf(obj any, msg string, args ...any) {}
+func (a *Assertions) NoError(err error, msgAndArgs ...any) {}
+func (a *Assertions) NoErrorf(err error, msg string, args ...any) {}
+func (a *Assertions) True(val bool, msgAndArgs ...any) {}
+func (a *Assertions) Truef(val bool, msg string, args ...any) {}
+func (a *Assertions) False(val bool, msgAndArgs ...any) {}
+func (a *Assertions) Falsef(val bool, msg string, args ...any) {}
+`)
+	writeTestFile(t, filepath.Join(tmp, "internal", "stretchr", "testify", "assert", "assert.go"), `package assert
+
+type TestingT interface{}
+
+func NotNil(t TestingT, obj any) bool { return obj != nil }
+`)
+
+	srcLines := []string{
+		`package reqrefine`,
+		``,
+		`import (`,
+		`	"net/http"`,
+		``,
+		`	"example.com/reqrefine/internal/stretchr/testify/assert"`,
+		`	"example.com/reqrefine/internal/stretchr/testify/require"`,
+		`)`,
+		``,
+		`type Item struct{ X int }`,
+		``,
+		`func loadPair() (*Item, error) { return nil, nil }`,
+		`func loadItem() *Item          { return nil }`,
+		``,
+		// 1. Package-level require.NotNil / NotNilf (post-guard and forward).
+		`func PostGuardRequireNotNil(t require.TestingT, p *Item) int {`,
+		`	if p == nil { // I:post-req-notnil`,
+		`		return 0`,
+		`	}`,
+		`	require.NotNil(t, p)`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func ForwardRequireNotNilf(t require.TestingT, p *Item) int {`,
+		`	require.NotNilf(t, p, "must exist")`,
+		`	if p == nil { // I:fwd-req-notnilf`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 2. Receiver req.NotNil (post-guard and forward).
+		`func PostGuardReceiverNotNil(t require.TestingT, p *Item) int {`,
+		`	req := require.New(t)`,
+		`	if p == nil { // I:post-recv-notnil`,
+		`		return 0`,
+		`	}`,
+		`	req.NotNil(p)`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func ForwardReceiverNotNil(t require.TestingT, p *Item) int {`,
+		`	req := require.New(t)`,
+		`	req.NotNilf(p, "must exist")`,
+		`	if p == nil { // I:fwd-recv-notnil`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 3. require.NoError / NoErrorf / req.NoError / require.Nil(t, err) promote err-linked targets.
+		`func ForwardRequireNoError(t require.TestingT) int {`,
+		`	p, err := loadPair()`,
+		`	require.NoError(t, err)`,
+		`	if p == nil { // I:fwd-req-noerr`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func PostGuardRequireNoErrorf(t require.TestingT) int {`,
+		`	p, err := loadPair()`,
+		`	if p == nil { // I:post-req-noerr`,
+		`		return 0`,
+		`	}`,
+		`	require.NoErrorf(t, err, "ok")`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func ForwardReceiverNoError(t require.TestingT) int {`,
+		`	req := require.New(t)`,
+		`	p, err := loadPair()`,
+		`	req.NoError(err)`,
+		`	if p == nil { // I:fwd-recv-noerr`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func PostGuardRequireNilErr(t require.TestingT) int {`,
+		`	p, err := loadPair()`,
+		`	if p == nil { // I:post-req-nilerr`,
+		`		return 0`,
+		`	}`,
+		`	require.Nil(t, err)`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func ForwardRequireNilErr(t require.TestingT) int {`,
+		`	p, err := loadPair()`,
+		`	require.Nilf(t, err, "no err")`,
+		`	if p == nil { // I:fwd-req-nilerr`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 4. require.True / Truef / req.True and require.False / Falsef / req.False.
+		`func PostGuardRequireTrue(t require.TestingT, p *Item) int {`,
+		`	if p == nil { // I:post-req-true`,
+		`		return 0`,
+		`	}`,
+		`	require.True(t, p != nil)`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func ForwardReceiverTruef(t require.TestingT, p *Item) int {`,
+		`	req := require.New(t)`,
+		`	req.Truef(p != nil, "non-nil")`,
+		`	if p == nil { // I:fwd-recv-true`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func PostGuardRequireFalse(t require.TestingT, p *Item) int {`,
+		`	if p == nil { // I:post-req-false`,
+		`		return 0`,
+		`	}`,
+		`	require.False(t, p == nil)`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func ForwardReceiverFalsef(t require.TestingT, p *Item) int {`,
+		`	req := require.New(t)`,
+		`	req.Falsef(p == nil, "non-nil")`,
+		`	if p == nil { // I:fwd-recv-false`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 5. require.Nil(t, p) clears prior non-nil proof and injects local nil-evidence on trusted types.
+		`func RequireNilClearsNonNilOrigin(t require.TestingT) int {`,
+		`	p := &Item{X: 1}`,
+		`	require.Nil(t, p)`,
+		`	if p == nil { // E:req-nil-clears-nonnil`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		`func RequireNilOverridesTrustedType(t require.TestingT, r *http.Request) string {`,
+		`	req := require.New(t)`,
+		`	req.Nil(r)`,
+		`	if r == nil { // E:req-nil-trusted`,
+		`		return ""`,
+		`	}`,
+		`	return r.Method`,
+		`}`,
+		``,
+		// 6. Loop back-edge dirty refinement: p = loadItem(); require.NotNil(t, p) re-proves p non-nil before back-edge.
+		`func LoopRequireNotNilRestoresNonNil(t require.TestingT, p *Item, n int) int {`,
+		`	if p == nil { // E:loop-req-restores`,
+		`		return 0`,
+		`	}`,
+		`	sum := 0`,
+		`	for i := 0; i < n; i++ {`,
+		`		sum += p.X`,
+		`		p = loadItem()`,
+		`		require.NotNil(t, p)`,
+		`	}`,
+		`	return sum + p.X`,
+		`}`,
+		``,
+		// 7. Negative control: bare assert.NotNil does NOT terminate, so guard stays Eligible.
+		`func BareAssertNotNilDoesNotGuard(t assert.TestingT, p *Item) int {`,
+		`	if p == nil { // E:bare-assert-control`,
+		`		return 0`,
+		`	}`,
+		`	assert.NotNil(t, p)`,
+		`	return p.X`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "helper.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagOffset  int
+		target      string
+	}
+	rules := []oracleRule{
+		{"E:req-nil-clears-nonnil", 3, "p"},
+		{"E:req-nil-trusted", 3, "r"},
+		{"E:loop-req-restores", 5, "p"},
+		{"E:bare-assert-control", 4, "p"},
+	}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "testify_require_refinement_oracle",
+			Doc:  "independent oracle for testify/require post-call refinements",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, r := range rules {
+						gl := lineOf(r.guardMarker)
+						if mutatedLines[gl] {
+							diagLine := gl + r.diagOffset
+							colOff := strings.Index(srcLines[diagLine-1], r.target+".")
+							if colOff < 0 {
+								t.Fatalf("deref %q not found on line %d (%q)", r.target+".", diagLine, srcLines[diagLine-1])
+							}
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(diagLine) + token.Pos(colOff),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  fmt.Sprintf("unguarded use of %q", r.target),
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	rep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(reqrefine): %v", err)
+	}
+
+	wantEligible := make([]int, 0, len(rules))
+	for _, r := range rules {
+		wantEligible = append(wantEligible, lineOf(r.guardMarker))
+	}
+	slices.Sort(wantEligible)
+	gotEligible := make([]int, 0, len(rep.Results))
+	for _, res := range rep.Results {
+		gotEligible = append(gotEligible, res.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("reqrefine eligible lines = %v, want %v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, rep.IneligibleGuards, rep.UnsupportedByReason)
+	}
+	if rep.TotalGuards != len(rules) || rep.Detected != len(rules) || rep.Missed != 0 ||
+		rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.RecallRate != 1.0 {
+		t.Fatalf("reqrefine report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.RecallRate, rep.Results)
+	}
+
+	wantIneligible := map[int]string{
+		lineOf("I:post-req-notnil"):  "subsequent dereference independently nil-guarded",
+		lineOf("I:fwd-req-notnilf"):  "already guarded by dominating nil check",
+		lineOf("I:post-recv-notnil"): "subsequent dereference independently nil-guarded",
+		lineOf("I:fwd-recv-notnil"):  "already guarded by dominating nil check",
+		lineOf("I:fwd-req-noerr"):    "pointer from error-checked (T, error) call",
+		lineOf("I:post-req-noerr"):   "subsequent dereference independently nil-guarded",
+		lineOf("I:fwd-recv-noerr"):   "pointer from error-checked (T, error) call",
+		lineOf("I:post-req-nilerr"):  "subsequent dereference independently nil-guarded",
+		lineOf("I:fwd-req-nilerr"):   "pointer from error-checked (T, error) call",
+		lineOf("I:post-req-true"):    "subsequent dereference independently nil-guarded",
+		lineOf("I:fwd-recv-true"):    "already guarded by dominating nil check",
+		lineOf("I:post-req-false"):   "subsequent dereference independently nil-guarded",
+		lineOf("I:fwd-recv-false"):   "already guarded by dominating nil check",
+	}
+	gotIneligible := make(map[int]string, len(rep.IneligibleGuards))
+	for _, ig := range rep.IneligibleGuards {
+		gotIneligible[ig.Site.Line] = ig.Reason
+	}
+	if len(gotIneligible) != len(wantIneligible) {
+		t.Fatalf("reqrefine Ineligible len = %d, want %d; got=%+v", len(gotIneligible), len(wantIneligible), rep.IneligibleGuards)
+	}
+	for line, wantReason := range wantIneligible {
+		if got := gotIneligible[line]; got != wantReason {
+			t.Errorf("reqrefine Ineligible line %d (%q) reason = %q, want %q",
+				line, strings.TrimSpace(srcLines[line-1]), got, wantReason)
+		}
+	}
+	if rep.Unsupported != 0 {
+		t.Errorf("reqrefine Unsupported = %d (%v), want 0", rep.Unsupported, rep.UnsupportedByReason)
 	}
 }

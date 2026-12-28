@@ -232,6 +232,19 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if _, err := SampleFindings([]*Report{nonEmptyRep, nil}, DefaultGate5Seed, 5); err == nil {
 			t.Errorf("SampleFindings(nil element) = nil error, want error")
 		}
+		emptyIDRep := &Report{ExcludeTests: true}
+		if _, err := SampleFindings([]*Report{emptyIDRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "non-empty Repo or Target") {
+			t.Errorf("SampleFindings(empty repo/target) err = %v, want non-empty Repo or Target error", err)
+		}
+		dupRepoA := &Report{Repo: "chi", ExcludeTests: true, Findings: []Finding{{File: "a.go", Line: 1}}}
+		dupRepoB := &Report{Repo: " chi ", ExcludeTests: true, Findings: []Finding{{File: "b.go", Line: 2}}}
+		if _, err := SampleFindings([]*Report{dupRepoA, dupRepoB}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "duplicate repo identity") {
+			t.Errorf("SampleFindings(duplicate Repo) err = %v, want duplicate repo identity error", err)
+		}
+		dupTargetFallback := &Report{Target: "chi", ExcludeTests: true, Findings: []Finding{{File: "c.go", Line: 3}}}
+		if _, err := SampleFindings([]*Report{dupRepoA, dupTargetFallback}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "duplicate repo identity") {
+			t.Errorf("SampleFindings(duplicate Repo/Target) err = %v, want duplicate repo identity error", err)
+		}
 		strictEmptyRep := &Report{Target: "strict-empty", Strict: true, ExcludeTests: true}
 		if _, err := SampleFindings([]*Report{strictEmptyRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "strict-mode") {
 			t.Errorf("SampleFindings(strict empty) err = %v, want strict-mode error", err)
@@ -426,20 +439,62 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		}
 	})
 
-	t.Run("ComputeGate5SummaryFromReports sums findings and LOC and enforces Gate 5 compliance", func(t *testing.T) {
+	t.Run("FormatSampledFinding formats deterministic audit worksheet lines", func(t *testing.T) {
+		sf := SampledFinding{
+			Repo: "chi",
+			Finding: Finding{
+				File:     "mux.go",
+				Line:     42,
+				Col:      10,
+				Category: "NG001",
+				Message:  `pointer "r" is used in this function but never nil-checked`,
+			},
+		}
+		got := FormatSampledFinding(7, sf)
+		want := `[007] chi mux.go:42:10 [NG001] pointer "r" is used in this function but never nil-checked`
+		if got != want {
+			t.Errorf("FormatSampledFinding() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("ComputeGate5SummaryFromReports binds labels to exact seeded sample and enforces Gate 5 compliance", func(t *testing.T) {
+		makeFindings := func(file string, n int) []Finding {
+			out := make([]Finding, n)
+			for i := range n {
+				out[i] = Finding{
+					File:     file,
+					Line:     i + 1,
+					Col:      5,
+					Category: "NG001",
+					Message:  fmt.Sprintf("finding-%03d", i),
+				}
+			}
+			return out
+		}
 		r1 := &Report{
 			Repo:         "chi",
 			ExcludeTests: true,
 			NonEmptyLOC:  12000,
-			Findings:     make([]Finding, 120),
+			Findings:     makeFindings("mux.go", 120),
 		}
 		r2 := &Report{
 			Repo:         "cobra",
 			ExcludeTests: true,
 			NonEmptyLOC:  18000,
-			Findings:     make([]Finding, 80),
+			Findings:     makeFindings("cmd.go", 80),
 		}
-		s, err := ComputeGate5SummaryFromReports([]*Report{r1, r2}, makeLabels(70, 20, 10, 0))
+		reports := []*Report{r1, r2}
+		sample, err := SampleFindings(reports, DefaultGate5Seed, DefaultGate5SampleSize)
+		if err != nil {
+			t.Fatalf("SampleFindings(reports): %v", err)
+		}
+		labels := makeLabels(70, 20, 10, 0)
+		audited := make([]AuditedFinding, len(sample))
+		for i, sf := range sample {
+			audited[i] = AuditedFinding{Index: i, Finding: sf, Label: labels[i]}
+		}
+
+		s, err := ComputeGate5SummaryFromReports(reports, DefaultGate5Seed, audited)
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports: %v", err)
 		}
@@ -449,7 +504,7 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 
 		// Zero findings across valid reports passes cleanly.
 		zeroRep := &Report{Repo: "clean", ExcludeTests: true, NonEmptyLOC: 5000}
-		zeroSummary, err := ComputeGate5SummaryFromReports([]*Report{zeroRep}, nil)
+		zeroSummary, err := ComputeGate5SummaryFromReports([]*Report{zeroRep}, DefaultGate5Seed, nil)
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports(zero): %v", err)
 		}
@@ -457,23 +512,76 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			t.Errorf("zeroSummary = %+v, want PASS with 5000 LOC", zeroSummary)
 		}
 
+		// Reordered entries (swapped findings with sequential indices) must fail.
+		reordered := slices.Clone(audited)
+		reordered[0].Finding, reordered[1].Finding = reordered[1].Finding, reordered[0].Finding
+
+		// Wrong Index field must fail.
+		badIndex := slices.Clone(audited)
+		badIndex[3].Index = 99
+
+		// Duplicate entry (repeating finding 0 in slot 1) must fail.
+		duplicated := slices.Clone(audited)
+		duplicated[1].Finding = duplicated[0].Finding
+
+		// Mismatched finding metadata (e.g., Col changed) must fail.
+		mutatedCol := slices.Clone(audited)
+		mutatedCol[0].Finding.Finding.Col++
+
+		// Sample drawn with a different seed must fail when verified against DefaultGate5Seed.
+		wrongSeedSample, err := SampleFindings(reports, DefaultGate5Seed+1, DefaultGate5SampleSize)
+		if err != nil {
+			t.Fatalf("SampleFindings(wrong seed): %v", err)
+		}
+		wrongSeedAudited := make([]AuditedFinding, len(wrongSeedSample))
+		for i, sf := range wrongSeedSample {
+			wrongSeedAudited[i] = AuditedFinding{Index: i, Finding: sf, Label: AuditAccepted}
+		}
+
+		// Too many audited entries (> totalFindings) must fail.
+		smallRep := &Report{
+			Repo:         "small",
+			ExcludeTests: true,
+			NonEmptyLOC:  2000,
+			Findings:     makeFindings("small.go", 2),
+		}
+		smallSample, err := SampleFindings([]*Report{smallRep}, DefaultGate5Seed, 2)
+		if err != nil {
+			t.Fatalf("SampleFindings(small): %v", err)
+		}
+		tooManySmall := []AuditedFinding{
+			{Index: 0, Finding: smallSample[0], Label: AuditAccepted},
+			{Index: 1, Finding: smallSample[1], Label: AuditAccepted},
+			{Index: 2, Finding: smallSample[0], Label: AuditAccepted},
+		}
+
 		errCases := []struct {
 			name       string
 			reports    []*Report
-			labels     []AuditLabel
+			audited    []AuditedFinding
 			wantSubstr string
 		}{
 			{"empty reports", nil, nil, "must not be empty"},
 			{"nil report entry", []*Report{zeroRep, nil}, nil, "must not be nil"},
+			{"empty repo identity rejected", []*Report{{ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "non-empty Repo or Target"},
+			{"duplicate repo identity rejected", []*Report{r1, {Repo: "chi", ExcludeTests: true, NonEmptyLOC: 1000}}, audited, "duplicate repo identity"},
 			{"strict report rejected", []*Report{{Repo: "s", Strict: true, ExcludeTests: true, NonEmptyLOC: 1000}}, nil, "strict-mode"},
 			{"tests-included report rejected", []*Report{{Repo: "t", ExcludeTests: false, NonEmptyLOC: 1000}}, nil, "ExcludeTests=true"},
 			{"generated-included report rejected", []*Report{{Repo: "g", ExcludeTests: true, IncludeGenerated: true, NonEmptyLOC: 1000}}, nil, "IncludeGenerated=false"},
 			{"negative NonEmptyLOC rejected", []*Report{{Repo: "neg", ExcludeTests: true, NonEmptyLOC: -1}}, nil, "negative NonEmptyLOC"},
 			{"zero summed NonEmptyLOC rejected", []*Report{{Repo: "z", ExcludeTests: true, NonEmptyLOC: 0}}, nil, "nonEmptyLOC"},
+			{"audited entries supplied for zero findings rejected", []*Report{zeroRep}, audited[:1], "exceeds totalFindings (0)"},
+			{"audited entries exceeding totalFindings rejected", []*Report{smallRep}, tooManySmall, "exceeds totalFindings"},
+			{"partial sample rejected", reports, audited[:99], "minimum required Gate 5 sample size"},
+			{"reordered sample rejected", reports, reordered, "finding mismatch"},
+			{"mismatched Index rejected", reports, badIndex, "has Index=99, want 3"},
+			{"duplicate sample entry rejected", reports, duplicated, "finding mismatch"},
+			{"mutated finding field rejected", reports, mutatedCol, "finding mismatch"},
+			{"different seed sample rejected", reports, wrongSeedAudited, "finding mismatch"},
 		}
 		for _, tc := range errCases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := ComputeGate5SummaryFromReports(tc.reports, tc.labels)
+				_, err := ComputeGate5SummaryFromReports(tc.reports, DefaultGate5Seed, tc.audited)
 				if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
 					t.Errorf("ComputeGate5SummaryFromReports() err = %v, want substring %q", err, tc.wantSubstr)
 				}

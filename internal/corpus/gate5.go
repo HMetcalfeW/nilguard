@@ -75,18 +75,40 @@ type SampledFinding struct {
 	Finding Finding
 }
 
+// AuditedFinding pairs a deterministic Gate 5 sampled finding at its 0-based
+// seeded sample Index with its audit label.
+type AuditedFinding struct {
+	Index   int
+	Finding SampledFinding
+	Label   AuditLabel
+}
+
+// FormatSampledFinding renders a single deterministic audit worksheet line for
+// a sampled Gate 5 finding at its 0-based seeded index.
+func FormatSampledFinding(index int, sf SampledFinding) string {
+	return fmt.Sprintf("[%03d] %s %s:%d:%d [%s] %s",
+		index, sf.Repo, sf.Finding.File, sf.Finding.Line, sf.Finding.Col, sf.Finding.Category, sf.Finding.Message)
+}
+
 func reportRepoName(rep *Report) string {
 	if repo := strings.TrimSpace(rep.Repo); repo != "" {
 		return repo
 	}
-	return rep.Target
+	return strings.TrimSpace(rep.Target)
 }
 
-func validateGate5Report(i int, rep *Report) error {
+func validateGate5Report(i int, rep *Report, seenRepos map[string]int) error {
 	if rep == nil {
 		return fmt.Errorf("reports[%d] must not be nil", i)
 	}
 	name := reportRepoName(rep)
+	if name == "" {
+		return fmt.Errorf("reports[%d] must have a non-empty Repo or Target", i)
+	}
+	if prevIdx, dup := seenRepos[name]; dup {
+		return fmt.Errorf("reports[%d] has duplicate repo identity %q (already seen at reports[%d])", i, name, prevIdx)
+	}
+	seenRepos[name] = i
 	if rep.Strict {
 		return fmt.Errorf("reports[%d] (%q) is a strict-mode report; Gate 5 requires default-mode findings only", i, name)
 	}
@@ -104,7 +126,7 @@ func validateGate5Report(i int, rep *Report) error {
 //
 // Determinism & PRNG algorithm (docs/policy.md §7 Gate 5):
 //  1. Validate every report is Gate-5-conforming (default mode, ExcludeTests=true,
-//     IncludeGenerated=false).
+//     IncludeGenerated=false) and has a unique non-empty repository identity.
 //  2. Collect all findings across reports as SampledFinding{Repo: repo, Finding: f},
 //     using rep.Repo when non-empty and falling back to rep.Target.
 //  3. Sort canonically by (Repo, File, Line, Col, Category, Message).
@@ -117,8 +139,9 @@ func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFi
 		return nil, fmt.Errorf("sample size must be >= 0, got %d", sampleSize)
 	}
 	total := 0
+	seenRepos := make(map[string]int, len(reports))
 	for i, rep := range reports {
-		if err := validateGate5Report(i, rep); err != nil {
+		if err := validateGate5Report(i, rep, seenRepos); err != nil {
 			return nil, err
 		}
 		total += len(rep.Findings)
@@ -126,7 +149,10 @@ func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFi
 	if total == 0 || sampleSize == 0 {
 		return nil, nil
 	}
+	return sampleValidatedFindings(reports, total, seed, sampleSize), nil
+}
 
+func sampleValidatedFindings(reports []*Report, total int, seed uint64, sampleSize int) []SampledFinding {
 	all := make([]SampledFinding, 0, total)
 	for _, rep := range reports {
 		repo := reportRepoName(rep)
@@ -147,7 +173,7 @@ func SampleFindings(reports []*Report, seed uint64, sampleSize int) ([]SampledFi
 	}
 
 	n := min(sampleSize, len(all))
-	return slices.Clip(all[:n]), nil
+	return slices.Clip(all[:n])
 }
 
 // SampleReportFindings draws a deterministic seeded random sample of up to
@@ -286,17 +312,20 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 }
 
 // ComputeGate5SummaryFromReports validates that every report in reports is a
-// Gate-5-conforming default-mode, non-test, non-generated Report, sums
-// TotalFindings and NonEmptyLOC directly from reports, and delegates to
-// ComputeGate5Summary so callers cannot supply mismatched totals.
-func ComputeGate5SummaryFromReports(reports []*Report, labels []AuditLabel) (Gate5Summary, error) {
+// Gate-5-conforming default-mode, non-test, non-generated Report with a unique
+// repository identity, draws the deterministic seeded sample for seed, verifies
+// that audited matches the expected sample 1-to-1 in exact seeded order
+// (Index, Repo, File, Line, Col, Category, Message), and delegates to
+// ComputeGate5Summary using the totals summed directly from reports.
+func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []AuditedFinding) (Gate5Summary, error) {
 	if len(reports) == 0 {
 		return Gate5Summary{}, fmt.Errorf("reports must not be empty")
 	}
 	totalFindings := 0
 	totalLOC := 0
+	seenRepos := make(map[string]int, len(reports))
 	for i, rep := range reports {
-		if err := validateGate5Report(i, rep); err != nil {
+		if err := validateGate5Report(i, rep, seenRepos); err != nil {
 			return Gate5Summary{}, err
 		}
 		if rep.NonEmptyLOC < 0 {
@@ -304,6 +333,33 @@ func ComputeGate5SummaryFromReports(reports []*Report, labels []AuditLabel) (Gat
 		}
 		totalFindings += len(rep.Findings)
 		totalLOC += rep.NonEmptyLOC
+	}
+	if totalFindings == 0 {
+		if len(audited) > 0 {
+			return Gate5Summary{}, fmt.Errorf("audited count (%d) exceeds totalFindings (0)", len(audited))
+		}
+		return ComputeGate5Summary(0, totalLOC, nil)
+	}
+	if len(audited) > totalFindings {
+		return Gate5Summary{}, fmt.Errorf("audited count (%d) exceeds totalFindings (%d)", len(audited), totalFindings)
+	}
+	required := min(DefaultGate5SampleSize, totalFindings)
+	if len(audited) < required {
+		return Gate5Summary{}, fmt.Errorf("audited count (%d) is below minimum required Gate 5 sample size (%d for totalFindings=%d)",
+			len(audited), required, totalFindings)
+	}
+
+	expected := sampleValidatedFindings(reports, totalFindings, seed, len(audited))
+	labels := make([]AuditLabel, len(audited))
+	for i, af := range audited {
+		if af.Index != i {
+			return Gate5Summary{}, fmt.Errorf("audited[%d] has Index=%d, want %d", i, af.Index, i)
+		}
+		if af.Finding != expected[i] {
+			return Gate5Summary{}, fmt.Errorf("audited[%d] finding mismatch: got %s, want %s",
+				i, FormatSampledFinding(i, af.Finding), FormatSampledFinding(i, expected[i]))
+		}
+		labels[i] = af.Label
 	}
 	return ComputeGate5Summary(totalFindings, totalLOC, labels)
 }
