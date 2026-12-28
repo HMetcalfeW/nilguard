@@ -571,7 +571,7 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 		ctx.continuationStack = nil
 	}()
 
-	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, fn.Type, fn.Body, nil)
+	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, nil, fn.Type, fn.Body, nil)
 	ctx.deferEnclosingScope = nil
 	ctx.funcSuppressed = ctx.noLint.hasFunc(fn)
 	ctx.funcEndLine = ctx.tf.Line(fn.Body.Rbrace)
@@ -632,7 +632,7 @@ func scanFuncLitWithDefer(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts ma
 	savedEncLoops := ctx.enclosingLoops
 	savedCont := ctx.continuationStack
 
-	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit.Type, lit.Body, savedScope)
+	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit, lit.Type, lit.Body, savedScope)
 	if isDefer {
 		ctx.deferEnclosingScope = savedScope
 	} else {
@@ -904,7 +904,7 @@ func scanIfStmtGuards(
 	case elseExits:
 		return thenExit, false
 	default:
-		return joinFacts(thenExit, elseExit), false
+		return joinFacts(ctx.paths, thenExit, elseExit), false
 	}
 }
 
@@ -925,7 +925,7 @@ func scanSwitchStmtGuards(
 	if s.Body != nil {
 		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, s.Tag, true)
 		if !hasSwitchBreak(s.Body) {
-			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
+			return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
 		}
 	}
 
@@ -956,7 +956,7 @@ func scanTypeSwitchStmtGuards(
 		canMerge := !hasSwitchBreak(s.Body)
 		exits, fallthroughFacts, hasDefault := scanCaseClauses(ctx, s.Body.List, swFacts, nil, false)
 		if canMerge {
-			return mergeSwitchCaseExits(fallthroughFacts, exits, hasDefault)
+			return mergeSwitchCaseExits(ctx.paths, fallthroughFacts, exits, hasDefault)
 		}
 	}
 
@@ -972,6 +972,7 @@ func scanTypeSwitchStmtGuards(
 }
 
 func mergeSwitchCaseExits(
+	paths *pathTable,
 	swFacts map[pathID]ptrFacts,
 	nonExiting []map[pathID]ptrFacts,
 	hasDefault bool,
@@ -984,7 +985,7 @@ func mergeSwitchCaseExits(
 	}
 	merged := nonExiting[0]
 	for _, next := range nonExiting[1:] {
-		merged = joinFacts(merged, next)
+		merged = joinFacts(paths, merged, next)
 	}
 	return merged, false
 }
@@ -1134,7 +1135,7 @@ func scanForStmtGuards(
 	}
 	merged := exitEdges[0]
 	for _, next := range exitEdges[1:] {
-		merged = joinFacts(merged, next)
+		merged = joinFacts(ctx.paths, merged, next)
 	}
 	return merged, false
 }
@@ -1253,7 +1254,7 @@ func scanCaseClauses(
 			if len(matchEdges) > 0 {
 				joined := matchEdges[0]
 				for _, next := range matchEdges[1:] {
-					joined = joinFacts(joined, next)
+					joined = joinFacts(ctx.paths, joined, next)
 				}
 				caseEntries[idx] = joined
 			}
@@ -1292,7 +1293,7 @@ func scanCaseClauses(
 
 		caseFacts := entryFacts
 		if prevFallthrough != nil {
-			caseFacts = joinFacts(entryFacts, prevFallthrough)
+			caseFacts = joinFacts(ctx.paths, entryFacts, prevFallthrough)
 		}
 
 		pushedFallthrough := false
@@ -1379,7 +1380,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
 	if reason := classifyGuardIneligibility(ctx, targetPath, initialAliases, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
 		switch reason {
-		case unsupportedUntrackedControlFlow, unsupportedNonInheritableClosureOnlyDeref:
+		case unsupportedUntrackedControlFlow, unsupportedNonInheritableClosureOnlyDeref, unsupportedUnclassifiedUse:
 			ctx.recordUnsupported(reason)
 		default:
 			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{

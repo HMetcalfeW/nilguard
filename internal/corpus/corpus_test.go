@@ -2534,6 +2534,29 @@ func TestOptInLocalCorpus(t *testing.T) {
 			}
 			t.Logf("guard-deletion recall (%s): total=%d detected=%d missed=%d conflicts=%d errors=%d ineligible=%d unsupported=%d (%v) rate=%.2f",
 				spec.Name, recallRep.TotalGuards, recallRep.Detected, recallRep.Missed, recallRep.BaselineConflicts, recallRep.Errors, recallRep.Ineligible, recallRep.Unsupported, recallRep.UnsupportedByReason, recallRep.RecallRate)
+			if n := recallRep.UnsupportedByReason[unsupportedUnclassifiedUse]; n != 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d unclassified-use unsupported guard(s), want 0 (all=%v)",
+					spec.Name, n, recallRep.UnsupportedByReason)
+			}
+			if n := recallRep.UnsupportedByReason[unsupportedNonInheritableClosureOnlyDeref]; n != 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d non-inheritable-closure-only-deref unsupported guard(s), want 0 (all=%v)",
+					spec.Name, n, recallRep.UnsupportedByReason)
+			}
+			if n := recallRep.UnsupportedByReason[unsupportedUntrackedControlFlow]; n != 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d untracked-control-flow unsupported guard(s), want 0 (all=%v)",
+					spec.Name, n, recallRep.UnsupportedByReason)
+			}
+			maxUnsupportedByRepo := map[string]int{
+				"chi":                3,
+				"pgx":                3,
+				"connect-go":         14,
+				"controller-runtime": 18,
+				"cobra":              5,
+			}
+			if maxAllowed, ok := maxUnsupportedByRepo[spec.Name]; ok && recallRep.Unsupported > maxAllowed {
+				t.Errorf("RunGuardDeletionPackages(%s) unsupported=%d exceeds upper bound %d (%v)",
+					spec.Name, recallRep.Unsupported, maxAllowed, recallRep.UnsupportedByReason)
+			}
 			if recallRep.TotalGuards == 0 {
 				t.Errorf("RunGuardDeletionPackages(%s) found 0 eligible guards (ineligible=%d, unsupported=%d)",
 					spec.Name, recallRep.Ineligible, recallRep.Unsupported)
