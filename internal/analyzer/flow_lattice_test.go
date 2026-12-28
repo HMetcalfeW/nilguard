@@ -2461,6 +2461,98 @@ func genAny[T any](x T)                  { _ = x }
 	}
 }
 
+func TestTypeMayBeFunc(t *testing.T) {
+	src := `package functypes
+
+type NamedSeq func(func() bool)
+type AliasSeq = func(func() bool)
+type AliasNamedSeq = NamedSeq
+type NamedSeqConstraint interface {
+	NamedSeq
+}
+type UnionFuncSliceConstraint interface {
+	~func(func() bool) | []int
+}
+type UnionSliceFuncConstraint interface {
+	[]int | ~func(func() bool)
+}
+type SliceConstraint interface {
+	~[]int
+}
+
+var (
+	vInt   int
+	vSlice []int
+	vCh    chan int
+	vAny   any
+	vFn    func(func() bool)
+	vNFn   NamedSeq
+	vAFn   AliasSeq
+	vANFn  AliasNamedSeq
+)
+
+func genTilde[Seq ~func(func() bool)](seq Seq)             { _ = seq }
+func genUnionFuncFirst[Seq UnionFuncSliceConstraint](s Seq) { _ = s }
+func genUnionFuncLast[Seq UnionSliceFuncConstraint](s Seq)  { _ = s }
+func genNamed[Seq NamedSeqConstraint](seq Seq)              { _ = seq }
+func genDirect[Seq func(func() bool)](seq Seq)              { _ = seq }
+func genSlice[S SliceConstraint](s S)                       { _ = s }
+func genAny[T any](x T)                                     { _ = x }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "functypes.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("functypes", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+	varType := func(name string) types.Type {
+		t.Helper()
+		obj := pkg.Scope().Lookup(name)
+		if obj == nil {
+			t.Fatalf("missing symbol %q", name)
+		}
+		return obj.Type()
+	}
+	paramType := func(fnName string) types.Type {
+		t.Helper()
+		sig := varType(fnName).(*types.Signature)
+		return sig.TypeParams().At(0)
+	}
+
+	tests := []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{name: "nil", typ: nil, want: false},
+		{name: "int", typ: varType("vInt"), want: false},
+		{name: "slice", typ: varType("vSlice"), want: false},
+		{name: "chan", typ: varType("vCh"), want: false},
+		{name: "any", typ: varType("vAny"), want: false},
+		{name: "func", typ: varType("vFn"), want: true},
+		{name: "named func", typ: varType("vNFn"), want: true},
+		{name: "alias func", typ: varType("vAFn"), want: true},
+		{name: "alias named func", typ: varType("vANFn"), want: true},
+		{name: "type param tilde func", typ: paramType("genTilde"), want: true},
+		{name: "type param union func first", typ: paramType("genUnionFuncFirst"), want: true},
+		{name: "type param union func last", typ: paramType("genUnionFuncLast"), want: true},
+		{name: "type param named func", typ: paramType("genNamed"), want: true},
+		{name: "type param direct func", typ: paramType("genDirect"), want: true},
+		{name: "type param slice", typ: paramType("genSlice"), want: false},
+		{name: "type param any", typ: paramType("genAny"), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := typeMayBeFunc(tc.typ); got != tc.want {
+				t.Errorf("typeMayBeFunc(%v) = %v, want %v", tc.typ, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if !mayReturn(nil, nil) {
 		t.Error("mayReturn(nil, nil) should be true")
@@ -2489,7 +2581,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
 		t.Error("assert helpers should return false/nil for nil")
 	}
-	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || (*funcFlow)(nil).implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || typeMayBeChan(nil) || typeMayBeFunc(nil) || (&funcFlow{}).isRangeOverFunc(nil) || (&funcFlow{}).isRangeOverChan(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || (*funcFlow)(nil).implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {

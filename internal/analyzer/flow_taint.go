@@ -1002,12 +1002,18 @@ func (f *funcFlow) isRangeOverFunc(rs *ast.RangeStmt) bool {
 	if rs == nil || rs.X == nil {
 		return false
 	}
-	t := f.info.TypeOf(rs.X)
+	return typeMayBeFunc(f.info.TypeOf(rs.X))
+}
+
+// typeMayBeFunc reports whether t is a function type or a generic type
+// parameter whose constraint type set includes a function type.
+func typeMayBeFunc(t types.Type) bool {
 	if t == nil {
 		return false
 	}
-	if _, isTP := t.(*types.TypeParam); isTP {
-		return false
+	t = types.Unalias(t)
+	if tp, isTP := t.(*types.TypeParam); isTP {
+		return typeParamMatchesAnyTerm(tp, typeMayBeFunc)
 	}
 	_, ok := t.Underlying().(*types.Signature)
 	return ok

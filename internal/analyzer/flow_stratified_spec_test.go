@@ -1541,3 +1541,451 @@ func fix8NestedNoLintIIFE(p1, p2, p3 *T) {
 	}
 	runFlowPackageBothModes(t, files, "review8")
 }
+
+func TestPR12Review9Fixes(t *testing.T) {
+	files := map[string]string{
+		"review9/review9.go": `package review9
+
+type S struct {
+	X int
+}
+
+var cur *S
+
+func getPtr() *S { return nil }
+
+// --- Fix #1: getIIFEEntry propagates mutatedOrAddrTakenObjs into sub.childKills ---
+
+func iifeDepth1OuterWriteHardAndKnownNil(register func(func()), fire func(), ready <-chan struct{}, other *S) {
+	var p *S
+	func() {
+		register(func() {
+			if p == nil {
+				return
+			}
+			fire()
+			if p == nil {
+				_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+			}
+		})
+	}()
+	p = getPtr()
+
+	var q *S
+	func() {
+		register(func() {
+			if q == nil {
+				<-ready
+				if q != nil {
+					_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+				}
+			}
+		})
+	}()
+	q = getPtr()
+}
+
+func iifeDepth1SiblingClosureWriteHardAndKnownNil(register func(func()), fire func(), ready <-chan struct{}, other *S) {
+	var p *S
+	register(func() { p = getPtr() })
+	func() {
+		register(func() {
+			if p == nil {
+				return
+			}
+			fire()
+			if p == nil {
+				_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+			}
+		})
+	}()
+
+	var q *S
+	register(func() { q = getPtr() })
+	func() {
+		register(func() {
+			if q == nil {
+				<-ready
+				if q != nil {
+					_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+				}
+			}
+		})
+	}()
+}
+
+func iifeDepth2OuterWriteHardAndKnownNil(register func(func()), fire func(), ready <-chan struct{}, other *S) {
+	var p *S
+	func() {
+		func() {
+			register(func() {
+				if p == nil {
+					return
+				}
+				fire()
+				if p == nil {
+					_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+				}
+			})
+		}()
+	}()
+	p = getPtr()
+
+	var q *S
+	func() {
+		func() {
+			register(func() {
+				if q == nil {
+					<-ready
+					if q != nil {
+						_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+					}
+				}
+			})
+		}()
+	}()
+	q = getPtr()
+}
+
+func iifeDepth2SiblingClosureWriteHardAndKnownNil(register func(func()), fire func(), ready <-chan struct{}, other *S) {
+	var p *S
+	register(func() { p = getPtr() })
+	func() {
+		func() {
+			register(func() {
+				if p == nil {
+					return
+				}
+				fire()
+				if p == nil {
+					_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+				}
+			})
+		}()
+	}()
+
+	var q *S
+	register(func() { q = getPtr() })
+	func() {
+		func() {
+			register(func() {
+				if q == nil {
+					<-ready
+					if q != nil {
+						_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+					}
+				}
+			})
+		}()
+	}()
+}
+
+func iifeInsideClosurePropagatesOuterMutated(register func(func()), fire func(), ready <-chan struct{}, other *S) {
+	var p *S
+	register(func() {
+		func() {
+			register(func() {
+				if p == nil {
+					return
+				}
+				fire()
+				if p == nil {
+					_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+				}
+			})
+		}()
+	})
+	p = getPtr()
+
+	var q *S
+	register(func() {
+		func() {
+			register(func() {
+				if q == nil {
+					<-ready
+					if q != nil {
+						_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+					}
+				}
+			})
+		}()
+	})
+	q = getPtr()
+}
+
+func iifeGoAndDeferNestedClosuresOuterWrite(fire func(), ready <-chan struct{}, other1, other2 *S) {
+	var p1, q1, p2, q2 *S
+	func() {
+		go func() {
+			if p1 == nil {
+				return
+			}
+			fire()
+			if p1 == nil {
+				_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+			}
+		}()
+		go func() {
+			if q1 == nil {
+				<-ready
+				if q1 != nil {
+					_ = other1.X // want "pointer \"other1\" is used in this function but never nil-checked"
+				}
+			}
+		}()
+		defer func() {
+			if p2 == nil {
+				return
+			}
+			fire()
+			if p2 == nil {
+				_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+			}
+		}()
+		defer func() {
+			if q2 == nil {
+				<-ready
+				if q2 != nil {
+					_ = other2.X // want "pointer \"other2\" is used in this function but never nil-checked"
+				}
+			}
+		}()
+	}()
+	p1 = getPtr()
+	q1 = getPtr()
+	p2 = getPtr()
+	q2 = getPtr()
+}
+
+func iifeReadOnlyCapturePositiveControls(p, other *S, register func(func()), fire func(), ready <-chan struct{}) {
+	// Read-only captured p (never mutated anywhere) preserves hardProvenNonNil and knownNil
+	// inside nested closures at both depth 1 and depth 2 -> 0 diagnostics.
+	func() {
+		register(func() {
+			if p == nil {
+				return
+			}
+			fire()
+			if p == nil {
+				_ = p.X
+			}
+		})
+	}()
+	func() {
+		func() {
+			register(func() {
+				if p == nil {
+					<-ready
+					if p != nil {
+						_ = other.X
+					}
+				}
+			})
+		}()
+	}()
+
+	// Direct synchronous IIFE itself (no nested async closure) still preserves hardProvenNonNil
+	// when outer body mutates q later -> 0 diagnostics.
+	var q *S
+	func() {
+		if q == nil {
+			return
+		}
+		fire()
+		if q == nil {
+			_ = q.X
+		}
+	}()
+	q = getPtr()
+}
+
+// --- Fix #2: isRangeOverFunc supports *types.TypeParam with func / union terms ---
+
+type SeqA func(func() bool)
+type SeqB func(func() bool)
+
+func Each[Seq ~func(func() bool)](seq Seq, q *S) {
+	if cur == nil {
+		for range seq {
+			if q != cur {
+				_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+			}
+		}
+	}
+}
+
+func EachUnion[Seq SeqA | SeqB](seq Seq, q *S) {
+	if cur == nil {
+		for range seq {
+			if q != cur {
+				_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+			}
+		}
+	}
+}
+
+func genericSeqEscapedLocalEntryBackEdgeExit[Seq ~func(func() bool)](seq Seq, register func(func()), other1, other2, other3, other4 *S) {
+	// Entry + back-edge hardProvenNonNil demotion -> NG004.
+	var pHard *S
+	register(func() { pHard = getPtr() })
+	pHard = &S{}
+	for range seq {
+		if pHard == nil {
+			_ = pHard.X // want "pointer \"pHard\" has a nil check that may not cover this use"
+		}
+		pHard = &S{}
+	}
+
+	// Normal exit hardProvenNonNil demotion -> NG004.
+	var pExit *S
+	register(func() { pExit = getPtr() })
+	pExit = &S{}
+	for range seq {
+		pExit = &S{}
+	}
+	if pExit == nil {
+		_ = pExit.X // want "pointer \"pExit\" has a nil check that may not cover this use"
+	}
+
+	// Break exit (KindRangeDone after yield returns false) hardProvenNonNil demotion -> NG004.
+	var pBreakHard *S
+	register(func() { pBreakHard = getPtr() })
+	pBreakHard = &S{}
+	for range seq {
+		pBreakHard = &S{}
+		break
+	}
+	if pBreakHard == nil {
+		_ = pBreakHard.X // want "pointer \"pBreakHard\" has a nil check that may not cover this use"
+	}
+
+	// Entry knownNil clearing -> NG001 on other1.
+	var pNilEntry *S
+	register(func() { pNilEntry = getPtr() })
+	pNilEntry = nil
+	for range seq {
+		if pNilEntry != nil {
+			_ = other1.X // want "pointer \"other1\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Back-edge knownNil clearing -> NG001 on other2.
+	var pNilBack *S
+	register(func() { pNilBack = getPtr() })
+	pNilBack = nil
+	for range seq {
+		if pNilBack != nil {
+			_ = other2.X // want "pointer \"other2\" is used in this function but never nil-checked"
+		}
+		pNilBack = nil
+	}
+
+	// Normal exit knownNil clearing -> NG001 on other3.
+	var pNilExit *S
+	register(func() { pNilExit = getPtr() })
+	pNilExit = nil
+	for range seq {
+		pNilExit = nil
+	}
+	if pNilExit != nil {
+		_ = other3.X // want "pointer \"other3\" is used in this function but never nil-checked"
+	}
+
+	// Break exit (KindRangeDone) knownNil clearing -> NG001 on other4.
+	var pBreakNil *S
+	register(func() { pBreakNil = getPtr() })
+	pBreakNil = nil
+	for range seq {
+		pBreakNil = nil
+		break
+	}
+	if pBreakNil != nil {
+		_ = other4.X // want "pointer \"other4\" is used in this function but never nil-checked"
+	}
+}
+
+func genericUnionEscapedLocalDemotion[Seq SeqA | SeqB](seq Seq, register func(func()), other *S) {
+	var p *S
+	register(func() { p = getPtr() })
+	p = &S{}
+	for range seq {
+		if p == nil {
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		}
+	}
+
+	var q *S
+	register(func() { q = getPtr() })
+	q = nil
+	for range seq {
+	}
+	if q != nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+}
+
+func genericSliceNegativeControl[Slice ~[]int](xs Slice, register func(func()), other *S) {
+	var p *S
+	register(func() { p = getPtr() })
+	p = &S{}
+	for range xs {
+		if p == nil {
+			_ = p.X
+		}
+	}
+	if p == nil {
+		_ = p.X
+	}
+
+	var q *S
+	register(func() { q = getPtr() })
+	q = nil
+	for range xs {
+		if q != nil {
+			_ = other.X
+		}
+	}
+	if q != nil {
+		_ = other.X
+	}
+}
+
+func genericSeqInvokedClosureTaint[Seq ~func(func() bool)](other *S) {
+	p := &S{}
+	seq := Seq(func(yield func() bool) {
+		p = nil
+		yield()
+	})
+	for range seq {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	var q *S
+	seqSet := Seq(func(yield func() bool) {
+		q = &S{}
+		yield()
+	})
+	for range seqSet {
+		if q != nil {
+			_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func genericSeqUnescapedLocalControl[Seq ~func(func() bool)](seq Seq, other *S) {
+	p := &S{}
+	for range seq {
+		if p == nil {
+			_ = p.X
+		}
+	}
+	var q *S
+	for range seq {
+		if q != nil {
+			_ = other.X
+		}
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review9")
+}

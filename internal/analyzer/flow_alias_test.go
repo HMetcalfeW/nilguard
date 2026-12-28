@@ -2565,6 +2565,58 @@ func genericSliceRangePreservesEscapedKnownNil[T ~[]int](xs T, q *S) {
 	}
 }
 
+type NamedSeq func(func() bool)
+type NamedSeqAlt func(func() bool)
+
+type NamedSeqConstraint interface {
+	NamedSeq
+}
+
+func genericFuncRangeClearsEscapedKnownNil[Seq ~func(func(int) bool)](seq Seq, q1, q2 *S) {
+	if cur == nil {
+		for v := range seq {
+			_ = v
+			if q1 != cur {
+				_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+			}
+		}
+	}
+	if cur == nil {
+		for range seq {
+		}
+		if q2 != cur {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func genericUnionFuncRangeClearsEscapedKnownNil[Seq NamedSeq | NamedSeqAlt](seq Seq, q1, q2 *S) {
+	if cur == nil {
+		for range seq {
+			if q1 != cur {
+				_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+			}
+		}
+	}
+	if cur == nil {
+		for range seq {
+		}
+		if q2 != cur {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+}
+
+func genericNamedFuncRangeClearsEscapedKnownNil[Seq NamedSeqConstraint](seq Seq, q *S) {
+	if cur == nil {
+		for range seq {
+			if q != cur {
+				_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+			}
+		}
+	}
+}
+
 func closureWrittenLocalClearedOnCall(register func(func()), fire func(), q *S) {
 	var p *S
 	register(func() { p = &S{} })

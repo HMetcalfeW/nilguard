@@ -74,6 +74,10 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	}
 	for obj := range f.enclosingMutatedObjs {
 		sub.recordEnclosingMutatedObj(obj)
+		sub.recordMutatedOrAddrTakenObj(obj)
+	}
+	for obj := range f.mutatedOrAddrTakenObjs {
+		sub.recordMutatedOrAddrTakenObj(obj)
 	}
 	if f.isFuncLit {
 		sub.isFuncLit = true
