@@ -211,6 +211,11 @@ func collectHolderSubtreeAt(state flowState, q holderKey, baseSuffix string, fla
 				snap.addTaint(suffixFor(k), holderTaint{mut: bs})
 			}
 		}
+		for k, bs := range state.holderErrorsAsWrites {
+			if k.overlaps(q) {
+				snap.addTaint(suffixFor(k), holderTaint{errorsAsWrites: bs})
+			}
+		}
 		for k, bs := range state.holderNonNilWrites {
 			if k.overlaps(q) {
 				snap.addTaint(suffixFor(k), holderTaint{nonNilWrites: bs})

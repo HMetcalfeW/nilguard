@@ -154,6 +154,7 @@ func (fp *taintFixpoint) addStarWrite(id pathID) {
 
 func (fp *taintFixpoint) absorb(src holderTaint) {
 	fp.out.mut.union(src.mut)
+	fp.out.errorsAsWrites.union(src.errorsAsWrites)
 	fp.out.nonNilWrites.union(src.nonNilWrites)
 	src.refs.forEach(fp.addRef)
 	src.retRefs.forEach(func(id pathID) {
@@ -162,9 +163,10 @@ func (fp *taintFixpoint) absorb(src holderTaint) {
 	src.starWrites.forEach(fp.addStarWrite)
 	if len(src.writes) > 0 {
 		if fp.isLocalMode && fp.cfg.writeDepth <= 0 {
-			var cMut, cNNW, cRefs, cRetRefs, cStarWrites bitSet
-			collapseWritesInto(&cMut, &cNNW, &cRefs, &cRetRefs, &cStarWrites, src.writes)
+			var cMut, cEA, cNNW, cRefs, cRetRefs, cStarWrites bitSet
+			collapseWritesInto(&cMut, &cEA, &cNNW, &cRefs, &cRetRefs, &cStarWrites, src.writes)
 			fp.out.mut.union(cMut)
+			fp.out.errorsAsWrites.union(cEA)
 			fp.out.nonNilWrites.union(cNNW)
 			cRefs.forEach(fp.addRef)
 			cRetRefs.forEach(func(id pathID) {
@@ -373,10 +375,10 @@ func (f *funcFlow) resolveSelfWrittenTaint(t holderTaint, written closureWriteMa
 }
 
 func (f *funcFlow) killIndirectWrite(lhs, rhs ast.Expr, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
-	f.killIndirectWriteWithAddrState(lhs, rhs, *state, state, ec, killed)
+	f.killIndirectWriteWithAddrState(lhs, rhs, *state, nil, state, ec, killed)
 }
 
-func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState flowState, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
+func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState flowState, rhsMutated map[types.Object]bool, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
 	if len(f.addrTakenObjs) == 0 {
 		return
 	}
@@ -388,7 +390,22 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 	if elemType == nil {
 		return
 	}
-	guaranteedNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
+	hardOnly := ec != nil && ec.hardOnly
+	rhsHardNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
+	rhsSoftNonNil := false
+	if !rhsHardNonNil && rhs != nil && addrState.reachable {
+		if srcID := unwrapPtrIdentForCopy(f.info, rhs); srcID != nil {
+			if srcObj := f.info.ObjectOf(srcID); srcObj != nil && !rhsMutated[srcObj] {
+				if srcPID, ok := f.paths.lookupVar(srcObj); ok {
+					if addrState.isHardProvenNonNil(srcPID) {
+						rhsHardNonNil = true
+					} else if !hardOnly && addrState.nonNil.has(srcPID) {
+						rhsSoftNonNil = true
+					}
+				}
+			}
+		}
+	}
 	var rhsTaint holderTaint
 	var rhsAddrs bitSet
 	if f.canHoldClosure(elemType) && rhs != nil {
@@ -411,11 +428,15 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 		if !rhsAddrs.isEmpty() && f.canHoldAddr(obj.Type()) {
 			state.addAddrHolders(holderKey{root: obj}, rhsAddrs)
 		}
-		if isPointerType(obj.Type()) && guaranteedNonNil {
-			// Assigning a guaranteed non-nil pointer (e.g. *pp = &S{}) cannot
-			// turn a non-nil pointer into nil, but it can turn a previously nil
-			// pointer into non-nil: clear knownNil and stale links without
-			// setting nonNil, plus any companion errLinks keyed by obj.
+		if isPointerType(obj.Type()) && (rhsHardNonNil || rhsSoftNonNil) {
+			// Assigning a non-nil pointer (e.g. *pp = &S{} or *pp = q where q is
+			// hard-proven or policy-trusted non-nil in addrState) cannot turn a
+			// non-nil pointer into nil, but it can turn a previously nil pointer
+			// into non-nil: clear knownNil and stale links without setting nonNil,
+			// plus any companion errLinks keyed by obj. When the RHS is only
+			// policy-trusted (rhsSoftNonNil in Phase 1b), demote hardProvenNonNil
+			// (and proven links) on obj to policyTrusted while preserving
+			// policyTrusted and postReportNonNil.
 			if ec != nil && ec.recordedMut != nil {
 				ec.recordedMut[obj] = true
 			}
@@ -424,6 +445,11 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 			}
 			if pid, ok := f.paths.lookupVar(obj); ok {
 				state.clearKnownNilOnPossibleNonNilWrite(pid)
+				if rhsSoftNonNil {
+					var target bitSet
+					target.set(pid)
+					state.demoteEscapedProven(target, false)
+				}
 			}
 			delete(state.errLinks, obj)
 			return
@@ -818,6 +844,13 @@ func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map
 			}
 			return true
 		},
+		onErrorsAsTarget: func(targetID *ast.Ident) bool {
+			if obj := f.info.ObjectOf(targetID); obj != nil && targets[obj] {
+				found = true
+				return false
+			}
+			return true
+		},
 		onHeldSet: func(held bitSet) bool {
 			for obj := range targets {
 				if id, ok := f.mutVars.lookupVar(obj); ok && held.has(id) {
@@ -846,6 +879,7 @@ func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, ec *ev
 	}
 	expanded := f.expandInvokedTaint(taint, *state)
 	f.killMutatedSet(expanded.mut, state, ec, recorded)
+	f.demoteErrorsAsSet(expanded.errorsAsWrites, state, ec, recorded)
 	f.clearKnownNilSet(expanded.nonNilWrites, state, ec, recorded)
 	f.applyExpandedWrites(expanded.writes, state)
 }
@@ -903,7 +937,7 @@ func (f *funcFlow) applyExpandedWrites(writes closureWriteMap, state *flowState)
 	}
 }
 
-func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
+func (f *funcFlow) demoteErrorsAsSet(bs bitSet, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
 	if bs.isEmpty() {
 		return
 	}
@@ -922,6 +956,29 @@ func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, ec *evalCtx, re
 		if pid, ok := f.paths.lookupVar(obj); ok {
 			state.demoteOnErrorsAs(pid, hardOnly)
 		}
+		delete(state.errLinks, obj)
+	})
+}
+
+func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
+	if bs.isEmpty() {
+		return
+	}
+	bs.forEach(func(id pathID) {
+		obj := f.mutVars.objOf(id)
+		if obj == nil {
+			return
+		}
+		if ec != nil && ec.recordedMut != nil {
+			ec.recordedMut[obj] = true
+		}
+		if recorded != nil {
+			recorded[obj] = true
+		}
+		if pid, ok := f.paths.lookupVar(obj); ok {
+			state.clearKnownNilOnPossibleNonNilWrite(pid)
+		}
+		delete(state.errLinks, obj)
 	})
 }
 
@@ -1067,6 +1124,7 @@ func (f *funcFlow) collectExprTaint(expr ast.Expr, state flowState, out *holderT
 				return true
 			}
 			out.mut.union(f.closureMutates[x])
+			out.errorsAsWrites.union(f.closureErrorsAsWrites[x])
 			out.nonNilWrites.union(f.closureNonNilWrites[x])
 			out.refs.union(f.closureRefs[x])
 			out.retRefs.union(f.closureRetRefs[x])
@@ -1153,6 +1211,8 @@ func (f *funcFlow) expandInvokedTaint(taint holderTaint, state flowState) holder
 	if !out.starWrites.isEmpty() {
 		out = out.clone()
 		f.resolveStarWrites(out.starWrites, state, out.writes, &out.mut, &out.nonNilWrites)
+		out.errorsAsWrites.andNot(out.mut)
+		out.nonNilWrites.andNot(out.errorsAsWrites)
 	}
 	return out
 }
@@ -1283,6 +1343,7 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 	hasLocal := f.hasHolderAddr ||
 		len(f.addrTakenObjs) > 0 ||
 		len(f.closureMutates) > 0 ||
+		len(f.closureErrorsAsWrites) > 0 ||
 		len(f.closureNonNilWrites) > 0 ||
 		len(f.closureRefs) > 0 ||
 		len(f.closureRetRefs) > 0 ||

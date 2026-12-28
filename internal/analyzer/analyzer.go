@@ -188,7 +188,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 			funcLit = fl
 			parentKills = enclosingKills[fl]
 		}
-		res := checkFuncWithCache(pass, body, cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills, funcLit)
+		res := checkFuncWithCache(pass, body, funcType(n), cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills, funcLit)
 		pending = append(pending, res.diags...)
 		if res.childKills != nil {
 			for _, child := range res.childLits {
@@ -222,6 +222,17 @@ func funcBody(n ast.Node) *ast.BlockStmt {
 		return fn.Body
 	case *ast.FuncLit:
 		return fn.Body
+	default:
+		return nil
+	}
+}
+
+func funcType(n ast.Node) *ast.FuncType {
+	switch fn := n.(type) {
+	case *ast.FuncDecl:
+		return fn.Type
+	case *ast.FuncLit:
+		return fn.Type
 	default:
 		return nil
 	}

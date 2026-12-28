@@ -334,14 +334,15 @@ func peelBoolNegation(info *types.Info, expr ast.Expr) (ast.Expr, bool) {
 }
 
 func (f *funcFlow) captureErrorsAsRestore(state flowState, pid pathID, hardOnly bool) errorsAsRestore {
-	escaped := f.pkgAndAddrTakenKnownNilTargets.has(pid)
+	canBecomeNil := f.escapedProvenDemoteTargets.has(pid)
+	canBecomeNonNil := f.pkgAndAddrTakenKnownNilTargets.has(pid)
 	r := errorsAsRestore{
 		target:           pid,
-		hardProvenNonNil: !escaped && state.isHardProvenNonNil(pid),
-		knownNil:         !escaped && state.knownNil.has(pid),
+		hardProvenNonNil: !canBecomeNil && state.isHardProvenNonNil(pid),
+		knownNil:         !canBecomeNonNil && state.knownNil.has(pid),
 	}
 	if !hardOnly {
-		r.policyTrusted = state.policyTrusted.has(pid) || (escaped && state.nonNil.has(pid))
+		r.policyTrusted = state.policyTrusted.has(pid) || (canBecomeNil && state.nonNil.has(pid))
 		r.postReportNonNil = state.postReportNonNil.has(pid)
 		r.priorNilCheck = state.priorNilCheck.has(pid)
 	}
@@ -423,7 +424,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, ec *evalCtx, record
 			pre := state.clone()
 			rec := recorded
 			var localMut map[types.Object]bool
-			if !pre.policyTrusted.isEmpty() {
+			if !pre.policyTrusted.isEmpty() || !pre.postReportNonNil.isEmpty() {
 				localMut = make(map[types.Object]bool)
 				rec = localMut
 			}
@@ -436,6 +437,7 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, ec *evalCtx, record
 			*state = meetFlowState(t, fl)
 			if localMut != nil {
 				f.restoreUnmutatedPolicyTrusted(pre, state, localMut)
+				f.restoreUnmutatedPostReportNonNil(pre, state, localMut)
 			}
 			return
 		}

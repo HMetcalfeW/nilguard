@@ -48,18 +48,20 @@ func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
 	}
 
 	parent := &funcFlow{
-		paths:               newPathTable(),
-		mutVars:             newPathTable(),
-		refKeys:             newHolderKeyTable(),
-		closureMutates:      make(map[*ast.FuncLit]bitSet),
-		closureNonNilWrites: make(map[*ast.FuncLit]bitSet),
+		paths:                 newPathTable(),
+		mutVars:               newPathTable(),
+		refKeys:               newHolderKeyTable(),
+		closureMutates:        make(map[*ast.FuncLit]bitSet),
+		closureErrorsAsWrites: make(map[*ast.FuncLit]bitSet),
+		closureNonNilWrites:   make(map[*ast.FuncLit]bitSet),
 	}
 	sub := &funcFlow{
-		paths:               newPathTable(),
-		mutVars:             newPathTable(),
-		refKeys:             newHolderKeyTable(),
-		closureMutates:      make(map[*ast.FuncLit]bitSet),
-		closureNonNilWrites: make(map[*ast.FuncLit]bitSet),
+		paths:                 newPathTable(),
+		mutVars:               newPathTable(),
+		refKeys:               newHolderKeyTable(),
+		closureMutates:        make(map[*ast.FuncLit]bitSet),
+		closureErrorsAsWrites: make(map[*ast.FuncLit]bitSet),
+		closureNonNilWrites:   make(map[*ast.FuncLit]bitSet),
 	}
 
 	pID := sub.mutVars.internVar(outerP)
@@ -135,6 +137,7 @@ func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
 		}
 	}
 	checkNoLocalKeys("holderMutates", state.holderMutates)
+	checkNoLocalKeys("holderErrorsAsWrites", state.holderErrorsAsWrites)
 	checkNoLocalKeys("holderNonNilWrites", state.holderNonNilWrites)
 	checkNoLocalKeys("holderRefs", state.holderRefs)
 	checkNoLocalKeys("holderRetRefs", state.holderRetRefs)

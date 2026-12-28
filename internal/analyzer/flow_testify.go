@@ -188,6 +188,9 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 	if !preCond.policyTrusted.isEmpty() {
 		f.restoreUnmutatedPolicyTrusted(preCond, &postTarget, condMut)
 	}
+	if !preCond.postReportNonNil.isEmpty() {
+		f.restoreUnmutatedPostReportNonNil(preCond, &postTarget, condMut)
+	}
 	postMut := make(map[types.Object]bool)
 	f.evalUnsequencedExprs(postArgs, &postTarget, ec, postMut)
 	if recorded != nil {
@@ -202,19 +205,33 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 	// a pointer that was non-nil before targetArg, re-check unsequenced derefs
 	// in targetArg against those kills (Go does not sequence plain derefs in
 	// targetArg before sibling calls in postArgs).
-	if ec != nil && (ec.emit || ec.trackPanicDerefs) && !f.exprHasSequencedOp(targetArg) && len(postMut) > 0 {
+	if ec != nil && (ec.emit || ec.trackPanicDerefs) && !f.exprHasSequencedOp(targetArg) {
 		var killedPre flowState
 		hasKilled := false
-		for obj := range postMut {
-			if pid, ok := f.paths.lookupVar(obj); ok &&
-				(preCond.nonNil.has(pid) || preCond.postReportNonNil.has(pid)) &&
-				!postTarget.nonNil.has(pid) && !postTarget.postReportNonNil.has(pid) {
-				if !hasKilled {
-					killedPre = preCond.clone()
-					hasKilled = true
-				}
-				f.killVar(&killedPre, obj, nil)
+		killOnPre := func(obj types.Object) {
+			if !hasKilled {
+				killedPre = preCond.clone()
+				hasKilled = true
 			}
+			f.killVar(&killedPre, obj, nil)
+		}
+		if ec.emit && len(postMut) > 0 {
+			for obj := range postMut {
+				if pid, ok := f.paths.lookupVar(obj); ok &&
+					(preCond.nonNil.has(pid) || preCond.postReportNonNil.has(pid)) &&
+					!postTarget.nonNil.has(pid) && !postTarget.postReportNonNil.has(pid) {
+					killOnPre(obj)
+				}
+			}
+		}
+		if ec.trackPanicDerefs && !preCond.provenNonNil().isEmpty() {
+			lostHard := preCond.provenNonNil()
+			lostHard.andNot(postTarget.provenNonNil())
+			lostHard.forEach(func(pid pathID) {
+				if obj := f.paths.objOf(pid); obj != nil {
+					killOnPre(obj)
+				}
+			})
 		}
 		if hasKilled {
 			recheckEC := &evalCtx{

@@ -39,9 +39,11 @@ type funcFlow struct {
 	addrTakenSet                   map[types.Object]bool
 	syncIIFELits                   map[*ast.FuncLit]bool
 	closureWrittenSet              map[types.Object]bool
+	closureMayNilSet               map[types.Object]bool
 	enclosingMutatedObjs           map[types.Object]bool
 	mutatedOrAddrTakenObjs         map[types.Object]bool
 	pkgAndAddrTakenKnownNilTargets bitSet
+	escapedProvenDemoteTargets     bitSet
 	escapedBoolObjs                map[types.Object]bool
 	caseToSwitch                   map[*ast.CaseClause]*ast.SwitchStmt
 	caseToTypeSwitch               map[*ast.CaseClause]*ast.TypeSwitchStmt
@@ -59,6 +61,7 @@ type funcFlow struct {
 
 	// Closure taint summaries and flow-insensitive holder state.
 	closureMutates        map[*ast.FuncLit]bitSet
+	closureErrorsAsWrites map[*ast.FuncLit]bitSet
 	closureNonNilWrites   map[*ast.FuncLit]bitSet
 	closureRefs           map[*ast.FuncLit]bitSet
 	closureRetRefs        map[*ast.FuncLit]bitSet
@@ -133,6 +136,28 @@ func (e *diagEmitter) recordChildKills(lits []*ast.FuncLit, kills *enclosingKill
 	}
 }
 
+// phase1aFeasibility records the converged frozen Phase 1a block and outgoing
+// edge feasibility so Phase 2 NG001/NG004 forward/sibling nil-check searches
+// skip dead Phase 1a branches and infeasible edges.
+type phase1aFeasibility struct {
+	blockReachable []bool
+	edgeFeasible   [][2]bool
+}
+
+func (p *phase1aFeasibility) isBlockReachable(blk *cfg.Block) bool {
+	if p == nil || blk == nil || int(blk.Index) >= len(p.blockReachable) {
+		return true
+	}
+	return p.blockReachable[blk.Index]
+}
+
+func (p *phase1aFeasibility) isEdgeFeasible(blk *cfg.Block, succIdx int) bool {
+	if p == nil || blk == nil || int(blk.Index) >= len(p.edgeFeasible) || succIdx < 0 || succIdx >= 2 {
+		return true
+	}
+	return p.edgeFeasible[blk.Index][succIdx]
+}
+
 // evalCtx holds per-transfer / per-statement mutable evaluation state threaded
 // explicitly through CFG block, statement, condition, and expression transfer
 // helpers so funcFlow remains free of ambient mutable scratch fields.
@@ -149,6 +174,7 @@ type evalCtx struct {
 	recordedMut            map[types.Object]bool
 	onIIFEUnrecoveredPanic func(flowState)
 	emitter                *diagEmitter
+	phase1a                *phase1aFeasibility
 }
 
 // enclosingKillSummary carries flow-insensitive kill summaries (address-taken
@@ -260,6 +286,7 @@ func newFuncFlow(
 		localDefs:               make(map[types.Object]bool),
 		usedVars:                make(map[types.Object]bool),
 		closureMutates:          make(map[*ast.FuncLit]bitSet),
+		closureErrorsAsWrites:   make(map[*ast.FuncLit]bitSet),
 		closureNonNilWrites:     make(map[*ast.FuncLit]bitSet),
 		closureRefs:             make(map[*ast.FuncLit]bitSet),
 		closureRetRefs:          make(map[*ast.FuncLit]bitSet),
@@ -288,6 +315,7 @@ func (f *funcFlow) newChildFuncFlow() *funcFlow {
 func checkFuncWithCache(
 	pass *analysis.Pass,
 	body *ast.BlockStmt,
+	ft *ast.FuncType,
 	cfgOpts Config,
 	noLint *noLintIndex,
 	fileIndex map[string]bool,
@@ -304,6 +332,9 @@ func checkFuncWithCache(
 	if funcLit != nil {
 		f.isFuncLit = true
 		f.recordFuncTypeDefs(funcLit.Type)
+		if ft == nil {
+			ft = funcLit.Type
+		}
 	}
 
 	if enclosing != nil {
@@ -332,6 +363,7 @@ func checkFuncWithCache(
 		f.seedEnclosingKills(enclosing, &entryState, true)
 	}
 	f.seedExternalAddrHolders(enclosing, &entryState)
+	f.seedNamedResultKnownNil(ft, &entryState)
 
 	var childKills *enclosingKillSummary
 	needSummary := len(f.directFuncLits) > 0 || (f.hasTrackedUse && (len(f.taggedSwitches) > 0 || len(f.hasNilCheck) > 0))
@@ -374,11 +406,11 @@ func checkFuncWithCache(
 		f.preds = f.buildPredecessors(g, rpo)
 		f.buildLoopReassigned(g, rpo)
 	}
-	inStates := f.solveFixpoint(g, rpo, entryState)
+	inStates, phase1a := f.solveFixpoint(g, rpo, entryState)
 
 	// Phase 2: emit diagnostics deterministically over converged states.
 	emitter := newDiagEmitter()
-	emitEC := &evalCtx{emit: true, emitter: emitter}
+	emitEC := &evalCtx{emit: true, emitter: emitter, phase1a: phase1a}
 	for _, blk := range rpo {
 		in := inStates[blk.Index]
 		if !in.reachable {
@@ -627,9 +659,11 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 
 // solvePhase1a computes the stratified Phase 1a hard-fact fixpoint over rpo
 // (excluding policyTrusted, soft companion links, check history, and
-// postReportNonNil) and freezes the converged states before Phase 1b runs.
-func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) []flowState {
+// postReportNonNil) and freezes both the converged states and block/edge
+// feasibility before Phase 1b runs.
+func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) ([]flowState, *phase1aFeasibility) {
 	inStates := make([]flowState, len(g.Blocks))
+	edgeFeasible := make([][2]bool, len(g.Blocks))
 	entryIdx := g.Blocks[0].Index
 	entry1a := entry.hardProjection()
 	inStates[entryIdx] = entry1a
@@ -651,6 +685,7 @@ func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) [
 			}
 
 			outEdges := f.transferBlock(blk, in, ec)
+			edgeFeasible[blk.Index] = [2]bool{outEdges[0].reachable, outEdges[1].reachable}
 			for i, succ := range blk.Succs {
 				edgeState := outEdges[i]
 				if !edgeState.reachable {
@@ -669,7 +704,14 @@ func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) [
 			break
 		}
 	}
-	return inStates
+	blockReachable := make([]bool, len(g.Blocks))
+	for i := range inStates {
+		blockReachable[i] = inStates[i].reachable
+	}
+	return inStates, &phase1aFeasibility{
+		blockReachable: blockReachable,
+		edgeFeasible:   edgeFeasible,
+	}
 }
 
 // solveFixpoint runs the stratified two-phase fixpoint solver per [R-JOIN]:
@@ -677,9 +719,9 @@ func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) [
 // knownNil, hard bool links, holderState), then Phase 1b solves policyTrusted,
 // soft companion links, priorNilCheck (with loop-header masking), and
 // postReportNonNil over the frozen Phase 1a states.
-func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block, entry flowState) []flowState {
-	p1a := f.solvePhase1a(g, rpo, entry)
-	return f.solvePhase1b(g, rpo, entry, p1a)
+func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block, entry flowState) ([]flowState, *phase1aFeasibility) {
+	p1a, feas := f.solvePhase1a(g, rpo, entry)
+	return f.solvePhase1b(g, rpo, entry, p1a), feas
 }
 
 func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p1a []flowState) []flowState {
@@ -1059,9 +1101,13 @@ func (f *funcFlow) dispatchEdges(blk *cfg.Block, kind blockBranchKind, state flo
 			} else {
 				out[0], out[1] = f.condEq(sw.Tag, caseExpr, token.EQL, base, ec)
 				if targets := f.switchTagEscapedTargets[caseExpr]; !targets.isEmpty() {
-					out[0].demoteEscapedProven(targets, ec.hardOnly)
+					demote := targets.clone()
+					demote.intersect(f.escapedProvenDemoteTargets)
+					if !demote.isEmpty() {
+						out[0].demoteEscapedProven(demote, ec.hardOnly)
+						out[1].demoteEscapedProven(demote, ec.hardOnly)
+					}
 					out[0].knownNil.andNot(targets)
-					out[1].demoteEscapedProven(targets, ec.hardOnly)
 					out[1].knownNil.andNot(targets)
 				}
 			}
@@ -1424,7 +1470,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 			if len(lhs) == len(rhs) {
 				rhsExpr = rhs[i]
 			}
-			f.killIndirectWriteWithAddrState(l, rhsExpr, preAssign, out, ec, lhsKilled)
+			f.killIndirectWriteWithAddrState(l, rhsExpr, preAssign, allEffects, out, ec, lhsKilled)
 		}
 	}
 
@@ -1522,6 +1568,7 @@ func (f *funcFlow) evalBoolAssignRHS(
 	facts := diffBoolOutcomeFacts(preSlot, tState, fState)
 	*out = meetFlowState(tState, fState)
 	f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
+	f.restoreUnmutatedPostReportNonNil(preSlot, out, slot)
 	if hasCopied {
 		// Preserve errorsAsRestore semantics on bool copy/negation without
 		// leaking silent knownNil into trueNilLinks/falseNilLinks (which set
@@ -1649,7 +1696,7 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 	id := baseIdentOf(in.lhs)
 	if id == nil {
 		if _, isStar := unwrapParen(in.lhs).(*ast.StarExpr); isStar {
-			f.killIndirectWriteWithAddrState(in.lhs, in.rhs, in.preAssign, out, ec, nil)
+			f.killIndirectWriteWithAddrState(in.lhs, in.rhs, in.preAssign, in.allEffects, out, ec, nil)
 		}
 		f.applyHolderSubtree(in.lhs, in.rhsSnap, out)
 		f.linkRefHolderAlias(in.lhs, in.rhs, in.clearedPrefixes, out)
@@ -1724,19 +1771,22 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				facts.falseProven = bitSet{}
 				facts.trueNil = bitSet{}
 				facts.falseNil = bitSet{}
-			} else if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
-				demote := facts.okProven.clone()
-				demote.intersect(f.pkgAndAddrTakenKnownNilTargets)
-				facts.okNonNil.union(demote)
-				facts.okProven.andNot(f.pkgAndAddrTakenKnownNilTargets)
+			} else {
+				if !f.escapedProvenDemoteTargets.isEmpty() {
+					demote := facts.okProven.clone()
+					demote.intersect(f.escapedProvenDemoteTargets)
+					facts.okNonNil.union(demote)
+					facts.okProven.andNot(f.escapedProvenDemoteTargets)
 
-				demoteFalse := facts.falseProven.clone()
-				demoteFalse.intersect(f.pkgAndAddrTakenKnownNilTargets)
-				facts.falseNonNil.union(demoteFalse)
-				facts.falseProven.andNot(f.pkgAndAddrTakenKnownNilTargets)
-
-				facts.trueNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
-				facts.falseNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
+					demoteFalse := facts.falseProven.clone()
+					demoteFalse.intersect(f.escapedProvenDemoteTargets)
+					facts.falseNonNil.union(demoteFalse)
+					facts.falseProven.andNot(f.escapedProvenDemoteTargets)
+				}
+				if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
+					facts.trueNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
+					facts.falseNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
+				}
 			}
 		}
 		if !ec.hardOnly {
@@ -1760,14 +1810,21 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				}
 			}
 		}
-		if !invalid && in.siblingHasCallOrRecv && (f.escapedBoolObjs[lhsObj] || f.pkgAndAddrTakenKnownNilTargets.has(r.target)) {
-			if ec.hardOnly {
-				invalid = true
-			} else {
-				if r.hardProvenNonNil {
-					r.hardProvenNonNil = false
-					r.policyTrusted = true
+		if !invalid && in.siblingHasCallOrRecv {
+			canBecomeNil := f.escapedBoolObjs[lhsObj] || f.escapedProvenDemoteTargets.has(r.target)
+			canBecomeNonNil := f.escapedBoolObjs[lhsObj] || f.pkgAndAddrTakenKnownNilTargets.has(r.target)
+			if canBecomeNil {
+				if ec.hardOnly {
+					invalid = true
+				} else {
+					if r.hardProvenNonNil {
+						r.hardProvenNonNil = false
+						r.policyTrusted = true
+					}
+					r.knownNil = false
+					invalid = r.isEmpty()
 				}
+			} else if canBecomeNonNil {
 				r.knownNil = false
 				invalid = r.isEmpty()
 			}
@@ -1837,6 +1894,24 @@ func (f *funcFlow) restoreUnmutatedPolicyTrusted(pre flowState, out *flowState, 
 			return
 		}
 		out.setPolicyTrustedNonNil(pid)
+	})
+}
+
+func (f *funcFlow) restoreUnmutatedPostReportNonNil(pre flowState, out *flowState, mutated map[types.Object]bool) {
+	if !out.reachable || pre.postReportNonNil.isEmpty() {
+		return
+	}
+	pre.postReportNonNil.forEach(func(pid pathID) {
+		if out.postReportNonNil.has(pid) {
+			return
+		}
+		if out.knownNil.has(pid) && !pre.knownNil.has(pid) {
+			return
+		}
+		if obj := f.paths.objOf(pid); obj != nil && mutated[obj] {
+			return
+		}
+		out.postReportNonNil.set(pid)
 	})
 }
 
@@ -2114,13 +2189,14 @@ func (f *funcFlow) clearEscapedKnownNil(state *flowState, ec *evalCtx) {
 		return
 	}
 	hardOnly := ec != nil && ec.hardOnly
-	if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
-		state.demoteEscapedProven(f.pkgAndAddrTakenKnownNilTargets, hardOnly)
-		if !state.knownNil.isEmpty() || len(state.trueNilLinks) > 0 || len(state.falseNilLinks) > 0 {
-			f.pkgAndAddrTakenKnownNilTargets.forEach(func(pid pathID) {
-				state.clearKnownNilOnPossibleNonNilWrite(pid)
-			})
-		}
+	if !f.escapedProvenDemoteTargets.isEmpty() {
+		state.demoteEscapedProven(f.escapedProvenDemoteTargets, hardOnly)
+	}
+	if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() &&
+		(!state.knownNil.isEmpty() || len(state.trueNilLinks) > 0 || len(state.falseNilLinks) > 0 || len(state.errorsAsRestores) > 0) {
+		f.pkgAndAddrTakenKnownNilTargets.forEach(func(pid pathID) {
+			state.clearKnownNilOnPossibleNonNilWrite(pid)
+		})
 	}
 	if len(f.escapedBoolObjs) > 0 {
 		state.demoteEscapedBoolLinkKeys(f.escapedBoolObjs, hardOnly)

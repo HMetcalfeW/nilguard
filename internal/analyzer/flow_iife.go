@@ -61,14 +61,16 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	})
 
 	sub := f.newChildFuncFlow()
-	if !f.cfg.DisableNoLint && f.pass != nil && f.noLint != nil && f.noLint.hasFunc(f.pass.Fset, lit) {
-		sub.suppressAllNoLint = true
-	}
+	sub.suppressAllNoLint = f.suppressAllNoLint ||
+		(!f.cfg.DisableNoLint && f.pass != nil && f.noLint != nil && f.noLint.hasFunc(f.pass.Fset, lit))
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}
 	for obj := range f.closureWrittenSet {
 		sub.recordClosureWrittenObj(obj)
+	}
+	for obj := range f.closureMayNilSet {
+		sub.recordClosureMayNilObj(obj)
 	}
 	for obj := range f.enclosingMutatedObjs {
 		sub.recordEnclosingMutatedObj(obj)
@@ -317,12 +319,14 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		subEntry = subEntry.hardProjection()
 	}
 	f.bindIIFEParams(call, lit, argState, sub, &subEntry, hardOnly)
+	sub.seedNamedResultKnownNil(lit.Type, &subEntry)
 
 	var inStates []flowState
+	var phase1a *phase1aFeasibility
 	if hardOnly {
-		inStates = sub.solvePhase1a(entry.g, entry.rpo, subEntry)
+		inStates, phase1a = sub.solvePhase1a(entry.g, entry.rpo, subEntry)
 	} else {
-		inStates = sub.solveFixpoint(entry.g, entry.rpo, subEntry)
+		inStates, phase1a = sub.solveFixpoint(entry.g, entry.rpo, subEntry)
 	}
 
 	// Emit diagnostics for direct synchronous IIFEs inline using the converged
@@ -332,7 +336,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		if sub.suppressAllNoLint {
 			ec.emitter.markHandledIIFE(lit, false)
 		} else {
-			subEmitEC := &evalCtx{emit: true, emitter: ec.emitter}
+			subEmitEC := &evalCtx{emit: true, emitter: ec.emitter, phase1a: phase1a}
 			for _, blk := range entry.rpo {
 				in := inStates[blk.Index]
 				if !in.reachable {
@@ -1657,6 +1661,7 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 			})
 		}
 		recordMutSet(f.closureMutates[lit])
+		recordMutSet(f.closureErrorsAsWrites[lit])
 		recordMutSet(f.closureNonNilWrites[lit])
 		for id, obj := range f.paths.objs {
 			pid := pathID(id)
@@ -2064,7 +2069,9 @@ func (f *funcFlow) resolveLocalHolderTaintWithWrites(
 		out.returns = nil
 	}
 
+	out.errorsAsWrites.andNot(out.mut)
 	out.nonNilWrites.andNot(out.mut)
+	out.nonNilWrites.andNot(out.errorsAsWrites)
 	return capHolderTaint(out, maxReturnTaintDepth, maxWriteTaintDepth)
 }
 

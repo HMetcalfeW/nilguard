@@ -225,21 +225,34 @@ func (f *funcFlow) isEscapedObj(obj types.Object) bool {
 	return f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] && f.enclosingMutatedObjs[obj]
 }
 
-// buildPkgAndAddrTakenKnownNilTargets precomputes the bitSet of tracked
+func (f *funcFlow) isProvenDemoteEscapedObj(obj types.Object) bool {
+	if isPackageGlobalVar(obj) || f.addrTakenSet[obj] || f.closureMayNilSet[obj] {
+		return true
+	}
+	return f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] && f.enclosingMutatedObjs[obj]
+}
+
+// buildPkgAndAddrTakenKnownNilTargets precomputes the bitSets of tracked
 // pointer pathIDs and the set of escaped companion bool variables whose
 // underlying variable is externally reachable (package global, address-taken,
 // written by a non-IIFE closure, or captured from an enclosing function where
 // it is reassigned/mutated/address-taken), so real calls and goroutine/channel
-// operations can clear stale knownNil facts and demote proven non-nil proofs
-// in O(1) while leaving read-only captures intact.
+// operations can clear stale knownNil facts (pkgAndAddrTakenKnownNilTargets)
+// and demote proven non-nil proofs only on variables that may be written to nil
+// or typed-nil (escapedProvenDemoteTargets) in O(1) while leaving read-only
+// captures and guaranteed-non-nil-only closure writes intact.
 func (f *funcFlow) buildPkgAndAddrTakenKnownNilTargets() {
-	var bs bitSet
+	var knTargets, demoteTargets bitSet
 	for id, obj := range f.paths.objs {
 		if f.isEscapedObj(obj) {
-			bs.set(pathID(id))
+			knTargets.set(pathID(id))
+		}
+		if f.isProvenDemoteEscapedObj(obj) {
+			demoteTargets.set(pathID(id))
 		}
 	}
-	f.pkgAndAddrTakenKnownNilTargets = bs
+	f.pkgAndAddrTakenKnownNilTargets = knTargets
+	f.escapedProvenDemoteTargets = demoteTargets
 
 	var escapedBools map[types.Object]bool
 	recordEscapedBool := func(obj types.Object) {
@@ -302,6 +315,26 @@ func (f *funcFlow) markSyncIIFELit(lit *ast.FuncLit) {
 	f.syncIIFELits[lit] = true
 }
 
+func (f *funcFlow) seedNamedResultKnownNil(ft *ast.FuncType, state *flowState) {
+	if ft == nil || ft.Results == nil || f.info == nil || !state.reachable {
+		return
+	}
+	for _, field := range ft.Results.List {
+		for _, name := range field.Names {
+			if name == nil || name.Name == "_" {
+				continue
+			}
+			obj := f.info.Defs[name]
+			if obj == nil || !isPointerType(obj.Type()) {
+				continue
+			}
+			if pid, ok := f.paths.lookupVar(obj); ok {
+				state.knownNil.set(pid)
+			}
+		}
+	}
+}
+
 func (f *funcFlow) recordClosureWrittenObj(obj types.Object) {
 	if obj == nil {
 		return
@@ -310,6 +343,16 @@ func (f *funcFlow) recordClosureWrittenObj(obj types.Object) {
 		f.closureWrittenSet = make(map[types.Object]bool)
 	}
 	f.closureWrittenSet[obj] = true
+}
+
+func (f *funcFlow) recordClosureMayNilObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.closureMayNilSet == nil {
+		f.closureMayNilSet = make(map[types.Object]bool)
+	}
+	f.closureMayNilSet[obj] = true
 }
 
 func (f *funcFlow) recordEnclosingMutatedObj(obj types.Object) {
@@ -584,17 +627,17 @@ func (f *funcFlow) callCanMutateAnyTarget(call *ast.CallExpr, targets map[types.
 	if f.callCanMutateAnyTargetViaAddr(call, targets) {
 		return true
 	}
-	if len(f.closureMutates) == 0 && len(f.closureNonNilWrites) == 0 && len(f.closureRefs) == 0 &&
-		len(f.closureRetRefs) == 0 && len(f.closureStarWrites) == 0 && len(f.closureReturns) == 0 &&
-		!f.mayFlowTaint.hasClosureTaint() {
+	if len(f.closureMutates) == 0 && len(f.closureErrorsAsWrites) == 0 && len(f.closureNonNilWrites) == 0 &&
+		len(f.closureRefs) == 0 && len(f.closureRetRefs) == 0 && len(f.closureStarWrites) == 0 &&
+		len(f.closureReturns) == 0 && !f.mayFlowTaint.hasClosureTaint() {
 		return false
 	}
 	taint := f.expandInvokedTaint(f.callTaint(call, f.mayFlowTaint), f.mayFlowTaint)
-	if taint.mut.isEmpty() && taint.nonNilWrites.isEmpty() {
+	if taint.mut.isEmpty() && taint.errorsAsWrites.isEmpty() && taint.nonNilWrites.isEmpty() {
 		return false
 	}
 	for obj := range targets {
-		if id, ok := f.mutVars.lookupVar(obj); ok && (taint.mut.has(id) || taint.nonNilWrites.has(id)) {
+		if id, ok := f.mutVars.lookupVar(obj); ok && (taint.mut.has(id) || taint.errorsAsWrites.has(id) || taint.nonNilWrites.has(id)) {
 			return true
 		}
 	}
@@ -617,7 +660,7 @@ func (f *funcFlow) exprTaintMutatesObj(expr ast.Expr, target types.Object) bool 
 		return false
 	}
 	taint := f.expandInvokedTaint(f.exprTaint(expr, f.mayFlowTaint), f.mayFlowTaint)
-	return taint.mut.has(id) || taint.nonNilWrites.has(id)
+	return taint.mut.has(id) || taint.errorsAsWrites.has(id) || taint.nonNilWrites.has(id)
 }
 
 func (f *funcFlow) prescanTypeSwitchStmt(s *ast.TypeSwitchStmt) {
@@ -686,16 +729,16 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, ec *
 	if !ok {
 		return
 	}
+	// Recovered-panic exits in direct IIFEs depend exclusively on Phase-1a
+	// hard proofs (!isHardProvenNonNil) in both Phase 1a and Phase 1b so soft
+	// policyTrusted/postReportNonNil coverage never suppresses a panic exit.
+	if propagate && ec != nil && ec.trackPanicDerefs && !state.isHardProvenNonNil(pid) {
+		ec.sawUnguardedDeref = true
+	}
 	if ec != nil && ec.hardOnly {
-		if propagate && ec.trackPanicDerefs && !state.isHardProvenNonNil(pid) {
-			ec.sawUnguardedDeref = true
-		}
 		return
 	}
 	covered := state.nonNil.has(pid) || state.postReportNonNil.has(pid)
-	if !covered && propagate && ec != nil && ec.trackPanicDerefs {
-		ec.sawUnguardedDeref = true
-	}
 	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) {
 		return
 	}
@@ -771,13 +814,14 @@ func (f *funcFlow) hasIncompleteNilCheck(obj types.Object, pid pathID, usePos to
 	if !f.hasNilCheck[obj] {
 		return false
 	}
-	return f.hasReachableSameValueNilCheck(ec.curBlock, ec.curNodeIdx, usePos, obj)
+	return f.hasReachableSameValueNilCheck(ec.curBlock, ec.curNodeIdx, usePos, obj, ec.phase1a)
 }
 
 // hasReachableSameValueNilCheck reports whether a genuine nil check on obj
 // exists either forward from (curBlock, curNodeIdx) or on a sibling branch
-// sharing the same value of obj with no intervening write to obj.
-func (f *funcFlow) hasReachableSameValueNilCheck(curBlock *cfg.Block, curNodeIdx int, usePos token.Pos, obj types.Object) bool {
+// sharing the same value of obj with no intervening write to obj, skipping
+// blocks and edges infeasible in frozen Phase 1a.
+func (f *funcFlow) hasReachableSameValueNilCheck(curBlock *cfg.Block, curNodeIdx int, usePos token.Pos, obj types.Object, feas *phase1aFeasibility) bool {
 	if curBlock == nil {
 		return false
 	}
@@ -801,10 +845,16 @@ func (f *funcFlow) hasReachableSameValueNilCheck(curBlock *cfg.Block, curNodeIdx
 		}
 		if !written {
 			seeds := make([]*cfg.Block, 0, len(curBlock.Succs))
-			for _, succ := range curBlock.Succs {
-				seeds = append(seeds, f.resolveEdgeTarget(curBlock, succ))
+			for i, succ := range curBlock.Succs {
+				if !feas.isEdgeFeasible(curBlock, i) {
+					continue
+				}
+				target := f.resolveEdgeTarget(curBlock, succ)
+				if feas.isBlockReachable(target) {
+					seeds = append(seeds, target)
+				}
 			}
-			if f.forwardSearchNilCheck(seeds, obj, nil) {
+			if f.forwardSearchNilCheck(seeds, obj, nil, feas) {
 				return true
 			}
 		}
@@ -824,11 +874,23 @@ func (f *funcFlow) hasReachableSameValueNilCheck(curBlock *cfg.Block, curNodeIdx
 		}
 	}
 
-	seeds := f.collectSiblingForwardSeeds(curBlock, obj)
-	return f.forwardSearchNilCheck(seeds, obj, curBlock)
+	seeds := f.collectSiblingForwardSeeds(curBlock, obj, feas)
+	return f.forwardSearchNilCheck(seeds, obj, curBlock, feas)
 }
 
-func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Object) []*cfg.Block {
+func (f *funcFlow) hasFeasibleEdge(pred, target *cfg.Block, feas *phase1aFeasibility) bool {
+	if feas == nil {
+		return true
+	}
+	for i, succ := range pred.Succs {
+		if f.resolveEdgeTarget(pred, succ) == target && feas.isEdgeFeasible(pred, i) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Object, feas *phase1aFeasibility) []*cfg.Block {
 	if len(f.preds) == 0 {
 		return nil
 	}
@@ -842,6 +904,9 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Obj
 		blk := queue[0]
 		queue = queue[1:]
 		for _, pred := range f.preds[blk.Index] {
+			if !feas.isBlockReachable(pred) || !f.hasFeasibleEdge(pred, blk, feas) {
+				continue
+			}
 			if hasPID && f.isNaturalBackEdge(pred, blk) && f.loopReassigned[blk.Index].has(pid) {
 				continue
 			}
@@ -849,8 +914,14 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Obj
 				continue
 			}
 			visited[pred.Index] = true
-			for _, succ := range pred.Succs {
-				seeds = append(seeds, f.resolveEdgeTarget(pred, succ))
+			for i, succ := range pred.Succs {
+				if !feas.isEdgeFeasible(pred, i) {
+					continue
+				}
+				target := f.resolveEdgeTarget(pred, succ)
+				if feas.isBlockReachable(target) {
+					seeds = append(seeds, target)
+				}
 			}
 			if !f.blockWritesObj(pred, obj) {
 				queue = append(queue, pred)
@@ -860,7 +931,7 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Obj
 	return seeds
 }
 
-func (f *funcFlow) forwardSearchNilCheck(seeds []*cfg.Block, obj types.Object, skip *cfg.Block) bool {
+func (f *funcFlow) forwardSearchNilCheck(seeds []*cfg.Block, obj types.Object, skip *cfg.Block, feas *phase1aFeasibility) bool {
 	if len(seeds) == 0 {
 		return false
 	}
@@ -870,7 +941,7 @@ func (f *funcFlow) forwardSearchNilCheck(seeds []*cfg.Block, obj types.Object, s
 	}
 	queue := make([]*cfg.Block, 0, len(seeds))
 	for _, s := range seeds {
-		if s != nil && !visited[s] {
+		if s != nil && !visited[s] && feas.isBlockReachable(s) {
 			visited[s] = true
 			queue = append(queue, s)
 		}
@@ -894,9 +965,12 @@ func (f *funcFlow) forwardSearchNilCheck(seeds []*cfg.Block, obj types.Object, s
 		if written {
 			continue
 		}
-		for _, succ := range blk.Succs {
+		for i, succ := range blk.Succs {
+			if !feas.isEdgeFeasible(blk, i) {
+				continue
+			}
 			target := f.resolveEdgeTarget(blk, succ)
-			if !visited[target] {
+			if !visited[target] && feas.isBlockReachable(target) {
 				visited[target] = true
 				queue = append(queue, target)
 			}

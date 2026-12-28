@@ -1111,4 +1111,433 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 			t.Fatalf("funcFlow must not retain ambient mutable field %q (belongs in evalCtx/diagEmitter)", name)
 		}
 	}
+
+	// Verify phase1aFeasibility nil/bounds defaults and funcType nil fallback.
+	var nilFeas *phase1aFeasibility
+	if !nilFeas.isBlockReachable(nil) || !nilFeas.isEdgeFeasible(nil, 0) {
+		t.Fatal("nil phase1aFeasibility must default to feasible")
+	}
+	smallFeas := &phase1aFeasibility{}
+	if !smallFeas.isBlockReachable(nil) || !smallFeas.isEdgeFeasible(nil, -1) || !smallFeas.isEdgeFeasible(nil, 2) {
+		t.Fatal("out-of-range phase1aFeasibility queries must default to feasible")
+	}
+	if funcType(nil) != nil {
+		t.Fatal("funcType(nil) must return nil")
+	}
+}
+
+func TestPR12Review8Fixes(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+
+type TestingT interface{}
+
+func True(t TestingT, value bool, msgAndArgs ...any) {}
+`,
+		"review8/review8.go": `package review8
+
+import (
+	"errors"
+	"log"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type T struct {
+	X int
+	Y int
+}
+
+type MyErr struct {
+	Msg string
+	X   int
+}
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func open() (*T, error)         { return nil, nil }
+func openArr() (*[2]int, error) { return nil, nil }
+func cond() bool                { return false }
+func opaque()                   {}
+func mutatePtr(_ **T)           {}
+func mutateBool(_ **T) bool     { return true }
+
+var pkgT *T
+
+// Fix #1 (HIGH): IIFE recovered-panic exits must use hard predicate (!isHardProvenNonNil)
+// in BOTH Phase 1a and Phase 1b (checkUse and rangeArrayPtrMayPanic), never soft facts.
+func fix1IIFERecoveredPanicSoftFacts(p, other1, other2, other3, other4, other5 *T, t *testing.T) {
+	// Locked policyTrusted fixture: res is policyTrusted (not hardProvenNonNil),
+	// so res.X inside a recovered-panic IIFE must add a panic exit before q = &T{}.
+	res, err := open()
+	if err != nil {
+		return
+	}
+	var q1 *T
+	func() {
+		defer func() { _ = recover() }()
+		_ = res.X
+		q1 = &T{}
+	}()
+	if q1 == nil {
+		_ = other1.X // want "pointer \"other1\" is used in this function but never nil-checked"
+	}
+
+	// postReportNonNil inside a recovered-panic IIFE behaves identically to policyTrusted:
+	// p.Y is deduplicated (no 2nd report), yet still triggers a panic exit before q2 = &T{}.
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	var q2 *T
+	func() {
+		defer func() { _ = recover() }()
+		_ = p.Y
+		q2 = &T{}
+	}()
+	if q2 == nil {
+		_ = other2.X // want "pointer \"other2\" is used in this function but never nil-checked"
+	}
+
+	// rangeArrayPtrMayPanic with policyTrusted array pointer must still allow panic exit.
+	arr, errArr := openArr()
+	if errArr != nil {
+		return
+	}
+	var q3 *T
+	func() {
+		defer func() { _ = recover() }()
+		for _, v := range arr {
+			_ = v
+		}
+		q3 = &T{}
+	}()
+	if q3 == nil {
+		_ = other3.X // want "pointer \"other3\" is used in this function but never nil-checked"
+	}
+
+	// Positive control: hardProvenNonNil deref and array-ptr range cannot panic -> q4 == nil pruned.
+	hard := &T{}
+	hardArr := &[2]int{1, 2}
+	var q4 *T
+	func() {
+		defer func() { _ = recover() }()
+		_ = hard.X
+		for _, v := range hardArr {
+			_ = v
+		}
+		q4 = &T{}
+	}()
+	if q4 == nil {
+		_ = other4.X
+	}
+
+	// Testify post-arg demotion of hardProvenNonNil inside recovered-panic IIFE.
+	if pkgT == nil {
+		return
+	}
+	var q5 *T
+	func() {
+		defer func() { _ = recover() }()
+		require.True(t, pkgT.X > 0, func() int { opaque(); return 0 }())
+		q5 = &T{}
+	}()
+	if q5 == nil {
+		_ = other5.X // want "pointer \"other5\" is used in this function but never nil-checked"
+	}
+}
+
+// Fix #2 (MEDIUM): killIndirectWriteWithAddrState accepts flow-proven copy-source idents
+// (hardProvenNonNil or Phase-1b policyTrusted) while preserving matching trust level.
+func fix2IndirectWriteCopySource(p1, q1, p2, p3, p4, unguardedQ, other *T) {
+	// Hard-proven copy source preserves hardProvenNonNil -> 0 diagnostics (and dead nil check pruned).
+	if p1 == nil || q1 == nil {
+		return
+	}
+	pp1 := &p1
+	*pp1 = q1
+	_ = p1.X
+
+	// Policy-trusted copy source preserves nonNil as policyTrusted -> 0 on p2.X,
+	// and p2 == nil is NOT pruned so other.X is reported.
+	if p2 == nil {
+		return
+	}
+	res, err := open()
+	if err != nil {
+		return
+	}
+	pp2 := &p2
+	*pp2 = res
+	_ = p2.X
+	if p2 == nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+
+	// Negative control: unguarded copy source kills p3 -> NG004.
+	if p3 == nil {
+		return
+	}
+	pp3 := &p3
+	*pp3 = unguardedQ
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Negative control: postReportNonNil copy source is NOT accepted -> NG004 on p4.
+	if p4 == nil {
+		return
+	}
+	_ = unguardedQ.Y // want "pointer \"unguardedQ\" is used in this function but never nil-checked"
+	pp4 := &p4
+	*pp4 = unguardedQ
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+}
+
+// Fix #3 (MEDIUM): Separate errors.As closure writes from guaranteed non-nil closure writes.
+func fix3ClosureNonNilVsErrorsAs(p1, p2, p3, other *T, err error) {
+	// Guaranteed non-nil closure write preserves postReportNonNil -> 1 NG001 (NOT 2).
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	set1 := func() { p1 = &T{} }
+	set1()
+	_ = p1.Y
+
+	// Guaranteed non-nil closure write preserves hardProvenNonNil -> 0 (NOT NG004).
+	if p2 == nil {
+		return
+	}
+	set2 := func() { p2 = &T{} }
+	set2()
+	if p2 == nil {
+		log.Print()
+	}
+	_ = p2.X
+
+	// Closure-wrapped errors.As still demotes hardProvenNonNil and clears postReportNonNil -> NG004.
+	t1 := &MyErr{}
+	fn1 := func() { errors.As(err, &t1) }
+	fn1()
+	if t1 == nil {
+		log.Print()
+	}
+	_ = t1.Msg // want "pointer \"t1\" has a nil check that may not cover this use"
+
+	// Closure-wrapped errors.As via returned closure / holder still runs demoteOnErrorsAs.
+	t2 := &MyErr{}
+	makeFn := func() func() {
+		return func() { errors.As(err, &t2) }
+	}
+	holder := makeFn()
+	holder()
+	if t2 == nil {
+		log.Print()
+	}
+	_ = t2.Msg // want "pointer \"t2\" has a nil check that may not cover this use"
+
+	// Soundness control: knownNil is STILL cleared by guaranteed non-nil closure writes.
+	var pNil *T
+	setNil := func() { pNil = &T{} }
+	setNil()
+	if pNil != nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+
+	// Soundness control: sibling nil-writing closure still demotes hardProvenNonNil on opaque call.
+	if p3 == nil {
+		return
+	}
+	reset3 := func() { p3 = nil }
+	_ = reset3
+	set3 := func() { p3 = &T{}; opaque() }
+	set3()
+	if p3 == nil {
+		log.Print()
+	}
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+}
+
+// Fix #4 (MEDIUM): errors.As(err, &t) counts as an intervening write in nodeWritesObj.
+func fix4ErrorsAsInterveningWrite(t1, t2, t3 *MyErr, err error) {
+	// Direct intervening errors.As breaks same-value forward nil-check search -> NG001.
+	_ = t1.X // want "pointer \"t1\" is used in this function but never nil-checked"
+	errors.As(err, &t1)
+	if t1 == nil {
+		return
+	}
+
+	// Sibling branch intervening errors.As before nil check -> NG001.
+	if cond() {
+		_ = t2.X // want "pointer \"t2\" is used in this function but never nil-checked"
+	} else {
+		errors.As(err, &t2)
+		if t2 == nil {
+			return
+		}
+	}
+
+	// Contrast: sibling branch nil check BEFORE errors.As still shares value -> NG004.
+	if cond() {
+		_ = t3.X // want "pointer \"t3\" has a nil check that may not cover this use"
+	} else {
+		if t3 == nil {
+			return
+		}
+		errors.As(err, &t3)
+	}
+}
+
+// Fix #5 (MEDIUM): Restore unmutated postReportNonNil after unbranched bool-value meets.
+func fix5BoolValueMeetPostReport(p1, p2, p3, p4, p5, p6 *T, flag bool) {
+	// Unbranched bool assignment valid := p != nil -> 1 report (NOT 2).
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	valid1 := p1 != nil
+	_ = valid1
+	_ = p1.Y
+
+	// Unbranched && bool assignment -> 1 report (NOT 2).
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	valid2 := p2 != nil && flag
+	_ = valid2
+	_ = p2.Y
+
+	// Unbranched || bool assignment -> 1 report (NOT 2).
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	valid3 := p3 == nil || flag
+	_ = valid3
+	_ = p3.Y
+
+	// Unbranched &&/|| value expression (non-bool-assign evalExpr path) -> 1 report (NOT 2).
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	_ = p4 != nil && flag
+	_ = p4.Y
+
+	// Contrast: branching on valid := p == nil clears postReportNonNil -> 2 NG004s.
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	valid5 := p5 == nil
+	if valid5 {
+		_ = p5.Y // want "pointer \"p5\" has a nil check that may not cover this use"
+	}
+
+	// Negative control: mutating p6 inside the bool expression does NOT restore postReportNonNil.
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	valid6 := p6 != nil && mutateBool(&p6)
+	_ = valid6
+	_ = p6.Y // want "pointer \"p6\" has a nil check that may not cover this use"
+}
+
+// Fix #6 (LOW): Skip Phase-1a infeasible blocks and edges in forwardSearchNilCheck.
+func fix6SkipDeadNilCheckSearch(p1, p2, p3, p4 *T) {
+	// Dead if false branch -> NG001 (NOT NG004).
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	if false {
+		if p1 == nil {
+			return
+		}
+	}
+
+	// Dead knownNil branch -> NG001 (NOT NG004).
+	var z *T
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	if z != nil {
+		if p2 == nil {
+			return
+		}
+	}
+
+	// Dead sibling else branch -> NG001 (NOT NG004).
+	if true {
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	} else {
+		if p3 == nil {
+			return
+		}
+	}
+
+	// Infeasible edge into a reachable goto target whose feasible predecessor wrote p4 -> NG001.
+	var z2 *T
+	if cond() {
+		p4 = &T{}
+		goto target
+	}
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	if z2 == nil {
+		return
+	}
+target:
+	if p4 == nil {
+		return
+	}
+}
+
+// Fix #7 (LOW): Seed knownNil for named pointer results at function entry
+// across FuncDecl, FuncLit, and direct IIFEs.
+func fix7NamedResultFuncDeclPruned(other *T) (p *T) {
+	if p != nil {
+		_ = other.X
+	}
+	return
+}
+
+func fix7NamedResultFuncDeclDeref() (p *T) {
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	return
+}
+
+func fix7NamedResultFuncLitAndIIFE(other *T) {
+	fn := func() (p *T) {
+		if p != nil {
+			_ = other.X
+		}
+		return
+	}
+	_ = fn
+
+	func() (p *T) {
+		if p != nil {
+			_ = other.X
+		}
+		return
+	}()
+
+	func() (p *T) {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		return
+	}()
+}
+
+// Fix #8 (LOW): Nested IIFEs inherit suppressAllNoLint and never leak postReportNonNil.
+func fix8NestedNoLintIIFE(p1, p2, p3 *T) {
+	// Inner IIFE annotated with //nolint:nilguard inside outer IIFE -> p1.Y still reports.
+	func() {
+		//nolint:nilguard
+		func() {
+			_ = p1.X
+		}()
+	}()
+	_ = p1.Y // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// Outer IIFE annotated with //nolint:nilguard wrapping inner IIFE -> p2.Y still reports.
+	//nolint:nilguard
+	func() {
+		func() {
+			_ = p2.X
+		}()
+	}()
+	_ = p2.Y // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Three-level nested IIFE under outer //nolint:nilguard -> p3.Y still reports.
+	//nolint:nilguard
+	func() {
+		func() {
+			func() {
+				_ = p3.X
+			}()
+		}()
+	}()
+	_ = p3.Y // want "pointer \"p3\" is used in this function but never nil-checked"
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review8")
 }

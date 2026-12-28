@@ -32,6 +32,7 @@ type litIndirectStar struct {
 
 type litSummary struct {
 	mut             bitSet
+	errorsAsWrites  bitSet
 	nonNilWrites    bitSet
 	refs            bitSet
 	retRefs         bitSet
@@ -172,18 +173,22 @@ func (f *funcFlow) prescanFuncLitTree(tree *funcLitTree) {
 			continue
 		}
 		isSyncIIFE := f.syncIIFELits[lit]
-		recordWritten := func(bs bitSet) {
+		recordWritten := func(bs bitSet, mayNil bool) {
 			bs.forEach(func(id pathID) {
 				if obj := f.mutVars.objOf(id); obj != nil && !tree.rootLocalDef[obj] && (isPointerType(obj.Type()) || isBoolType(obj.Type())) {
 					f.recordMutatedOrAddrTakenObj(obj)
 					if !isSyncIIFE {
 						f.recordClosureWrittenObj(obj)
+						if mayNil {
+							f.recordClosureMayNilObj(obj)
+						}
 					}
 				}
 			})
 		}
-		recordWritten(sum.mut)
-		recordWritten(sum.nonNilWrites)
+		recordWritten(sum.mut, true)
+		recordWritten(sum.errorsAsWrites, true)
+		recordWritten(sum.nonNilWrites, false)
 	}
 	rootSum := summaries[tree.root]
 	if rootSum == nil {
@@ -191,6 +196,9 @@ func (f *funcFlow) prescanFuncLitTree(tree *funcLitTree) {
 	}
 	if !rootSum.mut.isEmpty() {
 		f.closureMutates[tree.root] = rootSum.mut
+	}
+	if !rootSum.errorsAsWrites.isEmpty() {
+		f.closureErrorsAsWrites[tree.root] = rootSum.errorsAsWrites
 	}
 	if !rootSum.nonNilWrites.isEmpty() {
 		f.closureNonNilWrites[tree.root] = rootSum.nonNilWrites
@@ -236,6 +244,7 @@ type litSummarizer struct {
 	subLocalDefs      map[types.Object]bool
 	summaries         map[*ast.FuncLit]*litSummary
 	mutated           map[types.Object]bool
+	errorsAsWritten   map[types.Object]bool
 	nonNilWritten     map[types.Object]bool
 	callFunExprs      []ast.Expr
 	callArgExprs      []ast.Expr
@@ -260,14 +269,15 @@ func newLitSummarizer(
 	summaries map[*ast.FuncLit]*litSummary,
 ) *litSummarizer {
 	return &litSummarizer{
-		f:             f,
-		curPkg:        f.curPkg(),
-		rootLocalDefs: rootLocalDefs,
-		rootParamDefs: rootParamDefs,
-		subLocalDefs:  subLocalDefs,
-		summaries:     summaries,
-		mutated:       make(map[types.Object]bool),
-		nonNilWritten: make(map[types.Object]bool),
+		f:               f,
+		curPkg:          f.curPkg(),
+		rootLocalDefs:   rootLocalDefs,
+		rootParamDefs:   rootParamDefs,
+		subLocalDefs:    subLocalDefs,
+		summaries:       summaries,
+		mutated:         make(map[types.Object]bool),
+		errorsAsWritten: make(map[types.Object]bool),
+		nonNilWritten:   make(map[types.Object]bool),
 	}
 }
 
@@ -293,7 +303,9 @@ func (f *funcFlow) summarizeFuncLit(
 	s.collectReturnTaint(sum)
 	s.collectWrites(sum)
 	s.resolveSelfWrites(sum, invokedTaint.addrRefs)
+	sum.errorsAsWrites.andNot(sum.mut)
 	sum.nonNilWrites.andNot(sum.mut)
+	sum.nonNilWrites.andNot(sum.errorsAsWrites)
 	return sum
 }
 
@@ -426,7 +438,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 		},
 		onErrorsAsTarget: func(targetID *ast.Ident) bool {
 			if obj := f.info.ObjectOf(targetID); obj != nil && isPointerType(obj.Type()) {
-				s.nonNilWritten[obj] = true
+				s.errorsAsWritten[obj] = true
 			}
 			return true
 		},
@@ -571,8 +583,14 @@ func (s *litSummarizer) recordDirectMutations(sum *litSummary) {
 		}
 		sum.mut.set(s.f.mutVars.internVar(obj))
 	}
-	for obj := range s.nonNilWritten {
+	for obj := range s.errorsAsWritten {
 		if s.rootLocalDefs[obj] || s.mutated[obj] || !isPointerType(obj.Type()) {
+			continue
+		}
+		sum.errorsAsWrites.set(s.f.mutVars.internVar(obj))
+	}
+	for obj := range s.nonNilWritten {
+		if s.rootLocalDefs[obj] || s.mutated[obj] || s.errorsAsWritten[obj] || !isPointerType(obj.Type()) {
 			continue
 		}
 		sum.nonNilWrites.set(s.f.mutVars.internVar(obj))
@@ -676,6 +694,7 @@ func (s *litSummarizer) collectInvokedTaint(sum *litSummary, outLocalStarWrites 
 		s.walkExpr(expr, &argWT, argLocalRefs, outLocalRetRefs, appendLocalStarWrite)
 		invokedTaint.mut.union(argWT.mut)
 		invokedTaint.mut.union(f.withoutUnknownAddr(argWT.addrs))
+		invokedTaint.errorsAsWrites.union(argWT.errorsAsWrites)
 		invokedTaint.nonNilWrites.union(argWT.nonNilWrites)
 		invokedTaint.refs.union(argWT.refs)
 		invokedTaint.retRefs.union(argWT.retRefs)
@@ -686,6 +705,7 @@ func (s *litSummarizer) collectInvokedTaint(sum *litSummary, outLocalStarWrites 
 		if argWT.returns != nil && !argWT.returns.isEmpty() {
 			flat := flattenReturnsIntoDirect(holderTaint{returns: argWT.returns})
 			invokedTaint.mut.union(flat.mut)
+			invokedTaint.errorsAsWrites.union(flat.errorsAsWrites)
 			invokedTaint.nonNilWrites.union(flat.nonNilWrites)
 			invokedTaint.refs.union(flat.refs)
 			invokedTaint.retRefs.union(flat.retRefs)
@@ -698,6 +718,7 @@ func (s *litSummarizer) collectInvokedTaint(sum *litSummary, outLocalStarWrites 
 		}
 	}
 	sum.mut.union(invokedTaint.mut)
+	sum.errorsAsWrites.union(invokedTaint.errorsAsWrites)
 	sum.nonNilWrites.union(invokedTaint.nonNilWrites)
 	sum.refs.union(invokedTaint.refs)
 	sum.retRefs.union(invokedTaint.retRefs)
@@ -788,14 +809,16 @@ func (s *litSummarizer) resolveSelfWrites(sum *litSummary, invokedAddrRefs bitSe
 	// If this closure both writes and invokes (or returns) the same outer
 	// holder key, propagate the written taint into its direct/return summary.
 	resolved := f.resolveSelfWrittenTaint(holderTaint{
-		mut:          sum.mut,
-		nonNilWrites: sum.nonNilWrites,
-		refs:         sum.refs,
-		retRefs:      sum.retRefs,
-		starWrites:   sum.starWrites,
-		writes:       sum.writes,
+		mut:            sum.mut,
+		errorsAsWrites: sum.errorsAsWrites,
+		nonNilWrites:   sum.nonNilWrites,
+		refs:           sum.refs,
+		retRefs:        sum.retRefs,
+		starWrites:     sum.starWrites,
+		writes:         sum.writes,
 	}, nil, true)
 	sum.mut = resolved.mut
+	sum.errorsAsWrites = resolved.errorsAsWrites
 	sum.nonNilWrites = resolved.nonNilWrites
 	sum.refs = resolved.refs
 	sum.retRefs = resolved.retRefs
@@ -1163,6 +1186,7 @@ func (s *litSummarizer) evalWriteEdge(e litWriteEdge) (writeTaint, []localStarWr
 	}
 	if !e.canClosure {
 		wt.mut = bitSet{}
+		wt.errorsAsWrites = bitSet{}
 		wt.nonNilWrites = bitSet{}
 		wt.refs = bitSet{}
 		wt.retRefs = bitSet{}
@@ -1336,6 +1360,7 @@ func (s *litSummarizer) recordHolderRef(
 func unionWriteTaintReturn(dst *writeTaint, funWT writeTaint) {
 	if funWT.returns != nil {
 		dst.mut.union(funWT.returns.mut)
+		dst.errorsAsWrites.union(funWT.returns.errorsAsWrites)
 		dst.nonNilWrites.union(funWT.returns.nonNilWrites)
 		dst.refs.union(funWT.returns.refs)
 		dst.retRefs.union(funWT.returns.retRefs)
@@ -1362,6 +1387,7 @@ func (s *litSummarizer) walkFuncLit(
 	}
 	f := s.f
 	out.mut.union(cs.mut)
+	out.errorsAsWrites.union(cs.errorsAsWrites)
 	out.nonNilWrites.union(cs.nonNilWrites)
 	out.refs.union(cs.refs)
 	out.retRefs.union(cs.retRefs)

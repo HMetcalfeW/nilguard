@@ -20,7 +20,7 @@ import (
 )
 
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
-	return checkFuncWithCache(pass, body, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil).diags
+	return checkFuncWithCache(pass, body, nil, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil).diags
 }
 
 type mapImporter struct {
@@ -202,6 +202,7 @@ func (s *flowState) setHolderTaint(key holderKey, taint holderTaint) {
 	}
 	key = capHolderKey(key)
 	setBitSetInMap(&s.holderMutates, key, taint.mut)
+	setBitSetInMap(&s.holderErrorsAsWrites, key, taint.errorsAsWrites)
 	setBitSetInMap(&s.holderNonNilWrites, key, taint.nonNilWrites)
 	setBitSetInMap(&s.holderRefs, key, taint.refs)
 	setBitSetInMap(&s.holderRetRefs, key, taint.retRefs)
@@ -1595,6 +1596,28 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 				}
 			},
 		},
+		"holderErrorsAsWrites": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderErrorsAsWrites = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderErrorsAsWrites[kHolder]
+				bs.set(hiBitB)
+				hs.holderErrorsAsWrites[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderErrorsAsWrites[key].has(want) || (forbidZero && hs.holderErrorsAsWrites[key].has(0)) {
+					t.Fatalf("%s holderErrorsAsWrites[%v] = %+v, want bit %d", label, key, hs.holderErrorsAsWrites[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, _ holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id, ok := dst.mutVars.lookupVar(wantTarget)
+				if !ok || id != 1 || !hs.holderErrorsAsWrites[key].has(id) || (forbidZero && hs.holderErrorsAsWrites[key].has(0)) {
+					t.Fatalf("%s holderErrorsAsWrites = %+v, want bit %d", label, hs.holderErrorsAsWrites, id)
+				}
+			},
+		},
 		"holderNonNilWrites": {
 			expectClosureTaint: true,
 			setAt: func(hs *holderState, key holderKey, bit pathID) {
@@ -2005,6 +2028,22 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
 				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.mut.has(id) || got.mut.has(0) {
 					t.Fatalf("remapHolderTaint mut = %+v, want bit %d only", got.mut, id)
+				}
+			},
+		},
+		"errorsAsWrites": {
+			set:       func(ht *holderTaint) { ht.errorsAsWrites = makeHiSet(hiBitA) },
+			setAlt:    func(ht *holderTaint) { ht.errorsAsWrites = makeHiSet(hiBitB) },
+			mutate:    func(ht *holderTaint) { ht.errorsAsWrites.set(hiBitB) },
+			setForIDs: func(ht *holderTaint) { ht.errorsAsWrites = makeZeroSet() },
+			verifyAbsorb: func(t *testing.T, got holderTaint) {
+				if !got.errorsAsWrites.has(0) {
+					t.Fatalf("absorb dropped holderTaint.errorsAsWrites: %+v", got)
+				}
+			},
+			verifyRemap: func(t *testing.T, got holderTaint, dst *funcFlow) {
+				if id, ok := dst.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.errorsAsWrites.has(id) || got.errorsAsWrites.has(0) {
+					t.Fatalf("remapHolderTaint errorsAsWrites = %+v, want bit %d only", got.errorsAsWrites, id)
 				}
 			},
 		},

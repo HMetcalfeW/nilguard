@@ -186,7 +186,7 @@ type holderTables struct {
 	starKeys *starWriteTable
 }
 
-// holderState bundles the 9 parallel holder-tracking maps shared by flowState
+// holderState bundles the 10 parallel holder-tracking maps shared by flowState
 // and enclosingKillSummary so emptiness checks, cloning, equality, joining,
 // and table remapping are maintained in one authoritative place. Key depth
 // (maxHolderKeyDepth) and nested return/write taint depth
@@ -196,19 +196,21 @@ type holderTables struct {
 // addHolderReturns, addWriteTaint, addAddrHolders, addHolderAliases), keeping
 // the holder lattice strictly finite for fixpoint termination.
 type holderState struct {
-	holderMutates      map[holderKey]bitSet
-	holderNonNilWrites map[holderKey]bitSet
-	holderRefs         map[holderKey]bitSet
-	holderRetRefs      map[holderKey]bitSet
-	holderStarWrites   map[holderKey]bitSet
-	holderWrites       map[holderKey]closureWriteMap
-	holderReturns      map[holderKey]holderTaint
-	addrHolders        map[holderKey]bitSet
-	holderAliases      map[holderKey]bitSet
+	holderMutates        map[holderKey]bitSet
+	holderErrorsAsWrites map[holderKey]bitSet
+	holderNonNilWrites   map[holderKey]bitSet
+	holderRefs           map[holderKey]bitSet
+	holderRetRefs        map[holderKey]bitSet
+	holderStarWrites     map[holderKey]bitSet
+	holderWrites         map[holderKey]closureWriteMap
+	holderReturns        map[holderKey]holderTaint
+	addrHolders          map[holderKey]bitSet
+	holderAliases        map[holderKey]bitSet
 }
 
 func (h holderState) hasClosureTaint() bool {
 	return len(h.holderMutates) > 0 ||
+		len(h.holderErrorsAsWrites) > 0 ||
 		len(h.holderNonNilWrites) > 0 ||
 		len(h.holderRefs) > 0 ||
 		len(h.holderRetRefs) > 0 ||
@@ -228,20 +230,22 @@ func (h holderState) clone() holderState {
 		return holderState{}
 	}
 	return holderState{
-		holderMutates:      cloneLinkMap(h.holderMutates),
-		holderNonNilWrites: cloneLinkMap(h.holderNonNilWrites),
-		holderRefs:         cloneLinkMap(h.holderRefs),
-		holderRetRefs:      cloneLinkMap(h.holderRetRefs),
-		holderStarWrites:   cloneLinkMap(h.holderStarWrites),
-		holderWrites:       cloneHolderWrites(h.holderWrites),
-		holderReturns:      cloneHolderReturns(h.holderReturns),
-		addrHolders:        cloneLinkMap(h.addrHolders),
-		holderAliases:      cloneLinkMap(h.holderAliases),
+		holderMutates:        cloneLinkMap(h.holderMutates),
+		holderErrorsAsWrites: cloneLinkMap(h.holderErrorsAsWrites),
+		holderNonNilWrites:   cloneLinkMap(h.holderNonNilWrites),
+		holderRefs:           cloneLinkMap(h.holderRefs),
+		holderRetRefs:        cloneLinkMap(h.holderRetRefs),
+		holderStarWrites:     cloneLinkMap(h.holderStarWrites),
+		holderWrites:         cloneHolderWrites(h.holderWrites),
+		holderReturns:        cloneHolderReturns(h.holderReturns),
+		addrHolders:          cloneLinkMap(h.addrHolders),
+		holderAliases:        cloneLinkMap(h.holderAliases),
 	}
 }
 
 func (h holderState) equal(other holderState) bool {
 	return linkMapsEqual(h.holderMutates, other.holderMutates) &&
+		linkMapsEqual(h.holderErrorsAsWrites, other.holderErrorsAsWrites) &&
 		linkMapsEqual(h.holderNonNilWrites, other.holderNonNilWrites) &&
 		linkMapsEqual(h.holderRefs, other.holderRefs) &&
 		linkMapsEqual(h.holderRetRefs, other.holderRetRefs) &&
@@ -260,15 +264,16 @@ func (h holderState) union(other holderState) holderState {
 		return h.clone()
 	}
 	return holderState{
-		holderMutates:      unionLinkMaps(h.holderMutates, other.holderMutates),
-		holderNonNilWrites: unionLinkMaps(h.holderNonNilWrites, other.holderNonNilWrites),
-		holderRefs:         unionLinkMaps(h.holderRefs, other.holderRefs),
-		holderRetRefs:      unionLinkMaps(h.holderRetRefs, other.holderRetRefs),
-		holderStarWrites:   unionLinkMaps(h.holderStarWrites, other.holderStarWrites),
-		holderWrites:       unionHolderWrites(h.holderWrites, other.holderWrites),
-		holderReturns:      unionHolderReturns(h.holderReturns, other.holderReturns),
-		addrHolders:        unionLinkMaps(h.addrHolders, other.addrHolders),
-		holderAliases:      unionLinkMaps(h.holderAliases, other.holderAliases),
+		holderMutates:        unionLinkMaps(h.holderMutates, other.holderMutates),
+		holderErrorsAsWrites: unionLinkMaps(h.holderErrorsAsWrites, other.holderErrorsAsWrites),
+		holderNonNilWrites:   unionLinkMaps(h.holderNonNilWrites, other.holderNonNilWrites),
+		holderRefs:           unionLinkMaps(h.holderRefs, other.holderRefs),
+		holderRetRefs:        unionLinkMaps(h.holderRetRefs, other.holderRetRefs),
+		holderStarWrites:     unionLinkMaps(h.holderStarWrites, other.holderStarWrites),
+		holderWrites:         unionHolderWrites(h.holderWrites, other.holderWrites),
+		holderReturns:        unionHolderReturns(h.holderReturns, other.holderReturns),
+		addrHolders:          unionLinkMaps(h.addrHolders, other.addrHolders),
+		holderAliases:        unionLinkMaps(h.holderAliases, other.holderAliases),
 	}
 }
 
@@ -282,6 +287,12 @@ func (h holderState) remap(src, dst holderTables, keep func(holderKey) bool) hol
 			continue
 		}
 		addBitSetToMap(&out.holderMutates, k, remapMutSet(bs, src.mutVars, dst.mutVars))
+	}
+	for k, bs := range h.holderErrorsAsWrites {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderErrorsAsWrites, k, remapMutSet(bs, src.mutVars, dst.mutVars))
 	}
 	for k, bs := range h.holderNonNilWrites {
 		if keep != nil && !keep(k) {
@@ -338,6 +349,9 @@ func (h holderState) forEachTaintKey(fn func(holderKey)) {
 	for k := range h.holderMutates {
 		fn(k)
 	}
+	for k := range h.holderErrorsAsWrites {
+		fn(k)
+	}
 	for k := range h.holderNonNilWrites {
 		fn(k)
 	}
@@ -362,6 +376,9 @@ func (h holderState) taintAt(k holderKey) holderTaint {
 	var out holderTaint
 	if bs, ok := h.holderMutates[k]; ok {
 		out.mut.union(bs)
+	}
+	if bs, ok := h.holderErrorsAsWrites[k]; ok {
+		out.errorsAsWrites.union(bs)
 	}
 	if bs, ok := h.holderNonNilWrites[k]; ok {
 		out.nonNilWrites.union(bs)
@@ -470,17 +487,19 @@ func (w *writeTaint) union(other writeTaint) {
 type closureWriteMap map[holderKey]writeTaint
 
 type holderTaint struct {
-	mut          bitSet
-	nonNilWrites bitSet
-	refs         bitSet
-	retRefs      bitSet
-	starWrites   bitSet
-	writes       closureWriteMap
-	returns      *holderTaint
+	mut            bitSet
+	errorsAsWrites bitSet
+	nonNilWrites   bitSet
+	refs           bitSet
+	retRefs        bitSet
+	starWrites     bitSet
+	writes         closureWriteMap
+	returns        *holderTaint
 }
 
 func (t holderTaint) isEmpty() bool {
 	return t.mut.isEmpty() &&
+		t.errorsAsWrites.isEmpty() &&
 		t.nonNilWrites.isEmpty() &&
 		t.refs.isEmpty() &&
 		t.retRefs.isEmpty() &&
@@ -491,18 +510,20 @@ func (t holderTaint) isEmpty() bool {
 
 func (t holderTaint) clone() holderTaint {
 	return holderTaint{
-		mut:          t.mut.clone(),
-		nonNilWrites: t.nonNilWrites.clone(),
-		refs:         t.refs.clone(),
-		retRefs:      t.retRefs.clone(),
-		starWrites:   t.starWrites.clone(),
-		writes:       cloneWriteMap(t.writes),
-		returns:      cloneHolderTaintPtr(t.returns),
+		mut:            t.mut.clone(),
+		errorsAsWrites: t.errorsAsWrites.clone(),
+		nonNilWrites:   t.nonNilWrites.clone(),
+		refs:           t.refs.clone(),
+		retRefs:        t.retRefs.clone(),
+		starWrites:     t.starWrites.clone(),
+		writes:         cloneWriteMap(t.writes),
+		returns:        cloneHolderTaintPtr(t.returns),
 	}
 }
 
 func (t holderTaint) equal(other holderTaint) bool {
 	return t.mut.equal(other.mut) &&
+		t.errorsAsWrites.equal(other.errorsAsWrites) &&
 		t.nonNilWrites.equal(other.nonNilWrites) &&
 		t.refs.equal(other.refs) &&
 		t.retRefs.equal(other.retRefs) &&
@@ -513,6 +534,7 @@ func (t holderTaint) equal(other holderTaint) bool {
 
 func (t *holderTaint) union(other holderTaint) {
 	t.mut.union(other.mut)
+	t.errorsAsWrites.union(other.errorsAsWrites)
 	t.nonNilWrites.union(other.nonNilWrites)
 	t.refs.union(other.refs)
 	t.retRefs.union(other.retRefs)
@@ -559,6 +581,7 @@ func flattenReturnsIntoDirect(t holderTaint) holderTaint {
 	out.returns = nil
 	for cur != nil && !cur.isEmpty() {
 		out.mut.union(cur.mut)
+		out.errorsAsWrites.union(cur.errorsAsWrites)
 		out.nonNilWrites.union(cur.nonNilWrites)
 		out.refs.union(cur.refs)
 		out.retRefs.union(cur.retRefs)
@@ -569,24 +592,26 @@ func flattenReturnsIntoDirect(t holderTaint) holderTaint {
 	return capHolderTaint(out, maxReturnTaintDepth, maxWriteTaintDepth)
 }
 
-func collapseWritesInto(mut, nonNilWrites, refs, retRefs, starWrites *bitSet, writes closureWriteMap) {
+func collapseWritesInto(mut, errorsAsWrites, nonNilWrites, refs, retRefs, starWrites *bitSet, writes closureWriteMap) {
 	for _, wt := range writes {
 		mut.union(wt.mut)
+		errorsAsWrites.union(wt.errorsAsWrites)
 		nonNilWrites.union(wt.nonNilWrites)
 		refs.union(wt.refs)
 		retRefs.union(wt.retRefs)
 		starWrites.union(wt.starWrites)
 		if len(wt.writes) > 0 {
-			collapseWritesInto(mut, nonNilWrites, refs, retRefs, starWrites, wt.writes)
+			collapseWritesInto(mut, errorsAsWrites, nonNilWrites, refs, retRefs, starWrites, wt.writes)
 		}
 		for cur := wt.returns; cur != nil && !cur.isEmpty(); cur = cur.returns {
 			mut.union(cur.mut)
+			errorsAsWrites.union(cur.errorsAsWrites)
 			nonNilWrites.union(cur.nonNilWrites)
 			refs.union(cur.refs)
 			retRefs.union(cur.retRefs)
 			starWrites.union(cur.starWrites)
 			if len(cur.writes) > 0 {
-				collapseWritesInto(mut, nonNilWrites, refs, retRefs, starWrites, cur.writes)
+				collapseWritesInto(mut, errorsAsWrites, nonNilWrites, refs, retRefs, starWrites, cur.writes)
 			}
 		}
 	}
@@ -594,15 +619,16 @@ func collapseWritesInto(mut, nonNilWrites, refs, retRefs, starWrites *bitSet, wr
 
 func capHolderTaint(t holderTaint, maxRetDepth, maxWriteDepth int) holderTaint {
 	out := holderTaint{
-		mut:          t.mut.clone(),
-		nonNilWrites: t.nonNilWrites.clone(),
-		refs:         t.refs.clone(),
-		retRefs:      t.retRefs.clone(),
-		starWrites:   t.starWrites.clone(),
+		mut:            t.mut.clone(),
+		errorsAsWrites: t.errorsAsWrites.clone(),
+		nonNilWrites:   t.nonNilWrites.clone(),
+		refs:           t.refs.clone(),
+		retRefs:        t.retRefs.clone(),
+		starWrites:     t.starWrites.clone(),
 	}
 	if len(t.writes) > 0 {
 		if maxWriteDepth <= 0 {
-			collapseWritesInto(&out.mut, &out.nonNilWrites, &out.refs, &out.retRefs, &out.starWrites, t.writes)
+			collapseWritesInto(&out.mut, &out.errorsAsWrites, &out.nonNilWrites, &out.refs, &out.retRefs, &out.starWrites, t.writes)
 		} else {
 			for k, wt := range t.writes {
 				addWriteTaint(&out.writes, k, capWriteTaint(wt, maxRetDepth, maxWriteDepth-1))
@@ -613,12 +639,13 @@ func capHolderTaint(t holderTaint, maxRetDepth, maxWriteDepth int) holderTaint {
 		if maxRetDepth <= 0 {
 			flat := flattenReturnsIntoDirect(holderTaint{returns: t.returns})
 			out.mut.union(flat.mut)
+			out.errorsAsWrites.union(flat.errorsAsWrites)
 			out.nonNilWrites.union(flat.nonNilWrites)
 			out.refs.union(flat.refs)
 			out.retRefs.union(flat.retRefs)
 			out.starWrites.union(flat.starWrites)
 			if maxWriteDepth <= 0 {
-				collapseWritesInto(&out.mut, &out.nonNilWrites, &out.refs, &out.retRefs, &out.starWrites, flat.writes)
+				collapseWritesInto(&out.mut, &out.errorsAsWrites, &out.nonNilWrites, &out.refs, &out.retRefs, &out.starWrites, flat.writes)
 			} else {
 				for k, wt := range flat.writes {
 					addWriteTaint(&out.writes, k, capWriteTaint(wt, 0, maxWriteDepth-1))
@@ -1198,6 +1225,7 @@ func (h *holderState) addHolderTaint(key holderKey, taint holderTaint) {
 	key = capHolderKey(key)
 	taint = capHolderTaint(taint, maxReturnTaintDepth, maxWriteTaintDepth)
 	addBitSetToMap(&h.holderMutates, key, taint.mut)
+	addBitSetToMap(&h.holderErrorsAsWrites, key, taint.errorsAsWrites)
 	addBitSetToMap(&h.holderNonNilWrites, key, taint.nonNilWrites)
 	addBitSetToMap(&h.holderRefs, key, taint.refs)
 	addBitSetToMap(&h.holderRetRefs, key, taint.retRefs)
@@ -1213,6 +1241,7 @@ func (h *holderState) deleteHolderSubtree(prefix holderKey) {
 		return
 	}
 	deleteHolderBitSetSubtree(h.holderMutates, prefix)
+	deleteHolderBitSetSubtree(h.holderErrorsAsWrites, prefix)
 	deleteHolderBitSetSubtree(h.holderNonNilWrites, prefix)
 	deleteHolderBitSetSubtree(h.holderRefs, prefix)
 	deleteHolderBitSetSubtree(h.holderRetRefs, prefix)
@@ -1283,6 +1312,11 @@ func (h holderState) collectOverlappingHolderTaint(query holderKey, out *holderT
 	for k, bs := range h.holderMutates {
 		if k.overlaps(query) {
 			out.mut.union(bs)
+		}
+	}
+	for k, bs := range h.holderErrorsAsWrites {
+		if k.overlaps(query) {
+			out.errorsAsWrites.union(bs)
 		}
 	}
 	for k, bs := range h.holderNonNilWrites {
@@ -1994,12 +2028,13 @@ func remapHolderTaint(
 	dstMut *pathTable, dstRef *holderKeyTable, dstStar *starWriteTable,
 ) holderTaint {
 	out := holderTaint{
-		mut:          remapMutSet(src.mut, srcMut, dstMut),
-		nonNilWrites: remapMutSet(src.nonNilWrites, srcMut, dstMut),
-		refs:         remapRefSet(src.refs, srcRef, dstRef),
-		retRefs:      remapRefSet(src.retRefs, srcRef, dstRef),
-		starWrites:   remapStarSet(src.starWrites, srcStar, dstStar),
-		writes:       remapWriteMap(src.writes, srcMut, srcRef, srcStar, dstMut, dstRef, dstStar),
+		mut:            remapMutSet(src.mut, srcMut, dstMut),
+		errorsAsWrites: remapMutSet(src.errorsAsWrites, srcMut, dstMut),
+		nonNilWrites:   remapMutSet(src.nonNilWrites, srcMut, dstMut),
+		refs:           remapRefSet(src.refs, srcRef, dstRef),
+		retRefs:        remapRefSet(src.retRefs, srcRef, dstRef),
+		starWrites:     remapStarSet(src.starWrites, srcStar, dstStar),
+		writes:         remapWriteMap(src.writes, srcMut, srcRef, srcStar, dstMut, dstRef, dstStar),
 	}
 	if src.returns != nil {
 		r := remapHolderTaint(*src.returns, srcMut, srcRef, srcStar, dstMut, dstRef, dstStar)
