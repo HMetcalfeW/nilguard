@@ -151,7 +151,7 @@ func (f *funcFlow) prescanFuncLitTree(tree *funcLitTree) {
 		isSyncIIFE := f.syncIIFELits[lit]
 		recordWritten := func(bs bitSet) {
 			bs.forEach(func(id pathID) {
-				if obj := f.mutVars.objOf(id); obj != nil && !tree.rootLocalDef[obj] && isPointerType(obj.Type()) {
+				if obj := f.mutVars.objOf(id); obj != nil && !tree.rootLocalDef[obj] && (isPointerType(obj.Type()) || isBoolType(obj.Type())) {
 					f.recordMutatedOrAddrTakenObj(obj)
 					if !isSyncIIFE {
 						f.recordClosureWrittenObj(obj)

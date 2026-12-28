@@ -38,11 +38,13 @@ type funcFlow struct {
 	enclosingMutatedObjs           map[types.Object]bool
 	mutatedOrAddrTakenObjs         map[types.Object]bool
 	pkgAndAddrTakenKnownNilTargets bitSet
+	escapedBoolObjs                map[types.Object]bool
 	caseToSwitch                   map[*ast.CaseClause]*ast.SwitchStmt
 	caseToTypeSwitch               map[*ast.CaseClause]*ast.TypeSwitchStmt
 	assignToTypeSwitch             map[ast.Stmt]*ast.TypeSwitchStmt
 	taggedSwitches                 []*ast.SwitchStmt
 	switchTagMutatedExpr           map[ast.Expr]bool
+	switchTagEscapedTargets        map[ast.Expr]bitSet
 	selectComms                    map[ast.Stmt]bool
 	rangeKeyVal                    map[ast.Expr]bool
 	guaranteedForStmts             map[*ast.ForStmt]bool
@@ -180,44 +182,45 @@ func newFuncFlow(
 		typeCaches = newFlowTypeCaches()
 	}
 	return &funcFlow{
-		pass:                  pass,
-		info:                  info,
-		cfg:                   cfgOpts,
-		noLint:                noLint,
-		fileIndex:             fileIndex,
-		inCgoFile:             inCgoFile,
-		paths:                 newPathTable(),
-		mutVars:               newPathTable(),
-		refKeys:               newHolderKeyTable(),
-		starKeys:              newStarWriteTable(),
-		hasNilCheck:           make(map[types.Object]bool),
-		errorsAsAddrExprs:     make(map[*ast.UnaryExpr]bool),
-		addrTakenSet:          make(map[types.Object]bool),
-		caseToSwitch:          make(map[*ast.CaseClause]*ast.SwitchStmt),
-		caseToTypeSwitch:      make(map[*ast.CaseClause]*ast.TypeSwitchStmt),
-		assignToTypeSwitch:    make(map[ast.Stmt]*ast.TypeSwitchStmt),
-		switchTagMutatedExpr:  make(map[ast.Expr]bool),
-		selectComms:           make(map[ast.Stmt]bool),
-		rangeKeyVal:           make(map[ast.Expr]bool),
-		guaranteedForStmts:    make(map[*ast.ForStmt]bool),
-		guaranteedRangeStmts:  make(map[*ast.RangeStmt]bool),
-		localDefs:             make(map[types.Object]bool),
-		usedVars:              make(map[types.Object]bool),
-		closureMutates:        make(map[*ast.FuncLit]bitSet),
-		closureNonNilWrites:   make(map[*ast.FuncLit]bitSet),
-		closureRefs:           make(map[*ast.FuncLit]bitSet),
-		closureRetRefs:        make(map[*ast.FuncLit]bitSet),
-		closureStarWrites:     make(map[*ast.FuncLit]bitSet),
-		closureWrites:         make(map[*ast.FuncLit]closureWriteMap),
-		closureReturns:        make(map[*ast.FuncLit]holderTaint),
-		closureReturnAddrs:    make(map[*ast.FuncLit]bitSet),
-		closureReturnAddrRefs: make(map[*ast.FuncLit]bitSet),
-		closureTypeCache:      typeCaches.closure,
-		addrTypeCache:         typeCaches.addr,
-		mutableAddrTypeCache:  typeCaches.mutableAddr,
-		typeCaches:            typeCaches,
-		emitted:               make(map[emittedKey]bool),
-		emittedPluginLine:     make(map[emittedLineKey]bool),
+		pass:                    pass,
+		info:                    info,
+		cfg:                     cfgOpts,
+		noLint:                  noLint,
+		fileIndex:               fileIndex,
+		inCgoFile:               inCgoFile,
+		paths:                   newPathTable(),
+		mutVars:                 newPathTable(),
+		refKeys:                 newHolderKeyTable(),
+		starKeys:                newStarWriteTable(),
+		hasNilCheck:             make(map[types.Object]bool),
+		errorsAsAddrExprs:       make(map[*ast.UnaryExpr]bool),
+		addrTakenSet:            make(map[types.Object]bool),
+		caseToSwitch:            make(map[*ast.CaseClause]*ast.SwitchStmt),
+		caseToTypeSwitch:        make(map[*ast.CaseClause]*ast.TypeSwitchStmt),
+		assignToTypeSwitch:      make(map[ast.Stmt]*ast.TypeSwitchStmt),
+		switchTagMutatedExpr:    make(map[ast.Expr]bool),
+		switchTagEscapedTargets: make(map[ast.Expr]bitSet),
+		selectComms:             make(map[ast.Stmt]bool),
+		rangeKeyVal:             make(map[ast.Expr]bool),
+		guaranteedForStmts:      make(map[*ast.ForStmt]bool),
+		guaranteedRangeStmts:    make(map[*ast.RangeStmt]bool),
+		localDefs:               make(map[types.Object]bool),
+		usedVars:                make(map[types.Object]bool),
+		closureMutates:          make(map[*ast.FuncLit]bitSet),
+		closureNonNilWrites:     make(map[*ast.FuncLit]bitSet),
+		closureRefs:             make(map[*ast.FuncLit]bitSet),
+		closureRetRefs:          make(map[*ast.FuncLit]bitSet),
+		closureStarWrites:       make(map[*ast.FuncLit]bitSet),
+		closureWrites:           make(map[*ast.FuncLit]closureWriteMap),
+		closureReturns:          make(map[*ast.FuncLit]holderTaint),
+		closureReturnAddrs:      make(map[*ast.FuncLit]bitSet),
+		closureReturnAddrRefs:   make(map[*ast.FuncLit]bitSet),
+		closureTypeCache:        typeCaches.closure,
+		addrTypeCache:           typeCaches.addr,
+		mutableAddrTypeCache:    typeCaches.mutableAddr,
+		typeCaches:              typeCaches,
+		emitted:                 make(map[emittedKey]bool),
+		emittedPluginLine:       make(map[emittedLineKey]bool),
 	}
 }
 
@@ -949,6 +952,12 @@ func (f *funcFlow) dispatchEdges(blk *cfg.Block, kind blockBranchKind, state flo
 				out[0], out[1] = base, base.clone()
 			} else {
 				out[0], out[1] = f.condEq(sw.Tag, caseExpr, token.EQL, base)
+				if targets := f.switchTagEscapedTargets[caseExpr]; !targets.isEmpty() {
+					out[0].demoteEscapedProven(targets)
+					out[0].knownNil.andNot(targets)
+					out[1].demoteEscapedProven(targets)
+					out[1].knownNil.andNot(targets)
+				}
 			}
 		}
 
@@ -1230,7 +1239,18 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, emi
 		}
 	}
 
-	if !f.anyExprHasCallOrRecv(lhs) && !f.anyExprHasCallOrRecv(rhs) {
+	lhsHasCallOrRecv := f.anyExprHasCallOrRecv(lhs)
+	rhsCallCount := 0
+	firstRHSCall := -1
+	for i, r := range rhs {
+		if f.exprHasCallOrRecv(r) {
+			if firstRHSCall < 0 {
+				firstRHSCall = i
+			}
+			rhsCallCount++
+		}
+	}
+	if !lhsHasCallOrRecv && rhsCallCount == 0 {
 		evalRHS()
 		evalLHS()
 	} else {
@@ -1311,20 +1331,22 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, emi
 	}
 	if len(lhs) == len(rhs) {
 		for i := range lhs {
+			siblingHasCallOrRecv := lhsHasCallOrRecv || rhsCallCount > 1 || (rhsCallCount == 1 && firstRHSCall != i)
 			f.applySingleAssign(singleAssignInput{
-				lhs:             lhs[i],
-				rhs:             rhs[i],
-				preAssign:       preAssign,
-				lhsKilled:       lhsKilled,
-				lhsEffects:      lhsEffects,
-				rhsEffects:      rhsEffects,
-				allEffects:      allEffects,
-				clearedPrefixes: clearedPrefixes,
-				slot:            i,
-				rhsSnap:         rhsSnaps[i],
-				hasBoolOutcome:  hasBoolOutcome[i],
-				boolFacts:       boolOutcomes[i],
-				boolPreSlot:     boolPreSlots[i],
+				lhs:                  lhs[i],
+				rhs:                  rhs[i],
+				preAssign:            preAssign,
+				lhsKilled:            lhsKilled,
+				lhsEffects:           lhsEffects,
+				rhsEffects:           rhsEffects,
+				allEffects:           allEffects,
+				clearedPrefixes:      clearedPrefixes,
+				slot:                 i,
+				rhsSnap:              rhsSnaps[i],
+				hasBoolOutcome:       hasBoolOutcome[i],
+				boolFacts:            boolOutcomes[i],
+				boolPreSlot:          boolPreSlots[i],
+				siblingHasCallOrRecv: siblingHasCallOrRecv,
 			}, out)
 		}
 		return
@@ -1424,19 +1446,20 @@ func (f *funcFlow) evalAssignOperandsPhased(
 }
 
 type singleAssignInput struct {
-	lhs             ast.Expr
-	rhs             ast.Expr
-	preAssign       flowState
-	lhsKilled       map[types.Object]bool
-	lhsEffects      map[types.Object]bool
-	rhsEffects      []map[types.Object]bool
-	allEffects      map[types.Object]bool
-	clearedPrefixes []holderKey
-	slot            int
-	rhsSnap         holderSubtree
-	hasBoolOutcome  bool
-	boolFacts       boolOutcomeFacts
-	boolPreSlot     flowState
+	lhs                  ast.Expr
+	rhs                  ast.Expr
+	preAssign            flowState
+	lhsKilled            map[types.Object]bool
+	lhsEffects           map[types.Object]bool
+	rhsEffects           []map[types.Object]bool
+	allEffects           map[types.Object]bool
+	clearedPrefixes      []holderKey
+	slot                 int
+	rhsSnap              holderSubtree
+	hasBoolOutcome       bool
+	boolFacts            boolOutcomeFacts
+	boolPreSlot          flowState
+	siblingHasCallOrRecv bool
 }
 
 func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState) {
@@ -1508,6 +1531,29 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState) {
 		for j, taken := range in.rhsEffects {
 			if j != in.slot {
 				clearWithLinks(taken)
+			}
+		}
+		if in.siblingHasCallOrRecv {
+			if f.escapedBoolObjs[lhsObj] {
+				facts.okNonNil.union(facts.okProven)
+				facts.okProven = bitSet{}
+				facts.falseNonNil.union(facts.falseProven)
+				facts.falseProven = bitSet{}
+				facts.trueNil = bitSet{}
+				facts.falseNil = bitSet{}
+			} else if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
+				demote := facts.okProven.clone()
+				demote.intersect(f.pkgAndAddrTakenKnownNilTargets)
+				facts.okNonNil.union(demote)
+				facts.okProven.andNot(f.pkgAndAddrTakenKnownNilTargets)
+
+				demoteFalse := facts.falseProven.clone()
+				demoteFalse.intersect(f.pkgAndAddrTakenKnownNilTargets)
+				facts.falseNonNil.union(demoteFalse)
+				facts.falseProven.andNot(f.pkgAndAddrTakenKnownNilTargets)
+
+				facts.trueNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
+				facts.falseNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
 			}
 		}
 		out.setOkLinkSet(lhsObj, facts.okNonNil)
@@ -1833,21 +1879,25 @@ func (f *funcFlow) applyCallEffects(call *ast.CallExpr, state *flowState, record
 
 // clearEscapedKnownNil demotes proven non-nil facts (and proven ok-links) to
 // policy-trusted and clears knownNil (and nil-alias links) on tracked
-// package-scope variables, address-taken locals, closure-written locals, and
-// captured outer variables after any real call, goroutine launch, or channel
-// synchronization that may mutate them without leaving unescaped bare locals
-// affected.
+// package-scope variables, address-taken locals, closure-written locals,
+// captured outer variables, and escaped companion bool link keys after any
+// real call, goroutine launch, or channel synchronization that may mutate them
+// without leaving unescaped bare locals affected.
 func (f *funcFlow) clearEscapedKnownNil(state *flowState) {
-	if !state.reachable || f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
+	if !state.reachable {
 		return
 	}
-	state.demoteEscapedProven(f.pkgAndAddrTakenKnownNilTargets)
-	if state.knownNil.isEmpty() && len(state.trueNilLinks) == 0 && len(state.falseNilLinks) == 0 {
-		return
+	if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
+		state.demoteEscapedProven(f.pkgAndAddrTakenKnownNilTargets)
+		if !state.knownNil.isEmpty() || len(state.trueNilLinks) > 0 || len(state.falseNilLinks) > 0 {
+			f.pkgAndAddrTakenKnownNilTargets.forEach(func(pid pathID) {
+				state.clearKnownNilOnPossibleNonNilWrite(pid)
+			})
+		}
 	}
-	f.pkgAndAddrTakenKnownNilTargets.forEach(func(pid pathID) {
-		state.clearKnownNilOnPossibleNonNilWrite(pid)
-	})
+	if len(f.escapedBoolObjs) > 0 {
+		state.demoteEscapedBoolLinkKeys(f.escapedBoolObjs)
+	}
 }
 
 // isRealCall reports whether call invokes a runtime function, method, or

@@ -218,6 +218,7 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 			f.cond(targetArg, killedPre, emit, nil)
 		}
 	}
+	postHasCallOrRecv := f.anyExprHasCallOrRecv(postArgs)
 	applyPostToBranch := func(branch *flowState) {
 		if !branch.reachable {
 			return
@@ -230,7 +231,7 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 		if !branch.reachable {
 			return
 		}
-		f.revokeTestifyPostArgRefinements(branch, preCond, targetArg, branchMut)
+		f.revokeTestifyPostArgRefinements(branch, preCond, targetArg, branchMut, postHasCallOrRecv)
 	}
 	applyPostToBranch(&whenTrue)
 	applyPostToBranch(&whenFalse)
@@ -238,11 +239,13 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 }
 
 func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKind, targetArg ast.Expr, in flowState, emit bool, recorded map[types.Object]bool) (flowState, flowState) {
-	if _, _, found := f.splitTestifyTargetArg(call, targetArg); !found {
+	_, postArgs, found := f.splitTestifyTargetArg(call, targetArg)
+	if !found {
 		cur := in.clone()
 		f.evalExpr(call, &cur, emit, recorded)
 		return cur, cur.clone()
 	}
+	postHasCallOrRecv := f.anyExprHasCallOrRecv(postArgs)
 	// Evaluate callee and ALL arguments (pre-target, target, and trailing
 	// message args) ONCE on the pre-refinement state following Go's real
 	// argument evaluation order, skipping target/link refinement if any
@@ -269,8 +272,13 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 						whenFalse.priorNilCheck.set(pid)
 					}
 					if !argMut[obj] {
-						whenTrue.setProvenNonNil(pid)
-						whenFalse.revokeAndMarkKnownNil(pid)
+						if postHasCallOrRecv && f.pkgAndAddrTakenKnownNilTargets.has(pid) {
+							whenTrue.setPolicyTrustedNonNil(pid)
+							whenFalse.revokePolicyTrusted(pid)
+						} else {
+							whenTrue.setProvenNonNil(pid)
+							whenFalse.revokeAndMarkKnownNil(pid)
+						}
 					}
 				}
 			}
@@ -285,8 +293,13 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 							whenFalse.priorNilCheck.set(pid)
 						}
 						if !argMut[obj] {
-							whenFalse.setProvenNonNil(pid)
-							whenTrue.revokeAndMarkKnownNil(pid)
+							if postHasCallOrRecv && f.pkgAndAddrTakenKnownNilTargets.has(pid) {
+								whenFalse.setPolicyTrustedNonNil(pid)
+								whenTrue.revokePolicyTrusted(pid)
+							} else {
+								whenFalse.setProvenNonNil(pid)
+								whenTrue.revokeAndMarkKnownNil(pid)
+							}
 						}
 					}
 				}
@@ -305,8 +318,31 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 	return whenTrue, whenFalse
 }
 
-func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond flowState, targetArg ast.Expr, mut map[types.Object]bool) {
-	if !branch.reachable || len(mut) == 0 {
+func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond flowState, targetArg ast.Expr, mut map[types.Object]bool, postHasCallOrRecv bool) {
+	if !branch.reachable {
+		return
+	}
+	if postHasCallOrRecv && len(f.escapedBoolObjs) > 0 && targetArg != nil && !f.exprHasSequencedOp(targetArg) {
+		var demoteTargets, clearNilTargets bitSet
+		for obj := range f.collectReferencedVars(targetArg) {
+			if !f.escapedBoolObjs[obj] {
+				continue
+			}
+			demoteTargets.union(preCond.provenOkLinks[obj])
+			demoteTargets.union(preCond.provenFalseOkLinks[obj])
+			clearNilTargets.union(preCond.trueNilLinks[obj])
+			clearNilTargets.union(preCond.falseNilLinks[obj])
+		}
+		demoteTargets.andNot(preCond.provenNonNil())
+		if !demoteTargets.isEmpty() {
+			branch.demoteEscapedProven(demoteTargets)
+		}
+		clearNilTargets.andNot(preCond.knownNil)
+		if !clearNilTargets.isEmpty() {
+			branch.knownNil.andNot(clearNilTargets)
+		}
+	}
+	if len(mut) == 0 {
 		return
 	}
 	revokeMap := func(m map[types.Object]bitSet, obj types.Object, proven bool) {

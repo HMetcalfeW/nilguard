@@ -2379,9 +2379,27 @@ func f118DeferCleanupSafe(c2 *S) {
 
 func TestEscapedKnownNilClearedOnCalls(t *testing.T) {
 	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func NotNil(_ TestingT, _ any, _ ...any) {}
+func Nil(_ TestingT, _ any, _ ...any)    {}
+func True(_ TestingT, _ bool, _ ...any)  {}
+`,
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func NotNil(_ TestingT, _ any, _ ...any) bool { return true }
+func Nil(_ TestingT, _ any, _ ...any) bool    { return true }
+func True(_ TestingT, _ bool, _ ...any) bool  { return true }
+`,
 		"escknownnil/escknownnil.go": `package escknownnil
 
-import "log"
+import (
+	"log"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
 
 type S struct {
 	X int
@@ -2949,6 +2967,424 @@ func mutatedCapturedOuterNegativeControls(cfgParam *Config, items []*Config, reg
 	func() {
 		cfgParam = nil
 	}()
+}
+
+var (
+	ready   bool
+	missing bool
+)
+
+func refreshInt() int   { return 1 }
+func lookup() *S        { return nil }
+func saveBoolAddr(_ *bool) {}
+
+func sameStmtParallelAssignEscapedEffects(p, q1 *S, b bool, xs []int, ch chan int) {
+	// (a) Parallel assignment with sibling call demotes escaped okProven -> NG004 on re-check.
+	ok, _ := cur != nil && b, refreshInt()
+	if ok {
+		if cur == nil {
+			log.Print("lost")
+		}
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Optimistic use without re-check stays silent.
+	okOpt, _ := cur != nil && b, refreshInt()
+	if okOpt {
+		_ = cur.X
+	}
+
+	// Parallel assignment with sibling call drops escaped trueNilLink -> NG001.
+	isNil, _ := cur == nil && b, refreshInt()
+	if isNil {
+		if q1 != cur {
+			_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Parallel assignment with sibling call demotes escaped falseProven -> NG004 on re-check.
+	notNil, _ := cur == nil || b, refreshInt()
+	if !notNil {
+		if cur == nil {
+			log.Print("lost")
+		}
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Direct equality with sibling call or channel receive also demotes escaped okProven.
+	okDirect, _ := cur != nil, refreshInt()
+	if okDirect {
+		if cur == nil {
+			log.Print("lost")
+		}
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+	okChan, _ := cur != nil && b, <-ch
+	if okChan {
+		if cur == nil {
+			log.Print("lost")
+		}
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Positive controls: unescaped local keeps Proven, builtin len does not trigger escape,
+	// and optimistic pointer copy across sibling call stays silent.
+	okLocal, _ := p != nil && b, refreshInt()
+	if okLocal {
+		if p == nil {
+			log.Print("dead")
+		}
+		_ = p.X
+	}
+	okLen, _ := cur != nil && b, len(xs)
+	if okLen {
+		if cur == nil {
+			log.Print("dead")
+		}
+		_ = cur.X
+	}
+	if cur == nil {
+		return
+	}
+	copyCur, _ := cur, refreshInt()
+	_ = copyCur.X
+}
+
+func switchCaseEscapedEffects(p, q1, q2, q3, q4 *S, chPtr chan *S) {
+	// (b) Prior case real call invalidates case nil knownNil on escaped tag -> NG001.
+	switch cur {
+	case lookup():
+		return
+	case nil:
+		if q1 != cur {
+			_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Prior case real call demotes default != nil refinement to policyTrusted -> NG004 on re-check.
+	switch cur {
+	case lookup():
+		return
+	case nil:
+		return
+	default:
+		if cur == nil {
+			log.Print("lost")
+		}
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Optimistic use in default without re-check stays silent.
+	switch cur {
+	case lookup():
+		return
+	case nil:
+		return
+	default:
+		_ = cur.X
+	}
+
+	// Prior case channel receive also invalidates case nil knownNil on escaped tag -> NG001.
+	switch cur {
+	case <-chPtr:
+		return
+	case nil:
+		if q2 != cur {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+
+	// Positive control: unescaped local switch tag keeps knownNil and Proven across case lookup().
+	switch p {
+	case lookup():
+		return
+	case nil:
+		if q3 != p {
+			_ = q3.X
+		}
+	default:
+		if p == nil {
+			log.Print("dead")
+		}
+		_ = p.X
+	}
+
+	// Positive control: case nil BEFORE case lookup() keeps knownNil on cur.
+	switch cur {
+	case nil:
+		if q4 != cur {
+			_ = q4.X
+		}
+	case lookup():
+		return
+	}
+}
+
+func testifyPostArgEscapedEffects(t *testing.T, p1, p2, q1, q2, q3, q4, q5 *S, ch chan int) {
+	// (c) require.NotNil with post-target real call demotes escaped cur -> NG004 on re-check.
+	require.NotNil(t, cur, refreshInt())
+	if cur == nil {
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	require.NotNil(t, cur, refreshInt())
+	if cur == nil {
+		log.Print("lost")
+	}
+	_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+
+	// Optimistic use after require.NotNil without re-check stays silent.
+	require.NotNil(t, cur, refreshInt())
+	_ = cur.X
+
+	// require.Nil with post-target real call skips knownNil on escaped cur -> NG001.
+	require.Nil(t, cur, refreshInt())
+	if q1 != cur {
+		_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+	}
+
+	// assert.NotNil / assert.Nil with post-target real call demote / skip knownNil.
+	if assert.NotNil(t, cur, refreshInt()) {
+		if cur == nil {
+			_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+		}
+	}
+	if !assert.NotNil(t, cur, refreshInt()) {
+		if q2 != cur {
+			_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+		}
+	}
+	if assert.Nil(t, cur, refreshInt()) {
+		if q3 != cur {
+			_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
+		}
+	}
+	if !assert.Nil(t, cur, refreshInt()) {
+		if cur == nil {
+			_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Channel receive in post-target arg also demotes escaped cur.
+	require.NotNil(t, cur, <-ch)
+	if cur == nil {
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Positive controls: unescaped locals keep Proven and knownNil even with post-target call.
+	require.NotNil(t, p1, refreshInt())
+	if p1 == nil {
+		log.Print("dead")
+	}
+	_ = p1.X
+
+	require.Nil(t, p2, refreshInt())
+	if q4 != p2 {
+		_ = q4.X
+	}
+
+	// Positive control: escaped cur without post-target call/recv keeps Proven.
+	require.NotNil(t, cur, "msg")
+	if cur == nil {
+		log.Print("dead")
+	}
+	_ = cur.X
+	_ = q5
+}
+
+func testifyRequireNilNoPostCallPositiveControl(t *testing.T, q *S) {
+	require.Nil(t, cur, "msg")
+	if q != cur {
+		_ = q.X
+	}
+}
+
+func escapedCompanionBoolLinks(t *testing.T, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, q1, q2, q3, q4 *S) {
+	// Package-level ready bool: demoted across call -> re-check revokes -> NG004.
+	ready = p1 != nil
+	refresh()
+	if ready {
+		if p1 == nil {
+			log.Print("lost")
+		}
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	// Package-level ready bool: optimistic use without re-check stays silent.
+	ready = p2 != nil
+	refresh()
+	if ready {
+		_ = p2.X
+	}
+
+	// Package-level missing bool: trueNilLink cleared across call -> NG001.
+	missing = p3 == nil
+	refresh()
+	if missing && q1 != p3 {
+		_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+	}
+
+	// Package-level missing bool: provenFalseOkLink demoted across call -> NG004.
+	missing = p4 == nil
+	refresh()
+	if !missing {
+		if p4 == nil {
+			log.Print("lost")
+		}
+		_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	}
+
+	// Package-level ready bool: falseNilLink cleared across call -> NG001.
+	ready = p5 != nil
+	refresh()
+	if !ready && q2 != p5 {
+		_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+	}
+
+	// Direct IIFE calling refresh() without referencing ready still demotes ready's link.
+	ready = p6 != nil
+	func() {
+		refresh()
+	}()
+	if ready {
+		if p6 == nil {
+			log.Print("lost")
+		}
+		_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	}
+
+	// Same-statement parallel assign to escaped bool with sibling call demotes / clears nil links.
+	ready, _ = p7 != nil, refreshInt()
+	if ready {
+		if p7 == nil {
+			log.Print("lost")
+		}
+		_ = p7.X // want "pointer \"p7\" has a nil check that may not cover this use"
+	}
+	missing, _ = p8 == nil, refreshInt()
+	if missing && q3 != p8 {
+		_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
+	}
+
+	// Testify require.True with escaped bool target and post-target call.
+	ready = p9 != nil
+	require.True(t, ready, refreshInt())
+	if p9 == nil {
+		log.Print("lost")
+	}
+	_ = p9.X // want "pointer \"p9\" has a nil check that may not cover this use"
+
+	missing = p10 == nil
+	require.True(t, missing, refreshInt())
+	if q4 != p10 {
+		_ = q4.X // want "pointer \"q4\" is used in this function but never nil-checked"
+	}
+}
+
+func escapedLocalAndCapturedBoolLinks(p1, p2, p3, p4, p5, p6, q1, q2, q3 *S, register func(func()), fire func()) {
+	// Address-taken local bools.
+	var addrReady, addrMissing bool
+	saveBoolAddr(&addrReady)
+	saveBoolAddr(&addrMissing)
+
+	addrReady = p1 != nil
+	refresh()
+	if addrReady {
+		if p1 == nil {
+			log.Print("lost")
+		}
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	addrMissing = p2 == nil
+	refresh()
+	if addrMissing && q1 != p2 {
+		_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+	}
+
+	// Closure-written local bools.
+	var cwReady, cwMissing bool
+	register(func() {
+		cwReady = true
+		cwMissing = true
+	})
+
+	cwReady = p3 != nil
+	fire()
+	if cwReady {
+		if p3 == nil {
+			log.Print("lost")
+		}
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	}
+
+	cwMissing = p4 == nil
+	fire()
+	if cwMissing && q2 != p4 {
+		_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+	}
+
+	// Captured outer mutated bool inside FuncLit.
+	var capReady, capMissing bool
+	register(func() {
+		capReady = p5 != nil
+		fire()
+		if capReady {
+			if p5 == nil {
+				log.Print("lost")
+			}
+			_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+		}
+
+		capMissing = p6 == nil
+		fire()
+		if capMissing && q3 != p6 {
+			_ = q3.X // want "pointer \"q3\" is used in this function but never nil-checked"
+		}
+	})
+	capReady = true
+	capMissing = true
+}
+
+func localBoolPositiveControls(p1, p2, p3, q1, q2 *S, register func(func()), fire func()) {
+	// Unescaped local bools keep Proven and knownNil links across calls and parallel assign.
+	localReady := p1 != nil
+	refresh()
+	if localReady {
+		if p1 == nil {
+			log.Print("dead")
+		}
+		_ = p1.X
+	}
+
+	localMissing := p2 == nil
+	refresh()
+	if localMissing && q1 != p2 {
+		_ = q1.X
+	}
+
+	localOk, _ := p3 != nil, refreshInt()
+	if localOk {
+		if p3 == nil {
+			log.Print("dead")
+		}
+		_ = p3.X
+	}
+
+	// Unescaped local bool keeps Proven across a direct IIFE containing an opaque call.
+	roReady := p1 != nil
+	func() {
+		refresh()
+	}()
+	if roReady {
+		if p1 == nil {
+			log.Print("dead")
+		}
+		_ = p1.X
+	}
+	_ = register
+	_ = fire
+	_ = q2
 }
 `,
 	}

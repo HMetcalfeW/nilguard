@@ -110,6 +110,12 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		sub.paths.internVar(obj)
 	}
 	sub.buildPkgAndAddrTakenKnownNilTargets()
+	for obj := range f.escapedBoolObjs {
+		if sub.escapedBoolObjs == nil {
+			sub.escapedBoolObjs = make(map[types.Object]bool, len(f.escapedBoolObjs))
+		}
+		sub.escapedBoolObjs[obj] = true
+	}
 	if len(sub.taggedSwitches) > 0 || len(sub.directFuncLits) > 0 || len(deferStmts) > 0 {
 		sub.mayFlowTaint, _ = sub.computeFlowInsensitiveHolders(lit.Body, &enclosingKillSummary{
 			mutVars:       f.mutVars,
@@ -129,6 +135,10 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	var rpo []*cfg.Block
 	if g != nil && len(g.Blocks) > 0 {
 		rpo = sub.computeRPO(g)
+		if len(sub.hasNilCheck) > 0 || len(sub.directFuncLits) > 0 {
+			sub.preds = sub.buildPredecessors(g, rpo)
+			sub.buildLoopReassigned(g, rpo)
+		}
 	}
 	entry := &iifeCacheEntry{
 		sub:                   sub,

@@ -166,7 +166,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.AssignStmt:
 			for _, l := range x.Lhs {
 				if id := baseIdentOf(l); id != nil && id.Name != "_" {
-					if v, ok := f.info.Uses[id].(*types.Var); ok && isPointerType(v.Type()) {
+					if v, ok := f.info.Uses[id].(*types.Var); ok && (isPointerType(v.Type()) || isBoolType(v.Type())) {
 						f.recordMutatedOrAddrTakenObj(v)
 					}
 				}
@@ -201,7 +201,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.RangeStmt:
 			for _, target := range []ast.Expr{x.Key, x.Value} {
 				if id := baseIdentOf(target); id != nil && id.Name != "_" {
-					if v, ok := f.info.Uses[id].(*types.Var); ok && isPointerType(v.Type()) {
+					if v, ok := f.info.Uses[id].(*types.Var); ok && (isPointerType(v.Type()) || isBoolType(v.Type())) {
 						f.recordMutatedOrAddrTakenObj(v)
 					}
 				}
@@ -230,24 +230,52 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 	f.buildPkgAndAddrTakenKnownNilTargets()
 }
 
+func (f *funcFlow) isEscapedObj(obj types.Object) bool {
+	if isPackageGlobalVar(obj) || f.addrTakenSet[obj] || f.closureWrittenSet[obj] {
+		return true
+	}
+	return f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] && f.enclosingMutatedObjs[obj]
+}
+
 // buildPkgAndAddrTakenKnownNilTargets precomputes the bitSet of tracked
-// pointer pathIDs whose underlying variable is externally reachable (package
-// global, address-taken, written by a non-IIFE closure, or captured from an
-// enclosing function where it is reassigned/mutated/address-taken), so real
-// calls and goroutine/channel operations can clear stale knownNil facts and
-// demote proven non-nil proofs in O(1) while leaving read-only captures intact.
+// pointer pathIDs and the set of escaped companion bool variables whose
+// underlying variable is externally reachable (package global, address-taken,
+// written by a non-IIFE closure, or captured from an enclosing function where
+// it is reassigned/mutated/address-taken), so real calls and goroutine/channel
+// operations can clear stale knownNil facts and demote proven non-nil proofs
+// in O(1) while leaving read-only captures intact.
 func (f *funcFlow) buildPkgAndAddrTakenKnownNilTargets() {
 	var bs bitSet
 	for id, obj := range f.paths.objs {
-		if isPackageGlobalVar(obj) || f.addrTakenSet[obj] || f.closureWrittenSet[obj] {
-			bs.set(pathID(id))
-			continue
-		}
-		if f.isFuncLit && !f.localDefs[obj] && !f.funcSigDefs[obj] && f.enclosingMutatedObjs[obj] {
+		if f.isEscapedObj(obj) {
 			bs.set(pathID(id))
 		}
 	}
 	f.pkgAndAddrTakenKnownNilTargets = bs
+
+	var escapedBools map[types.Object]bool
+	recordEscapedBool := func(obj types.Object) {
+		if obj == nil || !isBoolType(obj.Type()) || !f.isEscapedObj(obj) {
+			return
+		}
+		if escapedBools == nil {
+			escapedBools = make(map[types.Object]bool)
+		}
+		escapedBools[obj] = true
+	}
+	for obj := range f.usedVars {
+		recordEscapedBool(obj)
+	}
+	for obj := range f.addrTakenSet {
+		recordEscapedBool(obj)
+	}
+	for obj := range f.closureWrittenSet {
+		recordEscapedBool(obj)
+	}
+	for obj := range f.enclosingMutatedObjs {
+		recordEscapedBool(obj)
+	}
+	f.escapedBoolObjs = escapedBools
 }
 
 func (f *funcFlow) recordFuncTypeDefs(ft *ast.FuncType) {
@@ -322,7 +350,7 @@ func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
 	}
 	f.addrTakenSet[obj] = true
 	f.addrTakenObjs = append(f.addrTakenObjs, obj)
-	if isPointerType(obj.Type()) {
+	if isPointerType(obj.Type()) || isBoolType(obj.Type()) {
 		f.recordMutatedOrAddrTakenObj(obj)
 	}
 }
@@ -466,7 +494,16 @@ func (f *funcFlow) prescanSwitchTagMutations(s *ast.SwitchStmt) {
 	if len(tagObjs) == 0 {
 		return
 	}
+	var tagEscaped bitSet
+	if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
+		for obj := range tagObjs {
+			if pid, ok := f.paths.lookupVar(obj); ok && f.pkgAndAddrTakenKnownNilTargets.has(pid) {
+				tagEscaped.set(pid)
+			}
+		}
+	}
 	tagMutated := false
+	tagEscapedEffect := false
 	for _, stmt := range s.Body.List {
 		cc, ok := stmt.(*ast.CaseClause)
 		if !ok {
@@ -478,6 +515,12 @@ func (f *funcFlow) prescanSwitchTagMutations(s *ast.SwitchStmt) {
 			}
 			if tagMutated {
 				f.switchTagMutatedExpr[expr] = true
+			}
+			if !tagEscaped.isEmpty() && f.exprHasCallOrRecv(expr) {
+				tagEscapedEffect = true
+			}
+			if tagEscapedEffect {
+				f.switchTagEscapedTargets[expr] = tagEscaped
 			}
 		}
 	}

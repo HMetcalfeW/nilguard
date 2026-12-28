@@ -820,6 +820,28 @@ func demoteProvenLinks(proven, trusted *map[types.Object]bitSet, targets bitSet)
 	}
 }
 
+// demoteEscapedBoolLinkKeys demotes proven ok/falseOk link entries keyed by
+// escaped companion bools to policy-trusted and clears their nil-alias link
+// entries after an opaque call, goroutine launch, or channel synchronization.
+func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool) {
+	if len(s.provenOkLinks) == 0 && len(s.provenFalseOkLinks) == 0 &&
+		len(s.trueNilLinks) == 0 && len(s.falseNilLinks) == 0 {
+		return
+	}
+	for obj := range escapedBools {
+		if bs, ok := s.provenOkLinks[obj]; ok {
+			addBitSetToMap(&s.okLinks, obj, bs)
+			delete(s.provenOkLinks, obj)
+		}
+		if bs, ok := s.provenFalseOkLinks[obj]; ok {
+			addBitSetToMap(&s.falseOkLinks, obj, bs)
+			delete(s.provenFalseOkLinks, obj)
+		}
+		delete(s.trueNilLinks, obj)
+		delete(s.falseNilLinks, obj)
+	}
+}
+
 // clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links and any
 // knownNil bit (plus prior contradicted links) on pid when a may-write can
 // assign a guaranteed non-nil pointer without guaranteeing non-nil.

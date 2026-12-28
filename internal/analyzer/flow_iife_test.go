@@ -1642,6 +1642,91 @@ func nestedIIFEGuardPanicNonRecoveringDeferClean(p *T) {
 	runFlowPackageBothModes(t, files, "nestediifepanic")
 }
 
+func TestDirectIIFELoopMasking(t *testing.T) {
+	files := map[string]string{
+		"iifeloop/iifeloop.go": `package iifeloop
+
+type S struct {
+	X int
+}
+
+func next() *S { return nil }
+
+func directIIFELoopMasking(p *S) {
+	func() {
+		for {
+			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+			p = next()
+			if p == nil {
+				return
+			}
+		}
+	}()
+}
+
+func directIIFELoopRecoverableDerefMasksPriorCheck(p *S) {
+	func() {
+		defer func() { _ = recover() }()
+		for {
+			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+			p = next()
+			if p == nil {
+				continue
+			}
+		}
+	}()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func directIIFELoopEarlyReturnRestoresPriorCheck(p *S, cond bool) {
+	func() {
+		for {
+			if cond {
+				return
+			}
+			p = next()
+			if p == nil {
+				panic("nil")
+			}
+		}
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directIIFELoopBreakRestoresPriorCheck(p *S, cond bool) {
+	func() {
+		for {
+			if cond {
+				break
+			}
+			p = next()
+			if p == nil {
+				panic("nil")
+			}
+		}
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directIIFEPreLoopCheckStaysNG004(p *S) {
+	func() {
+		if p == nil {
+			_ = 1
+		}
+		for {
+			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+			p = next()
+			if p == nil {
+				return
+			}
+		}
+	}()
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "iifeloop")
+}
+
 func BenchmarkFlowNestedIIFEAndClosures(b *testing.B) {
 	const src = `package benchpkg
 
