@@ -1202,339 +1202,64 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 		},
-		"holderMutates": {
+		"holderState": {
 			base: defaultBase,
-			set:  func(s *flowState) { s.holderMutates = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
+			set: func(s *flowState) {
+				s.holderState = holderState{holderMutates: map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)}}
+			},
 			mutate: func(s *flowState) {
 				bs := s.holderMutates[kHolder]
 				bs.set(hiBitB)
 				s.holderMutates[kHolder] = bs
 			},
 			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderMutates: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, holderMutates: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
+				a := flowState{reachable: true, holderState: holderState{holderMutates: map[holderKey]bitSet{kHolder: makeHiSet(0)}}}
+				b := flowState{reachable: true, holderState: holderState{holderMutates: map[holderKey]bitSet{kHolder: makeHiSet(1)}}}
 				m := meetFlowState(a, b)
 				if !m.holderMutates[kHolder].has(0) || !m.holderMutates[kHolder].has(1) {
-					t.Fatalf("meetFlowState holderMutates = %+v", m.holderMutates)
+					t.Fatalf("meetFlowState holderState = %+v", m.holderState)
 				}
 			},
-			setForRemap: func(s *flowState) { s.holderMutates = map[holderKey]bitSet{kHolder: makeZeroSet()} },
+			setForRemap: func(s *flowState) {
+				s.holderState = holderState{holderMutates: map[holderKey]bitSet{kHolder: makeZeroSet()}}
+			},
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
 				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderMutates[kHolder].has(id) {
-					t.Fatalf("remapStateToSub holderMutates = %+v, want bit %d", got.holderMutates, id)
+					t.Fatalf("remapStateToSub holderState = %+v, want bit %d", got.holderState, id)
 				}
 			},
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderMutates[kHolder].has(id) || got.holderMutates[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState holderMutates = %+v, want bit %d only", got.holderMutates, id)
+					t.Fatalf("adoptIIFEExitState holderState = %+v, want bit %d only", got.holderState, id)
 				}
 			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.holderMutates = map[holderKey]bitSet{kHolder: makeZeroSet()} },
+			seedSummary: func(enc *enclosingKillSummary) {
+				enc.holderState = holderState{holderMutates: map[holderKey]bitSet{kHolder: makeZeroSet()}}
+			},
 			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
 				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.holderMutates[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills holderMutates = %+v, want bit %d", dst.holderMutates, id)
-				}
-			},
-		},
-		"holderNonNilWrites": {
-			base: defaultBase,
-			set:  func(s *flowState) { s.holderNonNilWrites = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
-			mutate: func(s *flowState) {
-				bs := s.holderNonNilWrites[kHolder]
-				bs.set(hiBitB)
-				s.holderNonNilWrites[kHolder] = bs
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderNonNilWrites: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, holderNonNilWrites: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
-				m := meetFlowState(a, b)
-				if !m.holderNonNilWrites[kHolder].has(0) || !m.holderNonNilWrites[kHolder].has(1) {
-					t.Fatalf("meetFlowState holderNonNilWrites = %+v", m.holderNonNilWrites)
-				}
-			},
-			setForRemap: func(s *flowState) { s.holderNonNilWrites = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderNonNilWrites[kHolder].has(id) {
-					t.Fatalf("remapStateToSub holderNonNilWrites = %+v, want bit %d", got.holderNonNilWrites, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderNonNilWrites[kHolder].has(id) || got.holderNonNilWrites[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState holderNonNilWrites = %+v, want bit %d only", got.holderNonNilWrites, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.holderNonNilWrites = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.holderNonNilWrites[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills holderNonNilWrites = %+v, want bit %d", dst.holderNonNilWrites, id)
-				}
-			},
-		},
-		"holderRefs": {
-			base: defaultBase,
-			set:  func(s *flowState) { s.holderRefs = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
-			mutate: func(s *flowState) {
-				bs := s.holderRefs[kHolder]
-				bs.set(hiBitB)
-				s.holderRefs[kHolder] = bs
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderRefs: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, holderRefs: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
-				m := meetFlowState(a, b)
-				if !m.holderRefs[kHolder].has(0) || !m.holderRefs[kHolder].has(1) {
-					t.Fatalf("meetFlowState holderRefs = %+v", m.holderRefs)
-				}
-			},
-			setForRemap: func(s *flowState) { s.holderRefs = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id := sub.refKeys.internKey(kHolder); id != 1 || !got.holderRefs[kHolder].has(id) {
-					t.Fatalf("remapStateToSub holderRefs = %+v, want bit %d", got.holderRefs, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id := outer.refKeys.internKey(kHolder2); id != 1 || !got.holderRefs[kHolder].has(id) || got.holderRefs[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState holderRefs = %+v, want bit %d only", got.holderRefs, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.holderRefs = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id := child.refKeys.internKey(kHolder); id != 1 || !dst.holderRefs[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills holderRefs = %+v, want bit %d", dst.holderRefs, id)
-				}
-			},
-		},
-		"holderRetRefs": {
-			base: defaultBase,
-			set:  func(s *flowState) { s.holderRetRefs = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
-			mutate: func(s *flowState) {
-				bs := s.holderRetRefs[kHolder]
-				bs.set(hiBitB)
-				s.holderRetRefs[kHolder] = bs
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderRetRefs: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, holderRetRefs: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
-				m := meetFlowState(a, b)
-				if !m.holderRetRefs[kHolder].has(0) || !m.holderRetRefs[kHolder].has(1) {
-					t.Fatalf("meetFlowState holderRetRefs = %+v", m.holderRetRefs)
-				}
-			},
-			setForRemap: func(s *flowState) { s.holderRetRefs = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id := sub.refKeys.internKey(kHolder); id != 1 || !got.holderRetRefs[kHolder].has(id) {
-					t.Fatalf("remapStateToSub holderRetRefs = %+v, want bit %d", got.holderRetRefs, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id := outer.refKeys.internKey(kHolder2); id != 1 || !got.holderRetRefs[kHolder].has(id) || got.holderRetRefs[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState holderRetRefs = %+v, want bit %d only", got.holderRetRefs, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.holderRetRefs = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id := child.refKeys.internKey(kHolder); id != 1 || !dst.holderRetRefs[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills holderRetRefs = %+v, want bit %d", dst.holderRetRefs, id)
-				}
-			},
-		},
-		"holderStarWrites": {
-			base: defaultBase,
-			set:  func(s *flowState) { s.holderStarWrites = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
-			mutate: func(s *flowState) {
-				bs := s.holderStarWrites[kHolder]
-				bs.set(hiBitB)
-				s.holderStarWrites[kHolder] = bs
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderStarWrites: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, holderStarWrites: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
-				m := meetFlowState(a, b)
-				if !m.holderStarWrites[kHolder].has(0) || !m.holderStarWrites[kHolder].has(1) {
-					t.Fatalf("meetFlowState holderStarWrites = %+v", m.holderStarWrites)
-				}
-			},
-			setForRemap: func(s *flowState) { s.holderStarWrites = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id := sub.starKeys.internKey(skTarget); id != 1 || !got.holderStarWrites[kHolder].has(id) {
-					t.Fatalf("remapStateToSub holderStarWrites = %+v, want bit %d", got.holderStarWrites, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id := outer.starKeys.internKey(skTarget); id != 1 || !got.holderStarWrites[kHolder].has(id) || got.holderStarWrites[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState holderStarWrites = %+v, want bit %d only", got.holderStarWrites, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.holderStarWrites = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id := child.starKeys.internKey(skTarget); id != 1 || !dst.holderStarWrites[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills holderStarWrites = %+v, want bit %d", dst.holderStarWrites, id)
-				}
-			},
-		},
-		"holderWrites": {
-			base: defaultBase,
-			set: func(s *flowState) {
-				s.holderWrites = map[holderKey]closureWriteMap{
-					kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(hiBitA)}}},
-				}
-			},
-			mutate: func(s *flowState) {
-				wt := s.holderWrites[kHolder][kHolder2]
-				wt.mut.set(hiBitB)
-				s.holderWrites[kHolder][kHolder2] = wt
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderWrites: map[holderKey]closureWriteMap{kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(0)}}}}}
-				b := flowState{reachable: true, holderWrites: map[holderKey]closureWriteMap{kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(1)}}}}}
-				m := meetFlowState(a, b)
-				if !m.holderWrites[kHolder][kHolder2].mut.has(0) || !m.holderWrites[kHolder][kHolder2].mut.has(1) {
-					t.Fatalf("meetFlowState holderWrites = %+v", m.holderWrites)
-				}
-			},
-			setForRemap: func(s *flowState) {
-				s.holderWrites = map[holderKey]closureWriteMap{
-					kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeZeroSet()}}},
-				}
-			},
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderWrites[kHolder][kHolder2].mut.has(id) {
-					t.Fatalf("remapStateToSub holderWrites = %+v, want bit %d", got.holderWrites, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderWrites[kHolder][kHolder2].mut.has(id) || got.holderWrites[kHolder][kHolder2].mut.has(0) {
-					t.Fatalf("adoptIIFEExitState holderWrites = %+v, want bit %d only", got.holderWrites, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) {
-				enc.holderWrites = map[holderKey]closureWriteMap{
-					kHolder: {kHolder2: {holderTaint: holderTaint{mut: makeZeroSet()}}},
-				}
-			},
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.holderWrites[kHolder][kHolder2].mut.has(id) {
-					t.Fatalf("seedEnclosingKills holderWrites = %+v, want bit %d", dst.holderWrites, id)
-				}
-			},
-		},
-		"holderReturns": {
-			base: defaultBase,
-			set: func(s *flowState) {
-				s.holderReturns = map[holderKey]holderTaint{
-					kHolder: {mut: makeHiSet(hiBitA)},
-				}
-			},
-			mutate: func(s *flowState) {
-				ret := s.holderReturns[kHolder]
-				ret.mut.set(hiBitB)
-				s.holderReturns[kHolder] = ret
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderReturns: map[holderKey]holderTaint{kHolder: {mut: makeHiSet(0)}}}
-				b := flowState{reachable: true, holderReturns: map[holderKey]holderTaint{kHolder: {mut: makeHiSet(1)}}}
-				m := meetFlowState(a, b)
-				if !m.holderReturns[kHolder].mut.has(0) || !m.holderReturns[kHolder].mut.has(1) {
-					t.Fatalf("meetFlowState holderReturns = %+v", m.holderReturns)
-				}
-			},
-			setForRemap: func(s *flowState) {
-				s.holderReturns = map[holderKey]holderTaint{
-					kHolder: {mut: makeZeroSet()},
-				}
-			},
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderReturns[kHolder].mut.has(id) {
-					t.Fatalf("remapStateToSub holderReturns = %+v, want bit %d", got.holderReturns, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.holderReturns[kHolder].mut.has(id) || got.holderReturns[kHolder].mut.has(0) {
-					t.Fatalf("adoptIIFEExitState holderReturns = %+v, want bit %d only", got.holderReturns, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) {
-				enc.holderReturns = map[holderKey]holderTaint{
-					kHolder: {mut: makeZeroSet()},
-				}
-			},
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.holderReturns[kHolder].mut.has(id) {
-					t.Fatalf("seedEnclosingKills holderReturns = %+v, want bit %d", dst.holderReturns, id)
-				}
-			},
-		},
-		"addrHolders": {
-			base: defaultBase,
-			set:  func(s *flowState) { s.addrHolders = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
-			mutate: func(s *flowState) {
-				bs := s.addrHolders[kHolder]
-				bs.set(hiBitB)
-				s.addrHolders[kHolder] = bs
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, addrHolders: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, addrHolders: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
-				m := meetFlowState(a, b)
-				if !m.addrHolders[kHolder].has(0) || !m.addrHolders[kHolder].has(1) {
-					t.Fatalf("meetFlowState addrHolders = %+v", m.addrHolders)
-				}
-			},
-			setForRemap: func(s *flowState) { s.addrHolders = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id, ok := sub.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.addrHolders[kHolder].has(id) {
-					t.Fatalf("remapStateToSub addrHolders = %+v, want bit %d", got.addrHolders, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id, ok := outer.mutVars.lookupVar(vPtr); !ok || id != 1 || !got.addrHolders[kHolder].has(id) || got.addrHolders[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState addrHolders = %+v, want bit %d only", got.addrHolders, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.addrHolders = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id, ok := child.mutVars.lookupVar(vPtr); !ok || id != 1 || !dst.addrHolders[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills addrHolders = %+v, want bit %d", dst.addrHolders, id)
-				}
-			},
-		},
-		"holderAliases": {
-			base: defaultBase,
-			set:  func(s *flowState) { s.holderAliases = map[holderKey]bitSet{kHolder: makeHiSet(hiBitA)} },
-			mutate: func(s *flowState) {
-				bs := s.holderAliases[kHolder]
-				bs.set(hiBitB)
-				s.holderAliases[kHolder] = bs
-			},
-			checkMeet: func(t *testing.T) {
-				a := flowState{reachable: true, holderAliases: map[holderKey]bitSet{kHolder: makeHiSet(0)}}
-				b := flowState{reachable: true, holderAliases: map[holderKey]bitSet{kHolder: makeHiSet(1)}}
-				m := meetFlowState(a, b)
-				if !m.holderAliases[kHolder].has(0) || !m.holderAliases[kHolder].has(1) {
-					t.Fatalf("meetFlowState holderAliases = %+v", m.holderAliases)
-				}
-			},
-			setForRemap: func(s *flowState) { s.holderAliases = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id := sub.refKeys.internKey(kHolder); id != 1 || !got.holderAliases[kHolder].has(id) {
-					t.Fatalf("remapStateToSub holderAliases = %+v, want bit %d", got.holderAliases, id)
-				}
-			},
-			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id := outer.refKeys.internKey(kHolder2); id != 1 || !got.holderAliases[kHolder].has(id) || got.holderAliases[kHolder].has(0) {
-					t.Fatalf("adoptIIFEExitState holderAliases = %+v, want bit %d only", got.holderAliases, id)
-				}
-			},
-			seedSummary: func(enc *enclosingKillSummary) { enc.holderAliases = map[holderKey]bitSet{kHolder: makeZeroSet()} },
-			verifySeed: func(t *testing.T, dst flowState, child *funcFlow) {
-				if id := child.refKeys.internKey(kHolder); id != 1 || !dst.holderAliases[kHolder].has(id) {
-					t.Fatalf("seedEnclosingKills holderAliases = %+v, want bit %d", dst.holderAliases, id)
+					t.Fatalf("seedEnclosingKills holderState = %+v, want bit %d", dst.holderState, id)
 				}
 			},
 		},
 	}
 
 	rt := reflect.TypeOf(flowState{})
+	if rt.NumField() == 0 || !rt.Field(rt.NumField()-1).Anonymous || rt.Field(rt.NumField()-1).Type != reflect.TypeOf(holderState{}) {
+		t.Fatalf("flowState must embed holderState as an anonymous field")
+	}
+	encRT := reflect.TypeOf(enclosingKillSummary{})
+	hasEmbeddedHolderState := false
+	for i := range encRT.NumField() {
+		sf := encRT.Field(i)
+		if sf.Anonymous && sf.Type == reflect.TypeOf(holderState{}) {
+			hasEmbeddedHolderState = true
+			break
+		}
+	}
+	if !hasEmbeddedHolderState {
+		t.Fatalf("enclosingKillSummary must embed holderState as an anonymous field")
+	}
 	if len(specs) != rt.NumField() {
 		t.Fatalf("flowState has %d fields, exhaustiveness spec has %d (wire any added/removed field in clone, equal, meetFlowState, remapStateToSub, adoptIIFEExitState, seedEnclosingKills, and this test)", rt.NumField(), len(specs))
 	}
@@ -1684,6 +1409,499 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 				spec.verifySeed(t, dst, child)
 			}
+		})
+	}
+
+	// Exhaustive reflection coverage over every field of holderState across
+	// isEmpty, hasClosureTaint, enclosingKillSummary.hasHolderEffect/hasEffect,
+	// clone, equal, union, cap, remap, meetFlowState, remapStateToSub,
+	// adoptIIFEExitState, computeFlowInsensitiveHolders, seedEnclosingKills,
+	// getIIFEEntry, and applyIIFEDefers.
+	const deferSrc = `package deferexh
+func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
+	func() {
+		defer func(a any) {
+			out = a
+		}(h)
+	}()
+}
+`
+	deferFset := token.NewFileSet()
+	deferFile, err := parser.ParseFile(deferFset, "deferexh.go", deferSrc, 0)
+	if err != nil {
+		t.Fatalf("parse deferexh: %v", err)
+	}
+	deferInfo := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	deferConf := types.Config{}
+	if _, err := deferConf.Check("deferexh", deferFset, []*ast.File{deferFile}, deferInfo); err != nil {
+		t.Fatalf("typecheck deferexh: %v", err)
+	}
+	var deferOuterLit *ast.FuncLit
+	var deferParams [6]types.Object
+	for _, decl := range deferFile.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name.Name != "f" {
+			continue
+		}
+		for i, fl := range fd.Type.Params.List {
+			deferParams[i] = deferInfo.Defs[fl.Names[0]]
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.FuncLit); ok && deferOuterLit == nil {
+				deferOuterLit = lit
+				return false
+			}
+			return true
+		})
+	}
+	if deferOuterLit == nil {
+		t.Fatal("failed to locate outer IIFE in deferexh")
+	}
+	var (
+		dH    = deferParams[0]
+		dOut  = deferParams[1]
+		dT0   = deferParams[2]
+		dT1   = deferParams[3]
+		dP0   = deferParams[4]
+		dP1   = deferParams[5]
+		kDH   = holderKey{root: dH}
+		kDOut = holderKey{root: dOut}
+		kDT0  = holderKey{root: dT0}
+		kDT1  = holderKey{root: dT1}
+		skDT0 = starWriteKey{ref: kDT0, elemType: ptrType}
+		skDT1 = starWriteKey{ref: kDT1, elemType: ptrType}
+	)
+
+	kDeep := holderKey{root: vHolder, fields: "a.b.c.d.e.f"}
+	kDeepCap := capHolderKey(kDeep)
+
+	type holderStateFieldSpec struct {
+		expectClosureTaint bool
+		setAt              func(hs *holderState, key holderKey, bit pathID)
+		mutate             func(hs *holderState)
+		verifyBitAt        func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string)
+		verifyRemapped     func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, wantKey holderKey, wantStar starWriteKey, forbidZero bool, label string)
+	}
+
+	hsSpecs := map[string]holderStateFieldSpec{
+		"holderMutates": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderMutates = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderMutates[kHolder]
+				bs.set(hiBitB)
+				hs.holderMutates[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderMutates[key].has(want) || (forbidZero && hs.holderMutates[key].has(0)) {
+					t.Fatalf("%s holderMutates[%v] = %+v, want bit %d", label, key, hs.holderMutates[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, _ holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id, ok := dst.mutVars.lookupVar(wantTarget)
+				if !ok || id != 1 || !hs.holderMutates[key].has(id) || (forbidZero && hs.holderMutates[key].has(0)) {
+					t.Fatalf("%s holderMutates = %+v, want bit %d", label, hs.holderMutates, id)
+				}
+			},
+		},
+		"holderNonNilWrites": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderNonNilWrites = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderNonNilWrites[kHolder]
+				bs.set(hiBitB)
+				hs.holderNonNilWrites[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderNonNilWrites[key].has(want) || (forbidZero && hs.holderNonNilWrites[key].has(0)) {
+					t.Fatalf("%s holderNonNilWrites[%v] = %+v, want bit %d", label, key, hs.holderNonNilWrites[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, _ holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id, ok := dst.mutVars.lookupVar(wantTarget)
+				if !ok || id != 1 || !hs.holderNonNilWrites[key].has(id) || (forbidZero && hs.holderNonNilWrites[key].has(0)) {
+					t.Fatalf("%s holderNonNilWrites = %+v, want bit %d", label, hs.holderNonNilWrites, id)
+				}
+			},
+		},
+		"holderRefs": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderRefs = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderRefs[kHolder]
+				bs.set(hiBitB)
+				hs.holderRefs[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderRefs[key].has(want) || (forbidZero && hs.holderRefs[key].has(0)) {
+					t.Fatalf("%s holderRefs[%v] = %+v, want bit %d", label, key, hs.holderRefs[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, _ types.Object, wantKey holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id := dst.refKeys.internKey(wantKey)
+				if id != 1 || !hs.holderRefs[key].has(id) || (forbidZero && hs.holderRefs[key].has(0)) {
+					t.Fatalf("%s holderRefs = %+v, want bit %d", label, hs.holderRefs, id)
+				}
+			},
+		},
+		"holderRetRefs": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderRetRefs = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderRetRefs[kHolder]
+				bs.set(hiBitB)
+				hs.holderRetRefs[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderRetRefs[key].has(want) || (forbidZero && hs.holderRetRefs[key].has(0)) {
+					t.Fatalf("%s holderRetRefs[%v] = %+v, want bit %d", label, key, hs.holderRetRefs[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, _ types.Object, wantKey holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id := dst.refKeys.internKey(wantKey)
+				if id != 1 || !hs.holderRetRefs[key].has(id) || (forbidZero && hs.holderRetRefs[key].has(0)) {
+					t.Fatalf("%s holderRetRefs = %+v, want bit %d", label, hs.holderRetRefs, id)
+				}
+			},
+		},
+		"holderStarWrites": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderStarWrites = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderStarWrites[kHolder]
+				bs.set(hiBitB)
+				hs.holderStarWrites[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderStarWrites[key].has(want) || (forbidZero && hs.holderStarWrites[key].has(0)) {
+					t.Fatalf("%s holderStarWrites[%v] = %+v, want bit %d", label, key, hs.holderStarWrites[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, _ types.Object, _ holderKey, wantStar starWriteKey, forbidZero bool, label string) {
+				id := dst.starKeys.internKey(wantStar)
+				if id != 1 || !hs.holderStarWrites[key].has(id) || (forbidZero && hs.holderStarWrites[key].has(0)) {
+					t.Fatalf("%s holderStarWrites = %+v, want bit %d", label, hs.holderStarWrites, id)
+				}
+			},
+		},
+		"holderWrites": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderWrites = map[holderKey]closureWriteMap{
+					key: {kHolder2: {holderTaint: holderTaint{mut: makeHiSet(bit)}}},
+				}
+			},
+			mutate: func(hs *holderState) {
+				wt := hs.holderWrites[kHolder][kHolder2]
+				wt.mut.set(hiBitB)
+				hs.holderWrites[kHolder][kHolder2] = wt
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				got := hs.holderWrites[key][kHolder2].mut
+				if !got.has(want) || (forbidZero && got.has(0)) {
+					t.Fatalf("%s holderWrites[%v] = %+v, want bit %d", label, key, hs.holderWrites[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, _ holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id, ok := dst.mutVars.lookupVar(wantTarget)
+				got := hs.holderWrites[key][kHolder2].mut
+				if !ok || id != 1 || !got.has(id) || (forbidZero && got.has(0)) {
+					t.Fatalf("%s holderWrites = %+v, want bit %d", label, hs.holderWrites, id)
+				}
+			},
+		},
+		"holderReturns": {
+			expectClosureTaint: true,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderReturns = map[holderKey]holderTaint{
+					key: {mut: makeHiSet(bit)},
+				}
+			},
+			mutate: func(hs *holderState) {
+				ret := hs.holderReturns[kHolder]
+				ret.mut.set(hiBitB)
+				hs.holderReturns[kHolder] = ret
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				got := hs.holderReturns[key].mut
+				if !got.has(want) || (forbidZero && got.has(0)) {
+					t.Fatalf("%s holderReturns[%v] = %+v, want bit %d", label, key, hs.holderReturns[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, _ holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id, ok := dst.mutVars.lookupVar(wantTarget)
+				got := hs.holderReturns[key].mut
+				if !ok || id != 1 || !got.has(id) || (forbidZero && got.has(0)) {
+					t.Fatalf("%s holderReturns = %+v, want bit %d", label, hs.holderReturns, id)
+				}
+			},
+		},
+		"addrHolders": {
+			expectClosureTaint: false,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.addrHolders = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.addrHolders[kHolder]
+				bs.set(hiBitB)
+				hs.addrHolders[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.addrHolders[key].has(want) || (forbidZero && hs.addrHolders[key].has(0)) {
+					t.Fatalf("%s addrHolders[%v] = %+v, want bit %d", label, key, hs.addrHolders[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, wantTarget types.Object, _ holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id, ok := dst.mutVars.lookupVar(wantTarget)
+				if !ok || id != 1 || !hs.addrHolders[key].has(id) || (forbidZero && hs.addrHolders[key].has(0)) {
+					t.Fatalf("%s addrHolders = %+v, want bit %d", label, hs.addrHolders, id)
+				}
+			},
+		},
+		"holderAliases": {
+			expectClosureTaint: false,
+			setAt: func(hs *holderState, key holderKey, bit pathID) {
+				hs.holderAliases = map[holderKey]bitSet{key: makeHiSet(bit)}
+			},
+			mutate: func(hs *holderState) {
+				bs := hs.holderAliases[kHolder]
+				bs.set(hiBitB)
+				hs.holderAliases[kHolder] = bs
+			},
+			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
+				if !hs.holderAliases[key].has(want) || (forbidZero && hs.holderAliases[key].has(0)) {
+					t.Fatalf("%s holderAliases[%v] = %+v, want bit %d", label, key, hs.holderAliases[key], want)
+				}
+			},
+			verifyRemapped: func(t *testing.T, hs holderState, dst *funcFlow, key holderKey, _ types.Object, wantKey holderKey, _ starWriteKey, forbidZero bool, label string) {
+				id := dst.refKeys.internKey(wantKey)
+				if id != 1 || !hs.holderAliases[key].has(id) || (forbidZero && hs.holderAliases[key].has(0)) {
+					t.Fatalf("%s holderAliases = %+v, want bit %d", label, hs.holderAliases, id)
+				}
+			},
+		},
+	}
+
+	hsRT := reflect.TypeOf(holderState{})
+	if len(hsSpecs) != hsRT.NumField() {
+		t.Fatalf("holderState has %d fields, exhaustiveness spec has %d (wire any added/removed field in holderState methods and this test)", hsRT.NumField(), len(hsSpecs))
+	}
+
+	if (*enclosingKillSummary)(nil).hasHolderEffect() || (&enclosingKillSummary{}).hasHolderEffect() || (&enclosingKillSummary{}).hasEffect() {
+		t.Fatal("nil or zero enclosingKillSummary must report false for hasHolderEffect and hasEffect")
+	}
+
+	for i := range hsRT.NumField() {
+		fieldName := hsRT.Field(i).Name
+		spec, ok := hsSpecs[fieldName]
+		if !ok {
+			t.Fatalf("holderState field %q is missing from TestFlowStateFieldExhaustiveness", fieldName)
+		}
+
+		t.Run("holderState/"+fieldName, func(t *testing.T) {
+			var zero, perturbed, alt holderState
+			spec.setAt(&perturbed, kHolder, hiBitA)
+			spec.setAt(&alt, kHolder, hiBitB)
+
+			// 1. isEmpty, hasClosureTaint, and enclosingKillSummary.hasHolderEffect/hasEffect.
+			if !zero.isEmpty() || perturbed.isEmpty() {
+				t.Fatalf("holderState.isEmpty() failed for %s", fieldName)
+			}
+			if got := perturbed.hasClosureTaint(); got != spec.expectClosureTaint {
+				t.Fatalf("holderState.hasClosureTaint() for %s = %v, want %v", fieldName, got, spec.expectClosureTaint)
+			}
+			encOnly := &enclosingKillSummary{holderState: perturbed}
+			if !encOnly.hasHolderEffect() || !encOnly.hasEffect() {
+				t.Fatalf("enclosingKillSummary.hasHolderEffect/hasEffect failed for holderState.%s", fieldName)
+			}
+
+			// 2. equal() and clone() isolation.
+			if zero.equal(perturbed) || perturbed.equal(zero) {
+				t.Fatalf("holderState.equal() failed to distinguish %s", fieldName)
+			}
+			orig := perturbed.clone()
+			if !orig.equal(perturbed) {
+				t.Fatalf("holderState.clone() did not preserve %s", fieldName)
+			}
+			cloned := orig.clone()
+			spec.mutate(&cloned)
+			if orig.equal(cloned) {
+				t.Fatalf("mutating cloned holderState.%s did not diverge", fieldName)
+			}
+			if !orig.equal(perturbed) {
+				t.Fatalf("mutating cloned holderState.%s aliased original", fieldName)
+			}
+
+			// 3. union() (empty left/right, both non-empty, and isolation) + meetFlowState.
+			if !zero.union(perturbed).equal(perturbed) || !perturbed.union(zero).equal(perturbed) {
+				t.Fatalf("holderState.union() with zero failed for %s", fieldName)
+			}
+			u := perturbed.union(alt)
+			spec.verifyBitAt(t, u, kHolder, hiBitA, false, "holderState.union")
+			spec.verifyBitAt(t, u, kHolder, hiBitB, false, "holderState.union")
+			m := meetFlowState(flowState{reachable: true, holderState: perturbed}, flowState{reachable: true, holderState: alt})
+			spec.verifyBitAt(t, m.holderState, kHolder, hiBitA, false, "meetFlowState")
+			spec.verifyBitAt(t, m.holderState, kHolder, hiBitB, false, "meetFlowState")
+
+			// 4. cap() bounds deep keys and preserves isolation.
+			var deepHS holderState
+			spec.setAt(&deepHS, kDeep, hiBitA)
+			capped := deepHS.cap()
+			if !zero.cap().isEmpty() {
+				t.Fatalf("holderState.cap() on zero must be empty")
+			}
+			spec.verifyBitAt(t, capped, kDeepCap, hiBitA, false, "holderState.cap")
+
+			// 5. remap() (unfiltered + filtered) and remapStateToSub().
+			outer := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			outer.mutVars.internVar(vPtr)
+			outer.refKeys.internKey(kHolder)
+			outer.starKeys.internKey(skTarget)
+
+			sub := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			sub.mutVars.internVar(vDummy)
+			sub.refKeys.internKey(kDummy)
+			sub.starKeys.internKey(skDummy)
+
+			var idHS holderState
+			spec.setAt(&idHS, kHolder, 0)
+			if !zero.remap(outer.holderTables(), sub.holderTables(), nil).isEmpty() {
+				t.Fatalf("holderState.remap() on zero must be empty")
+			}
+			filteredEmpty := idHS.remap(outer.holderTables(), sub.holderTables(), func(holderKey) bool { return false })
+			if !filteredEmpty.isEmpty() {
+				t.Fatalf("holderState.remap() keep=false must drop %s", fieldName)
+			}
+			remapped := outer.remapStateToSub(flowState{reachable: true, holderState: idHS}, sub)
+			if reflect.ValueOf(remapped.holderState).FieldByName(fieldName).IsZero() {
+				t.Fatalf("remapStateToSub dropped holderState.%s", fieldName)
+			}
+			spec.verifyRemapped(t, remapped.holderState, sub, kHolder, vPtr, kHolder, skTarget, true, "remapStateToSub")
+
+			// 6. adoptIIFEExitState() under empty and non-empty localDefs.
+			for _, tc := range []struct {
+				name      string
+				localDefs map[types.Object]bool
+			}{
+				{name: "empty_localDefs", localDefs: nil},
+				{name: "nonempty_localDefs", localDefs: map[types.Object]bool{vLocal: true}},
+			} {
+				adoptSub := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+				adoptSub.mutVars.internVar(vPtr)
+				adoptSub.refKeys.internKey(kHolder2)
+				adoptSub.starKeys.internKey(skTarget)
+
+				adoptOuter := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+				adoptOuter.mutVars.internVar(vDummy)
+				adoptOuter.mutVars.internVar(vPtr)
+				adoptOuter.refKeys.internKey(kDummy)
+				adoptOuter.refKeys.internKey(kHolder2)
+				adoptOuter.starKeys.internKey(skDummy)
+				adoptOuter.starKeys.internKey(skTarget)
+
+				dst := flowState{}
+				adoptOuter.adoptIIFEExitState(flowState{reachable: true, holderState: idHS}, adoptSub, tc.localDefs, nil, &dst, nil)
+				if reflect.ValueOf(dst.holderState).FieldByName(fieldName).IsZero() {
+					t.Fatalf("adoptIIFEExitState(%s) dropped holderState.%s", tc.name, fieldName)
+				}
+				spec.verifyRemapped(t, dst.holderState, adoptOuter, kHolder, vPtr, kHolder2, skTarget, true, "adoptIIFEExitState("+tc.name+")")
+			}
+
+			// 7. seedEnclosingKills() and computeFlowInsensitiveHolders() with ONLY this field set.
+			enc := &enclosingKillSummary{
+				mutVars:     outer.mutVars,
+				refKeys:     outer.refKeys,
+				starKeys:    outer.starKeys,
+				holderState: idHS,
+			}
+			child := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			child.mutVars.internVar(vDummy)
+			child.refKeys.internKey(kDummy)
+			child.starKeys.internKey(skDummy)
+			child.usedVars[vHolder] = true
+
+			seeded := flowState{reachable: true}
+			child.seedEnclosingKills(enc, &seeded, true)
+			if reflect.ValueOf(seeded.holderState).FieldByName(fieldName).IsZero() {
+				t.Fatalf("seedEnclosingKills dropped holderState.%s", fieldName)
+			}
+			spec.verifyRemapped(t, seeded.holderState, child, kHolder, vPtr, kHolder, skTarget, true, "seedEnclosingKills")
+
+			fiChild := newFuncFlow(nil, nil, DefaultConfig(), nil, nil, false, nil)
+			fiChild.mutVars.internVar(vDummy)
+			fiChild.refKeys.internKey(kDummy)
+			fiChild.starKeys.internKey(skDummy)
+			fiState, fiSummary := fiChild.computeFlowInsensitiveHolders(&ast.BlockStmt{}, enc)
+			if fiSummary == nil || !fiSummary.hasHolderEffect() {
+				t.Fatalf("computeFlowInsensitiveHolders returned nil/empty summary for holderState.%s", fieldName)
+			}
+			spec.verifyRemapped(t, fiState.holderState, fiChild, kHolder, vPtr, kHolder, skTarget, true, "computeFlowInsensitiveHolders(state)")
+			spec.verifyRemapped(t, fiSummary.holderState, fiChild, kHolder, vPtr, kHolder, skTarget, true, "computeFlowInsensitiveHolders(summary)")
+
+			// 8. getIIFEEntry() propagates ONLY this field into sub.mayFlowTaint.
+			iifeOuter := newFuncFlow(nil, deferInfo, DefaultConfig(), nil, nil, false, nil)
+			iifeOuter.mutVars.internVar(dP0)
+			iifeOuter.refKeys.internKey(kDT0)
+			iifeOuter.starKeys.internKey(skDT0)
+			var iifeHS holderState
+			spec.setAt(&iifeHS, kDH, 0)
+			iifeOuter.mayFlowTaint = flowState{reachable: true, holderState: iifeHS}
+			entry := iifeOuter.getIIFEEntry(deferOuterLit)
+			if entry == nil || entry.sub == nil || reflect.ValueOf(entry.sub.mayFlowTaint.holderState).FieldByName(fieldName).IsZero() {
+				t.Fatalf("getIIFEEntry dropped holderState.%s from sub.mayFlowTaint", fieldName)
+			}
+
+			// 9. applyIIFEDefers() unions regState and exit holderState across all 9 maps.
+			defFlow := newFuncFlow(nil, deferInfo, DefaultConfig(), nil, nil, false, nil)
+			defEntry := defFlow.getIIFEEntry(deferOuterLit)
+			if defEntry == nil || defEntry.g == nil {
+				t.Fatalf("getIIFEEntry failed for deferexh")
+			}
+			defSub := defEntry.sub
+			idP0 := defSub.mutVars.internVar(dP0)
+			idP1 := defSub.mutVars.internVar(dP1)
+			idT0 := defSub.refKeys.internKey(kDT0)
+			idT1 := defSub.refKeys.internKey(kDT1)
+			idS0 := defSub.starKeys.internKey(skDT0)
+			idS1 := defSub.starKeys.internKey(skDT1)
+			bit0 := idP0
+			bit1 := idP1
+			switch fieldName {
+			case "holderRefs", "holderRetRefs", "holderAliases":
+				bit0, bit1 = idT0, idT1
+			case "holderStarWrites":
+				bit0, bit1 = idS0, idS1
+			}
+			var regHS, exitHS holderState
+			spec.setAt(&regHS, kDH, bit0)
+			spec.setAt(&exitHS, kDH, bit1)
+			inStates := make([]flowState, len(defEntry.g.Blocks))
+			for bi := range inStates {
+				inStates[bi] = flowState{reachable: true, holderState: regHS.clone()}
+			}
+			deferPlan := computeIIFEDeferPlan(defEntry, inStates)
+			var uncond bitSet
+			uncond.set(0)
+			exitState := flowState{reachable: true, holderState: exitHS}
+			defSub.applyIIFEDefers(defEntry, inStates, deferPlan, uncond, &exitState, nil)
+			spec.verifyBitAt(t, exitState.holderState, kDOut, bit0, false, "applyIIFEDefers(from regState)")
+			spec.verifyBitAt(t, exitState.holderState, kDOut, bit1, false, "applyIIFEDefers(from exit)")
 		})
 	}
 

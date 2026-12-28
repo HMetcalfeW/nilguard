@@ -2647,6 +2647,193 @@ func syncIIFEAndFuncLitLocalPositiveControls(cond bool, q1, q2, q3 *S) {
 	}
 	fn(nil)
 }
+
+func refresh() {}
+
+func escapedNonNilDemotedOnCall(p1, p2, p3, p4, p5, p6, bare *S, register func(func()), fire func(), ch chan struct{}) {
+	// Package var: explicit re-check after opaque call revokes demoted nonNil -> NG004.
+	if cur == nil {
+		return
+	}
+	refresh()
+	if cur == nil {
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Package var: non-exiting re-check after opaque call drops nonNil on join -> NG004.
+	if cur == nil {
+		return
+	}
+	refresh()
+	if cur == nil {
+		log.Print("lost")
+	}
+	_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+
+	// Package var: negated re-check else branch after opaque call -> NG004.
+	if cur == nil {
+		return
+	}
+	refresh()
+	if cur != nil {
+		_ = cur.X
+	} else {
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+
+	// Package var: saved proven ok-link demoted across call -> re-check revokes -> NG004.
+	okCur := cur != nil
+	refresh()
+	if okCur {
+		if cur == nil {
+			_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Mixed escaped + unescaped proven ok/falseOk links: only escaped cur is demoted,
+	// while bare keeps its Proven link across the call.
+	okBoth := cur != nil && bare != nil
+	refresh()
+	if okBoth {
+		if cur == nil {
+			_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+		}
+		if bare == nil {
+			log.Print("dead")
+		}
+		_ = bare.X
+	}
+	missingAny := cur == nil || bare == nil
+	refresh()
+	if !missingAny {
+		if cur == nil {
+			_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+		}
+		if bare == nil {
+			log.Print("dead")
+		}
+		_ = bare.X
+	}
+
+	// Package var: optimistic use WITHOUT re-check after call stays silent (0 diags).
+	if cur == nil {
+		return
+	}
+	refresh()
+	_ = cur.X
+
+	// Package var: exiting re-check after call restores proven non-nil (0 diags).
+	if cur == nil {
+		return
+	}
+	refresh()
+	if cur == nil {
+		return
+	}
+	_ = cur.X
+
+	// Package var: direct IIFE containing call and channel sync also demote nonNil -> NG004.
+	if cur == nil {
+		return
+	}
+	func() {
+		refresh()
+	}()
+	if cur == nil {
+		_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+	}
+	if cur == nil {
+		return
+	}
+	<-ch
+	if cur == nil {
+		log.Print("chan lost")
+	}
+	_ = cur.X // want "pointer \"cur\" has a nil check that may not cover this use"
+
+	// Address-taken local: re-check after opaque call -> NG004 (both variants), no re-check -> 0 diags.
+	saveAddr(&p1)
+	if p1 == nil {
+		return
+	}
+	initSaved()
+	if p1 == nil {
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	saveAddr(&p2)
+	if p2 == nil {
+		return
+	}
+	initSaved()
+	if p2 == nil {
+		log.Print("lost")
+	}
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	saveAddr(&p3)
+	if p3 == nil {
+		return
+	}
+	initSaved()
+	_ = p3.X
+
+	// Closure-written local: re-check after opaque call -> NG004 (both variants), no re-check -> 0 diags.
+	register(func() { p4 = nil })
+	if p4 == nil {
+		return
+	}
+	fire()
+	if p4 == nil {
+		_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	}
+
+	register(func() { p5 = nil })
+	if p5 == nil {
+		return
+	}
+	fire()
+	if p5 == nil {
+		log.Print("lost")
+	}
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	register(func() { p6 = nil })
+	if p6 == nil {
+		return
+	}
+	fire()
+	_ = p6.X
+
+	// Captured outer local inside FuncLit: re-check after call -> NG004, no re-check -> 0 diags.
+	var capPtr *S
+	register(func() {
+		if capPtr == nil {
+			return
+		}
+		fire()
+		if capPtr == nil {
+			_ = capPtr.X // want "pointer \"capPtr\" has a nil check that may not cover this use"
+		}
+	})
+	register(func() {
+		if capPtr == nil {
+			return
+		}
+		fire()
+		_ = capPtr.X
+	})
+
+	// Positive control: unescaped bare local keeps Proven nonNil across opaque calls (0 diags).
+	if bare == nil {
+		return
+	}
+	log.Print("x")
+	if bare == nil {
+		log.Print("dead")
+	}
+	_ = bare.X
+}
 `,
 	}
 	runFlowPackageBothModes(t, files, "escknownnil")

@@ -1778,3 +1778,60 @@ func valueRecvInClosuresNegativeControl(p *S) {
 	}
 	runFlowPackageBothModes(t, files, "implicitclos")
 }
+
+func TestEnclosingHolderRefsAndRetRefsOnlyPropagate(t *testing.T) {
+	files := map[string]string{
+		"encrefonly/encrefonly.go": `package encrefonly
+
+type S struct {
+	X int
+}
+
+type FnHolder struct {
+	Fn func()
+}
+
+func outerHolderRefsOnly(p *S, hook func()) {
+	var h FnHolder
+	h.Fn = func() { hook() }
+	defer func() {
+		if p == nil {
+			return
+		}
+		hook = func() { p = nil }
+		h.Fn()
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+}
+
+func outerHolderRetRefsOnly(p *S, makeHook func() func()) {
+	var h FnHolder
+	h.Fn = func() func() { return makeHook() }()
+	defer func() {
+		if p == nil {
+			return
+		}
+		makeHook = func() func() {
+			return func() { p = nil }
+		}
+		h.Fn()
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+}
+
+func outerHolderRefsOnlySafeControl(p *S, hook func()) {
+	var h FnHolder
+	h.Fn = func() { hook() }
+	defer func() {
+		if p == nil {
+			return
+		}
+		hook = func() {}
+		h.Fn()
+		_ = p.X
+	}()
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "encrefonly")
+}

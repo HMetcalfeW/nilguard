@@ -519,8 +519,7 @@ func (f *funcFlow) callCanMutateAnyTarget(call *ast.CallExpr, targets map[types.
 	}
 	if len(f.closureMutates) == 0 && len(f.closureNonNilWrites) == 0 && len(f.closureRefs) == 0 &&
 		len(f.closureRetRefs) == 0 && len(f.closureStarWrites) == 0 && len(f.closureReturns) == 0 &&
-		len(f.mayFlowTaint.holderMutates) == 0 && len(f.mayFlowTaint.holderNonNilWrites) == 0 &&
-		len(f.mayFlowTaint.holderStarWrites) == 0 && len(f.mayFlowTaint.holderReturns) == 0 {
+		!f.mayFlowTaint.hasClosureTaint() {
 		return false
 	}
 	taint := f.expandInvokedTaint(f.callTaint(call, f.mayFlowTaint), f.mayFlowTaint)

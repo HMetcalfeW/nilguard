@@ -1939,3 +1939,44 @@ func unescapedLocalRetainsKnownNilAcrossCall(p, q *S) {
 		}
 	}
 }
+
+// --- Positive controls: escaped nonNil stays optimistic without re-check; bare local stays Proven ---
+
+var curPkgPtrOK *S
+
+func refreshPkgPtrOK() {}
+func saveAddrOK(_ **S) {}
+
+func escapedNonNilWithoutRecheckSafe(p *S, register func(func()), fire func()) {
+	if curPkgPtrOK == nil {
+		return
+	}
+	refreshPkgPtrOK()
+	_ = curPkgPtrOK.X
+
+	saveAddrOK(&p)
+	if p == nil {
+		return
+	}
+	refreshPkgPtrOK()
+	_ = p.X
+
+	var cw *S
+	register(func() { cw = nil })
+	if cw == nil {
+		return
+	}
+	fire()
+	_ = cw.X
+}
+
+func unescapedLocalContradictoryRecheckAfterCallSafe(p *S) {
+	if p == nil {
+		return
+	}
+	log.Print("x")
+	if p == nil {
+		log.Print("dead")
+	}
+	_ = p.X
+}

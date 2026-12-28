@@ -112,19 +112,11 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	sub.buildPkgAndAddrTakenKnownNilTargets()
 	if len(sub.taggedSwitches) > 0 || len(sub.directFuncLits) > 0 || len(deferStmts) > 0 {
 		sub.mayFlowTaint, _ = sub.computeFlowInsensitiveHolders(lit.Body, &enclosingKillSummary{
-			mutVars:            f.mutVars,
-			refKeys:            f.refKeys,
-			starKeys:           f.starKeys,
-			addrTakenObjs:      f.addrTakenObjs,
-			holderMutates:      f.mayFlowTaint.holderMutates,
-			holderNonNilWrites: f.mayFlowTaint.holderNonNilWrites,
-			holderRefs:         f.mayFlowTaint.holderRefs,
-			holderRetRefs:      f.mayFlowTaint.holderRetRefs,
-			holderStarWrites:   f.mayFlowTaint.holderStarWrites,
-			holderWrites:       f.mayFlowTaint.holderWrites,
-			holderReturns:      f.mayFlowTaint.holderReturns,
-			addrHolders:        f.mayFlowTaint.addrHolders,
-			holderAliases:      f.mayFlowTaint.holderAliases,
+			mutVars:       f.mutVars,
+			refKeys:       f.refKeys,
+			starKeys:      f.starKeys,
+			addrTakenObjs: f.addrTakenObjs,
+			holderState:   f.mayFlowTaint.holderState,
 		})
 		for _, sw := range sub.taggedSwitches {
 			sub.prescanSwitchTagMutations(sw)
@@ -516,16 +508,7 @@ func (f *funcFlow) applyIIFEDefers(
 					argState.nonNil.andNot(argMask.nonNil)
 					argState.policyTrusted.andNot(argMask.nonNil)
 					argState.knownNil.andNot(argMask.knownNil)
-					mergedHolders := meetFlowState(regState, *exit)
-					argState.holderMutates = mergedHolders.holderMutates
-					argState.holderNonNilWrites = mergedHolders.holderNonNilWrites
-					argState.holderRefs = mergedHolders.holderRefs
-					argState.holderRetRefs = mergedHolders.holderRetRefs
-					argState.holderStarWrites = mergedHolders.holderStarWrites
-					argState.holderWrites = mergedHolders.holderWrites
-					argState.holderReturns = mergedHolders.holderReturns
-					argState.addrHolders = mergedHolders.addrHolders
-					argState.holderAliases = mergedHolders.holderAliases
+					argState.holderState = regState.union(exit.holderState)
 				}
 				if f.applyDirectIIFEWithArgState(dc, lit, exit, argState, recorded) {
 					continue
@@ -1423,33 +1406,7 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		provenFalseOkLinks: remapLinkMap(outer.provenFalseOkLinks, f.paths, sub.paths, nil, true),
 		trueNilLinks:       remapLinkMap(outer.trueNilLinks, f.paths, sub.paths, nil, true),
 		falseNilLinks:      remapLinkMap(outer.falseNilLinks, f.paths, sub.paths, nil, true),
-	}
-	for k, bs := range outer.holderMutates {
-		addBitSetToMap(&out.holderMutates, k, remapMutSet(bs, f.mutVars, sub.mutVars))
-	}
-	for k, bs := range outer.holderNonNilWrites {
-		addBitSetToMap(&out.holderNonNilWrites, k, remapMutSet(bs, f.mutVars, sub.mutVars))
-	}
-	for k, bs := range outer.holderRefs {
-		addBitSetToMap(&out.holderRefs, k, remapRefSet(bs, f.refKeys, sub.refKeys))
-	}
-	for k, bs := range outer.holderRetRefs {
-		addBitSetToMap(&out.holderRetRefs, k, remapRefSet(bs, f.refKeys, sub.refKeys))
-	}
-	for k, bs := range outer.holderStarWrites {
-		addBitSetToMap(&out.holderStarWrites, k, remapStarSet(bs, f.starKeys, sub.starKeys))
-	}
-	for k, wm := range outer.holderWrites {
-		addHolderWrites(&out.holderWrites, k, remapWriteMap(wm, f.mutVars, f.refKeys, f.starKeys, sub.mutVars, sub.refKeys, sub.starKeys))
-	}
-	for k, ret := range outer.holderReturns {
-		addHolderReturns(&out.holderReturns, k, remapHolderTaint(ret, f.mutVars, f.refKeys, f.starKeys, sub.mutVars, sub.refKeys, sub.starKeys))
-	}
-	for k, bs := range outer.addrHolders {
-		addBitSetToMap(&out.addrHolders, k, remapMutSet(bs, f.mutVars, sub.mutVars))
-	}
-	for k, bs := range outer.holderAliases {
-		addBitSetToMap(&out.holderAliases, k, remapRefSet(bs, f.refKeys, sub.refKeys))
+		holderState:        outer.remap(f.holderTables(), sub.holderTables(), nil),
 	}
 	return out
 }
@@ -1522,48 +1479,14 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 	state.trueNilLinks = remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false)
 	state.falseNilLinks = remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false)
 
-	state.holderMutates = nil
-	state.holderNonNilWrites = nil
-	state.holderRefs = nil
-	state.holderRetRefs = nil
-	state.holderStarWrites = nil
-	state.holderWrites = nil
-	state.holderReturns = nil
-	state.addrHolders = nil
-	state.holderAliases = nil
+	state.holderState = holderState{}
 
 	f.adoptIIFEHolders(exit, sub, localDefs, state)
 }
 
 func (f *funcFlow) adoptIIFEHolders(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, state *flowState) {
 	if len(localDefs) == 0 {
-		for k, bs := range exit.holderMutates {
-			addBitSetToMap(&state.holderMutates, k, remapMutSet(bs, sub.mutVars, f.mutVars))
-		}
-		for k, bs := range exit.holderNonNilWrites {
-			addBitSetToMap(&state.holderNonNilWrites, k, remapMutSet(bs, sub.mutVars, f.mutVars))
-		}
-		for k, bs := range exit.holderRefs {
-			addBitSetToMap(&state.holderRefs, k, remapRefSet(bs, sub.refKeys, f.refKeys))
-		}
-		for k, bs := range exit.holderRetRefs {
-			addBitSetToMap(&state.holderRetRefs, k, remapRefSet(bs, sub.refKeys, f.refKeys))
-		}
-		for k, bs := range exit.holderStarWrites {
-			addBitSetToMap(&state.holderStarWrites, k, remapStarSet(bs, sub.starKeys, f.starKeys))
-		}
-		for k, wm := range exit.holderWrites {
-			addHolderWrites(&state.holderWrites, k, remapWriteMap(wm, sub.mutVars, sub.refKeys, sub.starKeys, f.mutVars, f.refKeys, f.starKeys))
-		}
-		for k, ret := range exit.holderReturns {
-			addHolderReturns(&state.holderReturns, k, remapHolderTaint(ret, sub.mutVars, sub.refKeys, sub.starKeys, f.mutVars, f.refKeys, f.starKeys))
-		}
-		for k, bs := range exit.addrHolders {
-			addBitSetToMap(&state.addrHolders, k, remapMutSet(bs, sub.mutVars, f.mutVars))
-		}
-		for k, bs := range exit.holderAliases {
-			addBitSetToMap(&state.holderAliases, k, remapRefSet(bs, sub.refKeys, f.refKeys))
-		}
+		state.holderState = exit.remap(sub.holderTables(), f.holderTables(), nil)
 		return
 	}
 
@@ -1720,55 +1643,13 @@ func (f *funcFlow) adoptIIFEHolders(exit flowState, sub *funcFlow, localDefs map
 			outerTaintKeys[k] = true
 		}
 	}
-	for k := range exit.holderMutates {
-		recordOuterKey(k)
-	}
-	for k := range exit.holderNonNilWrites {
-		recordOuterKey(k)
-	}
-	for k := range exit.holderRefs {
-		recordOuterKey(k)
-	}
-	for k := range exit.holderRetRefs {
-		recordOuterKey(k)
-	}
-	for k := range exit.holderStarWrites {
-		recordOuterKey(k)
-	}
-	for k := range exit.holderWrites {
-		recordOuterKey(k)
-	}
-	for k := range exit.holderReturns {
-		recordOuterKey(k)
-	}
+	exit.forEachTaintKey(recordOuterKey)
 	for k := range matTaints {
 		recordOuterKey(k)
 	}
 
 	for k := range outerTaintKeys {
-		var raw holderTaint
-		if bs, ok := exit.holderMutates[k]; ok {
-			raw.mut.union(bs)
-		}
-		if bs, ok := exit.holderNonNilWrites[k]; ok {
-			raw.nonNilWrites.union(bs)
-		}
-		if bs, ok := exit.holderRefs[k]; ok {
-			raw.refs.union(bs)
-		}
-		if bs, ok := exit.holderRetRefs[k]; ok {
-			raw.retRefs.union(bs)
-		}
-		if bs, ok := exit.holderStarWrites[k]; ok {
-			raw.starWrites.union(bs)
-		}
-		if wm, ok := exit.holderWrites[k]; ok {
-			unionWriteMap(&raw.writes, wm)
-		}
-		if ret, ok := exit.holderReturns[k]; ok {
-			r := ret
-			unionHolderTaintPtr(&raw.returns, &r)
-		}
+		raw := exit.taintAt(k)
 		if mt, ok := matTaints[k]; ok {
 			raw.union(mt)
 		}

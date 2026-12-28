@@ -102,37 +102,38 @@ type funcFlow struct {
 // address aliases invalidate guards established inside the literal. It never
 // carries non-nil facts.
 type enclosingKillSummary struct {
-	mutVars            *pathTable
-	refKeys            *holderKeyTable
-	starKeys           *starWriteTable
-	addrTakenObjs      []types.Object
-	exactAddrLocals    map[types.Object]bool
-	holderMutates      map[holderKey]bitSet
-	holderNonNilWrites map[holderKey]bitSet
-	holderRefs         map[holderKey]bitSet
-	holderRetRefs      map[holderKey]bitSet
-	holderStarWrites   map[holderKey]bitSet
-	holderWrites       map[holderKey]closureWriteMap
-	holderReturns      map[holderKey]holderTaint
-	addrHolders        map[holderKey]bitSet
-	holderAliases      map[holderKey]bitSet
-	recoverVars        map[types.Object]bool
-	nonRecoverVars     map[types.Object]bool
-	unsafeFuncVars     map[types.Object]bool
+	mutVars         *pathTable
+	refKeys         *holderKeyTable
+	starKeys        *starWriteTable
+	addrTakenObjs   []types.Object
+	exactAddrLocals map[types.Object]bool
+	holderState
+	recoverVars    map[types.Object]bool
+	nonRecoverVars map[types.Object]bool
+	unsafeFuncVars map[types.Object]bool
+}
+
+func (f *funcFlow) holderTables() holderTables {
+	return holderTables{
+		mutVars:  f.mutVars,
+		refKeys:  f.refKeys,
+		starKeys: f.starKeys,
+	}
+}
+
+func (e *enclosingKillSummary) holderTables() holderTables {
+	return holderTables{
+		mutVars:  e.mutVars,
+		refKeys:  e.refKeys,
+		starKeys: e.starKeys,
+	}
 }
 
 func (e *enclosingKillSummary) hasHolderEffect() bool {
 	if e == nil {
 		return false
 	}
-	return len(e.addrTakenObjs) > 0 ||
-		len(e.holderMutates) > 0 ||
-		len(e.holderNonNilWrites) > 0 ||
-		len(e.holderStarWrites) > 0 ||
-		len(e.holderWrites) > 0 ||
-		len(e.holderReturns) > 0 ||
-		len(e.addrHolders) > 0 ||
-		len(e.holderAliases) > 0
+	return len(e.addrTakenObjs) > 0 || !e.isEmpty()
 }
 
 func (e *enclosingKillSummary) hasEffect() bool {
@@ -447,8 +448,7 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 	curPkg := f.curPkg()
 	hasClosureTaint := len(f.closureMutates) > 0 || len(f.closureNonNilWrites) > 0 ||
 		len(f.closureRefs) > 0 || len(f.closureRetRefs) > 0 || len(f.closureStarWrites) > 0 || len(f.closureReturns) > 0 ||
-		len(f.mayFlowTaint.holderMutates) > 0 || len(f.mayFlowTaint.holderNonNilWrites) > 0 ||
-		len(f.mayFlowTaint.holderStarWrites) > 0 || len(f.mayFlowTaint.holderReturns) > 0
+		f.mayFlowTaint.hasClosureTaint()
 
 	addObj := func(obj types.Object) {
 		if obj == nil {
@@ -1823,15 +1823,17 @@ func (f *funcFlow) applyCallEffects(call *ast.CallExpr, state *flowState, record
 	f.clearEscapedKnownNil(state)
 }
 
-// clearEscapedKnownNil clears knownNil (and nil-alias links) on tracked
+// clearEscapedKnownNil demotes proven non-nil facts (and proven ok-links) to
+// policy-trusted and clears knownNil (and nil-alias links) on tracked
 // package-scope variables, address-taken locals, closure-written locals, and
 // captured outer variables after any real call, goroutine launch, or channel
-// synchronization that may assign them non-nil without leaving unescaped bare
-// locals affected.
+// synchronization that may mutate them without leaving unescaped bare locals
+// affected.
 func (f *funcFlow) clearEscapedKnownNil(state *flowState) {
 	if !state.reachable || f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
 		return
 	}
+	state.demoteEscapedProven(f.pkgAndAddrTakenKnownNilTargets)
 	if state.knownNil.isEmpty() && len(state.trueNilLinks) == 0 && len(state.falseNilLinks) == 0 {
 		return
 	}

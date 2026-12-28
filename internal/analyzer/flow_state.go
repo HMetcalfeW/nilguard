@@ -178,6 +178,265 @@ func newFlowTypeCaches() *flowTypeCaches {
 	}
 }
 
+// holderTables bundles the per-function interning tables referenced by
+// holderState bitSets so remapping between functions passes one value.
+type holderTables struct {
+	mutVars  *pathTable
+	refKeys  *holderKeyTable
+	starKeys *starWriteTable
+}
+
+// holderState bundles the 9 parallel holder-tracking maps shared by flowState
+// and enclosingKillSummary so emptiness checks, cloning, equality, joining,
+// capping, and table remapping are maintained in one authoritative place.
+type holderState struct {
+	holderMutates      map[holderKey]bitSet
+	holderNonNilWrites map[holderKey]bitSet
+	holderRefs         map[holderKey]bitSet
+	holderRetRefs      map[holderKey]bitSet
+	holderStarWrites   map[holderKey]bitSet
+	holderWrites       map[holderKey]closureWriteMap
+	holderReturns      map[holderKey]holderTaint
+	addrHolders        map[holderKey]bitSet
+	holderAliases      map[holderKey]bitSet
+}
+
+func (h holderState) hasClosureTaint() bool {
+	return len(h.holderMutates) > 0 ||
+		len(h.holderNonNilWrites) > 0 ||
+		len(h.holderRefs) > 0 ||
+		len(h.holderRetRefs) > 0 ||
+		len(h.holderStarWrites) > 0 ||
+		len(h.holderWrites) > 0 ||
+		len(h.holderReturns) > 0
+}
+
+func (h holderState) isEmpty() bool {
+	return !h.hasClosureTaint() &&
+		len(h.addrHolders) == 0 &&
+		len(h.holderAliases) == 0
+}
+
+func (h holderState) clone() holderState {
+	if h.isEmpty() {
+		return holderState{}
+	}
+	return holderState{
+		holderMutates:      cloneLinkMap(h.holderMutates),
+		holderNonNilWrites: cloneLinkMap(h.holderNonNilWrites),
+		holderRefs:         cloneLinkMap(h.holderRefs),
+		holderRetRefs:      cloneLinkMap(h.holderRetRefs),
+		holderStarWrites:   cloneLinkMap(h.holderStarWrites),
+		holderWrites:       cloneHolderWrites(h.holderWrites),
+		holderReturns:      cloneHolderReturns(h.holderReturns),
+		addrHolders:        cloneLinkMap(h.addrHolders),
+		holderAliases:      cloneLinkMap(h.holderAliases),
+	}
+}
+
+func (h holderState) equal(other holderState) bool {
+	return linkMapsEqual(h.holderMutates, other.holderMutates) &&
+		linkMapsEqual(h.holderNonNilWrites, other.holderNonNilWrites) &&
+		linkMapsEqual(h.holderRefs, other.holderRefs) &&
+		linkMapsEqual(h.holderRetRefs, other.holderRetRefs) &&
+		linkMapsEqual(h.holderStarWrites, other.holderStarWrites) &&
+		holderWritesEqual(h.holderWrites, other.holderWrites) &&
+		holderReturnsEqual(h.holderReturns, other.holderReturns) &&
+		linkMapsEqual(h.addrHolders, other.addrHolders) &&
+		linkMapsEqual(h.holderAliases, other.holderAliases)
+}
+
+func (h holderState) union(other holderState) holderState {
+	if h.isEmpty() {
+		return other.clone()
+	}
+	if other.isEmpty() {
+		return h.clone()
+	}
+	return holderState{
+		holderMutates:      unionLinkMaps(h.holderMutates, other.holderMutates),
+		holderNonNilWrites: unionLinkMaps(h.holderNonNilWrites, other.holderNonNilWrites),
+		holderRefs:         unionLinkMaps(h.holderRefs, other.holderRefs),
+		holderRetRefs:      unionLinkMaps(h.holderRetRefs, other.holderRetRefs),
+		holderStarWrites:   unionLinkMaps(h.holderStarWrites, other.holderStarWrites),
+		holderWrites:       unionHolderWrites(h.holderWrites, other.holderWrites),
+		holderReturns:      unionHolderReturns(h.holderReturns, other.holderReturns),
+		addrHolders:        unionLinkMaps(h.addrHolders, other.addrHolders),
+		holderAliases:      unionLinkMaps(h.holderAliases, other.holderAliases),
+	}
+}
+
+func (h holderState) remap(src, dst holderTables, keep func(holderKey) bool) holderState {
+	if h.isEmpty() {
+		return holderState{}
+	}
+	var out holderState
+	for k, bs := range h.holderMutates {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderMutates, k, remapMutSet(bs, src.mutVars, dst.mutVars))
+	}
+	for k, bs := range h.holderNonNilWrites {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderNonNilWrites, k, remapMutSet(bs, src.mutVars, dst.mutVars))
+	}
+	for k, bs := range h.holderRefs {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderRefs, k, remapRefSet(bs, src.refKeys, dst.refKeys))
+	}
+	for k, bs := range h.holderRetRefs {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderRetRefs, k, remapRefSet(bs, src.refKeys, dst.refKeys))
+	}
+	for k, bs := range h.holderStarWrites {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderStarWrites, k, remapStarSet(bs, src.starKeys, dst.starKeys))
+	}
+	for k, wm := range h.holderWrites {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addHolderWrites(&out.holderWrites, k, remapWriteMap(wm, src.mutVars, src.refKeys, src.starKeys, dst.mutVars, dst.refKeys, dst.starKeys))
+	}
+	for k, ret := range h.holderReturns {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addHolderReturns(&out.holderReturns, k, remapHolderTaint(ret, src.mutVars, src.refKeys, src.starKeys, dst.mutVars, dst.refKeys, dst.starKeys))
+	}
+	for k, bs := range h.addrHolders {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.addrHolders, k, remapMutSet(bs, src.mutVars, dst.mutVars))
+	}
+	for k, bs := range h.holderAliases {
+		if keep != nil && !keep(k) {
+			continue
+		}
+		addBitSetToMap(&out.holderAliases, k, remapRefSet(bs, src.refKeys, dst.refKeys))
+	}
+	return out
+}
+
+// cap bounds every holder key depth and nested return/write taint depth in h
+// to enforce a finite lattice height across all 9 holder maps.
+func (h holderState) cap() holderState {
+	if h.isEmpty() {
+		return holderState{}
+	}
+	var out holderState
+	for k, bs := range h.holderMutates {
+		if !k.isZero() {
+			addBitSetToMap(&out.holderMutates, capHolderKey(k), bs)
+		}
+	}
+	for k, bs := range h.holderNonNilWrites {
+		if !k.isZero() {
+			addBitSetToMap(&out.holderNonNilWrites, capHolderKey(k), bs)
+		}
+	}
+	for k, bs := range h.holderRefs {
+		if !k.isZero() {
+			addBitSetToMap(&out.holderRefs, capHolderKey(k), bs)
+		}
+	}
+	for k, bs := range h.holderRetRefs {
+		if !k.isZero() {
+			addBitSetToMap(&out.holderRetRefs, capHolderKey(k), bs)
+		}
+	}
+	for k, bs := range h.holderStarWrites {
+		if !k.isZero() {
+			addBitSetToMap(&out.holderStarWrites, capHolderKey(k), bs)
+		}
+	}
+	for k, wm := range h.holderWrites {
+		if k.isZero() {
+			continue
+		}
+		var capped closureWriteMap
+		for wk, wt := range wm {
+			addWriteTaint(&capped, wk, capWriteTaint(wt, maxReturnTaintDepth, maxWriteTaintDepth))
+		}
+		addHolderWrites(&out.holderWrites, capHolderKey(k), capped)
+	}
+	for k, ret := range h.holderReturns {
+		addHolderReturns(&out.holderReturns, k, ret)
+	}
+	for k, bs := range h.addrHolders {
+		if !k.isZero() {
+			addBitSetToMap(&out.addrHolders, capHolderKey(k), bs)
+		}
+	}
+	for k, bs := range h.holderAliases {
+		if !k.isZero() {
+			addBitSetToMap(&out.holderAliases, capHolderKey(k), bs)
+		}
+	}
+	return out
+}
+
+func (h holderState) forEachTaintKey(fn func(holderKey)) {
+	for k := range h.holderMutates {
+		fn(k)
+	}
+	for k := range h.holderNonNilWrites {
+		fn(k)
+	}
+	for k := range h.holderRefs {
+		fn(k)
+	}
+	for k := range h.holderRetRefs {
+		fn(k)
+	}
+	for k := range h.holderStarWrites {
+		fn(k)
+	}
+	for k := range h.holderWrites {
+		fn(k)
+	}
+	for k := range h.holderReturns {
+		fn(k)
+	}
+}
+
+func (h holderState) taintAt(k holderKey) holderTaint {
+	var out holderTaint
+	if bs, ok := h.holderMutates[k]; ok {
+		out.mut.union(bs)
+	}
+	if bs, ok := h.holderNonNilWrites[k]; ok {
+		out.nonNilWrites.union(bs)
+	}
+	if bs, ok := h.holderRefs[k]; ok {
+		out.refs.union(bs)
+	}
+	if bs, ok := h.holderRetRefs[k]; ok {
+		out.retRefs.union(bs)
+	}
+	if bs, ok := h.holderStarWrites[k]; ok {
+		out.starWrites.union(bs)
+	}
+	if wm, ok := h.holderWrites[k]; ok {
+		unionWriteMap(&out.writes, wm)
+	}
+	if ret, ok := h.holderReturns[k]; ok {
+		r := ret
+		unionHolderTaintPtr(&out.returns, &r)
+	}
+	return out
+}
+
 // flowState is the forward must-non-nil abstract state at a CFG program point.
 // Unreachable states (reachable == false) represent lattice bottom.
 type flowState struct {
@@ -194,15 +453,7 @@ type flowState struct {
 	provenFalseOkLinks map[types.Object]bitSet
 	trueNilLinks       map[types.Object]bitSet
 	falseNilLinks      map[types.Object]bitSet
-	holderMutates      map[holderKey]bitSet
-	holderNonNilWrites map[holderKey]bitSet
-	holderRefs         map[holderKey]bitSet
-	holderRetRefs      map[holderKey]bitSet
-	holderStarWrites   map[holderKey]bitSet
-	holderWrites       map[holderKey]closureWriteMap
-	holderReturns      map[holderKey]holderTaint
-	addrHolders        map[holderKey]bitSet
-	holderAliases      map[holderKey]bitSet
+	holderState
 }
 
 type writeTaint struct {
@@ -490,15 +741,7 @@ func (s flowState) clone() flowState {
 		provenFalseOkLinks: cloneLinkMap(s.provenFalseOkLinks),
 		trueNilLinks:       cloneLinkMap(s.trueNilLinks),
 		falseNilLinks:      cloneLinkMap(s.falseNilLinks),
-		holderMutates:      cloneLinkMap(s.holderMutates),
-		holderNonNilWrites: cloneLinkMap(s.holderNonNilWrites),
-		holderRefs:         cloneLinkMap(s.holderRefs),
-		holderRetRefs:      cloneLinkMap(s.holderRetRefs),
-		holderStarWrites:   cloneLinkMap(s.holderStarWrites),
-		holderWrites:       cloneHolderWrites(s.holderWrites),
-		holderReturns:      cloneHolderReturns(s.holderReturns),
-		addrHolders:        cloneLinkMap(s.addrHolders),
-		holderAliases:      cloneLinkMap(s.holderAliases),
+		holderState:        s.holderState.clone(),
 	}
 }
 
@@ -521,15 +764,7 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.provenFalseOkLinks, other.provenFalseOkLinks) &&
 		linkMapsEqual(s.trueNilLinks, other.trueNilLinks) &&
 		linkMapsEqual(s.falseNilLinks, other.falseNilLinks) &&
-		linkMapsEqual(s.holderMutates, other.holderMutates) &&
-		linkMapsEqual(s.holderNonNilWrites, other.holderNonNilWrites) &&
-		linkMapsEqual(s.holderRefs, other.holderRefs) &&
-		linkMapsEqual(s.holderRetRefs, other.holderRetRefs) &&
-		linkMapsEqual(s.holderStarWrites, other.holderStarWrites) &&
-		holderWritesEqual(s.holderWrites, other.holderWrites) &&
-		holderReturnsEqual(s.holderReturns, other.holderReturns) &&
-		linkMapsEqual(s.addrHolders, other.addrHolders) &&
-		linkMapsEqual(s.holderAliases, other.holderAliases)
+		s.holderState.equal(other.holderState)
 }
 
 func (s flowState) provenNonNil() bitSet {
@@ -599,6 +834,41 @@ func (s *flowState) applyNilLinks(links map[types.Object]bitSet, obj types.Objec
 			s.priorNilCheck.set(pid)
 			s.revokeAndMarkKnownNil(pid)
 		})
+	}
+}
+
+// demoteEscapedProven demotes proven non-nil bits (and proven ok/falseOk
+// links) on escaped targets to policy-trusted so ordinary optimistic uses
+// without a re-check stay silent while a subsequent explicit nil check revokes
+// the stale proof.
+func (s *flowState) demoteEscapedProven(targets bitSet) {
+	if !s.nonNil.isEmpty() {
+		demote := s.nonNil.clone()
+		demote.intersect(targets)
+		s.policyTrusted.union(demote)
+	}
+	if len(s.provenOkLinks) > 0 {
+		demoteProvenLinks(&s.provenOkLinks, &s.okLinks, targets)
+	}
+	if len(s.provenFalseOkLinks) > 0 {
+		demoteProvenLinks(&s.provenFalseOkLinks, &s.falseOkLinks, targets)
+	}
+}
+
+func demoteProvenLinks(proven, trusted *map[types.Object]bitSet, targets bitSet) {
+	for k, bs := range *proven {
+		demoted := bs.clone()
+		demoted.intersect(targets)
+		if demoted.isEmpty() {
+			continue
+		}
+		addBitSetToMap(trusted, k, demoted)
+		bs.andNot(targets)
+		if bs.isEmpty() {
+			delete(*proven, k)
+		} else {
+			(*proven)[k] = bs
+		}
 	}
 }
 
@@ -727,77 +997,77 @@ func setBitSetInMap[K comparable](m *map[K]bitSet, key K, bs bitSet) {
 	(*m)[key] = bs.clone()
 }
 
-func (s *flowState) addHolderTaint(key holderKey, taint holderTaint) {
+func (h *holderState) addHolderTaint(key holderKey, taint holderTaint) {
 	if key.isZero() || taint.isEmpty() {
 		return
 	}
 	key = capHolderKey(key)
 	taint = capHolderTaint(taint, maxReturnTaintDepth, maxWriteTaintDepth)
-	addBitSetToMap(&s.holderMutates, key, taint.mut)
-	addBitSetToMap(&s.holderNonNilWrites, key, taint.nonNilWrites)
-	addBitSetToMap(&s.holderRefs, key, taint.refs)
-	addBitSetToMap(&s.holderRetRefs, key, taint.retRefs)
-	addBitSetToMap(&s.holderStarWrites, key, taint.starWrites)
-	addHolderWrites(&s.holderWrites, key, taint.writes)
+	addBitSetToMap(&h.holderMutates, key, taint.mut)
+	addBitSetToMap(&h.holderNonNilWrites, key, taint.nonNilWrites)
+	addBitSetToMap(&h.holderRefs, key, taint.refs)
+	addBitSetToMap(&h.holderRetRefs, key, taint.retRefs)
+	addBitSetToMap(&h.holderStarWrites, key, taint.starWrites)
+	addHolderWrites(&h.holderWrites, key, taint.writes)
 	if taint.returns != nil && !taint.returns.isEmpty() {
-		addHolderReturns(&s.holderReturns, key, *taint.returns)
+		addHolderReturns(&h.holderReturns, key, *taint.returns)
 	}
 }
 
-func (s *flowState) deleteHolderSubtree(prefix holderKey) {
+func (h *holderState) deleteHolderSubtree(prefix holderKey) {
 	if prefix.isZero() {
 		return
 	}
-	deleteHolderBitSetSubtree(s.holderMutates, prefix)
-	deleteHolderBitSetSubtree(s.holderNonNilWrites, prefix)
-	deleteHolderBitSetSubtree(s.holderRefs, prefix)
-	deleteHolderBitSetSubtree(s.holderRetRefs, prefix)
-	deleteHolderBitSetSubtree(s.holderStarWrites, prefix)
-	for k := range s.holderWrites {
+	deleteHolderBitSetSubtree(h.holderMutates, prefix)
+	deleteHolderBitSetSubtree(h.holderNonNilWrites, prefix)
+	deleteHolderBitSetSubtree(h.holderRefs, prefix)
+	deleteHolderBitSetSubtree(h.holderRetRefs, prefix)
+	deleteHolderBitSetSubtree(h.holderStarWrites, prefix)
+	for k := range h.holderWrites {
 		if prefix.isPrefixOf(k) {
-			delete(s.holderWrites, k)
+			delete(h.holderWrites, k)
 		}
 	}
-	for k := range s.holderReturns {
+	for k := range h.holderReturns {
 		if prefix.isPrefixOf(k) {
-			delete(s.holderReturns, k)
+			delete(h.holderReturns, k)
 		}
 	}
 }
 
-func (s *flowState) addAddrHolders(key holderKey, held bitSet) {
+func (h *holderState) addAddrHolders(key holderKey, held bitSet) {
 	if key.isZero() {
 		return
 	}
-	addBitSetToMap(&s.addrHolders, capHolderKey(key), held)
+	addBitSetToMap(&h.addrHolders, capHolderKey(key), held)
 }
 
-func (s *flowState) deleteAddrSubtree(prefix holderKey) {
+func (h *holderState) deleteAddrSubtree(prefix holderKey) {
 	if prefix.isZero() {
 		return
 	}
-	deleteHolderBitSetSubtree(s.addrHolders, prefix)
+	deleteHolderBitSetSubtree(h.addrHolders, prefix)
 }
 
-func (s *flowState) addHolderAliases(key holderKey, aliases bitSet) {
+func (h *holderState) addHolderAliases(key holderKey, aliases bitSet) {
 	if key.isZero() {
 		return
 	}
-	addBitSetToMap(&s.holderAliases, capHolderKey(key), aliases)
+	addBitSetToMap(&h.holderAliases, capHolderKey(key), aliases)
 }
 
-func (s *flowState) deleteHolderAliasSubtree(prefix holderKey) {
+func (h *holderState) deleteHolderAliasSubtree(prefix holderKey) {
 	if prefix.isZero() {
 		return
 	}
-	deleteHolderBitSetSubtree(s.holderAliases, prefix)
+	deleteHolderBitSetSubtree(h.holderAliases, prefix)
 }
 
-func (s flowState) collectOverlappingHolderAliases(query holderKey, out *bitSet) {
+func (h holderState) collectOverlappingHolderAliases(query holderKey, out *bitSet) {
 	if query.isZero() {
 		return
 	}
-	for k, bs := range s.holderAliases {
+	for k, bs := range h.holderAliases {
 		if k.overlaps(query) {
 			out.union(bs)
 		}
@@ -812,41 +1082,41 @@ func deleteHolderBitSetSubtree(m map[holderKey]bitSet, prefix holderKey) {
 	}
 }
 
-func (s flowState) collectOverlappingHolderTaint(query holderKey, out *holderTaint) {
+func (h holderState) collectOverlappingHolderTaint(query holderKey, out *holderTaint) {
 	if query.isZero() {
 		return
 	}
-	for k, bs := range s.holderMutates {
+	for k, bs := range h.holderMutates {
 		if k.overlaps(query) {
 			out.mut.union(bs)
 		}
 	}
-	for k, bs := range s.holderNonNilWrites {
+	for k, bs := range h.holderNonNilWrites {
 		if k.overlaps(query) {
 			out.nonNilWrites.union(bs)
 		}
 	}
-	for k, rs := range s.holderRefs {
+	for k, rs := range h.holderRefs {
 		if k.overlaps(query) {
 			out.refs.union(rs)
 		}
 	}
-	for k, rs := range s.holderRetRefs {
+	for k, rs := range h.holderRetRefs {
 		if k.overlaps(query) {
 			out.retRefs.union(rs)
 		}
 	}
-	for k, sw := range s.holderStarWrites {
+	for k, sw := range h.holderStarWrites {
 		if k.overlaps(query) {
 			out.starWrites.union(sw)
 		}
 	}
-	for k, ws := range s.holderWrites {
+	for k, ws := range h.holderWrites {
 		if k.overlaps(query) {
 			unionWriteMap(&out.writes, ws)
 		}
 	}
-	for k, ret := range s.holderReturns {
+	for k, ret := range h.holderReturns {
 		if k.overlaps(query) {
 			r := ret
 			unionHolderTaintPtr(&out.returns, &r)
@@ -854,11 +1124,11 @@ func (s flowState) collectOverlappingHolderTaint(query holderKey, out *holderTai
 	}
 }
 
-func (s flowState) collectOverlappingAddrHolders(query holderKey, out *bitSet) {
+func (h holderState) collectOverlappingAddrHolders(query holderKey, out *bitSet) {
 	if query.isZero() {
 		return
 	}
-	for k, bs := range s.addrHolders {
+	for k, bs := range h.addrHolders {
 		if k.overlaps(query) {
 			out.union(bs)
 		}
@@ -901,15 +1171,7 @@ func meetFlowState(a, b flowState) flowState {
 		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, outProven),
 		trueNilLinks:       meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, kn),
 		falseNilLinks:      meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil, kn),
-		holderMutates:      unionLinkMaps(a.holderMutates, b.holderMutates),
-		holderNonNilWrites: unionLinkMaps(a.holderNonNilWrites, b.holderNonNilWrites),
-		holderRefs:         unionLinkMaps(a.holderRefs, b.holderRefs),
-		holderRetRefs:      unionLinkMaps(a.holderRetRefs, b.holderRetRefs),
-		holderStarWrites:   unionLinkMaps(a.holderStarWrites, b.holderStarWrites),
-		holderWrites:       unionHolderWrites(a.holderWrites, b.holderWrites),
-		holderReturns:      unionHolderReturns(a.holderReturns, b.holderReturns),
-		addrHolders:        unionLinkMaps(a.addrHolders, b.addrHolders),
-		holderAliases:      unionLinkMaps(a.holderAliases, b.holderAliases),
+		holderState:        a.union(b.holderState),
 	}
 }
 

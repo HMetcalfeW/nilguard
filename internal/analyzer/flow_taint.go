@@ -1439,23 +1439,15 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 	}
 
 	summary := &enclosingKillSummary{
-		mutVars:            f.mutVars,
-		refKeys:            f.refKeys,
-		starKeys:           f.starKeys,
-		addrTakenObjs:      slices.Clone(f.addrTakenObjs),
-		exactAddrLocals:    exactAddrLocals,
-		holderMutates:      st.holderMutates,
-		holderNonNilWrites: st.holderNonNilWrites,
-		holderRefs:         st.holderRefs,
-		holderRetRefs:      st.holderRetRefs,
-		holderStarWrites:   st.holderStarWrites,
-		holderWrites:       st.holderWrites,
-		holderReturns:      st.holderReturns,
-		addrHolders:        st.addrHolders,
-		holderAliases:      st.holderAliases,
-		recoverVars:        cloneObjBoolMap(f.recoverVars),
-		nonRecoverVars:     cloneObjBoolMap(f.nonRecoverVars),
-		unsafeFuncVars:     cloneObjBoolMap(f.unsafeFuncVars),
+		mutVars:         f.mutVars,
+		refKeys:         f.refKeys,
+		starKeys:        f.starKeys,
+		addrTakenObjs:   slices.Clone(f.addrTakenObjs),
+		exactAddrLocals: exactAddrLocals,
+		holderState:     st.holderState,
+		recoverVars:     cloneObjBoolMap(f.recoverVars),
+		nonRecoverVars:  cloneObjBoolMap(f.nonRecoverVars),
+		unsafeFuncVars:  cloneObjBoolMap(f.unsafeFuncVars),
 	}
 	if !summary.hasEffect() {
 		return st, nil
@@ -1525,64 +1517,11 @@ func (f *funcFlow) seedEnclosingKills(src *enclosingKillSummary, dst *flowState,
 			return
 		}
 	}
-	keep := func(k holderKey) bool {
-		return !filterUsed || allowedRoots[k.root]
+	var keep func(holderKey) bool
+	if filterUsed {
+		keep = func(k holderKey) bool { return allowedRoots[k.root] }
 	}
-
-	for k, bs := range src.holderMutates {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.holderMutates, k, remapMutSet(bs, src.mutVars, f.mutVars))
-	}
-	for k, bs := range src.holderNonNilWrites {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.holderNonNilWrites, k, remapMutSet(bs, src.mutVars, f.mutVars))
-	}
-	for k, bs := range src.holderRefs {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.holderRefs, k, remapRefSet(bs, src.refKeys, f.refKeys))
-	}
-	for k, bs := range src.holderRetRefs {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.holderRetRefs, k, remapRefSet(bs, src.refKeys, f.refKeys))
-	}
-	for k, bs := range src.holderStarWrites {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.holderStarWrites, k, remapStarSet(bs, src.starKeys, f.starKeys))
-	}
-	for k, wm := range src.holderWrites {
-		if !keep(k) {
-			continue
-		}
-		addHolderWrites(&dst.holderWrites, k, remapWriteMap(wm, src.mutVars, src.refKeys, src.starKeys, f.mutVars, f.refKeys, f.starKeys))
-	}
-	for k, ret := range src.holderReturns {
-		if !keep(k) {
-			continue
-		}
-		addHolderReturns(&dst.holderReturns, k, remapHolderTaint(ret, src.mutVars, src.refKeys, src.starKeys, f.mutVars, f.refKeys, f.starKeys))
-	}
-	for k, bs := range src.addrHolders {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.addrHolders, k, remapMutSet(bs, src.mutVars, f.mutVars))
-	}
-	for k, bs := range src.holderAliases {
-		if !keep(k) {
-			continue
-		}
-		addBitSetToMap(&dst.holderAliases, k, remapRefSet(bs, src.refKeys, f.refKeys))
-	}
+	dst.holderState = dst.union(src.remap(src.holderTables(), f.holderTables(), keep))
 }
 
 func collectReachableEnclosingRoots(src *enclosingKillSummary, usedVars map[types.Object]bool, childRefKeys []holderKey, childStarKeys []starWriteKey) map[types.Object]bool {

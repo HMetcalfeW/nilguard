@@ -1623,3 +1623,52 @@ func addrTakenLocalKnownNilClearedOnCall(p, q *S) {
 		}
 	}
 }
+
+// --- Escaped nonNil demoted to policyTrusted on opaque calls ---
+
+func refreshPkgPtr() {}
+
+func pkgVarDemotedNonNilRecheckFlags() {
+	if curPkgPtr == nil {
+		return
+	}
+	refreshPkgPtr()
+	if curPkgPtr == nil {
+		_ = curPkgPtr.X // want "pointer \"curPkgPtr\" has a nil check that may not cover this use"
+	}
+}
+
+func pkgVarDemotedNonNilNonExitingRecheckFlags() {
+	if curPkgPtr == nil {
+		return
+	}
+	refreshPkgPtr()
+	if curPkgPtr == nil {
+		log.Print("lost")
+	}
+	_ = curPkgPtr.X // want "pointer \"curPkgPtr\" has a nil check that may not cover this use"
+}
+
+func addrTakenLocalDemotedNonNilRecheckFlags(p *S) {
+	saveAddr(&p)
+	if p == nil {
+		return
+	}
+	initSavedAddr()
+	if p == nil {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+}
+
+func closureWrittenLocalDemotedNonNilRecheckFlags(register func(func()), fire func()) {
+	var p *S
+	register(func() { p = nil })
+	if p == nil {
+		return
+	}
+	fire()
+	if p == nil {
+		log.Print("lost")
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
