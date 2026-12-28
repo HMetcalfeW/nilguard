@@ -700,6 +700,7 @@ type guardUseLoc struct {
 	panicking      bool
 	unconditional  bool
 	masked         bool
+	maskedBy       string
 	invalidated    bool
 	funcSuppressed bool
 }

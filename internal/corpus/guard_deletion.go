@@ -91,19 +91,21 @@ func (s posSpan) strictlyInside(outer posSpan) bool {
 }
 
 type guardTarget struct {
-	site            GuardSite
-	matchTargets    []string
-	prefixTargets   []string
-	postUses        []guardUseLoc
-	basePkg         *packages.Package
-	absFile         string
-	baseFile        string
-	pkgDir          string
-	funcEndLine     int
-	nestedLitSpans  []posSpan
-	allowedLitSpans []posSpan
-	condStart       int
-	condEnd         int
+	site             GuardSite
+	matchTargets     []string
+	prefixTargets    []string
+	postUses         []guardUseLoc
+	basePkg          *packages.Package
+	absFile          string
+	baseFile         string
+	pkgDir           string
+	funcEndLine      int
+	nestedLitSpans   []posSpan
+	allowedLitSpans  []posSpan
+	condStart        int
+	condEnd          int
+	bodyLbraceOffset int
+	keepAliveVar     string
 }
 
 func (t guardTarget) allPostUsesInvalidated() bool {
@@ -1141,17 +1143,40 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 	info := ctx.pkg.TypesInfo
 	scanExprFuncLits(ctx, s.X, facts)
 	if !isUnevaluatedRangeExpr(info, s) {
+		var arrRangePath guardPath
+		isArrRange := false
+		hadUnsafePrefix := false
+		if gp, st := resolveGuardPath(info, s.X); st == pathOK && !gp.isMap && isPanickingArrayRange(info, s, gp) {
+			isArrRange = true
+			arrRangePath = gp
+			hadUnsafePrefix = hasUnsafeStrictPointerPrefix(ctx, gp, facts)
+		}
 		recordUnconditionalDerefs(ctx, facts, s.X)
 		applyClosureCallsInExpr(ctx, facts, s.X, callSiteNormal)
 		invalidateAddrTakenVars(ctx, facts, s.X, false)
-		if gp, st := resolveGuardPath(info, s.X); st == pathOK && !gp.isMap && isPanickingArrayRange(info, s, gp) {
+		if isArrRange && !hadUnsafePrefix {
 			if !ctx.isPosNoLintSuppressed(s.Pos()) && !ctx.isPosNoLintSuppressed(s.X.Pos()) {
-				markPathDereferenced(ctx, facts, gp, s.Pos())
+				markPathDereferenced(ctx, facts, arrRangePath, s.Pos())
 			}
 		}
 	}
 
 	loopFacts := maps.Clone(facts)
+	// Policy [R-JOIN] / F2-23: on entry to a `for range m` body, the map base m
+	// (and any path currently must-equal to m) is proven non-nil in both modes
+	// until m itself is reassigned or invalidated (including on a back-edge).
+	if mapPath, st := resolveGuardPath(info, s.X); st == pathOK && mapPath.isMap {
+		if len(mapPath.segs) == 0 || effectivePathDepth(ctx, mapPath, loopFacts) <= maxTrackedPathDepth {
+			for _, memberID := range eqClassMembers(loopFacts, ctx.paths.intern(mapPath)) {
+				pf := loopFacts[memberID]
+				if !isProvenNonNil(pf) {
+					pf.nonNilOrigin = "map range body entry"
+				}
+				pf.localNilEvidence = false
+				loopFacts[memberID] = pf
+			}
+		}
+	}
 	invalidateMutatedVars(ctx, loopFacts, s)
 	ctx.activeLoops[s] = true
 	if !ctx.factsOnly {
@@ -1332,10 +1357,11 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		Kind:    kind,
 	}
 
-	hasDirect := hasSubsequentUse(info, trailing, targetPath)
-	hasClosure := !hasDirect && hasClosureOnlyUse(info, trailing, targetPath)
+	initialAliases := eqAliasPaths(ctx, targetPath, facts)
+	hasDirect := stmtListHasUseAliases(info, trailing, initialAliases, nil)
+	hasClosure := !hasDirect && stmtListHasClosureOnlyUseAliases(info, trailing, initialAliases)
 	if !hasDirect && !hasClosure {
-		if hasNonPanickingUse(info, trailing, targetPath) {
+		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
 			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 				Site:   site,
 				Reason: "only used in non-panicking operation",
@@ -1351,7 +1377,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	postRes := collectPostGuardUses(ctx, trailing, targetPath, facts)
-	if reason := classifyGuardIneligibility(ctx, targetPath, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
+	if reason := classifyGuardIneligibility(ctx, targetPath, initialAliases, facts, trailing, postRes, hasDirect, hasClosure); reason != "" {
 		switch reason {
 		case unsupportedUntrackedControlFlow, unsupportedNonInheritableClosureOnlyDeref:
 			ctx.recordUnsupported(reason)
@@ -1364,20 +1390,30 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 		return true
 	}
 
+	keepAliveVar := ""
+	bodyLbraceOffset := -1
+	if len(targetPath.segs) == 0 && targetPath.root != nil && !isPackageScopeVar(targetPath.root) &&
+		stmt.Body != nil && stmt.Body.Lbrace.IsValid() {
+		keepAliveVar = targetPath.root.Name()
+		bodyLbraceOffset = ctx.tf.Offset(stmt.Body.Lbrace)
+	}
+
 	ctx.targets = append(ctx.targets, guardTarget{
-		site:            site,
-		matchTargets:    postRes.matchTargets,
-		prefixTargets:   postRes.prefixTargets,
-		postUses:        postRes.postUses,
-		basePkg:         ctx.pkg,
-		absFile:         ctx.absFile,
-		baseFile:        ctx.baseFile,
-		pkgDir:          ctx.pkgDir,
-		funcEndLine:     ctx.funcEndLine,
-		nestedLitSpans:  slices.Clone(ctx.nestedLitSpans),
-		allowedLitSpans: postRes.allowedLitSpans,
-		condStart:       ctx.tf.Offset(stmt.Cond.Pos()),
-		condEnd:         ctx.tf.Offset(stmt.Cond.End()),
+		site:             site,
+		matchTargets:     postRes.matchTargets,
+		prefixTargets:    postRes.prefixTargets,
+		postUses:         postRes.postUses,
+		basePkg:          ctx.pkg,
+		absFile:          ctx.absFile,
+		baseFile:         ctx.baseFile,
+		pkgDir:           ctx.pkgDir,
+		funcEndLine:      ctx.funcEndLine,
+		nestedLitSpans:   slices.Clone(ctx.nestedLitSpans),
+		allowedLitSpans:  postRes.allowedLitSpans,
+		condStart:        ctx.tf.Offset(stmt.Cond.Pos()),
+		condEnd:          ctx.tf.Offset(stmt.Cond.End()),
+		bodyLbraceOffset: bodyLbraceOffset,
+		keepAliveVar:     keepAliveVar,
 	})
 	return true
 }
@@ -1515,12 +1551,7 @@ func isPanicCall(info *types.Info, e ast.Expr) bool {
 	return isBuiltin
 }
 
-func hasSubsequentUse(info *types.Info, trailing []ast.Stmt, target guardPath) bool {
-	return stmtListHasUseAliases(info, trailing, []guardPath{target}, nil)
-}
-
-func loopHasBackEdgeUse(info *types.Info, loop ast.Node, guardStmt ast.Stmt, target guardPath) bool {
-	aliases := []guardPath{target}
+func loopHasBackEdgeUseAliases(info *types.Info, loop ast.Node, guardStmt ast.Stmt, aliases []guardPath) bool {
 	switch s := loop.(type) {
 	case *ast.ForStmt:
 		if nodeHasUseAliases(info, s.Cond, aliases, guardStmt) || nodeHasUseAliases(info, s.Post, aliases, guardStmt) {
@@ -1531,8 +1562,10 @@ func loopHasBackEdgeUse(info *types.Info, loop ast.Node, guardStmt ast.Stmt, tar
 		if !isUnevaluatedRangeExpr(info, s) && nodeHasUseAliases(info, s.X, aliases, guardStmt) {
 			return true
 		}
-		if !target.isMap && isPanickingArrayRange(info, s, target) {
-			return true
+		for _, target := range aliases {
+			if !target.isMap && isPanickingArrayRange(info, s, target) {
+				return true
+			}
 		}
 		if nodeHasUseAliases(info, s.Key, aliases, guardStmt) {
 			return true
@@ -1811,7 +1844,7 @@ func evaluateGuardDeletionWithSources(
 ) DeletionResult {
 	res := DeletionResult{Site: target.site}
 
-	mutated := replaceCondWithFalse(src, target.condStart, target.condEnd)
+	mutated := mutateGuardCond(src, target)
 	report, err := analyzeMutatedTarget(target, mutated, sources, cfg, analyzer)
 	if err != nil {
 		res.Err = err
@@ -1967,6 +2000,28 @@ func goVersionForPkg(pkg *packages.Package) string {
 		v = "go" + v
 	}
 	return v
+}
+
+// mutateGuardCond replaces the guard condition with `false` and, for bare local
+// variables, inserts `_ = <var>; ` inside the dead `if false { ... }` body so
+// copy-alias guards (`q := p; if q == nil { return }; _ = p.X`) never fail
+// type-checking with "declared and not used" while preserving all line numbers
+// and all subsequent line/column offsets.
+func mutateGuardCond(src []byte, target guardTarget) []byte {
+	mutated := replaceCondWithFalse(src, target.condStart, target.condEnd)
+	if target.keepAliveVar == "" || target.bodyLbraceOffset < 0 {
+		return mutated
+	}
+	ins := target.bodyLbraceOffset + 1 + (len(mutated) - len(src))
+	if ins <= 0 || ins > len(mutated) {
+		return mutated
+	}
+	keep := "_ = " + target.keepAliveVar + "; "
+	out := make([]byte, 0, len(mutated)+len(keep))
+	out = append(out, mutated[:ins]...)
+	out = append(out, keep...)
+	out = append(out, mutated[ins:]...)
+	return out
 }
 
 // replaceCondWithFalse overwrites only src[condStart:condEnd] with space-padded
