@@ -440,8 +440,8 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool, reco
 }
 
 // evalUnsequencedExprs evaluates a sibling list of operands that Go does not
-// sequence relative to each other: all calls, channel receives, and
-// call-bearing &&/|| run left-to-right in Phase 1, then remaining unsequenced
+// sequence relative to each other: all calls, channel receives, and binary
+// logical &&/|| run left-to-right in Phase 1, then remaining unsequenced
 // dereferences are checked in Phase 2 against the post-call state. Any nonNil
 // fact newly proved by a Phase-2 dereference at an index earlier than a
 // Phase-1 kill of the same variable is reverted so subsequent statements still
@@ -618,9 +618,9 @@ func evalExprChildren(expr ast.Expr, state *flowState, visit func(ast.Expr)) {
 }
 
 // evalSequencedOps executes Phase 1 of unsequenced operand evaluation: every
-// real call, channel receive, cgo synthesized FuncLit, and sequenced &&/||
-// containing one is evaluated completely in left-to-right lexical order, while
-// plain dereferences outside calls are deferred to evalRemainingOps.
+// real call, channel receive, cgo synthesized FuncLit, and binary logical
+// &&/|| is evaluated completely in left-to-right lexical order, while plain
+// dereferences outside those operations are deferred to evalRemainingOps.
 func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	if expr == nil || !state.reachable {
 		return
@@ -652,9 +652,7 @@ func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, emit bool, 
 		}
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
-			if f.exprHasSequencedOp(e) {
-				f.evalExpr(e, state, emit, recorded)
-			}
+			f.evalExpr(e, state, emit, recorded)
 			return
 		}
 		f.evalSequencedOps(e.X, state, emit, recorded)
@@ -677,8 +675,8 @@ func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, emit bool, 
 }
 
 // evalRemainingOps executes Phase 2 of unsequenced operand evaluation: checks
-// dereferences, prior nil comparisons, and call-free &&/|| while skipping
-// operations already evaluated completely by evalSequencedOps.
+// dereferences and prior nil comparisons while skipping operations already
+// evaluated completely by evalSequencedOps (including all &&/||).
 func (f *funcFlow) evalRemainingOps(expr ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	if expr == nil || !state.reachable {
 		return
@@ -701,9 +699,6 @@ func (f *funcFlow) evalRemainingOps(expr ast.Expr, state *flowState, emit bool, 
 		}
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
-			if !f.exprHasSequencedOp(e) {
-				f.evalExpr(e, state, emit, recorded)
-			}
 			return
 		}
 		f.evalRemainingOps(e.X, state, emit, recorded)
@@ -751,6 +746,11 @@ func (f *funcFlow) exprHasSequencedOp(expr ast.Expr) bool {
 				return false
 			}
 			if isRealCall(f.info, x) {
+				found = true
+				return false
+			}
+		case *ast.BinaryExpr:
+			if x.Op == token.LAND || x.Op == token.LOR {
 				found = true
 				return false
 			}

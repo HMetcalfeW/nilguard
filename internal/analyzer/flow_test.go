@@ -892,7 +892,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
 		t.Error("assert helpers should return false/nil for nil")
 	}
-	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) {
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || deferCallMayRecover(nil, nil) || deferHasExplicitRecover(nil, nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -11829,4 +11829,667 @@ func cacheOrFetch(cache map[string]*S, k string) error {
 			t.Fatalf("strict mode unexpected diagnostics: %+v", results)
 		}
 	})
+}
+
+func TestOpus56Rev16FinalFixes(t *testing.T) {
+	files := map[string]string{
+		"rev16/rev16.go": `package rev16
+
+import (
+	"context"
+	"errors"
+	"log"
+	"sync"
+	"time"
+)
+
+type S struct{ X int }
+type Config struct{ X int }
+
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func getPtr() *S          { return &S{} }
+func resetInt(_ **S) int  { return 0 }
+func useBoolInt(_ bool, _ int) {}
+func useIntBool(_ int, _ bool) {}
+func useTwoInt(_ int, _ int)   {}
+func keepFnAddr(_ *func())     {}
+func pkgSafeCleanup()          {}
+
+var globalCleanup = func() {}
+
+// --- Finding 1: Go spec left-to-right sequencing of &&/|| ---
+
+func finding1SequencedLogicalSafe(p *S, flag, b bool) (bool, int) {
+	if p == nil {
+		return false, 0
+	}
+	useBoolInt(p.X > 0 && flag, resetInt(&p))
+
+	p = &S{X: 1}
+	useBoolInt(p.X > 0 || flag, resetInt(&p))
+
+	p = &S{X: 1}
+	ok1, _ := p.X > 0 && flag, resetInt(&p)
+	_ = ok1
+
+	p = &S{X: 1}
+	ok2, _ := !(p.X > 0 && flag), resetInt(&p)
+	_ = ok2
+
+	p = &S{X: 1}
+	ok3, _ := (p.X > 0 && flag) == b, resetInt(&p)
+	_ = ok3
+
+	p = &S{X: 1}
+	if flag {
+		return p.X > 0 || flag, resetInt(&p)
+	}
+	return p.X > 0 && flag, resetInt(&p)
+}
+
+func finding1NegativeControls(p *S, flag bool) (int, bool) {
+	if p == nil {
+		return 0, false
+	}
+	// Unsequenced plain deref still observes sibling kill -> NG004.
+	useTwoInt(p.X, resetInt(&p)) // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Call sequenced BEFORE && kills p before p.X -> NG004.
+	p = &S{X: 1}
+	useIntBool(resetInt(&p), p.X > 0 && flag) // want "pointer \"p\" has a nil check that may not cover this use"
+
+	// Assignment call BEFORE && -> NG004.
+	p = &S{X: 1}
+	_, ok1 := resetInt(&p), p.X > 0 && flag // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = ok1
+
+	// Bool link from && must still be cleared if sibling RHS mutates p -> NG004.
+	p = getPtr()
+	ok2, _ := p != nil && flag, resetInt(&p)
+	if ok2 {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+
+	// Return call BEFORE && -> NG004.
+	p = &S{X: 1}
+	return resetInt(&p), p.X > 0 && flag // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- Finding 2: IIFE exit adopts priorNilCheck ---
+
+func finding2IIFEPriorNilCheckLog(p *S) {
+	func() {
+		if p == nil {
+			log.Print("nil")
+		}
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func finding2IIFEPriorNilCheckReturnAndReassign(p *S) {
+	func() {
+		if p == nil {
+			return
+		}
+	}()
+	p = getPtr()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func finding2IIFEPriorNilCheckPanicAndReassign(p *S) {
+	func() {
+		if p == nil {
+			panic("x")
+		}
+	}()
+	p = getPtr()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func finding2IIFEPriorNilCheckNestedAndDefer(p, q *S) {
+	func() {
+		func() {
+			if p == nil {
+				log.Print("nil")
+			}
+		}()
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+
+	func() {
+		defer func() {
+			if q == nil {
+				log.Print("nil")
+			}
+		}()
+	}()
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func finding2IIFEPriorNilCheckOuterLoop(xs []int) {
+	var p *S
+	for range xs {
+		p = getPtr()
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		p = getPtr()
+		func() {
+			if p == nil {
+				log.Print("nil")
+			}
+		}()
+	}
+
+	var q *S
+	for range xs {
+		q = getPtr()
+		func() {
+			if q == nil {
+				log.Print("nil")
+			}
+		}()
+	}
+	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+}
+
+func finding2IIFEPanicGuardSafe(p *S) {
+	func() {
+		if p == nil {
+			panic("x")
+		}
+	}()
+	_ = p.X
+}
+
+// --- Finding 3: Closure errors.As non-nil writes ---
+
+func finding3ClosureErrorsAsStoredAndGo(err error, q1, q2, q3 *MyErr) {
+	var t1 *MyErr
+	match1 := func() bool { return errors.As(err, &t1) }
+	match1()
+	if q1 != t1 {
+		_ = q1.Msg // want "pointer \"q1\" is used in this function but never nil-checked"
+	}
+
+	var t2 *MyErr
+	go func() { _ = errors.As(err, &t2) }()
+	if q2 != t2 {
+		_ = q2.Msg // want "pointer \"q2\" is used in this function but never nil-checked"
+	}
+
+	var t3 *MyErr
+	outer3 := func() bool {
+		inner3 := func() bool { return errors.As(err, &t3) }
+		return inner3()
+	}
+	outer3()
+	if q3 != t3 {
+		_ = q3.Msg // want "pointer \"q3\" is used in this function but never nil-checked"
+	}
+
+	// Positive controls: nonNil proof on t must NOT be killed by closure errors.As.
+	tOk1 := &MyErr{Msg: "ok"}
+	matchOk1 := func() bool { return errors.As(err, &tOk1) }
+	matchOk1()
+	_ = tOk1.Msg
+
+	tOk2 := &MyErr{Msg: "ok"}
+	go func() { _ = errors.As(err, &tOk2) }()
+	_ = tOk2.Msg
+}
+
+// --- Finding 4: deferCallMayRecover on context.CancelFunc & visible non-recovering func vars ---
+
+func finding4DeferNonRecoveringSafe(parent context.Context, paramCancel context.CancelFunc, err error) {
+	var cfg1 *Config
+	func() {
+		ctx, cancel := context.WithCancel(parent)
+		_ = ctx
+		defer cancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg1 = &Config{}
+	}()
+	_ = cfg1.X
+
+	var cfg2 *Config
+	func() {
+		ctx, cancel := context.WithTimeout(parent, time.Second)
+		_ = ctx
+		defer cancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg2 = &Config{}
+	}()
+	_ = cfg2.X
+
+	var cfg3 *Config
+	func() {
+		ctx, cancel := context.WithDeadline(parent, time.Now())
+		_ = ctx
+		defer cancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg3 = &Config{}
+	}()
+	_ = cfg3.X
+
+	var cfg4 *Config
+	func() {
+		ctx, cancel := context.WithCancelCause(parent)
+		_ = ctx
+		defer cancel(nil)
+		if err != nil {
+			panic(err)
+		}
+		cfg4 = &Config{}
+	}()
+	_ = cfg4.X
+
+	var cfg5 *Config
+	func() {
+		var cancel func()
+		_, cancel = context.WithCancel(parent)
+		defer cancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg5 = &Config{}
+	}()
+	_ = cfg5.X
+
+	var cfg6 *Config
+	func() {
+		defer paramCancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg6 = &Config{}
+	}()
+	_ = cfg6.X
+
+	var cfg7 *Config
+	func() {
+		cleanup := func() { log.Print("done") }
+		defer cleanup()
+		if err != nil {
+			panic(err)
+		}
+		cfg7 = &Config{}
+	}()
+	_ = cfg7.X
+
+	var cfg8 *Config
+	outerCleanup := func() { log.Print("done") }
+	aliasCleanup := outerCleanup
+	func() {
+		defer aliasCleanup()
+		if err != nil {
+			panic(err)
+		}
+		cfg8 = &Config{}
+	}()
+	_ = cfg8.X
+
+	var cfg9 *Config
+	var mu sync.Mutex
+	func() {
+		mu.Lock()
+		unlock := mu.Unlock
+		safePkg := pkgSafeCleanup
+		defer unlock()
+		defer safePkg()
+		if err != nil {
+			panic(err)
+		}
+		cfg9 = &Config{}
+	}()
+	_ = cfg9.X
+}
+
+func finding4DeferRecoveringAndUnknownControls(fn func(), cond bool, err error) {
+	var cfg1 *Config
+	func() {
+		recoverFn := func() { _ = recover() }
+		defer recoverFn()
+		if err != nil {
+			panic(err)
+		}
+		cfg1 = &Config{}
+	}()
+	_ = cfg1.X // want "pointer \"cfg1\" is used in this function but never nil-checked"
+
+	var cfg2 *Config
+	func() {
+		defer fn()
+		if err != nil {
+			panic(err)
+		}
+		cfg2 = &Config{}
+	}()
+	_ = cfg2.X // want "pointer \"cfg2\" is used in this function but never nil-checked"
+
+	var cfg3 *Config
+	func() {
+		defer globalCleanup()
+		if err != nil {
+			panic(err)
+		}
+		cfg3 = &Config{}
+	}()
+	_ = cfg3.X // want "pointer \"cfg3\" is used in this function but never nil-checked"
+
+	var cfg4 *Config
+	func() {
+		cleanup := func() { log.Print("done") }
+		keepFnAddr(&cleanup)
+		defer cleanup()
+		if err != nil {
+			panic(err)
+		}
+		cfg4 = &Config{}
+	}()
+	_ = cfg4.X // want "pointer \"cfg4\" is used in this function but never nil-checked"
+
+	var cfg5 *Config
+	func() {
+		cleanup := func() { log.Print("done") }
+		if cond {
+			cleanup = fn
+		}
+		defer cleanup()
+		if err != nil {
+			panic(err)
+		}
+		cfg5 = &Config{}
+	}()
+	_ = cfg5.X // want "pointer \"cfg5\" is used in this function but never nil-checked"
+
+	var cfg6 *Config
+	outerFn := func() { log.Print("done") }
+	swap := func() { outerFn = func() { _ = recover() } }
+	swap()
+	func() {
+		defer outerFn()
+		if err != nil {
+			panic(err)
+		}
+		cfg6 = &Config{}
+	}()
+	_ = cfg6.X // want "pointer \"cfg6\" is used in this function but never nil-checked"
+
+	var cfg7 *Config
+	func() {
+		var c context.CancelFunc = func() { _ = recover() }
+		defer c()
+		if err != nil {
+			panic(err)
+		}
+		cfg7 = &Config{}
+	}()
+	_ = cfg7.X // want "pointer \"cfg7\" is used in this function but never nil-checked"
+
+	var cfg8 *Config
+	func() {
+		var c context.CancelFunc = fn
+		defer c()
+		if err != nil {
+			panic(err)
+		}
+		cfg8 = &Config{}
+	}()
+	_ = cfg8.X // want "pointer \"cfg8\" is used in this function but never nil-checked"
+
+	var cfg9 *Config
+	func() {
+		defer context.CancelFunc(fn)()
+		if err != nil {
+			panic(err)
+		}
+		cfg9 = &Config{}
+	}()
+	_ = cfg9.X // want "pointer \"cfg9\" is used in this function but never nil-checked"
+}
+`,
+	}
+	wantCats := []string{
+		// Finding 1 negative controls (5x NG004)
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		// Finding 2 (NG004 x5, outer loop NG001, outer loop exit NG004)
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryIncompleteGuard,
+		CategoryUnguardedPointer,
+		CategoryIncompleteGuard,
+		// Finding 3 (q1, q2, q3 -> NG001)
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		// Finding 4 negative controls (cfg1..cfg9 -> NG001)
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+		CategoryUnguardedPointer,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "rev16")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFlowNestedIIFEAndClosures(b *testing.B) {
+	const src = `package benchpkg
+
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+type Handler struct {
+	mu    sync.Mutex
+	hooks []func()
+	onEnd func()
+}
+
+func (h *Handler) Add(fn func()) {
+	if h != nil {
+		h.hooks = append(h.hooks, fn)
+	}
+}
+
+func (h *Handler) Run() {
+	if h == nil {
+		return
+	}
+	for _, fn := range h.hooks {
+		if fn != nil {
+			fn()
+		}
+	}
+	if h.onEnd != nil {
+		h.onEnd()
+	}
+}
+
+type BenchErr struct{ Msg string }
+
+func (e *BenchErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func fetchNode(_ int) (*Node, error) { return &Node{Val: 1}, nil }
+func maybeMutate(_ **Node)           {}
+
+func nestedIIFEDepth4(parent context.Context, err error, cond bool) int {
+	var a, b, c, d *Node
+	cleanup := func() {}
+	func() {
+		ctx, cancel := context.WithCancel(parent)
+		_ = ctx
+		defer cancel()
+		defer cleanup()
+		if err != nil {
+			panic(err)
+		}
+		a = &Node{Val: 1}
+		func(x *Node) {
+			defer func() {
+				if b == nil {
+					b = &Node{Val: 2}
+				}
+			}()
+			c = x
+			func() {
+				if !cond {
+					c = &Node{Val: 3}
+				}
+				func() {
+					d = &Node{Val: 4}
+					if d.Val > 0 {
+						b = d
+					}
+				}()
+			}()
+		}(a)
+	}()
+	return a.Val + b.Val + c.Val + d.Val
+}
+
+func closureHeavyWorkflow(items []int, err error, cond bool) int {
+	var p, q, r *Node
+	h := &Handler{}
+	alias := h
+	var target *BenchErr
+	match := func() bool { return errors.As(err, &target) }
+	resetQ := func() { q = nil }
+	setR := func() { r = &Node{Val: 7} }
+	h.Add(resetQ)
+	h.onEnd = setR
+
+	total := 0
+	for _, x := range items {
+		n, ferr := fetchNode(x)
+		if ferr != nil {
+			continue
+		}
+		p = n
+		q = &Node{Val: x}
+		if cond {
+			alias.Run()
+		}
+		if match() && target != nil {
+			total += len(target.Msg)
+		}
+		if p != nil && q != nil && r != nil {
+			total += p.Val + q.Val + r.Val
+		}
+	}
+	if p != nil {
+		pp := &p
+		maybeMutate(pp)
+		if p != nil {
+			total += p.Val
+		}
+	}
+	return total
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "bench.go", src, parser.ParseComments)
+	if err != nil {
+		b.Fatalf("parse bench src: %v", err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("benchpkg", fset, []*ast.File{file}, info)
+	if err != nil {
+		b.Fatalf("typecheck bench src: %v", err)
+	}
+	insp := inspector.New([]*ast.File{file})
+	var firstDiags []analysis.Diagnostic
+	a := NewAnalyzer(DefaultConfig())
+	runOnce := func(collect bool) int {
+		count := 0
+		pass := &analysis.Pass{
+			Analyzer:  a,
+			Fset:      fset,
+			Files:     []*ast.File{file},
+			Pkg:       pkg,
+			TypesInfo: info,
+			ResultOf: map[*analysis.Analyzer]any{
+				inspect.Analyzer: insp,
+			},
+			Report: func(d analysis.Diagnostic) {
+				count++
+				if collect {
+					firstDiags = append(firstDiags, d)
+				}
+			},
+		}
+		if _, err := a.Run(pass); err != nil {
+			b.Fatalf("Run: %v", err)
+		}
+		return count
+	}
+	if got := runOnce(true); got != 0 {
+		b.Fatalf("expected 0 diagnostics on benchmark fixture, got %d: %+v", got, firstDiags)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = runOnce(false)
+	}
 }

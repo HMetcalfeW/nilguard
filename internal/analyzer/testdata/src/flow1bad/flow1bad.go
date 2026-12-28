@@ -1375,3 +1375,80 @@ func directIIFESamePkgAndLocalClosureRecover() {
 	}()
 	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
 }
+
+func resetIntBad(_ **S) int { return 0 }
+func useTwoIntBad(_, _ int) {}
+
+func unsequencedDerefWithSiblingCallNG004(p *S) {
+	if p == nil {
+		return
+	}
+	useTwoIntBad(p.X, resetIntBad(&p)) // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directIIFEOnlyNilCheckLogNG004(p *S) {
+	func() {
+		if p == nil {
+			log.Print("nil")
+		}
+	}()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directIIFEOnlyNilCheckReturnReassignNG004(p *S) {
+	func() {
+		if p == nil {
+			return
+		}
+	}()
+	p = getPtr()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func directIIFEOnlyNilCheckPanicReassignNG004(p *S) {
+	func() {
+		if p == nil {
+			panic("x")
+		}
+	}()
+	p = getPtr()
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func closureErrorsAsClearsKnownNilStoredAndGo(err error, q1, q2 *MyErr) {
+	var t1 *MyErr
+	match := func() bool { return errors.As(err, &t1) }
+	match()
+	if q1 != t1 {
+		_ = q1.Msg // want "pointer \"q1\" is used in this function but never nil-checked"
+	}
+
+	var t2 *MyErr
+	go func() { _ = errors.As(err, &t2) }()
+	if q2 != t2 {
+		_ = q2.Msg // want "pointer \"q2\" is used in this function but never nil-checked"
+	}
+}
+
+func directIIFEDeferRecoverVarAndUnknownParam(fn func(), err error) {
+	var cfg1 *S
+	func() {
+		recoverFn := func() { _ = recover() }
+		defer recoverFn()
+		if err != nil {
+			panic(err)
+		}
+		cfg1 = &S{}
+	}()
+	_ = cfg1.X // want "pointer \"cfg1\" is used in this function but never nil-checked"
+
+	var cfg2 *S
+	func() {
+		defer fn()
+		if err != nil {
+			panic(err)
+		}
+		cfg2 = &S{}
+	}()
+	_ = cfg2.X // want "pointer \"cfg2\" is used in this function but never nil-checked"
+}

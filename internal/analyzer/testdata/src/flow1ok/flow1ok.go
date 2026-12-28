@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -1727,4 +1728,69 @@ func directIIFEUnconditionalDeferLIFOSafe(cond bool) {
 		}
 	}()
 	_ = p3.X
+}
+
+func resetIntOk(_ **S) int       { return 0 }
+func useBoolIntOk(_ bool, _ int) {}
+
+func logicalAndOrSequencedBeforeSiblingCallSafe(p *S, flag bool) (bool, int) {
+	if p == nil {
+		return false, 0
+	}
+	useBoolIntOk(p.X > 0 && flag, resetIntOk(&p))
+
+	p = &S{X: 1}
+	ok, _ := p.X > 0 && flag, resetIntOk(&p)
+	_ = ok
+
+	p = &S{X: 1}
+	return p.X > 0 && flag, resetIntOk(&p)
+}
+
+func closureErrorsAsPreservesNonNilSafe(err error) {
+	t1 := &MyErr{Msg: "ok"}
+	match := func() bool { return errors.As(err, &t1) }
+	match()
+	_ = t1.Msg
+
+	t2 := &MyErr{Msg: "ok"}
+	go func() { _ = errors.As(err, &t2) }()
+	_ = t2.Msg
+}
+
+func directIIFEDeferCancelAndLocalCleanupSafe(parent context.Context, err error) {
+	var cfg1 *S
+	func() {
+		ctx, cancel := context.WithCancel(parent)
+		_ = ctx
+		defer cancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg1 = &S{}
+	}()
+	_ = cfg1.X
+
+	var cfg2 *S
+	func() {
+		ctx, cancel := context.WithTimeout(parent, time.Second)
+		_ = ctx
+		defer cancel()
+		if err != nil {
+			panic(err)
+		}
+		cfg2 = &S{}
+	}()
+	_ = cfg2.X
+
+	var cfg3 *S
+	func() {
+		cleanup := func() { log.Print("done") }
+		defer cleanup()
+		if err != nil {
+			panic(err)
+		}
+		cfg3 = &S{}
+	}()
+	_ = cfg3.X
 }
