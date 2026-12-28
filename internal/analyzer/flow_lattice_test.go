@@ -301,11 +301,11 @@ func TestFlowStateLattice(t *testing.T) {
 	}
 
 	// Verify promoteOkLink and promoteFalseOkLink keep links intact.
-	bridged.promoteOkLink(vOk)
+	bridged.promoteOkLink(vOk, false)
 	if !bridged.nonNil.has(3) || !bridged.okLinks[vOk].has(3) {
 		t.Fatalf("promoteOkLink failed: %+v", bridged)
 	}
-	bridged.promoteFalseOkLink(vOk)
+	bridged.promoteFalseOkLink(vOk, false)
 	if !bridged.nonNil.has(4) || !bridged.falseOkLinks[vOk].has(4) {
 		t.Fatalf("promoteFalseOkLink failed: %+v", bridged)
 	}
@@ -443,11 +443,11 @@ func TestFlowStateLattice(t *testing.T) {
 	if !plMeet.equal(plMeet.clone()) {
 		t.Fatal("cloned state with provenOkLinks/addrHolders should equal original")
 	}
-	plMeet.promoteOkLink(vOk)
+	plMeet.promoteOkLink(vOk, false)
 	if !plMeet.nonNil.has(0) || plMeet.policyTrusted.has(0) {
 		t.Fatalf("promoteOkLink should restore Proven status: %+v", plMeet)
 	}
-	plMeet.promoteFalseOkLink(vOk)
+	plMeet.promoteFalseOkLink(vOk, false)
 	if !plMeet.nonNil.has(1) || plMeet.policyTrusted.has(1) {
 		t.Fatalf("promoteFalseOkLink should restore Proven status: %+v", plMeet)
 	}
@@ -477,21 +477,23 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatal("cloned state with knownNil should equal original")
 	}
 	knA.promoteErrLink(vErr)
-	knA.promoteOkLink(vOk)
-	knA.promoteFalseOkLink(vOk)
+	knA.promoteOkLink(vOk, false)
+	knA.promoteFalseOkLink(vOk, false)
 	if !knA.nonNil.isEmpty() {
 		t.Fatalf("knownNil must block policy-trusted err/ok promotion, got nonNil=%+v", knA.nonNil)
 	}
-	// Proven bool-alias links always promote and clear knownNil.
-	knA.addProvenOkLink(vOk, 0)
-	knA.addProvenFalseOkLink(vOk, 1)
-	knA.promoteOkLink(vOk)
-	if !knA.nonNil.has(0) || knA.policyTrusted.has(0) || knA.knownNil.has(0) {
-		t.Fatalf("provenOkLinks must promote through knownNil and clear it: %+v", knA)
+	// Proven bool-alias links contradicting knownNil prune the infeasible edge per [R-COND].
+	knContraTrue := knA.clone()
+	knContraTrue.addProvenOkLink(vOk, 0)
+	knContraTrue.promoteOkLink(vOk, false)
+	if knContraTrue.reachable {
+		t.Fatalf("provenOkLinks contradicting knownNil must prune to unreachable: %+v", knContraTrue)
 	}
-	knA.promoteFalseOkLink(vOk)
-	if !knA.nonNil.has(1) || knA.policyTrusted.has(1) || knA.knownNil.has(1) {
-		t.Fatalf("provenFalseOkLinks must promote through knownNil and clear it: %+v", knA)
+	knContraFalse := knA.clone()
+	knContraFalse.addProvenFalseOkLink(vOk, 1)
+	knContraFalse.promoteFalseOkLink(vOk, false)
+	if knContraFalse.reachable {
+		t.Fatalf("provenFalseOkLinks contradicting knownNil must prune to unreachable: %+v", knContraFalse)
 	}
 
 	// Verify trueNilLinks / falseNilLinks bridge across meet with knownNil.
@@ -512,9 +514,15 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatal("cloned state with nil links should equal original")
 	}
 	nlMeet.setPolicyTrustedNonNil(0)
-	nlMeet.applyNilLinks(nlMeet.trueNilLinks, vOk)
-	if nlMeet.nonNil.has(0) || !nlMeet.knownNil.has(0) {
-		t.Fatalf("applyNilLinks failed to revoke policy-trusted and set knownNil: %+v", nlMeet)
+	nlMeet.applyNilLinks(nlMeet.trueNilLinks, vOk, false, false)
+	if nlMeet.nonNil.has(0) || !nlMeet.knownNil.has(0) || !nlMeet.priorNilCheck.has(0) {
+		t.Fatalf("applyNilLinks failed to revoke policy-trusted and set knownNil/priorNilCheck: %+v", nlMeet)
+	}
+	nlContra := nlMeet.clone()
+	nlContra.setProvenNonNil(0)
+	nlContra.applyNilLinks(nlContra.trueNilLinks, vOk, false, false)
+	if nlContra.reachable {
+		t.Fatalf("applyNilLinks contradicting hardProvenNonNil must prune to unreachable: %+v", nlContra)
 	}
 
 	// Verify revokeAndMarkKnownNil handles err/ok links monotonically whether
@@ -566,32 +574,37 @@ func TestFlowStateLattice(t *testing.T) {
 	}
 
 	// Exhaustive semilattice laws (idempotence, commutativity, associativity)
-	// and promote monotonicity across all valid 1-bit (nonNil, policyTrusted, knownNil, errLink) states.
+	// and promote monotonicity across all valid 1-bit (nonNil, policyTrusted, postReportNonNil, knownNil, errLink) states.
 	var states []flowState
 	for kind := range 3 { // 0=Unknown, 1=PolicyTrusted, 2=Proven
-		for kn := range 2 {
-			for hasErr := range 2 {
-				s := flowState{reachable: true}
-				switch kind {
-				case 1:
-					s.setPolicyTrustedNonNil(0)
-				case 2:
-					s.setProvenNonNil(0)
-				}
-				if kn == 1 {
-					if kind == 1 {
-						continue // PolicyTrusted + knownNil is not a reachable invariant pair
+		for pr := range 2 {
+			for kn := range 2 {
+				for hasErr := range 2 {
+					s := flowState{reachable: true}
+					switch kind {
+					case 1:
+						s.setPolicyTrustedNonNil(0)
+					case 2:
+						s.setProvenNonNil(0)
 					}
-					s.knownNil.set(0)
-				}
-				if hasErr == 1 {
-					s.addErrLink(vErr, 0)
-					s.addOkLink(vOk, 0)
-					if kind != 1 {
-						s.addProvenOkLink(vOk, 0)
+					if pr == 1 {
+						s.postReportNonNil.set(0)
 					}
+					if kn == 1 {
+						if kind != 0 {
+							continue // nonNil (hardProven or PolicyTrusted) and knownNil are disjoint in every reachable state
+						}
+						s.knownNil.set(0)
+					}
+					if hasErr == 1 {
+						s.addErrLink(vErr, 0)
+						s.addOkLink(vOk, 0)
+						if kind != 1 {
+							s.addProvenOkLink(vOk, 0)
+						}
+					}
+					states = append(states, s)
 				}
-				states = append(states, s)
 			}
 		}
 	}
@@ -614,6 +627,9 @@ func TestFlowStateLattice(t *testing.T) {
 			// observation union covers loop-entry knownNil.
 			if ab.equal(b) && a.knownNil.equal(b.knownNil) {
 				nonNilRank := func(s flowState) int {
+					if !s.reachable {
+						return -1 // Bottom (infeasible contradictory edge)
+					}
 					if !s.nonNil.has(0) {
 						return 2 // Unknown
 					}
@@ -629,8 +645,8 @@ func TestFlowStateLattice(t *testing.T) {
 					t.Fatalf("promoteErrLink nonNil rank not monotone on (%d<=%d): pa=%+v pb=%+v", i, j, pa, pb)
 				}
 				qa, qb := a.clone(), b.clone()
-				qa.promoteOkLink(vOk)
-				qb.promoteOkLink(vOk)
+				qa.promoteOkLink(vOk, false)
+				qb.promoteOkLink(vOk, false)
 				if nonNilRank(qa) > nonNilRank(qb) {
 					t.Fatalf("promoteOkLink nonNil rank not monotone on (%d<=%d): qa=%+v qb=%+v", i, j, qa, qb)
 				}
@@ -793,9 +809,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 	skTarget := starWriteKey{ref: kHolder, elemType: ptrType}
 
 	// Explicitly documented fields intentionally omitted by remapStateToSub.
-	remapOmittedFields := map[string]string{
-		"priorNilCheck": "sub runs emit=false solely for IIFE exit-state computation; adoptIIFEExitState unions exit.priorNilCheck back into outer so outer pre-IIFE nil checks do not pollute sub loop-header masking",
-	}
+	remapOmittedFields := map[string]string{}
 
 	// Explicitly documented fields intentionally omitted by adoptIIFEExitState.
 	adoptOmittedFields := map[string]string{
@@ -807,6 +821,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"reachable":          "enclosingKillSummary never seeds reachability",
 		"nonNil":             "enclosingKillSummary never carries non-nil proofs into nested FuncLits",
 		"policyTrusted":      "enclosingKillSummary never carries policy-trusted proofs into nested FuncLits",
+		"postReportNonNil":   "enclosingKillSummary never carries post-report deduplication bits into non-IIFE FuncLits",
 		"knownNil":           "enclosingKillSummary never carries known-nil facts into nested FuncLits",
 		"priorNilCheck":      "nested FuncLits track their own priorNilCheck independently",
 		"maskedPriorCheck":   "nested FuncLits track their own loop-masked priorNilCheck independently",
@@ -939,6 +954,30 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 		},
+		"postReportNonNil": {
+			base:   defaultBase,
+			set:    func(s *flowState) { s.postReportNonNil = makeHiSet(hiBitA) },
+			mutate: func(s *flowState) { s.postReportNonNil.set(hiBitB) },
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, postReportNonNil: makeHiSet(0, 1)}
+				b := flowState{reachable: true, postReportNonNil: makeHiSet(1, 2), nonNil: makeHiSet(0)}
+				m := meetFlowState(a, b)
+				if !m.postReportNonNil.has(0) || !m.postReportNonNil.has(1) || m.postReportNonNil.has(2) || m.nonNil.has(0) {
+					t.Fatalf("meetFlowState postReportNonNil = %+v, nonNil = %+v, want pr={0,1} nn={}", m.postReportNonNil, m.nonNil)
+				}
+			},
+			setForRemap: func(s *flowState) { s.postReportNonNil = makeZeroSet() },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.postReportNonNil.has(id) {
+					t.Fatalf("remapStateToSub postReportNonNil = %+v, want bit %d", got.postReportNonNil, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.postReportNonNil.has(id) || got.postReportNonNil.has(0) {
+					t.Fatalf("adoptIIFEExitState postReportNonNil = %+v, want bit %d only", got.postReportNonNil, id)
+				}
+			},
+		},
 		"knownNil": {
 			base:   defaultBase,
 			set:    func(s *flowState) { s.knownNil = makeHiSet(hiBitA) },
@@ -976,6 +1015,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 			setForRemap: func(s *flowState) { s.priorNilCheck = makeZeroSet() },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.priorNilCheck.has(id) {
+					t.Fatalf("remapStateToSub priorNilCheck = %+v, want bit %d", got.priorNilCheck, id)
+				}
+			},
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.priorNilCheck.has(id) || got.priorNilCheck.has(0) {
 					t.Fatalf("adoptIIFEExitState priorNilCheck = %+v, want bit %d only", got.priorNilCheck, id)
@@ -1358,7 +1402,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					spec.setForRemap(&subExit)
 				}
 				dst := flowState{}
-				adoptOuter.adoptIIFEExitState(subExit, adoptSub, tc.localDefs, nil, &dst, nil)
+				adoptOuter.adoptIIFEExitState(subExit, adoptSub, tc.localDefs, nil, &dst, nil, nil, nil)
 				adoptedVal := reflect.ValueOf(dst).FieldByName(fieldName)
 				if reason, omitted := adoptOmittedFields[fieldName]; omitted {
 					if reason == "" {
@@ -1804,7 +1848,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 				adoptOuter.starKeys.internKey(skTarget)
 
 				dst := flowState{}
-				adoptOuter.adoptIIFEExitState(flowState{reachable: true, holderState: idHS}, adoptSub, tc.localDefs, nil, &dst, nil)
+				adoptOuter.adoptIIFEExitState(flowState{reachable: true, holderState: idHS}, adoptSub, tc.localDefs, nil, &dst, nil, nil, nil)
 				if reflect.ValueOf(dst.holderState).FieldByName(fieldName).IsZero() {
 					t.Fatalf("adoptIIFEExitState(%s) dropped holderState.%s", tc.name, fieldName)
 				}
@@ -1883,11 +1927,11 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 			for bi := range inStates {
 				inStates[bi] = flowState{reachable: true, holderState: regHS.clone()}
 			}
-			deferPlan := computeIIFEDeferPlan(defEntry, inStates)
+			deferPlan := computeIIFEDeferPlan(defEntry, inStates, false)
 			var uncond bitSet
 			uncond.set(0)
 			exitState := flowState{reachable: true, holderState: exitHS}
-			defSub.applyIIFEDefers(defEntry, inStates, deferPlan, uncond, &exitState, nil)
+			defSub.applyIIFEDefers(defEntry, inStates, deferPlan, uncond, &exitState, &evalCtx{}, nil)
 			spec.verifyBitAt(t, exitState.holderState, kDOut, bit0, false, "applyIIFEDefers(from regState)")
 			spec.verifyBitAt(t, exitState.holderState, kDOut, bit1, false, "applyIIFEDefers(from exit)")
 		})

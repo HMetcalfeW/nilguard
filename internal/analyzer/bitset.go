@@ -147,6 +147,19 @@ func (b bitSet) equal(other bitSet) bool {
 	return b.lo == other.lo && slices.Equal(b.hi, other.hi)
 }
 
+func (b bitSet) intersects(other bitSet) bool {
+	if b.lo&other.lo != 0 {
+		return true
+	}
+	n := min(len(b.hi), len(other.hi))
+	for i := range n {
+		if b.hi[i]&other.hi[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (b bitSet) forEach(fn func(pathID)) {
 	for w := b.lo; w != 0; {
 		tz := bits.TrailingZeros64(w)

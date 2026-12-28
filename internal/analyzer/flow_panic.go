@@ -682,7 +682,7 @@ func (f *funcFlow) nodeHasPanickingCall(n ast.Node) bool {
 	return found
 }
 
-func (f *funcFlow) applyNodePanicCallKills(n ast.Node, state *flowState) {
+func (f *funcFlow) applyNodePanicCallKills(n ast.Node, state *flowState, ec *evalCtx) {
 	f.forEachEvaluatedNodeExpr(n, func(expr ast.Expr) {
 		for _, call := range f.collectRealCallsInOrder(expr) {
 			if !state.reachable {
@@ -691,7 +691,7 @@ func (f *funcFlow) applyNodePanicCallKills(n ast.Node, state *flowState) {
 			if isUnrecoverableTerminatorCall(f.info, call) {
 				continue
 			}
-			f.applyCallEffects(call, state, nil)
+			f.applyCallEffects(call, state, ec, nil)
 		}
 	})
 }

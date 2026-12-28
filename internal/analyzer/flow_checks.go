@@ -1,35 +1,23 @@
 package analyzer
 
 import (
-	"cmp"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
-	"slices"
 
 	"golang.org/x/tools/go/cfg"
 )
 
 type emittedKey struct {
 	pos token.Pos
-	id  pathID
+	obj types.Object
 }
 
 type emittedLineKey struct {
 	line lineKey
-	id   pathID
-}
-
-type phaseAUse struct {
-	blk          *cfg.Block
-	nodeIdx      int
-	pos          token.Pos
-	obj          types.Object
-	pid          pathID
-	priorNil     bool
-	suppressProp bool
+	obj  types.Object
 }
 
 // prescan walks body once (analyzing nested FuncLits only for outer variable
@@ -448,6 +436,8 @@ func (f *funcFlow) prescanNilCompare(b *ast.BinaryExpr) {
 		f.recordNilCheckIdent(unwrapPtrIdent(f.info, b.X))
 	} else if isNilExpr(f.info, b.X) {
 		f.recordNilCheckIdent(unwrapPtrIdent(f.info, b.Y))
+	} else if unwrapPtrIdent(f.info, b.X) != nil && unwrapPtrIdent(f.info, b.Y) != nil {
+		f.hasPtrCompare = true
 	}
 }
 
@@ -484,6 +474,8 @@ func (f *funcFlow) prescanSwitchStmt(s *ast.SwitchStmt) {
 			}
 			if tagID != nil && isNilForCompare(f.info, tagID, expr) {
 				f.recordNilCheckIdent(tagID)
+			} else if tagID != nil && isPointerIdent(f.info, tagID) && unwrapPtrIdent(f.info, expr) != nil {
+				f.hasPtrCompare = true
 			}
 		}
 	}
@@ -682,14 +674,7 @@ func (f *funcFlow) recordNilCheckIdent(id *ast.Ident) {
 	}
 }
 
-func (f *funcFlow) isSuppressedLine(pos token.Pos) bool {
-	if f.cfg.DisableNoLint {
-		return f.noLint.hasPluginNoLintLine(f.pass.Fset, pos)
-	}
-	return f.noLint.hasLine(f.pass.Fset, pos)
-}
-
-func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit, propagate bool) {
+func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, ec *evalCtx, propagate bool) {
 	if !state.reachable || f.isCgoSynthetic(id) {
 		return
 	}
@@ -701,19 +686,20 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	if !ok {
 		return
 	}
-	if state.nonNil.has(pid) {
-		// Any propagating, unsuppressed dereference proves pid non-nil at
-		// runtime, upgrading PolicyTrusted -> Proven so transfer stays monotone.
-		if propagate && (state.policyTrusted.has(pid) || state.knownNil.has(pid)) &&
-			isFileInPackage(f.pass.Fset, f.fileIndex, pos) && !f.isSuppressedLine(pos) {
-			state.setProvenNonNil(pid)
+	if ec != nil && ec.hardOnly {
+		if propagate && ec.trackPanicDerefs && !state.isHardProvenNonNil(pid) {
+			ec.sawUnguardedDeref = true
 		}
 		return
 	}
-	if propagate && f.trackPanicDerefs {
-		f.sawUnguardedDeref = true
+	covered := state.nonNil.has(pid) || state.postReportNonNil.has(pid)
+	if !covered && propagate && ec != nil && ec.trackPanicDerefs {
+		ec.sawUnguardedDeref = true
 	}
 	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) {
+		return
+	}
+	if f.suppressAllNoLint {
 		return
 	}
 	var suppressProp bool
@@ -724,20 +710,18 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 	}
 
 	// Execution only reaches subsequent statements/blocks if a panicking
-	// dereference did not panic; recording pid in both fixpoint (Phase A) and
-	// emit (Phase B) avoids cascading duplicate reports across dominating
-	// blocks. Never propagate after pointer-receiver method calls (which do
-	// not panic at the call site) or on nolint-covered lines.
+	// dereference did not panic; recording pid in postReportNonNil (never in
+	// hardProvenNonNil) suppresses cascading duplicate reports across dominating
+	// blocks without pruning subsequent explicit nil checks or altering Phase 1a
+	// reachability. Never propagate after pointer-receiver method calls (which
+	// do not panic at the call site) or on nolint-covered lines.
 	if propagate && !suppressProp {
-		state.setProvenNonNil(pid)
-		if f.phase1Derefed != nil {
-			f.phase1Derefed.set(pid)
+		state.postReportNonNil.set(pid)
+		if ec != nil && ec.phase1Derefed != nil {
+			ec.phase1Derefed.set(pid)
 		}
 	}
-	if !emit {
-		if f.recordPhaseADiags {
-			f.recordPhaseAUse(obj, pid, pos, state, suppressProp)
-		}
+	if covered || ec == nil || !ec.emit || ec.emitter == nil {
 		return
 	}
 
@@ -745,23 +729,23 @@ func (f *funcFlow) checkUse(id *ast.Ident, pos token.Pos, state *flowState, emit
 		// In plugin mode (DisableNoLint=true), emit at most one diagnostic per
 		// pointer per nolint-covered logical line so expressions like
 		// `_ = a.X + a.Y //nolint:nilguard` do not emit duplicate reports.
-		lk := emittedLineKey{line: positionKey(f.pass.Fset, pos), id: pid}
-		if f.emittedPluginLine[lk] {
+		lk := emittedLineKey{line: positionKey(f.pass.Fset, pos), obj: obj}
+		if ec.emitter.emittedPluginLine[lk] {
 			return
 		}
-		f.emittedPluginLine[lk] = true
+		ec.emitter.emittedPluginLine[lk] = true
 	}
 
-	key := emittedKey{pos: pos, id: pid}
-	if f.emitted[key] {
+	key := emittedKey{pos: pos, obj: obj}
+	if ec.emitter.emitted[key] {
 		return
 	}
-	f.emitted[key] = true
+	ec.emitter.emitted[key] = true
 
-	f.appendDiagnostic(obj, pos, f.hasIncompleteNilCheck(obj, pid, pos, state))
+	f.appendDiagnostic(ec.emitter, obj, pos, f.hasIncompleteNilCheck(obj, pid, pos, state, ec))
 }
 
-func (f *funcFlow) appendDiagnostic(obj types.Object, pos token.Pos, incomplete bool) {
+func (f *funcFlow) appendDiagnostic(emitter *diagEmitter, obj types.Object, pos token.Pos, incomplete bool) {
 	category := CategoryUnguardedPointer
 	message := fmt.Sprintf("pointer %q is used in this function but never nil-checked", obj.Name())
 	if incomplete {
@@ -770,7 +754,7 @@ func (f *funcFlow) appendDiagnostic(obj types.Object, pos token.Pos, incomplete 
 	}
 
 	posn := f.pass.Fset.Position(pos)
-	f.diags = append(f.diags, pendingDiagnostic{
+	emitter.diags = append(emitter.diags, pendingDiagnostic{
 		file:     posn.Filename,
 		line:     posn.Line,
 		col:      posn.Column,
@@ -780,84 +764,14 @@ func (f *funcFlow) appendDiagnostic(obj types.Object, pos token.Pos, incomplete 
 	})
 }
 
-func (f *funcFlow) recordPhaseAUse(obj types.Object, pid pathID, pos token.Pos, state *flowState, suppressProp bool) {
-	key := emittedKey{pos: pos, id: pid}
-	priorNil := state.priorNilCheck.has(pid)
-	if idx, seen := f.phaseASeen[key]; seen {
-		if priorNil {
-			f.phaseAUses[idx].priorNil = true
-		}
-		return
-	}
-	if f.phaseASeen == nil {
-		f.phaseASeen = make(map[emittedKey]int)
-	}
-	f.phaseASeen[key] = len(f.phaseAUses)
-	f.phaseAUses = append(f.phaseAUses, phaseAUse{
-		blk:          f.curBlock,
-		nodeIdx:      f.curNodeIdx,
-		pos:          pos,
-		obj:          obj,
-		pid:          pid,
-		priorNil:     priorNil,
-		suppressProp: suppressProp,
-	})
-}
-
-// emitPhaseAOnlyUses unions unguarded dereferences observed during Phase A that
-// were not emitted in Phase B (for example, loop-entry knownNil blocking err/ok
-// link promotion on iteration 1 before a back-edge drops knownNil at the loop
-// header). Because solveFixpoint traverses blocks in Reverse Postorder, acyclic
-// diamond merges (such as `if res != nil { defer res.Close() }; if err == nil`)
-// converge before the join block is visited, so Phase-A recording does not
-// introduce false positives on those patterns.
-func (f *funcFlow) emitPhaseAOnlyUses(inStates []flowState) {
-	slices.SortFunc(f.phaseAUses, func(a, b phaseAUse) int {
-		if c := cmp.Compare(a.pos, b.pos); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.pid, b.pid)
-	})
-	emittedAny := false
-	for _, u := range f.phaseAUses {
-		key := emittedKey{pos: u.pos, id: u.pid}
-		if f.emitted[key] {
-			continue
-		}
-		if u.suppressProp {
-			lk := emittedLineKey{line: positionKey(f.pass.Fset, u.pos), id: u.pid}
-			if f.emittedPluginLine[lk] {
-				continue
-			}
-			f.emittedPluginLine[lk] = true
-		}
-		f.emitted[key] = true
-
-		f.curBlock = u.blk
-		f.curNodeIdx = u.nodeIdx
-		hasIncomplete := u.priorNil
-		if !hasIncomplete && u.blk != nil && int(u.blk.Index) < len(inStates) && inStates[u.blk.Index].priorNilCheck.has(u.pid) {
-			hasIncomplete = true
-		}
-		if !hasIncomplete && f.hasNilCheck[u.obj] {
-			hasIncomplete = f.hasReachableSameValueNilCheck(u.blk, u.nodeIdx, u.pos, u.obj)
-		}
-		f.appendDiagnostic(u.obj, u.pos, hasIncomplete)
-		emittedAny = true
-	}
-	if emittedAny {
-		sortDiagnostics(f.diags)
-	}
-}
-
-func (f *funcFlow) hasIncompleteNilCheck(obj types.Object, pid pathID, usePos token.Pos, state *flowState) bool {
+func (f *funcFlow) hasIncompleteNilCheck(obj types.Object, pid pathID, usePos token.Pos, state *flowState, ec *evalCtx) bool {
 	if state.priorNilCheck.has(pid) {
 		return true
 	}
 	if !f.hasNilCheck[obj] {
 		return false
 	}
-	return f.hasReachableSameValueNilCheck(f.curBlock, f.curNodeIdx, usePos, obj)
+	return f.hasReachableSameValueNilCheck(ec.curBlock, ec.curNodeIdx, usePos, obj)
 }
 
 // hasReachableSameValueNilCheck reports whether a genuine nil check on obj

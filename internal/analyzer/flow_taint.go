@@ -372,11 +372,11 @@ func (f *funcFlow) resolveSelfWrittenTaint(t holderTaint, written closureWriteMa
 	}).out
 }
 
-func (f *funcFlow) killIndirectWrite(lhs, rhs ast.Expr, state *flowState, killed map[types.Object]bool) {
-	f.killIndirectWriteWithAddrState(lhs, rhs, *state, state, killed)
+func (f *funcFlow) killIndirectWrite(lhs, rhs ast.Expr, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
+	f.killIndirectWriteWithAddrState(lhs, rhs, *state, state, ec, killed)
 }
 
-func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState flowState, state *flowState, killed map[types.Object]bool) {
+func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState flowState, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
 	if len(f.addrTakenObjs) == 0 {
 		return
 	}
@@ -416,8 +416,8 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 			// turn a non-nil pointer into nil, but it can turn a previously nil
 			// pointer into non-nil: clear knownNil and stale links without
 			// setting nonNil, plus any companion errLinks keyed by obj.
-			if f.recordedMut != nil {
-				f.recordedMut[obj] = true
+			if ec != nil && ec.recordedMut != nil {
+				ec.recordedMut[obj] = true
 			}
 			if killed != nil {
 				killed[obj] = true
@@ -428,7 +428,7 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 			delete(state.errLinks, obj)
 			return
 		}
-		f.killVar(state, obj)
+		f.killVar(state, obj, ec)
 		if killed != nil {
 			killed[obj] = true
 		}
@@ -673,10 +673,11 @@ func (f *funcFlow) walkExprDirectAddrs(expr ast.Expr, fn func(types.Object)) {
 	})
 }
 
-func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, recorded map[types.Object]bool) {
+func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
 	curPkg := f.curPkg()
+	hardOnly := ec != nil && ec.hardOnly
 	killObj := func(obj types.Object) bool {
-		f.killVar(state, obj)
+		f.killVar(state, obj, ec)
 		if recorded != nil {
 			recorded[obj] = true
 		}
@@ -686,13 +687,23 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, rec
 		state:       state,
 		onDirectObj: killObj,
 		onErrorsAsTarget: func(targetID *ast.Ident) bool {
-			if pid, ok := f.paths.lookupVar(f.info.ObjectOf(targetID)); ok {
-				state.clearKnownNilOnPossibleNonNilWrite(pid)
+			obj := f.info.ObjectOf(targetID)
+			if obj == nil {
+				return true
+			}
+			if ec != nil && ec.recordedMut != nil {
+				ec.recordedMut[obj] = true
+			}
+			if recorded != nil {
+				recorded[obj] = true
+			}
+			if pid, ok := f.paths.lookupVar(obj); ok {
+				state.demoteOnErrorsAs(pid, hardOnly)
 			}
 			return true
 		},
 		onHeldSet: func(held bitSet) bool {
-			f.killMutatedSet(held, state, recorded)
+			f.killMutatedSet(held, state, ec, recorded)
 			return true
 		},
 		onFallbackType: func(t types.Type) bool {
@@ -829,13 +840,13 @@ func (f *funcFlow) callCanMutateAnyTargetViaAddr(call *ast.CallExpr, targets map
 	return found
 }
 
-func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, recorded map[types.Object]bool) {
+func (f *funcFlow) applyInvokedTaint(taint holderTaint, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
 	if taint.isEmpty() {
 		return
 	}
 	expanded := f.expandInvokedTaint(taint, *state)
-	f.killMutatedSet(expanded.mut, state, recorded)
-	f.clearKnownNilSet(expanded.nonNilWrites, state, recorded)
+	f.killMutatedSet(expanded.mut, state, ec, recorded)
+	f.clearKnownNilSet(expanded.nonNilWrites, state, ec, recorded)
 	f.applyExpandedWrites(expanded.writes, state)
 }
 
@@ -892,28 +903,29 @@ func (f *funcFlow) applyExpandedWrites(writes closureWriteMap, state *flowState)
 	}
 }
 
-func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, recorded map[types.Object]bool) {
+func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
 	if bs.isEmpty() {
 		return
 	}
+	hardOnly := ec != nil && ec.hardOnly
 	bs.forEach(func(id pathID) {
 		obj := f.mutVars.objOf(id)
 		if obj == nil {
 			return
 		}
-		if f.recordedMut != nil {
-			f.recordedMut[obj] = true
+		if ec != nil && ec.recordedMut != nil {
+			ec.recordedMut[obj] = true
 		}
 		if recorded != nil {
 			recorded[obj] = true
 		}
 		if pid, ok := f.paths.lookupVar(obj); ok {
-			state.clearKnownNilOnPossibleNonNilWrite(pid)
+			state.demoteOnErrorsAs(pid, hardOnly)
 		}
 	})
 }
 
-func (f *funcFlow) killMutatedSet(mut bitSet, state *flowState, recorded map[types.Object]bool) {
+func (f *funcFlow) killMutatedSet(mut bitSet, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
 	if mut.isEmpty() {
 		return
 	}
@@ -922,7 +934,7 @@ func (f *funcFlow) killMutatedSet(mut bitSet, state *flowState, recorded map[typ
 		if obj == nil || obj == unknownAddrVar {
 			return
 		}
-		f.killVar(state, obj)
+		f.killVar(state, obj, ec)
 		if recorded != nil {
 			recorded[obj] = true
 		}

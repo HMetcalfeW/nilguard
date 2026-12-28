@@ -269,25 +269,39 @@ func enclosingKillsOrderIndependenceShadowingAndNoNonNilInheritance(p, q *S) {
 	}
 	shadowAndUnrelated(p)
 
-	// No non-nil inheritance: outer guard does NOT carry into nested FuncLit.
+	// Direct synchronous IIFE inherits call-site guards (F1-19 / [R-CLOSURE]),
+	// while non-IIFE closures (stored / go) do NOT inherit outer guards in flow-1.
 	if p == nil {
 		return
 	}
 	func() {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X
 	}()
+	nonIIFE := func() {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+	_ = nonIIFE
 }
 
 func enclosingKillsExactUnguardedPPAndValueSpecRangeSelect(p, q, r *S) {
-	// Exact unguarded-pp form reports NG001 on pp AND NG004 on p.
+	// Direct IIFE inherits pp := &p (non-nil) so only p.X reports NG004;
+	// non-IIFE closure does not inherit pp non-nil, reporting NG001 on pp AND NG004 on p.
 	pp := &p
 	func() {
 		if p == nil {
 			return
 		}
+		*pp = nil
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}()
+	nonIIFEPP := func() {
+		if p == nil {
+			return
+		}
 		*pp = nil // want "pointer \"pp\" is used in this function but never nil-checked"
 		_ = p.X   // want "pointer \"p\" has a nil check that may not cover this use"
-	}()
+	}
+	_ = nonIIFEPP
 
 	// ValueSpec + range + select in enclosing function propagate kills to nested closure.
 	var cbs = []func(){func() { q = nil }}

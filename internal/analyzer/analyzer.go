@@ -147,6 +147,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	}
 
 	enclosingKills := make(map[*ast.FuncLit]*enclosingKillSummary)
+	handledIIFEs := make(map[*ast.FuncLit]bool)
 	var pending []pendingDiagnostic
 	ins.Nodes(nodeFilter, func(n ast.Node, push bool) bool {
 		if !push {
@@ -159,11 +160,19 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 			return false
 		}
 		inCgoFile := isCgoFile(pass.Fset, generatedFiles, n.Pos())
-		if fl, ok := n.(*ast.FuncLit); ok && inCgoFile && isCgoSynthesizedFuncLit(fl) {
-			// Synthesized cmd/cgo IIFEs are walked as part of their enclosing
-			// function; keep descending so user-written closures in call args
-			// are still visited independently.
-			return true
+		if fl, ok := n.(*ast.FuncLit); ok {
+			if inCgoFile && isCgoSynthesizedFuncLit(fl) {
+				// Synthesized cmd/cgo IIFEs are walked as part of their enclosing
+				// function; keep descending so user-written closures in call args
+				// are still visited independently.
+				return true
+			}
+			if descend, handled := handledIIFEs[fl]; handled {
+				// Direct synchronous IIFEs are emitted inline under their
+				// call-site state; descend into reachable IIFEs so nested
+				// non-IIFE closures are still analyzed independently.
+				return descend
+			}
 		}
 		if !cfg.DisableNoLint && noLint.hasFunc(pass.Fset, n) {
 			return false
@@ -185,6 +194,12 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 			for _, child := range res.childLits {
 				enclosingKills[child] = res.childKills
 			}
+		}
+		for child, kills := range res.childKillsByLit {
+			enclosingKills[child] = kills
+		}
+		for lit, descend := range res.handledIIFEs {
+			handledIIFEs[lit] = descend
 		}
 		return true
 	})

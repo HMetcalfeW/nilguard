@@ -1556,12 +1556,12 @@ func knownNilVariantsBlockPromotion(t *testing.T) {
 		}
 	}
 
-	// Equality with known-nil var propagates knownNil and blocks promotion.
+	// Equality with known-nil var propagates knownNil + priorNilCheck (NG004) and blocks promotion.
 	var zero *S
 	res7, err7 := open()
 	if res7 == zero {
 		if err7 == nil {
-			_ = res7.X // want "pointer \"res7\" is used in this function but never nil-checked"
+			_ = res7.X // want "pointer \"res7\" has a nil check that may not cover this use"
 		}
 	}
 

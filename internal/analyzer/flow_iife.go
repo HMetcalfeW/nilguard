@@ -17,6 +17,7 @@ type iifeCacheEntry struct {
 	deferStmts            []*ast.DeferStmt
 	mayRecoverDefers      map[*ast.DeferStmt]bool
 	explicitRecoverDefers map[*ast.DeferStmt]bool
+	childKills            *enclosingKillSummary
 }
 
 func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
@@ -60,6 +61,9 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	})
 
 	sub := f.newChildFuncFlow()
+	if !f.cfg.DisableNoLint && f.pass != nil && f.noLint != nil && f.noLint.hasFunc(f.pass.Fset, lit) {
+		sub.suppressAllNoLint = true
+	}
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}
@@ -116,14 +120,23 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		}
 		sub.escapedBoolObjs[obj] = true
 	}
+	var childKills *enclosingKillSummary
 	if len(sub.taggedSwitches) > 0 || len(sub.directFuncLits) > 0 || len(deferStmts) > 0 {
-		sub.mayFlowTaint, _ = sub.computeFlowInsensitiveHolders(lit.Body, &enclosingKillSummary{
-			mutVars:       f.mutVars,
-			refKeys:       f.refKeys,
-			starKeys:      f.starKeys,
-			addrTakenObjs: f.addrTakenObjs,
-			holderState:   f.mayFlowTaint.holderState,
-		})
+		parentKills := f.enclosingForChildren
+		if parentKills == nil && (len(f.addrTakenObjs) > 0 || !f.mayFlowTaint.isEmpty()) {
+			parentKills = &enclosingKillSummary{
+				mutVars:       f.mutVars,
+				refKeys:       f.refKeys,
+				starKeys:      f.starKeys,
+				addrTakenObjs: f.addrTakenObjs,
+				holderState:   f.mayFlowTaint.holderState,
+			}
+		}
+		sub.mayFlowTaint, childKills = sub.computeFlowInsensitiveHolders(lit.Body, parentKills)
+		if len(sub.directFuncLits) == 0 {
+			childKills = nil
+		}
+		sub.enclosingForChildren = childKills
 		for _, sw := range sub.taggedSwitches {
 			sub.prescanSwitchTagMutations(sw)
 		}
@@ -135,7 +148,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	var rpo []*cfg.Block
 	if g != nil && len(g.Blocks) > 0 {
 		rpo = sub.computeRPO(g)
-		if len(sub.hasNilCheck) > 0 || len(sub.directFuncLits) > 0 {
+		if len(sub.hasNilCheck) > 0 || sub.hasPtrCompare || len(sub.directFuncLits) > 0 {
 			sub.preds = sub.buildPredecessors(g, rpo)
 			sub.buildLoopReassigned(g, rpo)
 		}
@@ -148,6 +161,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		deferStmts:            deferStmts,
 		mayRecoverDefers:      mayRecoverDefers,
 		explicitRecoverDefers: explicitRecoverDefers,
+		childKills:            childKills,
 	}
 	f.iifeCache[lit] = entry
 	return entry
@@ -164,7 +178,7 @@ type iifeDeferPlan struct {
 	mustOut        []bitSet
 }
 
-func computeIIFEDeferPlan(entry *iifeCacheEntry, inStates []flowState) *iifeDeferPlan {
+func computeIIFEDeferPlan(entry *iifeCacheEntry, inStates []flowState, hardOnly bool) *iifeDeferPlan {
 	k := len(entry.deferStmts)
 	if k == 0 {
 		return nil
@@ -192,6 +206,7 @@ func computeIIFEDeferPlan(entry *iifeCacheEntry, inStates []flowState) *iifeDefe
 	}
 
 	sub := entry.sub
+	planEC := &evalCtx{hardOnly: hardOnly}
 	for _, blk := range entry.rpo {
 		if !inStates[blk.Index].reachable {
 			continue
@@ -210,7 +225,7 @@ func computeIIFEDeferPlan(entry *iifeCacheEntry, inStates []flowState) *iifeDefe
 			}
 		}
 		if len(blk.Succs) > 0 {
-			outEdges := sub.transferBlock(blk, inStates[blk.Index], false)
+			outEdges := sub.transferBlock(blk, inStates[blk.Index], planEC)
 			for i, succ := range blk.Succs {
 				if !outEdges[i].reachable {
 					continue
@@ -282,42 +297,71 @@ func computeIIFEDeferPlan(entry *iifeCacheEntry, inStates []flowState) *iifeDefe
 	return plan
 }
 
-func (f *funcFlow) applyDirectIIFE(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, recorded map[types.Object]bool) bool {
-	return f.applyDirectIIFEWithArgState(call, lit, state, *state, recorded)
+func (f *funcFlow) applyDirectIIFE(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, ec *evalCtx, recorded map[types.Object]bool) bool {
+	return f.applyDirectIIFEWithArgState(call, lit, state, *state, ec, recorded)
 }
 
-func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, argState flowState, recorded map[types.Object]bool) bool {
+func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, argState flowState, ec *evalCtx, recorded map[types.Object]bool) bool {
 	entry := f.getIIFEEntry(lit)
 	if entry == nil || entry.g == nil || len(entry.rpo) == 0 {
 		return false
 	}
 	sub := entry.sub
-	if recorded != nil || f.phase1Killed != nil || f.recordedMut != nil {
-		prevRecordedMut := sub.recordedMut
-		sub.recordedMut = make(map[types.Object]bool)
-		defer func() {
-			sub.recordedMut = prevRecordedMut
-		}()
+	hardOnly := ec != nil && ec.hardOnly
+	var subRecordedMut map[types.Object]bool
+	if recorded != nil || (ec != nil && (ec.phase1Killed != nil || ec.recordedMut != nil)) {
+		subRecordedMut = make(map[types.Object]bool)
 	}
 	subEntry := f.remapStateToSub(*state, sub)
-	f.bindIIFEParams(call, lit, argState, sub, &subEntry)
+	if hardOnly {
+		subEntry = subEntry.hardProjection()
+	}
+	f.bindIIFEParams(call, lit, argState, sub, &subEntry, hardOnly)
 
-	inStates := sub.solveFixpoint(entry.g, entry.rpo, subEntry)
+	var inStates []flowState
+	if hardOnly {
+		inStates = sub.solvePhase1a(entry.g, entry.rpo, subEntry).inStates
+	} else {
+		inStates = sub.solveFixpoint(entry.g, entry.rpo, subEntry)
+	}
+
+	// Emit diagnostics for direct synchronous IIFEs inline using the converged
+	// call-site-seeded state (per F1-19 and [R-CLOSURE]) so guarded captures
+	// and post-report deduplication flow seamlessly into and out of the IIFE.
+	if ec != nil && ec.emit && ec.emitter != nil {
+		if sub.suppressAllNoLint {
+			ec.emitter.markHandledIIFE(lit, false)
+		} else {
+			subEmitEC := &evalCtx{emit: true, emitter: ec.emitter}
+			for _, blk := range entry.rpo {
+				in := inStates[blk.Index]
+				if !in.reachable {
+					continue
+				}
+				_ = sub.transferBlock(blk, in, subEmitEC)
+			}
+			ec.emitter.markHandledIIFE(lit, true)
+			if sub.iifeDepth < 4 {
+				for _, child := range sub.directFuncLits {
+					if sub.syncIIFELits[child] {
+						if _, seen := ec.emitter.handledIIFEs[child]; !seen {
+							ec.emitter.markHandledIIFE(child, false)
+						}
+					}
+				}
+			}
+			ec.emitter.recordChildKills(sub.directFuncLits, entry.childKills)
+		}
+	}
+
 	hasMayRecover := len(entry.mayRecoverDefers) > 0
 	hasExplicitRecover := len(entry.explicitRecoverDefers) > 0
 	var mayRecoverIn, explicitRecoverIn []bool
 	if hasMayRecover || hasExplicitRecover {
 		mayRecoverIn, explicitRecoverIn = computeIIFERecoverActive(entry, inStates)
 	}
-	if hasExplicitRecover {
-		sub.trackPanicDerefs = true
-		defer func() {
-			sub.trackPanicDerefs = false
-			sub.sawUnguardedDeref = false
-		}()
-	}
 
-	deferPlan := computeIIFEDeferPlan(entry, inStates)
+	deferPlan := computeIIFEDeferPlan(entry, inStates, hardOnly)
 	var uncondDefers, uncondPanicDefers bitSet
 	hasExitMust, hasPanicMust := false, false
 	recordExitMust := func(must bitSet) {
@@ -343,6 +387,11 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		}
 	}
 
+	outerPanicHook := func(flowState) {}
+	hasOuterPanicHook := ec != nil && ec.onIIFEUnrecoveredPanic != nil
+	if hasOuterPanicHook {
+		outerPanicHook = ec.onIIFEUnrecoveredPanic
+	}
 	var exit, unrecoveredPanicExit flowState
 	onPanic := func(ps flowState, mayActive bool, curMust bitSet) {
 		if !ps.reachable {
@@ -351,13 +400,18 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		if mayActive {
 			exit = meetFlowState(exit, ps)
 			recordExitMust(curMust)
-		} else if f.onIIFEUnrecoveredPanic != nil {
+		} else if hasOuterPanicHook {
 			unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, ps)
 			recordPanicMust(curMust)
 		}
 	}
-	collectPanicExits := hasMayRecover || f.onIIFEUnrecoveredPanic != nil
+	collectPanicExits := hasMayRecover || hasOuterPanicHook
 	walkBlocks := hasExplicitRecover || (collectPanicExits && len(sub.syncIIFELits) > 0)
+	subEC := &evalCtx{
+		hardOnly:         hardOnly,
+		trackPanicDerefs: hasExplicitRecover,
+		recordedMut:      subRecordedMut,
+	}
 
 	for _, blk := range entry.rpo {
 		if !inStates[blk.Index].reachable {
@@ -384,6 +438,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 				recordExitMust,
 				&exit,
 				onPanic,
+				subEC,
 			)
 			if len(blk.Succs) == 0 && endState.reachable {
 				if blk.Return() != nil {
@@ -399,7 +454,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 			continue
 		}
 		if blk.Return() != nil {
-			endState := sub.transferBlockEnd(blk, inStates[blk.Index])
+			endState := sub.transferBlockEnd(blk, inStates[blk.Index], subEC)
 			if endState.reachable {
 				exit = meetFlowState(exit, endState)
 				if deferPlan != nil {
@@ -410,8 +465,8 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		}
 		if collectPanicExits && sub.isRecoverablePanicBlock(blk) {
 			mayActive := hasMayRecover && (mayRecoverIn[blk.Index] || blockHasRecoverDefer(blk, entry.mayRecoverDefers))
-			if mayActive || f.onIIFEUnrecoveredPanic != nil {
-				endState := sub.transferBlockEnd(blk, inStates[blk.Index])
+			if mayActive || hasOuterPanicHook {
+				endState := sub.transferBlockEnd(blk, inStates[blk.Index], subEC)
 				if endState.reachable {
 					var must bitSet
 					if deferPlan != nil {
@@ -422,38 +477,41 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 			}
 		}
 	}
-	if unrecoveredPanicExit.reachable && f.onIIFEUnrecoveredPanic != nil && deferPlan != nil {
+	if unrecoveredPanicExit.reachable && hasOuterPanicHook && deferPlan != nil {
 		var deferPanic flowState
-		prevHook := sub.onIIFEUnrecoveredPanic
-		sub.onIIFEUnrecoveredPanic = func(ps flowState) {
-			deferPanic = meetFlowState(deferPanic, ps)
+		panicDeferEC := &evalCtx{
+			hardOnly: hardOnly,
+			onIIFEUnrecoveredPanic: func(ps flowState) {
+				deferPanic = meetFlowState(deferPanic, ps)
+			},
 		}
-		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondPanicDefers, &unrecoveredPanicExit, nil)
-		sub.onIIFEUnrecoveredPanic = prevHook
+		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondPanicDefers, &unrecoveredPanicExit, panicDeferEC, nil)
 		if deferPanic.reachable {
 			unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, deferPanic)
 		}
 	}
 	if exit.reachable && deferPlan != nil {
-		prevHook := sub.onIIFEUnrecoveredPanic
-		if f.onIIFEUnrecoveredPanic != nil {
-			sub.onIIFEUnrecoveredPanic = func(ps flowState) {
+		exitDeferEC := &evalCtx{
+			hardOnly:    hardOnly,
+			recordedMut: subRecordedMut,
+		}
+		if hasOuterPanicHook {
+			exitDeferEC.onIIFEUnrecoveredPanic = func(ps flowState) {
 				unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, ps)
 			}
 		}
-		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondDefers, &exit, sub.recordedMut)
-		sub.onIIFEUnrecoveredPanic = prevHook
+		sub.applyIIFEDefers(entry, inStates, deferPlan, uncondDefers, &exit, exitDeferEC, subRecordedMut)
 	}
-	if unrecoveredPanicExit.reachable && f.onIIFEUnrecoveredPanic != nil {
+	if unrecoveredPanicExit.reachable && hasOuterPanicHook {
 		projected := f.projectIIFEState(unrecoveredPanicExit, sub, entry.localDefs, state.priorNilCheck)
 		projected.reachable = true
-		f.onIIFEUnrecoveredPanic(projected)
+		outerPanicHook(projected)
 	}
 	if !exit.reachable {
 		*state = flowState{}
 		return true
 	}
-	f.adoptIIFEExitState(exit, sub, entry.localDefs, lit, state, recorded)
+	f.adoptIIFEExitState(exit, sub, entry.localDefs, lit, state, ec, subRecordedMut, recorded)
 	return true
 }
 
@@ -463,8 +521,12 @@ func (f *funcFlow) applyIIFEDefers(
 	plan *iifeDeferPlan,
 	uncondDefers bitSet,
 	exit *flowState,
+	ec *evalCtx,
 	recorded map[types.Object]bool,
 ) {
+	if ec == nil {
+		ec = &evalCtx{}
+	}
 	k := len(entry.deferStmts)
 	canReach := make([]bitSet, k)
 	reachable := make([]bool, k)
@@ -568,28 +630,37 @@ func (f *funcFlow) applyIIFEDefers(
 				argState := *exit
 				if len(dc.Args) > 0 {
 					blk := entry.g.Blocks[plan.deferBlock[a]]
-					regState := f.transferBlockPrefix(blk, inStates[blk.Index], plan.deferNodeIdx[a])
-					argMask := f.evalCallCalleeAndArgs(dc, dc.Args, &regState, false, nil)
+					regEC := &evalCtx{hardOnly: ec != nil && ec.hardOnly}
+					regState := f.transferBlockPrefix(blk, inStates[blk.Index], plan.deferNodeIdx[a], regEC)
+					argMask := f.evalCallCalleeAndArgs(dc, dc.Args, &regState, regEC, nil)
 					argState = regState.clone()
 					argState.nonNil.andNot(argMask.nonNil)
 					argState.policyTrusted.andNot(argMask.nonNil)
+					argState.postReportNonNil.andNot(argMask.postReportNonNil)
 					argState.knownNil.andNot(argMask.knownNil)
 					argState.holderState = regState.union(exit.holderState)
 				}
-				if f.applyDirectIIFEWithArgState(dc, lit, exit, argState, recorded) {
+				// Deferred FuncLits inside an IIFE are non-IIFE defer closures
+				// analyzed independently by run(); evaluate with emit=false here.
+				deferRunEC := &evalCtx{
+					hardOnly:               ec != nil && ec.hardOnly,
+					recordedMut:            ec.recordedMut,
+					onIIFEUnrecoveredPanic: ec.onIIFEUnrecoveredPanic,
+				}
+				if f.applyDirectIIFEWithArgState(dc, lit, exit, argState, deferRunEC, recorded) {
 					continue
 				}
 			}
 		}
 		f.taintMethodReceiver(dc, exit)
-		f.killCallAddrEffects(dc, exit, recorded)
+		f.killCallAddrEffects(dc, exit, ec, recorded)
 		taint := f.callTaint(dc, *exit)
 		if f.mayFlowTaint.reachable {
 			taint.union(f.callTaint(dc, f.mayFlowTaint))
 		}
-		f.applyInvokedTaint(taint, exit, recorded)
+		f.applyInvokedTaint(taint, exit, ec, recorded)
 		if isRealCall(f.info, dc) {
-			f.clearEscapedKnownNil(exit)
+			f.clearEscapedKnownNil(exit, ec)
 		}
 	}
 }
@@ -660,31 +731,32 @@ func (f *funcFlow) collectIIFEBlockExits(
 	recordExitMust func(bitSet),
 	exit *flowState,
 	onPanic func(flowState, bool, bitSet),
+	ec *evalCtx,
 ) (flowState, bool, bitSet) {
-	f.curBlock = blk
-	f.curNodeIdx = -1
+	ec.curBlock = blk
+	ec.curNodeIdx = -1
 	cur := in.clone()
 	curMust := mustIn.clone()
 	if onPanic != nil {
-		prevHook := f.onIIFEUnrecoveredPanic
-		f.onIIFEUnrecoveredPanic = func(ps flowState) {
+		prevHook := ec.onIIFEUnrecoveredPanic
+		ec.onIIFEUnrecoveredPanic = func(ps flowState) {
 			onPanic(ps, mayActive, curMust)
 		}
 		defer func() {
-			f.onIIFEUnrecoveredPanic = prevHook
+			ec.onIIFEUnrecoveredPanic = prevHook
 		}()
 	}
 
 	var preEntry flowState
 	if explActive {
 		preEntry = cur.clone()
-		f.sawUnguardedDeref = false
+		ec.sawUnguardedDeref = false
 	}
-	startIdx := f.applyBlockEntry(blk, &cur, false)
+	startIdx := f.applyBlockEntry(blk, &cur, ec)
 	if explActive {
 		rangeFuncCanPanic := (blk.Kind == cfg.KindRangeLoop || blk.Kind == cfg.KindRangeDone) &&
 			f.blockEntryIsRangeOverFunc(blk)
-		if f.sawUnguardedDeref || rangeFuncCanPanic || f.blockEntryMayPanic(blk, preEntry) {
+		if ec.sawUnguardedDeref || rangeFuncCanPanic || f.blockEntryMayPanic(blk, preEntry) {
 			*exit = meetFlowState(*exit, preEntry)
 			recordExitMust(curMust)
 			if rangeFuncCanPanic && cur.reachable {
@@ -704,26 +776,26 @@ func (f *funcFlow) collectIIFEBlockExits(
 			break
 		}
 		n := blk.Nodes[i]
-		f.curNodeIdx = i
+		ec.curNodeIdx = i
 		var pre flowState
 		if explActive {
 			pre = cur.clone()
-			f.sawUnguardedDeref = false
+			ec.sawUnguardedDeref = false
 		}
 		if i < endIdx {
-			cur = f.transferNode(n, cur, false)
+			cur = f.transferNode(n, cur, ec)
 		} else {
-			_ = f.dispatchEdges(blk, branchKind, cur, false)
+			_ = f.dispatchEdges(blk, branchKind, cur, ec)
 		}
 		if explActive {
 			hasCall := f.nodeHasPanickingCall(n)
 			switchComparePanic := branchKind == branchSwitch && i == endIdx && f.switchCaseCompareMayPanic(blk, n)
-			if f.sawUnguardedDeref || hasCall || switchComparePanic || f.nodeMayPanic(n) {
+			if ec.sawUnguardedDeref || hasCall || switchComparePanic || f.nodeMayPanic(n) {
 				*exit = meetFlowState(*exit, pre)
 				recordExitMust(curMust)
 				if hasCall {
 					panicKill := pre.clone()
-					f.applyNodePanicCallKills(n, &panicKill)
+					f.applyNodePanicCallKills(n, &panicKill, ec)
 					if panicKill.reachable {
 						*exit = meetFlowState(*exit, panicKill)
 						recordExitMust(curMust)
@@ -1348,12 +1420,13 @@ func (f *funcFlow) isRecoverablePanicBlock(blk *cfg.Block) bool {
 	return ok && isRecoverablePanicCall(f.info, call)
 }
 
-func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerState flowState, sub *funcFlow, subEntry *flowState) {
+func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerState flowState, sub *funcFlow, subEntry *flowState, hardOnly bool) {
 	if lit.Type == nil || lit.Type.Params == nil || len(call.Args) == 0 {
 		return
 	}
 	var params []types.Object
 	var isVariadic bool
+	paramSet := make(map[types.Object]bool)
 	for _, field := range lit.Type.Params.List {
 		if _, ok := field.Type.(*ast.Ellipsis); ok {
 			isVariadic = true
@@ -1363,7 +1436,11 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 				params = append(params, nil)
 				continue
 			}
-			params = append(params, f.info.Defs[name])
+			obj := f.info.Defs[name]
+			params = append(params, obj)
+			if obj != nil {
+				paramSet[obj] = true
+			}
 		}
 	}
 	if len(params) == 0 {
@@ -1443,14 +1520,39 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 					subEntry.knownNil.set(paramPID)
 				} else if srcID := unwrapPtrIdentForCopy(f.info, arg); srcID != nil {
 					if srcPID, found := f.paths.lookupVar(f.info.ObjectOf(srcID)); found {
-						if outerState.nonNil.has(srcPID) {
-							if outerState.policyTrusted.has(srcPID) {
-								subEntry.setPolicyTrustedNonNil(paramPID)
-							} else {
-								subEntry.setProvenNonNil(paramPID)
-							}
+						if outerState.isHardProvenNonNil(srcPID) {
+							subEntry.setProvenNonNil(paramPID)
+						} else if !hardOnly && outerState.nonNil.has(srcPID) {
+							subEntry.setPolicyTrustedNonNil(paramPID)
 						} else if outerState.knownNil.has(srcPID) {
 							subEntry.knownNil.set(paramPID)
+						}
+						copyLinkFromOuter := func(src map[types.Object]bitSet, dst *map[types.Object]bitSet) {
+							for keyObj, bs := range src {
+								if !paramSet[keyObj] && bs.has(srcPID) {
+									if *dst == nil {
+										*dst = make(map[types.Object]bitSet)
+									}
+									cur := (*dst)[keyObj]
+									cur.set(paramPID)
+									(*dst)[keyObj] = cur
+								}
+							}
+						}
+						copyLinkFromOuter(outerState.provenOkLinks, &subEntry.provenOkLinks)
+						copyLinkFromOuter(outerState.provenFalseOkLinks, &subEntry.provenFalseOkLinks)
+						copyLinkFromOuter(outerState.trueNilLinks, &subEntry.trueNilLinks)
+						copyLinkFromOuter(outerState.falseNilLinks, &subEntry.falseNilLinks)
+						if !hardOnly {
+							if outerState.postReportNonNil.has(srcPID) {
+								subEntry.postReportNonNil.set(paramPID)
+							}
+							if outerState.priorNilCheck.has(srcPID) {
+								subEntry.priorNilCheck.set(paramPID)
+							}
+							copyLinkFromOuter(outerState.errLinks, &subEntry.errLinks)
+							copyLinkFromOuter(outerState.okLinks, &subEntry.okLinks)
+							copyLinkFromOuter(outerState.falseOkLinks, &subEntry.falseOkLinks)
 						}
 					}
 				}
@@ -1460,20 +1562,17 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 }
 
 // remapStateToSub projects the enclosing function's flowState into sub's
-// interned path/holder tables for direct-IIFE exit-state computation.
-//
-// priorNilCheck is intentionally omitted: sub runs with emit=false solely to
-// compute the IIFE's post-call effects, and adoptIIFEExitState monotonically
-// unions exit.priorNilCheck back into the enclosing state. Starting sub with
-// an empty priorNilCheck records only nil checks performed inside the IIFE
-// itself and prevents outer pre-IIFE nil checks from polluting sub's internal
-// loop-header masking.
+// interned path/holder tables for direct synchronous IIFE inline analysis
+// (inheriting active call-site hardProvenNonNil, policyTrusted,
+// postReportNonNil, knownNil, priorNilCheck, links, and holderState).
 func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 	out := flowState{
 		reachable:          outer.reachable,
 		nonNil:             remapPathSet(outer.nonNil, f.paths, sub.paths, true),
 		policyTrusted:      remapPathSet(outer.policyTrusted, f.paths, sub.paths, true),
+		postReportNonNil:   remapPathSet(outer.postReportNonNil, f.paths, sub.paths, true),
 		knownNil:           remapPathSet(outer.knownNil, f.paths, sub.paths, true),
+		priorNilCheck:      remapPathSet(outer.priorNilCheck, f.paths, sub.paths, true),
 		maskedPriorCheck:   remapPathSet(outer.maskedPriorCheck, f.paths, sub.paths, true),
 		errLinks:           remapLinkMap(outer.errLinks, f.paths, sub.paths, nil, true),
 		okLinks:            remapLinkMap(outer.okLinks, f.paths, sub.paths, nil, true),
@@ -1491,6 +1590,7 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 	out := flowState{
 		nonNil:             remapPathSet(exit.nonNil, sub.paths, f.paths, false),
 		policyTrusted:      remapPathSet(exit.policyTrusted, sub.paths, f.paths, false),
+		postReportNonNil:   remapPathSet(exit.postReportNonNil, sub.paths, f.paths, false),
 		knownNil:           remapPathSet(exit.knownNil, sub.paths, f.paths, false),
 		priorNilCheck:      priorNilCheck.clone(),
 		maskedPriorCheck:   remapPathSet(exit.maskedPriorCheck, sub.paths, f.paths, false),
@@ -1507,33 +1607,37 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 	return out
 }
 
-func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, lit *ast.FuncLit, state *flowState, recorded map[types.Object]bool) {
+func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, lit *ast.FuncLit, state *flowState, ec *evalCtx, subRecordedMut, recorded map[types.Object]bool) {
 	projected := f.projectIIFEState(exit, sub, localDefs, state.priorNilCheck)
 	newNonNil := projected.nonNil
 	newKnownNil := projected.knownNil
-	if f.phase1Killed != nil {
+	if ec != nil && ec.phase1Killed != nil {
 		// Record every outer pointer killed by this IIFE: either it was non-nil
 		// on entry and is no longer non-nil at exit, or the IIFE mutated it and
 		// did not leave it non-nil at exit.
 		dropped := state.nonNil.clone()
 		dropped.andNot(newNonNil)
-		f.phase1Killed.union(dropped)
+		ec.phase1Killed.union(dropped)
+		droppedPR := state.postReportNonNil.clone()
+		droppedPR.andNot(projected.postReportNonNil)
+		droppedPR.andNot(newNonNil)
+		ec.phase1Killed.union(droppedPR)
 		markKilled := func(obj types.Object) {
 			if obj == nil || localDefs[obj] {
 				return
 			}
 			if pid, ok := f.paths.lookupVar(obj); ok && !newNonNil.has(pid) {
-				f.phase1Killed.set(pid)
+				ec.phase1Killed.set(pid)
 			}
 		}
 		f.closureMutates[lit].forEach(func(id pathID) {
 			markKilled(f.mutVars.objOf(id))
 		})
-		for obj := range sub.recordedMut {
+		for obj := range subRecordedMut {
 			markKilled(obj)
 		}
 	}
-	if recorded != nil || f.recordedMut != nil {
+	if recorded != nil || (ec != nil && ec.recordedMut != nil) {
 		recordObj := func(obj types.Object) {
 			if obj == nil || localDefs[obj] {
 				return
@@ -1541,8 +1645,8 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 			if recorded != nil {
 				recorded[obj] = true
 			}
-			if f.recordedMut != nil {
-				f.recordedMut[obj] = true
+			if ec != nil && ec.recordedMut != nil {
+				ec.recordedMut[obj] = true
 			}
 		}
 		recordMutSet := func(bs bitSet) {
@@ -1558,7 +1662,7 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 				recordObj(obj)
 			}
 		}
-		for obj := range sub.recordedMut {
+		for obj := range subRecordedMut {
 			recordObj(obj)
 		}
 	}

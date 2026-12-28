@@ -120,7 +120,7 @@ func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
 	exit.addAddrHolders(holderKey{root: localSrv1}, qSet)
 
 	state := flowState{reachable: true}
-	parent.adoptIIFEExitState(exit, sub, localDefs, nil, &state, nil)
+	parent.adoptIIFEExitState(exit, sub, localDefs, nil, &state, nil, nil, nil)
 
 	for i := range parent.refKeys.keys {
 		if k, ok := parent.refKeys.keyOf(pathID(i)); ok && localDefs[k.root] {
@@ -189,7 +189,7 @@ func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
 	}
 
 	stateNoLocals := flowState{reachable: true}
-	parent.adoptIIFEExitState(exit, sub, nil, nil, &stateNoLocals, nil)
+	parent.adoptIIFEExitState(exit, sub, nil, nil, &stateNoLocals, nil, nil, nil)
 	if !stateNoLocals.holderMutates[holderKey{root: localSrv1}].has(parentPID) {
 		t.Fatalf("empty localDefs fast path failed to remap holderMutates")
 	}

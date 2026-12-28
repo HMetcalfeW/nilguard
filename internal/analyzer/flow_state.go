@@ -391,6 +391,7 @@ type flowState struct {
 	reachable          bool
 	nonNil             bitSet
 	policyTrusted      bitSet
+	postReportNonNil   bitSet
 	knownNil           bitSet
 	priorNilCheck      bitSet
 	maskedPriorCheck   bitSet
@@ -679,6 +680,7 @@ func (s flowState) clone() flowState {
 		reachable:          true,
 		nonNil:             s.nonNil.clone(),
 		policyTrusted:      s.policyTrusted.clone(),
+		postReportNonNil:   s.postReportNonNil.clone(),
 		knownNil:           s.knownNil.clone(),
 		priorNilCheck:      s.priorNilCheck.clone(),
 		maskedPriorCheck:   s.maskedPriorCheck.clone(),
@@ -702,6 +704,7 @@ func (s flowState) equal(other flowState) bool {
 	}
 	return s.nonNil.equal(other.nonNil) &&
 		s.policyTrusted.equal(other.policyTrusted) &&
+		s.postReportNonNil.equal(other.postReportNonNil) &&
 		s.knownNil.equal(other.knownNil) &&
 		s.priorNilCheck.equal(other.priorNilCheck) &&
 		s.maskedPriorCheck.equal(other.maskedPriorCheck) &&
@@ -719,6 +722,66 @@ func (s flowState) provenNonNil() bitSet {
 	p := s.nonNil.clone()
 	p.andNot(s.policyTrusted)
 	return p
+}
+
+func (s flowState) isHardProvenNonNil(pid pathID) bool {
+	return s.nonNil.has(pid) && !s.policyTrusted.has(pid)
+}
+
+// hardProjection returns the Phase 1a hard-fact projection of s: reachability,
+// hardProvenNonNil, knownNil, hard bool-stored guard links, and holderState,
+// stripping all Phase 1b policy-trusted facts, soft companion links, check
+// history, and post-report deduplication bits.
+func (s flowState) hardProjection() flowState {
+	if !s.reachable {
+		return flowState{}
+	}
+	return flowState{
+		reachable:          true,
+		nonNil:             s.provenNonNil(),
+		knownNil:           s.knownNil.clone(),
+		provenOkLinks:      cloneLinkMap(s.provenOkLinks),
+		provenFalseOkLinks: cloneLinkMap(s.provenFalseOkLinks),
+		trueNilLinks:       cloneLinkMap(s.trueNilLinks),
+		falseNilLinks:      cloneLinkMap(s.falseNilLinks),
+		holderState:        s.holderState.clone(),
+	}
+}
+
+// clampToPhase1a pins s's hard facts to the converged frozen Phase 1a state
+// for a CFG block and clears soft companion links in linkKill (where a
+// knownNil predecessor merged with an unproven non-hard-proven predecessor).
+// Any nonNil bit absent from frozen1a.nonNil cannot remain hard-proven and is
+// demoted to policyTrusted, while frozen1a.knownNil overrides soft nonNil.
+func (s *flowState) clampToPhase1a(frozen1a flowState, linkKill bitSet) {
+	if !frozen1a.reachable {
+		*s = flowState{}
+		return
+	}
+	s.reachable = true
+	softOnly := s.nonNil.clone()
+	softOnly.andNot(frozen1a.nonNil)
+	s.policyTrusted.union(softOnly)
+	s.nonNil.union(frozen1a.nonNil)
+	s.policyTrusted.andNot(frozen1a.nonNil)
+
+	s.knownNil = frozen1a.knownNil.clone()
+	s.nonNil.andNot(s.knownNil)
+	s.policyTrusted.andNot(s.knownNil)
+
+	s.provenOkLinks = cloneLinkMap(frozen1a.provenOkLinks)
+	s.provenFalseOkLinks = cloneLinkMap(frozen1a.provenFalseOkLinks)
+	s.trueNilLinks = cloneLinkMap(frozen1a.trueNilLinks)
+	s.falseNilLinks = cloneLinkMap(frozen1a.falseNilLinks)
+	s.holderState = frozen1a.holderState.clone()
+
+	if !linkKill.isEmpty() {
+		linkKill.forEach(func(pid pathID) {
+			clearBitInLinkMap(s.errLinks, pid)
+			clearBitInLinkMap(s.okLinks, pid)
+			clearBitInLinkMap(s.falseOkLinks, pid)
+		})
+	}
 }
 
 func (s *flowState) setProvenNonNil(pid pathID) {
@@ -776,30 +839,71 @@ func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
 	s.knownNil.set(pid)
 }
 
-func (s *flowState) applyNilLinks(links map[types.Object]bitSet, obj types.Object) {
+func (s *flowState) applyNilLinks(links map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
+	if !s.reachable {
+		return
+	}
 	if bs, ok := links[obj]; ok {
+		if bs.intersects(s.provenNonNil()) {
+			*s = flowState{}
+			return
+		}
 		bs.forEach(func(pid pathID) {
-			s.priorNilCheck.set(pid)
+			if !hardOnly && !suppressPriorNilCheck {
+				s.priorNilCheck.set(pid)
+			}
 			s.revokeAndMarkKnownNil(pid)
 		})
 	}
 }
 
 // demoteEscapedProven demotes proven non-nil bits (and proven ok/falseOk
-// links) on escaped targets to policy-trusted so ordinary optimistic uses
-// without a re-check stay silent while a subsequent explicit nil check revokes
-// the stale proof.
-func (s *flowState) demoteEscapedProven(targets bitSet) {
+// links) and post-report deduplication bits on escaped targets to
+// policy-trusted (or clears them during Phase 1a hard-only solving) so
+// ordinary optimistic uses without a re-check stay silent while a subsequent
+// explicit nil check revokes the stale proof.
+func (s *flowState) demoteEscapedProven(targets bitSet, hardOnly bool) {
+	if hardOnly {
+		s.nonNil.andNot(targets)
+		s.policyTrusted.andNot(targets)
+		s.postReportNonNil.andNot(targets)
+		if len(s.provenOkLinks) > 0 {
+			clearTargetsInLinkMap(s.provenOkLinks, targets)
+		}
+		if len(s.provenFalseOkLinks) > 0 {
+			clearTargetsInLinkMap(s.provenFalseOkLinks, targets)
+		}
+		return
+	}
 	if !s.nonNil.isEmpty() {
 		demote := s.nonNil.clone()
 		demote.intersect(targets)
 		s.policyTrusted.union(demote)
+	}
+	if !s.postReportNonNil.isEmpty() {
+		demotePR := s.postReportNonNil.clone()
+		demotePR.intersect(targets)
+		if !demotePR.isEmpty() {
+			s.postReportNonNil.andNot(demotePR)
+			s.setPolicyTrustedBitSet(demotePR)
+		}
 	}
 	if len(s.provenOkLinks) > 0 {
 		demoteProvenLinks(&s.provenOkLinks, &s.okLinks, targets)
 	}
 	if len(s.provenFalseOkLinks) > 0 {
 		demoteProvenLinks(&s.provenFalseOkLinks, &s.falseOkLinks, targets)
+	}
+}
+
+func clearTargetsInLinkMap(m map[types.Object]bitSet, targets bitSet) {
+	for k, bs := range m {
+		bs.andNot(targets)
+		if bs.isEmpty() {
+			delete(m, k)
+		} else {
+			m[k] = bs
+		}
 	}
 }
 
@@ -821,25 +925,43 @@ func demoteProvenLinks(proven, trusted *map[types.Object]bitSet, targets bitSet)
 }
 
 // demoteEscapedBoolLinkKeys demotes proven ok/falseOk link entries keyed by
-// escaped companion bools to policy-trusted and clears their nil-alias link
-// entries after an opaque call, goroutine launch, or channel synchronization.
-func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool) {
+// escaped companion bools to policy-trusted (or deletes them in Phase 1a) and
+// clears their nil-alias link entries after an opaque call, goroutine launch,
+// or channel synchronization.
+func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool, hardOnly bool) {
 	if len(s.provenOkLinks) == 0 && len(s.provenFalseOkLinks) == 0 &&
 		len(s.trueNilLinks) == 0 && len(s.falseNilLinks) == 0 {
 		return
 	}
 	for obj := range escapedBools {
 		if bs, ok := s.provenOkLinks[obj]; ok {
-			addBitSetToMap(&s.okLinks, obj, bs)
+			if !hardOnly {
+				addBitSetToMap(&s.okLinks, obj, bs)
+			}
 			delete(s.provenOkLinks, obj)
 		}
 		if bs, ok := s.provenFalseOkLinks[obj]; ok {
-			addBitSetToMap(&s.falseOkLinks, obj, bs)
+			if !hardOnly {
+				addBitSetToMap(&s.falseOkLinks, obj, bs)
+			}
 			delete(s.provenFalseOkLinks, obj)
 		}
 		delete(s.trueNilLinks, obj)
 		delete(s.falseNilLinks, obj)
 	}
+}
+
+// demoteOnErrorsAs applies the [R-COND] call-site transfer for
+// errors.As(err, &target) (and closure-summarized errors.As writes): clears
+// knownNil and stale nil-alias links, clears postReportNonNil, and demotes any
+// existing hardProvenNonNil (plus proven bool links) to policyTrusted because
+// errors.As can assign a typed-nil error from the error chain into target.
+func (s *flowState) demoteOnErrorsAs(pid pathID, hardOnly bool) {
+	s.clearKnownNilOnPossibleNonNilWrite(pid)
+	s.postReportNonNil.clear(pid)
+	var target bitSet
+	target.set(pid)
+	s.demoteEscapedProven(target, hardOnly)
 }
 
 // clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links and any
@@ -859,18 +981,15 @@ func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 	clearBitInLinkMap(s.provenFalseOkLinks, pid)
 }
 
-// promoteErrLink, promoteOkLink, and promoteFalseOkLink intentionally subtract
-// knownNil from policy-trusted err/ok/falseOk links rather than clearing those
-// links on nil-comparison edges: by the semilattice join law K <= P ⊔ K, any
-// strictly monotone promotion that rejects known-nil branches (such as
-// `if res == nil { if err == nil { _ = res.X } }`) would also reject the
-// idiomatic `if res != nil { defer res.Close() }; if err != nil { return }`
-// diamond join (P ⊔ K). Accumulating joins (`inStates[B] = meet(inStates[B], edge)`)
-// still guarantee finite fixpoint termination, and Phase-A unguarded-use
-// observation union (`emitPhaseAOnlyUses`) preserves soundness across loop
-// headers where iteration 1 enters with knownNil before a back-edge drops it.
+// promoteErrLink, promoteOkLink, and promoteFalseOkLink resolve companion
+// links in Phase 1b over frozen Phase 1a knownNil/hardProvenNonNil facts.
+// Because knownNil is frozen from Phase 1a before Phase 1b runs (and
+// blockLinkKill clears links at merges where knownNil meets an unproven
+// non-hard-proven edge), subtracting knownNil is strictly monotone in Phase 1b
+// while preserving the idiomatic `if res != nil { defer res.Close() }; if err != nil`
+// diamond join.
 func (s *flowState) promoteErrLink(obj types.Object) {
-	if s.errLinks == nil {
+	if !s.reachable || s.errLinks == nil {
 		return
 	}
 	if bs, ok := s.errLinks[obj]; ok {
@@ -880,25 +999,45 @@ func (s *flowState) promoteErrLink(obj types.Object) {
 	}
 }
 
-func (s *flowState) promoteOkLink(obj types.Object) {
+func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
+	if !s.reachable {
+		return
+	}
+	if bs, ok := s.provenOkLinks[obj]; ok {
+		if bs.intersects(s.knownNil) {
+			*s = flowState{}
+			return
+		}
+		s.setProvenBitSet(bs)
+	}
+	if hardOnly {
+		return
+	}
 	if bs, ok := s.okLinks[obj]; ok {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		s.setPolicyTrustedBitSet(targets)
 	}
-	if bs, ok := s.provenOkLinks[obj]; ok {
-		s.setProvenBitSet(bs)
-	}
 }
 
-func (s *flowState) promoteFalseOkLink(obj types.Object) {
+func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
+	if !s.reachable {
+		return
+	}
+	if bs, ok := s.provenFalseOkLinks[obj]; ok {
+		if bs.intersects(s.knownNil) {
+			*s = flowState{}
+			return
+		}
+		s.setProvenBitSet(bs)
+	}
+	if hardOnly {
+		return
+	}
 	if bs, ok := s.falseOkLinks[obj]; ok {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		s.setPolicyTrustedBitSet(targets)
-	}
-	if bs, ok := s.provenFalseOkLinks[obj]; ok {
-		s.setProvenBitSet(bs)
 	}
 }
 
@@ -1117,6 +1256,18 @@ func meetFlowState(a, b flowState) flowState {
 	pt := a.policyTrusted.clone()
 	pt.union(b.policyTrusted)
 	pt.intersect(nn)
+	// postReportNonNil joins by must-intersection over covered paths (a path
+	// holding nonNil vacuously satisfies post-report deduplication on the
+	// other branch without ever promoting postReportNonNil into nonNil):
+	// pr_out = (a.nn ∪ a.pr) ∩ (b.nn ∪ b.pr) ∩ (a.pr ∪ b.pr).
+	pr := a.postReportNonNil.clone()
+	pr.union(a.nonNil)
+	covB := b.postReportNonNil.clone()
+	covB.union(b.nonNil)
+	pr.intersect(covB)
+	anyPR := a.postReportNonNil.clone()
+	anyPR.union(b.postReportNonNil)
+	pr.intersect(anyPR)
 	kn := a.knownNil.clone()
 	kn.intersect(b.knownNil)
 	aProven := a.provenNonNil()
@@ -1131,6 +1282,7 @@ func meetFlowState(a, b flowState) flowState {
 		reachable:          true,
 		nonNil:             nn,
 		policyTrusted:      pt,
+		postReportNonNil:   pr,
 		knownNil:           kn,
 		priorNilCheck:      prior,
 		maskedPriorCheck:   maskedPrior,
