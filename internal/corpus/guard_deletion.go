@@ -173,39 +173,47 @@ type enclosingFrame struct {
 	loopHeadFacts map[pathID]ptrFacts
 }
 
+type syncIIFECaller struct {
+	lit      *ast.FuncLit
+	callArgs []ast.Expr
+	frames   []enclosingFrame
+}
+
 type fileGuardCtx struct {
-	pkg                 *packages.Package
-	file                *ast.File
-	tf                  *token.File
-	relFile             string
-	absFile             string
-	baseFile            string
-	pkgDir              string
-	trustedTypes        map[string]bool
-	pkgNonNilVars       map[*types.Var]string
-	pkgNilEvidenceVars  map[*types.Var]bool
-	pkgFuncRecovers     map[*types.Func]bool
-	disableNoLint       bool
-	noLint              *fileNoLintTracker
-	paths               *pathTable
-	funcScope           *funcScopeInfo
-	deferEnclosingScope *funcScopeInfo
-	activeLoops         map[ast.Node]bool
-	breakStack          []breakTarget
-	continueStack       []breakTarget
-	enclosingFrames     []enclosingFrame
-	pruneGuard          *ast.IfStmt
-	factsOnly           bool
-	returnExitFacts     *[]map[pathID]ptrFacts
-	iifeDeferCalls      *[]*ast.CallExpr
-	iifeHasRecoverDefer bool
-	activeSyncIIFEs     map[*ast.FuncLit]bool
-	funcSuppressed      bool
-	funcEndLine         int
-	nestedLitSpans      []posSpan
-	targets             []guardTarget
-	ineligible          []IneligibleGuard
-	unsupportedByReason map[string]int
+	pkg                    *packages.Package
+	file                   *ast.File
+	tf                     *token.File
+	relFile                string
+	absFile                string
+	baseFile               string
+	pkgDir                 string
+	trustedTypes           map[string]bool
+	pkgNonNilVars          map[*types.Var]string
+	pkgNilEvidenceVars     map[*types.Var]bool
+	pkgFuncRecovers        map[*types.Func]bool
+	disableNoLint          bool
+	noLint                 *fileNoLintTracker
+	paths                  *pathTable
+	funcScope              *funcScopeInfo
+	deferEnclosingScope    *funcScopeInfo
+	activeLoops            map[ast.Node]bool
+	breakStack             []breakTarget
+	continueStack          []breakTarget
+	enclosingFrames        []enclosingFrame
+	syncIIFECallers        []syncIIFECaller
+	pruneGuard             *ast.IfStmt
+	factsOnly              bool
+	returnExitFacts        *[]map[pathID]ptrFacts
+	iifeDeferCalls         *[]*ast.CallExpr
+	iifeHasRecoverDefer    bool
+	iifeHasExplicitRecover bool
+	activeSyncIIFEs        map[*ast.FuncLit]bool
+	funcSuppressed         bool
+	funcEndLine            int
+	nestedLitSpans         []posSpan
+	targets                []guardTarget
+	ineligible             []IneligibleGuard
+	unsupportedByReason    map[string]int
 }
 
 func (c *fileGuardCtx) recordUnsupported(reason string) {
@@ -612,6 +620,7 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 		ctx.breakStack = nil
 		ctx.continueStack = nil
 		ctx.enclosingFrames = nil
+		ctx.syncIIFECallers = nil
 		ctx.pruneGuard = nil
 	}()
 
@@ -624,6 +633,7 @@ func scanFuncDecl(ctx *fileGuardCtx, fn *ast.FuncDecl) {
 	ctx.breakStack = nil
 	ctx.continueStack = nil
 	ctx.enclosingFrames = nil
+	ctx.syncIIFECallers = nil
 	ctx.pruneGuard = nil
 
 	initFacts := make(map[pathID]ptrFacts)
@@ -694,6 +704,7 @@ func scanFuncLitWithCall(
 	savedBreaks := ctx.breakStack
 	savedConts := ctx.continueStack
 	savedFrames := ctx.enclosingFrames
+	savedSyncIIFECallers := ctx.syncIIFECallers
 	savedPrune := ctx.pruneGuard
 
 	ctx.funcScope = collectFuncScopeInfo(ctx.pkg.TypesInfo, ctx.file, lit, lit.Type, lit.Body, savedScope)
@@ -709,6 +720,15 @@ func scanFuncLitWithCall(
 	ctx.breakStack = nil
 	ctx.continueStack = nil
 	ctx.enclosingFrames = nil
+	if isSyncIIFE && !isDefer {
+		ctx.syncIIFECallers = append(slices.Clone(savedSyncIIFECallers), syncIIFECaller{
+			lit:      lit,
+			callArgs: callArgs,
+			frames:   slices.Clone(savedFrames),
+		})
+	} else {
+		ctx.syncIIFECallers = nil
+	}
 	ctx.pruneGuard = nil
 
 	scanStmtListGuards(ctx, lit.Body.List, childFacts)
@@ -722,6 +742,7 @@ func scanFuncLitWithCall(
 	ctx.breakStack = savedBreaks
 	ctx.continueStack = savedConts
 	ctx.enclosingFrames = savedFrames
+	ctx.syncIIFECallers = savedSyncIIFECallers
 	ctx.pruneGuard = savedPrune
 }
 
@@ -762,6 +783,8 @@ func scanStmtListGuards(
 			if ctx.funcScope == nil || ctx.funcScope.hasGoto {
 				exited = false
 			}
+		} else if exited && ctx.factsOnly && ctx.funcScope != nil && !ctx.funcScope.hasGoto {
+			return cur, true
 		}
 		if ctx.factsOnly && ctx.pruneGuard != nil && stmt == ctx.pruneGuard {
 			if ctx.pruneGuard.Body != nil {
@@ -896,6 +919,9 @@ func scanNestedStmtGuardsWithLabel(
 		return scanNestedStmtGuardsWithLabel(ctx, s.Stmt, facts, lbl, unreachable)
 
 	case *ast.ReturnStmt:
+		if !unreachable && simpleStmtMayPanic(info, s) {
+			ctx.recordExplicitRecoverPrePanic(facts)
+		}
 		updateFactsForSimpleStmt(ctx, facts, s)
 		if ctx.returnExitFacts != nil && !unreachable {
 			*ctx.returnExitFacts = append(*ctx.returnExitFacts, maps.Clone(facts))
@@ -903,11 +929,18 @@ func scanNestedStmtGuardsWithLabel(
 		return facts, true
 
 	case *ast.DeferStmt:
+		if !unreachable && simpleStmtMayPanic(info, s) {
+			ctx.recordExplicitRecoverPrePanic(facts)
+		}
 		updateFactsForSimpleStmt(ctx, facts, s)
 		if ctx.iifeDeferCalls != nil && !unreachable && s.Call != nil {
 			*ctx.iifeDeferCalls = append(*ctx.iifeDeferCalls, s.Call)
 			if deferCallMayRecover(ctx, ctx.funcScope, s.Call) {
 				ctx.iifeHasRecoverDefer = true
+			}
+			if deferCallVisiblyRecovers(ctx, ctx.funcScope, s.Call) {
+				ctx.iifeHasRecoverDefer = true
+				ctx.iifeHasExplicitRecover = true
 			}
 		}
 		return facts, false
@@ -923,9 +956,12 @@ func scanNestedStmtGuardsWithLabel(
 		return facts, exits
 
 	case *ast.ExprStmt:
+		if !unreachable && simpleStmtMayPanic(info, s) {
+			ctx.recordExplicitRecoverPrePanic(facts)
+		}
 		updateFactsForSimpleStmt(ctx, facts, s)
 		if isTerminatingCall(info, s.X) {
-			if ctx.returnExitFacts != nil && !unreachable && ctx.iifeHasRecoverDefer && isRecoverablePanicCall(info, s.X) {
+			if ctx.returnExitFacts != nil && !unreachable && !ctx.iifeHasExplicitRecover && ctx.iifeHasRecoverDefer && isRecoverablePanicCall(info, s.X) {
 				*ctx.returnExitFacts = append(*ctx.returnExitFacts, maps.Clone(facts))
 			}
 			return facts, true
@@ -933,6 +969,9 @@ func scanNestedStmtGuardsWithLabel(
 		return facts, false
 
 	default:
+		if !unreachable && simpleStmtMayPanic(info, stmt) {
+			ctx.recordExplicitRecoverPrePanic(facts)
+		}
 		updateFactsForSimpleStmt(ctx, facts, stmt)
 		return facts, false
 	}
@@ -946,7 +985,13 @@ func scanIfStmtGuards(
 	info := ctx.pkg.TypesInfo
 	initFacts := maps.Clone(facts)
 	if s.Init != nil {
+		if simpleStmtMayPanic(info, s.Init) {
+			ctx.recordExplicitRecoverPrePanic(initFacts)
+		}
 		updateFactsForSimpleStmt(ctx, initFacts, s.Init)
+	}
+	if exprMayPanic(info, s.Cond) {
+		ctx.recordExplicitRecoverPrePanic(initFacts)
 	}
 	scanExprFuncLits(ctx, s.Cond, initFacts)
 	thenFacts, elseFacts := evalCondFacts(ctx, initFacts, s.Cond)
@@ -1010,9 +1055,16 @@ func scanSwitchStmtGuards(
 	facts map[pathID]ptrFacts,
 	label string,
 ) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
 	swFacts := maps.Clone(facts)
 	if s.Init != nil {
+		if simpleStmtMayPanic(info, s.Init) {
+			ctx.recordExplicitRecoverPrePanic(swFacts)
+		}
 		updateFactsForSimpleStmt(ctx, swFacts, s.Init)
+	}
+	if exprMayPanic(info, s.Tag) {
+		ctx.recordExplicitRecoverPrePanic(swFacts)
 	}
 	scanExprFuncLits(ctx, s.Tag, swFacts)
 	recordUnconditionalDerefs(ctx, swFacts, s.Tag)
@@ -1052,11 +1104,18 @@ func scanTypeSwitchStmtGuards(
 	facts map[pathID]ptrFacts,
 	label string,
 ) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
 	swFacts := maps.Clone(facts)
 	if s.Init != nil {
+		if simpleStmtMayPanic(info, s.Init) {
+			ctx.recordExplicitRecoverPrePanic(swFacts)
+		}
 		updateFactsForSimpleStmt(ctx, swFacts, s.Init)
 	}
 	if s.Assign != nil {
+		if typeSwitchAssignMayPanic(info, s.Assign) {
+			ctx.recordExplicitRecoverPrePanic(swFacts)
+		}
 		updateFactsForSimpleStmt(ctx, swFacts, s.Assign)
 	}
 
@@ -1223,8 +1282,12 @@ func scanForStmtGuards(
 	facts map[pathID]ptrFacts,
 	label string,
 ) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
 	preLoopFacts := maps.Clone(facts)
 	if s.Init != nil {
+		if simpleStmtMayPanic(info, s.Init) {
+			ctx.recordExplicitRecoverPrePanic(preLoopFacts)
+		}
 		updateFactsForSimpleStmt(ctx, preLoopFacts, s.Init)
 	}
 
@@ -1246,6 +1309,9 @@ func scanForStmtGuards(
 		invalidateMutatedVars(ctx, exitFacts, s.Cond)
 		invalidateMutatedVars(ctx, exitFacts, s.Post)
 		invalidateMutatedVars(ctx, exitFacts, s.Body)
+		if ctx.factsOnly {
+			recordGotoLoopIIFEExitsAndDefers(ctx, s.Body, exitFacts)
+		}
 	} else {
 		loopHeadFacts, exitFacts, exitsEarly = evalForLoopFacts(ctx, s, label, preLoopFacts)
 	}
@@ -1318,6 +1384,9 @@ func scanRangeStmtGuards(
 			arrRangePath = gp
 			hadUnsafePrefix = hasUnsafeStrictPointerPrefix(ctx, gp, preLoopFacts)
 		}
+		if isArrRange || exprMayPanic(info, s.X) {
+			ctx.recordExplicitRecoverPrePanic(preLoopFacts)
+		}
 		recordUnconditionalDerefs(ctx, preLoopFacts, s.X)
 		applyClosureCallsInExpr(ctx, preLoopFacts, s.X, callSiteNormal)
 		invalidateAddrTakenVars(ctx, preLoopFacts, s.X, false)
@@ -1337,6 +1406,9 @@ func scanRangeStmtGuards(
 
 		exitFacts = maps.Clone(preLoopFacts)
 		invalidateMutatedVars(ctx, exitFacts, s)
+		if ctx.factsOnly {
+			recordGotoLoopIIFEExitsAndDefers(ctx, s.Body, exitFacts)
+		}
 	} else {
 		bodyHeadFacts, exitFacts = evalRangeLoopFacts(ctx, s, label, preLoopFacts)
 	}
@@ -1405,6 +1477,9 @@ func scanCaseClauses(
 			}
 			var matchEdges []map[pathID]ptrFacts
 			for _, expr := range cc.List {
+				if exprMayPanic(ctx.pkg.TypesInfo, expr) {
+					ctx.recordExplicitRecoverPrePanic(remaining)
+				}
 				scanExprFuncLits(ctx, expr, remaining)
 				if tag == nil {
 					matchFacts, nextRemaining := evalCondFacts(ctx, remaining, expr)
@@ -1540,6 +1615,9 @@ func scanCommClauses(
 		}
 		commFacts := maps.Clone(baseFacts)
 		if cc.Comm != nil {
+			if simpleStmtMayPanic(ctx.pkg.TypesInfo, cc.Comm) {
+				ctx.recordExplicitRecoverPrePanic(commFacts)
+			}
 			updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
 		}
 		if !ctx.factsOnly {

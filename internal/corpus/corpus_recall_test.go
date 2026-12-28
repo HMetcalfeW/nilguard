@@ -6920,6 +6920,19 @@ func ShortCircuitFallthroughInvalidates(err error, t *E, flag bool) int {
 	}
 	return t.Inner.X
 }
+
+func ShortCircuitFallthroughInvalidatesNoDeref(err error, t *E, flag, other bool) int {
+	if t == nil {
+		return 0
+	}
+	if t.Inner == nil {
+		return 0
+	}
+	if flag && errors.As(err, &t) && other {
+		return 1
+	}
+	return t.Inner.X
+}
 `)
 		targets, ineligible, _, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{Strict: true})
 		if err != nil {
@@ -6963,11 +6976,18 @@ func ShortCircuitFallthroughInvalidates(err error, t *E, flag bool) int {
 		if len(sc.postUses) != 2 || !sc.postUses[0].invalidated || sc.postUses[1].invalidated {
 			t.Errorf("ShortCircuitAndSwitchErrorsAs (line 77) postUses = %+v, want [invalidated=true, invalidated=false]", sc.postUses)
 		}
-		// (f) ShortCircuitFallthroughInvalidates (line 94): `errors.As && t.Inner.X > 0` may have matched errors.As
-		// before `t.Inner.X > 0` returned false, so BOTH line 97 and fallthrough line 100 are invalidated=true!
+		// (f) ShortCircuitFallthroughInvalidates (line 94): `errors.As && t.Inner.X > 0` invalidates t.Inner
+		// at line 97 (invalidated=true), while panicking deref `t.Inner.X` propagates t.Inner non-nil onto
+		// the fallthrough path at line 100 (invalidated=false per Policy §5).
 		sf := byLine[94]
-		if len(sf.postUses) != 2 || !sf.postUses[0].invalidated || !sf.postUses[1].invalidated {
-			t.Errorf("ShortCircuitFallthroughInvalidates (line 94) postUses = %+v, want [invalidated=true, invalidated=true]", sf.postUses)
+		if len(sf.postUses) != 2 || !sf.postUses[0].invalidated || sf.postUses[1].invalidated {
+			t.Errorf("ShortCircuitFallthroughInvalidates (line 94) postUses = %+v, want [invalidated=true, invalidated=false]", sf.postUses)
+		}
+		// (f2) ShortCircuitFallthroughInvalidatesNoDeref (line 107): `errors.As && other` does NOT deref t.Inner,
+		// so fallthrough line 113 MUST be invalidated=true!
+		sf2 := byLine[107]
+		if len(sf2.postUses) != 1 || !sf2.postUses[0].invalidated {
+			t.Errorf("ShortCircuitFallthroughInvalidatesNoDeref (line 107) postUses = %+v, want [invalidated=true]", sf2.postUses)
 		}
 
 		// End-to-end: baseline reporting both line 21 (true branch, invalidated=true) AND line 34 (false branch, invalidated=false):
@@ -20040,9 +20060,14 @@ func TestShortCircuitCondSyncIIFEAndMixedExitOracle(t *testing.T) {
 		ineligByLine[ig.Site.Line] = ig.Reason
 	}
 
-	// Verify Item 4 unsupported classification (2 mixed break/continue guards, 0 eligible).
+	// Verify Item 4 unsupported classification (2 mixed break/continue guards, 0 eligible)
+	// and sync-IIFE caller-use classification (3 inner panic guards in SyncIIFEPanicGuardBeforeUse,
+	// SyncIIFERecoveringDeferEligible, SyncIIFERecoveringDeferBeforeGuardEligible).
 	if got := rawUnsupported["non-return-exit"]; got != 2 {
 		t.Errorf("unsupported[non-return-exit] = %d, want 2 (all=%v)", got, rawUnsupported)
+	}
+	if got := rawUnsupported[unsupportedSyncIIFECallerUse]; got != 3 {
+		t.Errorf("unsupported[%s] = %d, want 3 (all=%v)", unsupportedSyncIIFECallerUse, got, rawUnsupported)
 	}
 	for _, m := range []string{"NRE:mixed-break", "NRE:mixed-continue"} {
 		if _, ok := targetByLine[lineOf(m)]; ok {
@@ -20166,6 +20191,10 @@ func TestShortCircuitCondSyncIIFEAndMixedExitOracle(t *testing.T) {
 	if rep.UnsupportedByReason["non-return-exit"] != 2 {
 		t.Errorf("shortcircuit oracle Unsupported[non-return-exit] = %d, want 2 (all=%v)",
 			rep.UnsupportedByReason["non-return-exit"], rep.UnsupportedByReason)
+	}
+	if rep.UnsupportedByReason[unsupportedSyncIIFECallerUse] != 3 {
+		t.Errorf("shortcircuit oracle Unsupported[%s] = %d, want 3 (all=%v)",
+			unsupportedSyncIIFECallerUse, rep.UnsupportedByReason[unsupportedSyncIIFECallerUse], rep.UnsupportedByReason)
 	}
 
 	t.Run("edge cases: const short-circuit, eq-pair filtering, defer/recover variants, sync IIFE adoption, and goto guard bodies", func(t *testing.T) {
@@ -21308,6 +21337,1348 @@ func TestNestedLoopFixpointDeferRecoverAndSelectExitOracle(t *testing.T) {
 		if faultyRep.BaselineConflicts != 1 || faultyRep.Missed != 1 {
 			t.Errorf("faulty oracle reporting dead-then select p.X must trigger BaselineConflict+Missed; got Conflicts:%d Missed:%d",
 				faultyRep.BaselineConflicts, faultyRep.Missed)
+		}
+	})
+}
+
+func TestGate4RecursiveCondsLoopIIFERecoveryCallerGuardsAndAltCol(t *testing.T) {
+	t.Run("Item 1: recursive left-to-right cond evaluation in if, switch, and loop back-edge for OR and AND", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/reccond\n\ngo 1.24\n")
+		lines := []string{
+			`package reccond`,
+			``,
+			`import "encoding/json"`,
+			``,
+			`type T struct{ X int }`,
+			``,
+			// 1a. Post-guard if with ||: left nil-check must NOT erase right-hand invalidation.
+			`func PostIfOrInvalidated(c bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:if-or-inv`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		if p == nil || json.Unmarshal(b, &p) != nil {`,
+			`			return 0`,
+			`		}`,
+			`	}`,
+			`	return p.X // U:if-or-inv`,
+			`}`,
+			``,
+			// 1b. Post-guard if with &&: left non-nil check must NOT erase right-hand invalidation.
+			`func PostIfAndInvalidated(c bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:if-and-inv`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		if p != nil && json.Unmarshal(b, &p) != nil {`,
+			`			return 0`,
+			`		}`,
+			`	}`,
+			`	return p.X // U:if-and-inv`,
+			`}`,
+			``,
+			// 1c. Negative control: right-hand nil check AFTER left-hand invalidation keeps use clean.
+			`func PostIfOrReguardedClean(c bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:if-or-clean`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		if json.Unmarshal(b, &p) != nil || p == nil {`,
+			`			return 0`,
+			`		}`,
+			`	}`,
+			`	return p.X // U:if-or-clean`,
+			`}`,
+			``,
+			// 1d. Tagless switch with ||: left nil-check must NOT erase right-hand invalidation.
+			`func PostSwitchOrInvalidated(c bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:sw-or-inv`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		switch {`,
+			`		case p == nil || json.Unmarshal(b, &p) != nil:`,
+			`			return 0`,
+			`		}`,
+			`	}`,
+			`	return p.X // U:sw-or-inv`,
+			`}`,
+			``,
+			// 1e. Tagless switch with &&: left non-nil check must NOT erase right-hand invalidation.
+			`func PostSwitchAndInvalidated(c bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:sw-and-inv`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		switch {`,
+			`		case p != nil && json.Unmarshal(b, &p) != nil:`,
+			`			return 0`,
+			`		}`,
+			`	}`,
+			`	return p.X // U:sw-and-inv`,
+			`}`,
+			``,
+			// 1f. Loop back-edge with ||: right-hand invalidation survives to next iteration.
+			`func LoopBackEdgeOrInvalidated(cond bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:loop-or-inv`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for cond {`,
+			`		sum += p.X // U:loop-or-inv`,
+			`		if p == nil || json.Unmarshal(b, &p) != nil {`,
+			`			return sum`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			// 1g. Loop back-edge with &&: right-hand invalidation survives to next iteration.
+			`func LoopBackEdgeAndInvalidated(cond bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:loop-and-inv`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for cond {`,
+			`		sum += p.X // U:loop-and-inv`,
+			`		if p != nil && json.Unmarshal(b, &p) != nil {`,
+			`			return sum`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			// 1h. Loop back-edge negative control: right-hand nil check AFTER left-hand invalidation keeps use clean.
+			`func LoopBackEdgeOrReguardedClean(cond bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:loop-or-clean`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for cond {`,
+			`		sum += p.X // U:loop-or-clean`,
+			`		if json.Unmarshal(b, &p) != nil || p == nil {`,
+			`			return sum`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			// 1i. Loop back-edge tagless switch with ||.
+			`func LoopSwitchOrInvalidated(cond bool, b []byte, p *T) int {`,
+			`	if p == nil { // G:loop-sw-or-inv`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for cond {`,
+			`		sum += p.X // U:loop-sw-or-inv`,
+			`		switch {`,
+			`		case p == nil || json.Unmarshal(b, &p) != nil:`,
+			`			return sum`,
+			`		}`,
+			`	}`,
+			`	return sum`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "reccond.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		colOf := func(line int, tok string) int {
+			idx := strings.Index(lines[line-1], tok)
+			if idx < 0 {
+				t.Fatalf("token %q not found on line %d", tok, line)
+			}
+			return idx + 1
+		}
+
+		targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			byLine[tgt.site.Line] = tgt
+		}
+
+		invalidatedMarkers := []string{
+			"G:if-or-inv",
+			"G:if-and-inv",
+			"G:sw-or-inv",
+			"G:sw-and-inv",
+			"G:loop-or-inv",
+			"G:loop-and-inv",
+			"G:loop-sw-or-inv",
+		}
+		for _, m := range invalidatedMarkers {
+			ln := lineOf(m)
+			tgt, ok := byLine[ln]
+			if !ok {
+				t.Fatalf("expected %s (line %d) in raw targets; inelig=%+v", m, ln, inelig)
+			}
+			if !tgt.allPostUsesInvalidated() {
+				t.Errorf("%s (line %d) expected allPostUsesInvalidated=true; postUses=%+v", m, ln, tgt.postUses)
+			}
+		}
+
+		cleanMarkers := []string{
+			"G:if-or-clean",
+			"G:loop-or-clean",
+		}
+		for _, m := range cleanMarkers {
+			ln := lineOf(m)
+			tgt, ok := byLine[ln]
+			if !ok {
+				t.Fatalf("expected %s (line %d) in raw targets; inelig=%+v", m, ln, inelig)
+			}
+			if tgt.allPostUsesInvalidated() {
+				t.Errorf("%s (line %d) expected clean postUse (invalidated=false); postUses=%+v", m, ln, tgt.postUses)
+			}
+		}
+
+		// End-to-end oracle: baseline reports all 7 invalidated uses, and mutation reports the 2 clean uses.
+		invUses := []string{"U:if-or-inv", "U:if-and-inv", "U:sw-or-inv", "U:sw-and-inv", "U:loop-or-inv", "U:loop-and-inv", "U:loop-sw-or-inv"}
+		cleanSpecs := [][2]string{
+			{"G:if-or-clean", "U:if-or-clean"},
+			{"G:loop-or-clean", "U:loop-or-clean"},
+		}
+		oracle := func(nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "reccond_oracle",
+				Doc:  "strict oracle for recursive short-circuit condition evaluation",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil || filepath.Base(tf.Name()) != "reccond.go" {
+							continue
+						}
+						mutated := make(map[int]bool)
+						ast.Inspect(f, func(n ast.Node) bool {
+							if ifStmt, ok := n.(*ast.IfStmt); ok {
+								if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+									mutated[tf.Line(ifStmt.Pos())] = true
+								}
+							}
+							return true
+						})
+						report := func(uMarker string) {
+							ln := lineOf(uMarker)
+							col := colOf(ln, "p.X")
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(ln) + token.Pos(col-1),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  `unguarded use of pointer "p"`,
+							})
+						}
+						for _, u := range invUses {
+							report(u)
+						}
+						for _, sp := range cleanSpecs {
+							if mutated[lineOf(sp[0])] {
+								report(sp[1])
+							}
+						}
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracle)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages: %v", err)
+		}
+		if rep.TotalGuards != 2 || rep.Detected != 2 || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 || rep.Ineligible != 7 {
+			t.Errorf("reccond oracle = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Inelig:%d; results=%+v; inelig=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.Ineligible, rep.Results, rep.IneligibleGuards)
+		}
+	})
+
+	t.Run("Item 2: return and defer inside loops inside direct sync IIFEs", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/loopiife\n\ngo 1.24\n")
+		lines := []string{
+			`package loopiife`,
+			``,
+			`type T struct{ X int }`,
+			`func done() bool { return false }`,
+			`func lookup() *T { return nil }`,
+			`func next() *T { return nil }`,
+			``,
+			// 2a. Loop-return invalidation in sync IIFE: guard MUST stay Eligible (NOT dropped as non-nil origin).
+			`func LoopReturnInvalidatesOriginInSyncIIFE() int {`,
+			`	p := &T{X: 1}`,
+			`	func() {`,
+			`		for {`,
+			`			if done() {`,
+			`				p = lookup()`,
+			`				return`,
+			`			}`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:loop-ret-inval`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 2b. Loop-return non-nil proof in sync IIFE: outer guard MUST be Ineligible.
+			`func LoopReturnProvesNonNilInSyncIIFE(p *T) int {`,
+			`	if p == nil { // I:loop-ret-nonnil`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		for {`,
+			`			p = next()`,
+			`			if p != nil {`,
+			`				return`,
+			`			}`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 2c. Loop-defer invalidation in sync IIFE (forward): p := &T{} invalidated by deferred closure in loop -> Eligible.
+			`func LoopDeferInvalidatesOriginInSyncIIFE() int {`,
+			`	p := &T{X: 1}`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			defer func() { p = nil }()`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:loop-defer-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 2d. Loop-defer invalidation in sync IIFE (post-guard): post-use invalidated=true.
+			`func LoopDeferInvalidatesPostGuardInSyncIIFE(p *T) int {`,
+			`	if p == nil { // G:loop-defer-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			defer func() { p = nil }()`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 2e. Loop-defer recover() in sync IIFE (forward): recover registered inside loop catches subsequent panic -> Eligible.
+			`func LoopDeferRecoverForwardInSyncIIFE(p *T) int {`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			defer func() { _ = recover() }()`,
+			`		}`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:loop-recover-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 2f. Loop-defer recover() in sync IIFE (post-guard): recover registered inside loop catches panic -> outer guard stays Eligible.
+			`func LoopDeferRecoverPostGuardInSyncIIFE(p *T) int {`,
+			`	if p == nil { // G:loop-recover-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			defer func() { _ = recover() }()`,
+			`		}`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 2g. Loop-carried recover() registered AFTER panic inside loop catches iter-1 panic (forward).
+			`func LoopCarriedRecoverAfterPanicInSyncIIFE(p *T) int {`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			if p == nil {`,
+			`				panic("nil")`,
+			`			}`,
+			`			defer func() { _ = recover() }()`,
+			`			p = lookup()`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:loop-carried-recover`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "loopiife.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			byLine[tgt.site.Line] = tgt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, m := range []string{
+			"G:loop-ret-inval",
+			"G:loop-defer-fwd",
+			"G:loop-recover-fwd",
+			"G:loop-recover-post",
+			"G:loop-carried-recover",
+		} {
+			ln := lineOf(m)
+			tgt, ok := byLine[ln]
+			if !ok {
+				t.Fatalf("expected %s (line %d) to be Eligible; inelig=%q", m, ln, ineligByLine[ln])
+			}
+			if tgt.allPostUsesInvalidated() {
+				t.Errorf("expected %s (line %d) to have clean post-use; postUses=%+v", m, ln, tgt.postUses)
+			}
+		}
+
+		postDeferLn := lineOf("G:loop-defer-post")
+		if tgt, ok := byLine[postDeferLn]; !ok || !tgt.allPostUsesInvalidated() {
+			t.Errorf("G:loop-defer-post (line %d) expected invalidated=true; ok=%v tgt=%+v inelig=%q",
+				postDeferLn, ok, tgt, ineligByLine[postDeferLn])
+		}
+
+		nonNilLn := lineOf("I:loop-ret-nonnil")
+		if _, ok := byLine[nonNilLn]; ok {
+			t.Errorf("I:loop-ret-nonnil (line %d) must NOT be Eligible", nonNilLn)
+		}
+		if reason := ineligByLine[nonNilLn]; reason != "reassigned before dereference" {
+			t.Errorf("I:loop-ret-nonnil (line %d) reason = %q, want reassigned before dereference", nonNilLn, reason)
+		}
+	})
+
+	t.Run("Item 3: guard inside direct sync IIFE protecting caller use is explicitly counted in Unsupported", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/iifecaller\n\ngo 1.24\n")
+		lines := []string{
+			`package iifecaller`,
+			``,
+			`type T struct{ X int }`,
+			`func lookup() *T { return nil }`,
+			``,
+			// 3a. Sync IIFE panic guard protecting caller use (captured var) -> Unsupported[sync-iife-caller-use].
+			`func SyncIIFEPanicProtectsCaller(p *T) int {`,
+			`	func() {`,
+			`		if p == nil { // U:panic-caller`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 3b. Sync IIFE return guard with caller use (captured var) -> Unsupported[sync-iife-caller-use].
+			`func SyncIIFEReturnBeforeCaller(p *T) int {`,
+			`	func() {`,
+			`		if p == nil { // U:ret-caller`,
+			`			return`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 3c. Sync IIFE panic guard on param bound to caller arg -> Unsupported[sync-iife-caller-use].
+			`func SyncIIFEParamProtectsCaller(p *T) int {`,
+			`	func(x *T) {`,
+			`		if x == nil { // U:param-caller`,
+			`			panic("nil")`,
+			`		}`,
+			`	}(p)`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 3d. Nested sync IIFE panic guard protecting outer caller use -> Unsupported[sync-iife-caller-use].
+			`func NestedSyncIIFEPanicProtectsCaller(p *T) int {`,
+			`	func() {`,
+			`		func() {`,
+			`			if p == nil { // U:nested-caller`,
+			`				panic("nil")`,
+			`			}`,
+			`		}()`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 3e. Positive control: guard inside sync IIFE with local use INSIDE IIFE stays Eligible.
+			`func SyncIIFELocalUseEligible(p *T) int {`,
+			`	return func() int {`,
+			`		if p == nil { // G:iife-local`,
+			`			return 0`,
+			`		}`,
+			`		return p.X`,
+			`	}()`,
+			`}`,
+			``,
+			// 3f. Negative controls: no caller use / local var / async go closure -> NOT counted as sync-iife-caller-use.
+			`func SyncIIFENoCallerUse(p *T) {`,
+			`	func() {`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`}`,
+			``,
+			`func SyncIIFELocalVarGuard(p *T) int {`,
+			`	func() {`,
+			`		q := lookup()`,
+			`		if q == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func GoClosureNotSyncIIFE(p *T) int {`,
+			`	go func() {`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "iifecaller.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		if len(targets) != 1 || targets[0].site.Line != lineOf("G:iife-local") {
+			t.Errorf("targets = %+v, want single eligible guard at G:iife-local (line %d)", targets, lineOf("G:iife-local"))
+		}
+		if len(inelig) != 0 {
+			t.Errorf("inelig = %+v, want 0", inelig)
+		}
+		if got := unsupported[unsupportedSyncIIFECallerUse]; got != 4 {
+			t.Errorf("unsupported[%s] = %d, want 4 (all=%v)", unsupportedSyncIIFECallerUse, got, unsupported)
+		}
+		totalAccounted := len(targets) + len(inelig) + unsupported[unsupportedSyncIIFECallerUse]
+		if totalAccounted != 5 {
+			t.Errorf("total accounted guards = %d, want 5 (1 eligible + 4 unsupported)", totalAccounted)
+		}
+	})
+
+	t.Run("Item 4: deferFuncVarMayRecover gaps and visible recover() runtime-panic pre-panic joins", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/recovergaps\n\ngo 1.24\n")
+		lines := []string{
+			`package recovergaps`,
+			``,
+			`import "sync"`,
+			``,
+			`type T struct{ X int }`,
+			`func safe() {}`,
+			`func rec() { _ = recover() }`,
+			`func work() {}`,
+			``,
+			// 4a. Uninitialized local func var `var cleanup func(); defer cleanup()` -> potentially recovering (forward & post-guard).
+			`func UninitDeferFuncVarForward(p *T) int {`,
+			`	func() {`,
+			`		var cleanup func()`,
+			`		defer cleanup()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:uninit-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func UninitDeferFuncVarPostGuard(p *T) int {`,
+			`	if p == nil { // G:uninit-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		var cleanup func()`,
+			`		defer cleanup()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 4b. Closure-mutated local func var `fn := safe; func() { fn = rec }(); defer fn()` -> potentially recovering.
+			`func ClosureMutatedDeferVarForward(p *T) int {`,
+			`	func() {`,
+			`		fn := safe`,
+			`		func() { fn = rec }()`,
+			`		defer fn()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:clmut-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func ClosureMutatedDeferVarPostGuard(p *T) int {`,
+			`	if p == nil { // G:clmut-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		fn := safe`,
+			`		func() { fn = rec }()`,
+			`		defer fn()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 4c. Positive control: directly initialized non-recovering local func var stays non-recovering.
+			`func DirectSafeDeferVarNonRecovering(p *T) int {`,
+			`	func() {`,
+			`		fn := safe`,
+			`		defer fn()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // I:safe-defer-var`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// 4d. Explicit recover() + runtime panic ops (deref, slice index, map write, type assert, call) BEFORE p = &T{} -> Eligible.
+			`func ExplicitRecoverDerefBeforeAssign(q *T) int {`,
+			`	var p *T`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = q.X`,
+			`		p = &T{X: 1}`,
+			`	}()`,
+			`	if p == nil { // G:rec-deref-fwd`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func ExplicitRecoverDerefPostGuard(p, q *T) int {`,
+			`	if p == nil { // G:rec-deref-post`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = q.X`,
+			`		p = &T{X: 1}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func ExplicitRecoverRuntimeOpsBeforeAssign(s []int, m map[string]int, anyVal any) int {`,
+			`	var p1, p2, p3, p4 *T`,
+			`	func() {`,
+			`		defer rec()`,
+			`		_ = s[0]`,
+			`		p1 = &T{X: 1}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		m["k"] = 1`,
+			`		p2 = &T{X: 2}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = anyVal.(*T)`,
+			`		p3 = &T{X: 3}`,
+			`	}()`,
+			`	func() {`,
+			`		r := func() { _ = recover() }`,
+			`		defer r()`,
+			`		work()`,
+			`		p4 = &T{X: 4}`,
+			`	}()`,
+			`	if p1 == nil { // G:rec-index`,
+			`		return 0`,
+			`	}`,
+			`	if p2 == nil { // G:rec-mapwrite`,
+			`		return 0`,
+			`	}`,
+			`	if p3 == nil { // G:rec-assert`,
+			`		return 0`,
+			`	}`,
+			`	if p4 == nil { // G:rec-call`,
+			`		return 0`,
+			`	}`,
+			`	return p1.X + p2.X + p3.X + p4.X`,
+			`}`,
+			``,
+			// 4e. Negative controls: p = &T{} BEFORE panicking op -> Ineligible; non-recovering defer -> Ineligible.
+			`func ExplicitRecoverAssignBeforeDerefIneligible(q *T) int {`,
+			`	var p *T`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		p = &T{X: 1}`,
+			`		_ = q.X`,
+			`	}()`,
+			`	if p == nil { // I:assign-before-deref`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func NonRecoveringDeferDerefIneligible(mu *sync.Mutex, q *T) int {`,
+			`	var p *T`,
+			`	func() {`,
+			`		defer mu.Unlock()`,
+			`		_ = q.X`,
+			`		p = &T{X: 1}`,
+			`	}()`,
+			`	if p == nil { // I:nonrec-defer`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "recovergaps.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			byLine[tgt.site.Line] = tgt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, m := range []string{
+			"G:uninit-fwd",
+			"G:uninit-post",
+			"G:clmut-fwd",
+			"G:clmut-post",
+			"G:rec-deref-fwd",
+			"G:rec-deref-post",
+			"G:rec-index",
+			"G:rec-mapwrite",
+			"G:rec-assert",
+			"G:rec-call",
+		} {
+			ln := lineOf(m)
+			if _, ok := byLine[ln]; !ok {
+				t.Errorf("expected %s (line %d) to be Eligible; inelig=%q", m, ln, ineligByLine[ln])
+			}
+		}
+
+		for _, m := range []string{"I:safe-defer-var", "I:assign-before-deref", "I:nonrec-defer"} {
+			ln := lineOf(m)
+			if _, ok := byLine[ln]; ok {
+				t.Errorf("expected %s (line %d) to be Ineligible, got Eligible", m, ln)
+			}
+			if ineligByLine[ln] == "" {
+				t.Errorf("expected %s (line %d) in IneligibleGuards", m, ln)
+			}
+		}
+	})
+
+	t.Run("Item 5: altPos populated for selector, star, array index/slice, and map writes", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/altcol\n\ngo 1.24\n")
+		lines := []string{
+			`package altcol`,
+			``,
+			`type T struct{ Field int }`,
+			``,
+			`func UseSelector(p *T) int {`,
+			`	if p == nil { // G:sel`,
+			`		return 0`,
+			`	}`,
+			`	return p.Field // U:sel`,
+			`}`,
+			``,
+			`func UseStar(p *int) int {`,
+			`	if p == nil { // G:star`,
+			`		return 0`,
+			`	}`,
+			`	return *p // U:star`,
+			`}`,
+			``,
+			`func UseArrayIndex(a *[4]int) int {`,
+			`	if a == nil { // G:arr-idx`,
+			`		return 0`,
+			`	}`,
+			`	return a[0] // U:arr-idx`,
+			`}`,
+			``,
+			`func UseArraySlice(a *[4]int) []int {`,
+			`	if a == nil { // G:arr-slice`,
+			`		return nil`,
+			`	}`,
+			`	return a[0:2] // U:arr-slice`,
+			`}`,
+			``,
+			`func UseMapWrite(m map[string]int) {`,
+			`	if m == nil { // G:map-write`,
+			`		return`,
+			`	}`,
+			`	m["k"] = 1 // U:map-write`,
+			`}`,
+			``,
+			`func UseMapInc(m map[string]int) {`,
+			`	if m == nil { // G:map-inc`,
+			`		return`,
+			`	}`,
+			`	m["k"]++ // U:map-inc`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "altcol.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		colOf := func(line int, tok string) int {
+			idx := strings.Index(lines[line-1], tok)
+			if idx < 0 {
+				t.Fatalf("token %q not found on line %d (%q)", tok, line, lines[line-1])
+			}
+			return idx + 1
+		}
+
+		targets, _, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			byLine[tgt.site.Line] = tgt
+		}
+
+		type altCase struct {
+			guardMarker string
+			useMarker   string
+			primaryTok  string
+			altTok      string
+			badCol      int
+			ptrName     string
+			isMap       bool
+		}
+		cases := []altCase{
+			{"G:sel", "U:sel", "p.Field", "Field", 1, "p", false},
+			{"G:star", "U:star", "*p", "p //", 1, "p", false},
+			{"G:arr-idx", "U:arr-idx", "a[0]", "[0]", 1, "a", false},
+			{"G:arr-slice", "U:arr-slice", "a[0:2]", "[0:2]", 1, "a", false},
+			{"G:map-write", "U:map-write", `m["k"]`, `["k"]`, 1, "m", true},
+			{"G:map-inc", "U:map-inc", `m["k"]++`, `["k"]++`, 1, "m", true},
+		}
+
+		for _, tc := range cases {
+			tgt, ok := byLine[lineOf(tc.guardMarker)]
+			if !ok {
+				t.Fatalf("expected %s in targets", tc.guardMarker)
+			}
+			useLn := lineOf(tc.useMarker)
+			wantCol := colOf(useLn, tc.primaryTok)
+			wantAltCol := colOf(useLn, tc.altTok)
+			if len(tgt.postUses) != 1 {
+				t.Fatalf("%s postUses = %+v, want 1 use", tc.guardMarker, tgt.postUses)
+			}
+			got := tgt.postUses[0]
+			if got.line != useLn || got.col != wantCol || got.altCol != wantAltCol {
+				t.Errorf("%s postUse = (line=%d col=%d altCol=%d), want (line=%d col=%d altCol=%d)",
+					tc.guardMarker, got.line, got.col, got.altCol, useLn, wantCol, wantAltCol)
+			}
+		}
+
+		makeOracle := func(mode string) func(nilguard.Config) (*analysis.Analyzer, error) {
+			return func(nilguard.Config) (*analysis.Analyzer, error) {
+				return &analysis.Analyzer{
+					Name: "altcol_oracle_" + mode,
+					Doc:  "oracle anchoring on primary, secondary altCol, or unrelated column",
+					Run: func(pass *analysis.Pass) (any, error) {
+						for _, f := range pass.Files {
+							tf := pass.Fset.File(f.Pos())
+							if tf == nil || filepath.Base(tf.Name()) != "altcol.go" {
+								continue
+							}
+							mutated := make(map[int]bool)
+							ast.Inspect(f, func(n ast.Node) bool {
+								if ifStmt, ok := n.(*ast.IfStmt); ok {
+									if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+										mutated[tf.Line(ifStmt.Pos())] = true
+									}
+								}
+								return true
+							})
+							for _, tc := range cases {
+								if !mutated[lineOf(tc.guardMarker)] {
+									continue
+								}
+								useLn := lineOf(tc.useMarker)
+								var col int
+								switch mode {
+								case "primary":
+									col = colOf(useLn, tc.primaryTok)
+								case "alt":
+									col = colOf(useLn, tc.altTok)
+								case "bad":
+									col = tc.badCol
+								}
+								cat := nilguard.CategoryUnguardedPointer
+								msg := fmt.Sprintf(`unguarded use of pointer %q`, tc.ptrName)
+								if tc.isMap {
+									cat = nilguard.CategoryNilMapWrite
+									msg = fmt.Sprintf(`nil map write on %q`, tc.ptrName)
+								}
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(useLn) + token.Pos(col-1),
+									Category: cat,
+									Message:  msg,
+								})
+							}
+						}
+						return nil, nil
+					},
+				}, nil
+			}
+		}
+
+		for _, mode := range []string{"primary", "alt"} {
+			rep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeOracle(mode))
+			if err != nil {
+				t.Fatalf("runGuardDeletionPackages(%s): %v", mode, err)
+			}
+			if rep.TotalGuards != len(cases) || rep.Detected != len(cases) || rep.Missed != 0 || rep.BaselineConflicts != 0 || rep.Errors != 0 {
+				t.Errorf("mode=%s report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d; results=%+v",
+					mode, rep.TotalGuards, rep.Detected, rep.Missed, rep.BaselineConflicts, rep.Errors, rep.Results)
+			}
+		}
+
+		badRep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true}, makeOracle("bad"))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(bad): %v", err)
+		}
+		if badRep.TotalGuards != len(cases) || badRep.Detected != 0 || badRep.Missed != len(cases) {
+			t.Errorf("mode=bad report = Total:%d Detected:%d Missed:%d, want 0 detected / %d missed",
+				badRep.TotalGuards, badRep.Detected, badRep.Missed, len(cases))
+		}
+	})
+
+	t.Run("Edge cases: cond pairs, goto-loop IIFE, return-vs-panic IIFE caller, and runtime panic ops", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/edge5\n\ngo 1.24\n")
+		reqDir := filepath.Join(dir, "stretchr", "testify", "require")
+		if err := os.MkdirAll(reqDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		writeTestFile(t, filepath.Join(reqDir, "require.go"), `package require
+type TestingT interface{}
+func True(t TestingT, v bool, args ...any) {}
+func False(t TestingT, v bool, args ...any) {}
+`)
+		lines := []string{
+			`package edge5`,
+			``,
+			`import (`,
+			`	"encoding/json"`,
+			`	"log"`,
+			`	"os"`,
+			`	"example.com/edge5/stretchr/testify/require"`,
+			`)`,
+			``,
+			`type T struct{ X int }`,
+			`func (T) ValM() {}`,
+			`type Wrap struct{ P *T }`,
+			`type I interface{ M() }`,
+			`func lookup() *T { return nil }`,
+			`func extCleanup() { _ = os.Stdout }`,
+			`func useInt(int) {}`,
+			`func noop() {}`,
+			``,
+			// Item 1 edge cases: negations, bool-const comparisons, eq/uneq pairs, and testify require inside loops.
+			`func LoopCondEdgeCases(t require.TestingT, cond bool, b []byte, p, q *T) int {`,
+			`	if p == nil { // G:edge-not-eq`,
+			`		return 0`,
+			`	}`,
+			`	sum := 0`,
+			`	for cond {`,
+			`		sum += p.X`,
+			`		if !(p != nil && json.Unmarshal(b, &p) == nil) == false {`,
+			`			if p == q && q != nil {`,
+			`				continue`,
+			`			}`,
+			`			if p != q && q == nil {`,
+			`				continue`,
+			`			}`,
+			`		}`,
+			`		if false && json.Unmarshal(b, &p) != nil {`,
+			`			return 0`,
+			`		}`,
+			`		if true || json.Unmarshal(b, &p) != nil {`,
+			`			continue`,
+			`		}`,
+			`		require.True(t, p != nil && json.Unmarshal(b, &p) == nil, "msg")`,
+			`		require.False(t, p == nil || json.Unmarshal(b, &p) != nil, "msg")`,
+			`	}`,
+			`	return sum`,
+			`}`,
+			``,
+			`func PostCondPairsAndRequire(t require.TestingT, c bool, b []byte, p, q, r *T) int {`,
+			`	if p == nil { // G:post-pairs`,
+			`		return 0`,
+			`	}`,
+			`	if c {`,
+			`		if q == r && q == nil && p != r {`,
+			`			return 0`,
+			`		}`,
+			`		if q == r && q != nil && p == r {`,
+			`			return 0`,
+			`		}`,
+			`		require.False(t, p == nil || json.Unmarshal(b, &p) != nil, "msg")`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			// Item 2 edge cases: goto-labeled for & range loops inside sync IIFE + continue-based back-edge.
+			`func GotoLoopInSyncIIFE(c bool, xs []int) int {`,
+			`	p := &T{X: 1}`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			if c {`,
+			`				goto insideFor`,
+			`			}`,
+			`			continue`,
+			`		insideFor:`,
+			`			defer func() { p = nil }()`,
+			`			p = lookup()`,
+			`			return`,
+			`		}`,
+			`	}()`,
+			`	q := &T{X: 2}`,
+			`	func() {`,
+			`		for range xs {`,
+			`			if c {`,
+			`				goto insideRange`,
+			`			}`,
+			`			continue`,
+			`		insideRange:`,
+			`			defer func() { _ = recover() }()`,
+			`			q = lookup()`,
+			`			return`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:goto-for-iife`,
+			`		return 0`,
+			`	}`,
+			`	if q == nil { // G:goto-range-iife`,
+			`		return 0`,
+			`	}`,
+			`	return p.X + q.X`,
+			`}`,
+			``,
+			`func ContinueLoopRecoverInPostSyncIIFE(p *T, c bool) int {`,
+			`	if p == nil { // G:cont-loop-recover`,
+			`		return 0`,
+			`	}`,
+			`	func() {`,
+			`		for i := 0; i < 2; i++ {`,
+			`			if c {`,
+			`				defer func() { _ = recover() }()`,
+			`				continue`,
+			`			}`,
+			`			if p == nil {`,
+			`				panic("nil")`,
+			`			}`,
+			`			return`,
+			`		}`,
+			`	}()`,
+			`	return p.X`,
+			`}`,
+			``,
+			// Item 3 edge cases: trailing return (reaches caller -> unsupported), trailing unconditional panic (cannot reach caller), param sub-path.
+			`func SyncIIFETrailingReturnVsPanic(p *T, w *Wrap, c bool) int {`,
+			`	func() {`,
+			`		if p == nil { // U:trailing-ret`,
+			`			panic("nil")`,
+			`		}`,
+			`		if c {`,
+			`			return`,
+			`		}`,
+			`		panic("other")`,
+			`	}()`,
+			`	func() {`,
+			`		if p == nil { // NOT:always-panic`,
+			`			panic("nil")`,
+			`		}`,
+			`		panic("always")`,
+			`	}()`,
+			`	func(s *Wrap) {`,
+			`		if s.P == nil { // U:param-subpath`,
+			`			panic("nil")`,
+			`		}`,
+			`	}(w)`,
+			`	return p.X + w.P.X`,
+			`}`,
+			``,
+			// Item 4 edge cases: log.Panic with opaque defer (non-explicit recover) + range-written defer var + diverse runtime panic ops.
+			`func OpaqueDeferLogPanicAndRangeVar(p *T, fnCh chan func()) int {`,
+			`	func() {`,
+			`		defer extCleanup()`,
+			`		if p == nil {`,
+			`			log.Panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	func() {`,
+			`		fn := noop`,
+			`		func() {`,
+			`			for fn = range fnCh {`,
+			`			}`,
+			`		}()`,
+			`		defer fn()`,
+			`		if p == nil {`,
+			`			panic("nil")`,
+			`		}`,
+			`	}()`,
+			`	if p == nil { // G:log-panic-opaque`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func ExplicitRecoverAllRuntimePanicOps(q *T, arr *[2]int, s []int, ch chan int, iface I, m map[any]int, a, b int, anyVal any) int {`,
+			`	var p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 *T`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a / b`,
+			`		p1 = &T{X: 1}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = ([2]int)(s)`,
+			`		p2 = &T{X: 2}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = s[0:1]`,
+			`		p3 = &T{X: 3}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		close(ch)`,
+			`		p4 = &T{X: 4}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		ch <- 1`,
+			`		p5 = &T{X: 5}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = iface.M`,
+			`		p6 = &T{X: 6}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		delete(m, anyVal)`,
+			`		p7 = &T{X: 7}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		for _, v := range arr {`,
+			`			_ = v`,
+			`		}`,
+			`		p8 = &T{X: 8}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		switch q.X {`,
+			`		case 1:`,
+			`		}`,
+			`		p9 = &T{X: 9}`,
+			`	}()`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		switch anyVal.(type) {`,
+			`		case int:`,
+			`		}`,
+			`		go useInt(q.X)`,
+			`		defer useInt(q.X)`,
+			`		_ = q.ValM`,
+			`		p10 = &T{X: 10}`,
+			`	}()`,
+			`	if p1 == nil { // G:rp1`,
+			`		return 0`,
+			`	}`,
+			`	if p2 == nil { // G:rp2`,
+			`		return 0`,
+			`	}`,
+			`	if p3 == nil { // G:rp3`,
+			`		return 0`,
+			`	}`,
+			`	if p4 == nil { // G:rp4`,
+			`		return 0`,
+			`	}`,
+			`	if p5 == nil { // G:rp5`,
+			`		return 0`,
+			`	}`,
+			`	if p6 == nil { // G:rp6`,
+			`		return 0`,
+			`	}`,
+			`	if p7 == nil { // G:rp7`,
+			`		return 0`,
+			`	}`,
+			`	if p8 == nil { // G:rp8`,
+			`		return 0`,
+			`	}`,
+			`	if p9 == nil { // G:rp9`,
+			`		return 0`,
+			`	}`,
+			`	if p10 == nil { // G:rp10`,
+			`		return 0`,
+			`	}`,
+			`	return p1.X + p2.X + p3.X + p4.X + p5.X + p6.X + p7.X + p8.X + p9.X + p10.X`,
+			`}`,
+			``,
+			// Post-guard sync IIFE explicit-recover runtime panic on switch/typeswitch/for/range + const &&/|| + generic/map/conv panics.
+			`func ExplicitRecoverPostAndGeneric[S ~[]int](p, q *T, xs S, s []int, arr *[2]int, m map[any]int, anyVal any, flag bool) int {`,
+			`	if p == nil { // G:rec-post-ctrl`,
+			`		return 0`,
+			`	}`,
+			`	ok1 := true && flag`,
+			`	ok2 := false || !flag`,
+			`	_ = ok1 && ok2`,
+			`	if p == q && (true && flag) && (false || flag) && (q != nil) {`,
+			`		_ = p.X`,
+			`	}`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		switch v := q.X; v {`,
+			`		case 1:`,
+			`			return`,
+			`			_ = v`,
+			`		}`,
+			`		switch v := q.X; anyVal.(type) {`,
+			`		case int:`,
+			`			_ = v`,
+			`		}`,
+			`		for i := q.X; i < 1; i++ {`,
+			`			_ = xs[0]`,
+			`			_ = m[anyVal]`,
+			`			_ = (*[2]int)(s)`,
+			`		}`,
+			`		for _, v := range arr {`,
+			`			_ = v`,
+			`		}`,
+			`		p = &T{X: 1}`,
+			`	}()`,
+			`	for flag {`,
+			`		if p == q && useBool() && q != nil {`,
+			`			break`,
+			`		}`,
+			`	}`,
+			`	if p == q && useBool() && q != nil {`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			`func useBool() bool { return false }`,
+		}
+		writeTestFile(t, filepath.Join(dir, "edge5.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		targets, inelig, unsupported, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		byLine := make(map[int]guardTarget, len(targets))
+		for _, tgt := range targets {
+			byLine[tgt.site.Line] = tgt
+		}
+		ineligByLine := make(map[int]string, len(inelig))
+		for _, ig := range inelig {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+
+		for _, m := range []string{
+			"G:goto-for-iife",
+			"G:goto-range-iife",
+			"G:cont-loop-recover",
+			"G:log-panic-opaque",
+			"G:rec-post-ctrl",
+			"G:rp1", "G:rp2", "G:rp3", "G:rp4", "G:rp5", "G:rp6", "G:rp7", "G:rp8", "G:rp9", "G:rp10",
+		} {
+			ln := lineOf(m)
+			if _, ok := byLine[ln]; !ok {
+				t.Errorf("expected %s (line %d) to be Eligible; inelig=%q", m, ln, ineligByLine[ln])
+			}
+		}
+		if tgt, ok := byLine[lineOf("G:post-pairs")]; !ok || !tgt.allPostUsesInvalidated() {
+			t.Errorf("G:post-pairs expected invalidated=true; ok=%v tgt=%+v", ok, tgt)
+		}
+		// 4 sync-iife-caller-use guards: ContinueLoopRecoverInPostSyncIIFE, U:trailing-ret, U:param-subpath,
+		// and OpaqueDeferLogPanicAndRangeVar's panic guard (NOT:always-panic cannot reach caller; log.Panic is non-return-exit).
+		if got := unsupported[unsupportedSyncIIFECallerUse]; got != 4 {
+			t.Errorf("unsupported[%s] = %d, want 4 (all=%v)", unsupportedSyncIIFECallerUse, got, unsupported)
+		}
+		if got := unsupported["non-return-exit"]; got != 1 {
+			t.Errorf("unsupported[non-return-exit] = %d, want 1 (all=%v)", got, unsupported)
 		}
 	})
 }
