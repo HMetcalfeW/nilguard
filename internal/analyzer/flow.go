@@ -168,30 +168,21 @@ type funcFlowResult struct {
 	childKills *enclosingKillSummary
 }
 
-// checkFuncWithCache runs the flow-sensitive forward must-non-nil Kildall
-// fixpoint analysis on a single function body, propagating enclosing kill
-// summaries into nested FuncLits while skipping CFG construction when no
-// tracked pointer dereferences exist.
-func checkFuncWithCache(
+func newFuncFlow(
 	pass *analysis.Pass,
-	body *ast.BlockStmt,
+	info *types.Info,
 	cfgOpts Config,
 	noLint *noLintIndex,
 	fileIndex map[string]bool,
 	inCgoFile bool,
 	typeCaches *flowTypeCaches,
-	enclosing *enclosingKillSummary,
-) funcFlowResult {
-	if body == nil || pass == nil || pass.TypesInfo == nil {
-		return funcFlowResult{}
-	}
+) *funcFlow {
 	if typeCaches == nil {
 		typeCaches = newFlowTypeCaches()
 	}
-
-	f := &funcFlow{
+	return &funcFlow{
 		pass:                  pass,
-		info:                  pass.TypesInfo,
+		info:                  info,
 		cfg:                   cfgOpts,
 		noLint:                noLint,
 		fileIndex:             fileIndex,
@@ -229,6 +220,33 @@ func checkFuncWithCache(
 		emitted:               make(map[emittedKey]bool),
 		emittedPluginLine:     make(map[emittedLineKey]bool),
 	}
+}
+
+func (f *funcFlow) newChildFuncFlow() *funcFlow {
+	sub := newFuncFlow(f.pass, f.info, f.cfg, f.noLint, f.fileIndex, f.inCgoFile, f.typeCaches)
+	sub.iifeDepth = f.iifeDepth + 1
+	return sub
+}
+
+// checkFuncWithCache runs the flow-sensitive forward must-non-nil Kildall
+// fixpoint analysis on a single function body, propagating enclosing kill
+// summaries into nested FuncLits while skipping CFG construction when no
+// tracked pointer dereferences exist.
+func checkFuncWithCache(
+	pass *analysis.Pass,
+	body *ast.BlockStmt,
+	cfgOpts Config,
+	noLint *noLintIndex,
+	fileIndex map[string]bool,
+	inCgoFile bool,
+	typeCaches *flowTypeCaches,
+	enclosing *enclosingKillSummary,
+) funcFlowResult {
+	if body == nil || pass == nil || pass.TypesInfo == nil {
+		return funcFlowResult{}
+	}
+
+	f := newFuncFlow(pass, pass.TypesInfo, cfgOpts, noLint, fileIndex, inCgoFile, typeCaches)
 
 	if enclosing != nil {
 		for _, obj := range enclosing.addrTakenObjs {
@@ -1010,77 +1028,23 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 	}
 
 	for _, n := range blk.Nodes {
-		if expr, ok := n.(ast.Expr); ok && f.rangeKeyVal[expr] {
-			continue
-		}
-		if stmt, ok := n.(ast.Stmt); ok && f.selectComms[stmt] {
-			switch s := stmt.(type) {
-			case *ast.AssignStmt:
-				for _, r := range s.Rhs {
-					addExprMutations(r)
+		f.visitNodeEffects(n, nodeEffectsVisitor{
+			includeGoCall: true,
+			onWriteIdent: func(id *ast.Ident) bool {
+				addObj(f.info.ObjectOf(id))
+				return true
+			},
+			onWriteStar: func(star *ast.StarExpr) bool {
+				if len(f.addrTakenObjs) > 0 {
+					f.forEachStarWriteTarget(star, addObj)
 				}
-			case *ast.SendStmt:
-				addExprMutations(s.Chan)
-				addExprMutations(s.Value)
-			case *ast.ExprStmt:
-				addExprMutations(s.X)
-			}
-			continue
-		}
-		switch s := n.(type) {
-		case *ast.AssignStmt:
-			if s.Tok == token.ASSIGN || s.Tok == token.DEFINE {
-				for _, l := range s.Lhs {
-					if id := baseIdentOf(l); id != nil && id.Name != "_" {
-						addObj(f.info.ObjectOf(id))
-					}
-					if star, isStar := unwrapParen(l).(*ast.StarExpr); isStar && len(f.addrTakenObjs) > 0 {
-						f.forEachStarWriteTarget(star, addObj)
-					}
-				}
-			}
-			for _, l := range s.Lhs {
-				addExprMutations(l)
-			}
-			for _, r := range s.Rhs {
-				addExprMutations(r)
-			}
-		case *ast.ValueSpec:
-			for _, name := range s.Names {
-				if name.Name != "_" {
-					addObj(f.info.ObjectOf(name))
-				}
-			}
-			for _, v := range s.Values {
-				addExprMutations(v)
-			}
-		case *ast.DeferStmt:
-			if s.Call != nil {
-				if _, isLit := unwrapParen(s.Call.Fun).(*ast.FuncLit); !isLit {
-					addExprMutations(s.Call.Fun)
-				}
-				for _, arg := range s.Call.Args {
-					if _, isLit := unwrapParen(arg).(*ast.FuncLit); !isLit {
-						addExprMutations(arg)
-					}
-				}
-			}
-		case *ast.ExprStmt:
-			addExprMutations(s.X)
-		case *ast.SendStmt:
-			addExprMutations(s.Chan)
-			addExprMutations(s.Value)
-		case *ast.IncDecStmt:
-			addExprMutations(s.X)
-		case *ast.GoStmt:
-			addExprMutations(s.Call)
-		case *ast.ReturnStmt:
-			for _, r := range s.Results {
-				addExprMutations(r)
-			}
-		case ast.Expr:
-			addExprMutations(s)
-		}
+				return true
+			},
+			onExpr: func(expr ast.Expr) bool {
+				addExprMutations(expr)
+				return true
+			},
+		})
 	}
 	return out
 }
@@ -3060,118 +3024,163 @@ func (f *funcFlow) targetWritesObj(target ast.Expr, obj types.Object) bool {
 	return f.exprCanMutateObj(target, obj)
 }
 
+type nodeEffectsVisitor struct {
+	// includeGoCall visits GoStmt.Call as a call expression (including its
+	// asynchronous body/effects) instead of only its synchronously evaluated
+	// callee and arguments.
+	includeGoCall bool
+	onWriteIdent  func(*ast.Ident) bool
+	onWriteStar   func(*ast.StarExpr) bool
+	onExpr        func(ast.Expr) bool
+}
+
+// visitNodeEffects walks the direct write targets and evaluated expressions of
+// a CFG block node, stopping early if any callback returns false.
+func (f *funcFlow) visitNodeEffects(n ast.Node, v nodeEffectsVisitor) bool {
+	if n == nil {
+		return true
+	}
+	if expr, ok := n.(ast.Expr); ok && f.rangeKeyVal[expr] {
+		return true
+	}
+	visitExpr := func(expr ast.Expr) bool {
+		if v.onExpr == nil {
+			return true
+		}
+		return v.onExpr(expr)
+	}
+	if stmt, ok := n.(ast.Stmt); ok && f.selectComms[stmt] {
+		switch s := stmt.(type) {
+		case *ast.AssignStmt:
+			for _, r := range s.Rhs {
+				if !visitExpr(r) {
+					return false
+				}
+			}
+		case *ast.SendStmt:
+			return visitExpr(s.Chan) && visitExpr(s.Value)
+		case *ast.ExprStmt:
+			return visitExpr(s.X)
+		}
+		return true
+	}
+	switch s := n.(type) {
+	case *ast.AssignStmt:
+		if s.Tok == token.ASSIGN || s.Tok == token.DEFINE {
+			for _, l := range s.Lhs {
+				if v.onWriteIdent != nil {
+					if id := baseIdentOf(l); id != nil && id.Name != "_" && !v.onWriteIdent(id) {
+						return false
+					}
+				}
+				if v.onWriteStar != nil {
+					if star, isStar := unwrapParen(l).(*ast.StarExpr); isStar && !v.onWriteStar(star) {
+						return false
+					}
+				}
+			}
+		}
+		for _, r := range s.Rhs {
+			if !visitExpr(r) {
+				return false
+			}
+		}
+		for _, l := range s.Lhs {
+			if !visitExpr(l) {
+				return false
+			}
+		}
+	case *ast.ValueSpec:
+		if v.onWriteIdent != nil {
+			for _, name := range s.Names {
+				if name != nil && name.Name != "_" && !v.onWriteIdent(name) {
+					return false
+				}
+			}
+		}
+		for _, val := range s.Values {
+			if !visitExpr(val) {
+				return false
+			}
+		}
+	case *ast.ExprStmt:
+		return visitExpr(s.X)
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			if !visitExpr(r) {
+				return false
+			}
+		}
+	case *ast.SendStmt:
+		return visitExpr(s.Chan) && visitExpr(s.Value)
+	case *ast.IncDecStmt:
+		return visitExpr(s.X)
+	case *ast.GoStmt:
+		if s.Call == nil {
+			return true
+		}
+		if v.includeGoCall {
+			return visitExpr(s.Call)
+		}
+		if _, isLit := unwrapParen(s.Call.Fun).(*ast.FuncLit); !isLit && !visitExpr(s.Call.Fun) {
+			return false
+		}
+		for _, arg := range s.Call.Args {
+			if !visitExpr(arg) {
+				return false
+			}
+		}
+	case *ast.DeferStmt:
+		if s.Call == nil {
+			return true
+		}
+		if _, isLit := unwrapParen(s.Call.Fun).(*ast.FuncLit); !isLit && !visitExpr(s.Call.Fun) {
+			return false
+		}
+		for _, arg := range s.Call.Args {
+			if _, isLit := unwrapParen(arg).(*ast.FuncLit); isLit {
+				continue
+			}
+			if !visitExpr(arg) {
+				return false
+			}
+		}
+	case ast.Expr:
+		return visitExpr(s)
+	}
+	return true
+}
+
 func (f *funcFlow) nodeWritesObj(blk *cfg.Block, nodeIdx int, obj types.Object) bool {
 	if nodeIdx < 0 || nodeIdx >= len(blk.Nodes) {
 		return false
 	}
-	n := blk.Nodes[nodeIdx]
-	if expr, ok := n.(ast.Expr); ok && f.rangeKeyVal[expr] {
-		return false
-	}
-	if stmt, ok := n.(ast.Stmt); ok && f.selectComms[stmt] {
-		return f.selectCommWritesObj(stmt, obj)
-	}
-	switch s := n.(type) {
-	case *ast.AssignStmt:
-		return f.assignWritesObj(s, obj)
-	case *ast.ValueSpec:
-		return f.valueSpecWritesObj(s, obj)
-	case *ast.DeferStmt:
-		return f.deferWritesObj(s, obj)
-	case *ast.ExprStmt:
-		return f.exprCanMutateObj(s.X, obj)
-	case *ast.SendStmt:
-		return f.exprCanMutateObj(s.Chan, obj) || f.exprCanMutateObj(s.Value, obj)
-	case *ast.IncDecStmt:
-		return f.exprCanMutateObj(s.X, obj)
-	case *ast.GoStmt:
-		return f.exprCanMutateObj(s.Call, obj)
-	case *ast.ReturnStmt:
-		for _, r := range s.Results {
-			if f.exprCanMutateObj(r, obj) {
-				return true
+	written := false
+	f.visitNodeEffects(blk.Nodes[nodeIdx], nodeEffectsVisitor{
+		includeGoCall: true,
+		onWriteIdent: func(id *ast.Ident) bool {
+			if f.info.ObjectOf(id) == obj {
+				written = true
+				return false
 			}
-		}
-		return false
-	case ast.Expr:
-		return f.exprCanMutateObj(s, obj)
-	default:
-		return false
-	}
-}
-
-func (f *funcFlow) selectCommWritesObj(stmt ast.Stmt, obj types.Object) bool {
-	switch s := stmt.(type) {
-	case *ast.AssignStmt:
-		for _, r := range s.Rhs {
-			if f.exprCanMutateObj(r, obj) {
-				return true
+			return true
+		},
+		onWriteStar: func(star *ast.StarExpr) bool {
+			if f.addrTakenSet[obj] && f.starWriteMayMutateObj(star, obj) {
+				written = true
+				return false
 			}
-		}
-	case *ast.SendStmt:
-		return f.exprCanMutateObj(s.Chan, obj) || f.exprCanMutateObj(s.Value, obj)
-	case *ast.ExprStmt:
-		return f.exprCanMutateObj(s.X, obj)
-	}
-	return false
-}
-
-func (f *funcFlow) assignWritesObj(s *ast.AssignStmt, obj types.Object) bool {
-	if s.Tok == token.ASSIGN || s.Tok == token.DEFINE {
-		for _, l := range s.Lhs {
-			if id := baseIdentOf(l); id != nil && id.Name != "_" && f.info.ObjectOf(id) == obj {
-				return true
+			return true
+		},
+		onExpr: func(expr ast.Expr) bool {
+			if f.exprCanMutateObj(expr, obj) {
+				written = true
+				return false
 			}
-			if star, isStar := unwrapParen(l).(*ast.StarExpr); isStar && f.addrTakenSet[obj] {
-				if f.starWriteMayMutateObj(star, obj) {
-					return true
-				}
-			}
-		}
-	}
-	for _, l := range s.Lhs {
-		if f.exprCanMutateObj(l, obj) {
 			return true
-		}
-	}
-	for _, r := range s.Rhs {
-		if f.exprCanMutateObj(r, obj) {
-			return true
-		}
-	}
-	return false
-}
-
-func (f *funcFlow) valueSpecWritesObj(s *ast.ValueSpec, obj types.Object) bool {
-	for _, name := range s.Names {
-		if name.Name != "_" && f.info.ObjectOf(name) == obj {
-			return true
-		}
-	}
-	for _, v := range s.Values {
-		if f.exprCanMutateObj(v, obj) {
-			return true
-		}
-	}
-	return false
-}
-
-func (f *funcFlow) deferWritesObj(s *ast.DeferStmt, obj types.Object) bool {
-	if s.Call == nil {
-		return false
-	}
-	if _, isLit := unwrapParen(s.Call.Fun).(*ast.FuncLit); !isLit && f.exprCanMutateObj(s.Call.Fun, obj) {
-		return true
-	}
-	for _, arg := range s.Call.Args {
-		if _, isLit := unwrapParen(arg).(*ast.FuncLit); isLit {
-			continue
-		}
-		if f.exprCanMutateObj(arg, obj) {
-			return true
-		}
-	}
-	return false
+		},
+	})
+	return written
 }
 
 func (f *funcFlow) nodeHasNilCheck(blk *cfg.Block, nodeIdx int, obj types.Object) bool {

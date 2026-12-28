@@ -1385,3 +1385,105 @@ func explicitRecoverMapLitAndArrayPtrRange[AP ArrPtrConstraint](
 	}
 	runFlowPackageBothModes(t, files, "evalpostargs")
 }
+
+func TestSameSlotUnsequencedBinaryOperands(t *testing.T) {
+	files := map[string]string{
+		"sameslot/sameslot.go": `package sameslot
+
+type S struct{ X, Y int }
+
+func resetInt(_ **S) int { return 0 }
+func pureFunc() int      { return 1 }
+func idInt(v int) int    { return v }
+func useInt(_ int)       {}
+
+func assignRHSSameSlotUnsequencedInit() {
+	var p1 *S
+	x1 := p1.X + func() int { p1 = &S{}; return 0 }() // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = x1
+	_ = p1.Y
+
+	var p2 *S
+	x2 := func() int { p2 = &S{}; return 0 }() + p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = x2
+	_ = p2.Y
+}
+
+func callArgSameSlotUnsequencedInit() {
+	var p1 *S
+	useInt(p1.X + func() int { p1 = &S{}; return 0 }()) // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.Y
+
+	var p2 *S
+	useInt(func() int { p2 = &S{}; return 0 }() + p2.X) // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.Y
+}
+
+func assignRHSSameSlotUnsequencedKill(q1, q2, q3 *S) {
+	if q1 == nil || q2 == nil || q3 == nil {
+		return
+	}
+	x1 := q1.X + resetInt(&q1) // want "pointer \"q1\" has a nil check that may not cover this use"
+	_ = x1
+	_ = q1.Y // want "pointer \"q1\" has a nil check that may not cover this use"
+
+	x2 := resetInt(&q2) + q2.X // want "pointer \"q2\" has a nil check that may not cover this use"
+	_ = x2
+	_ = q2.Y // want "pointer \"q2\" has a nil check that may not cover this use"
+
+	_ = q3.X + resetInt(&q3) // want "pointer \"q3\" has a nil check that may not cover this use"
+	_ = q3.Y                 // want "pointer \"q3\" has a nil check that may not cover this use"
+}
+
+func callArgSameSlotUnsequencedKill(q1, q2 *S) {
+	if q1 == nil || q2 == nil {
+		return
+	}
+	useInt(q1.X + resetInt(&q1)) // want "pointer \"q1\" has a nil check that may not cover this use"
+	_ = q1.Y                     // want "pointer \"q1\" has a nil check that may not cover this use"
+
+	useInt(resetInt(&q2) + q2.X) // want "pointer \"q2\" has a nil check that may not cover this use"
+	_ = q2.Y                     // want "pointer \"q2\" has a nil check that may not cover this use"
+}
+
+func sameSlotSequencedNegativeControls(s4, s5, s6 *S) {
+	var s1 *S
+	if func() bool { s1 = &S{}; return true }() && s1.X > 0 {
+		_ = s1.Y
+	}
+
+	var s2 *S
+	ok := func() bool { s2 = &S{}; return true }() && s2.X > 0
+	_ = ok
+	_ = s2.Y
+
+	var s3 *S
+	x3 := func() int { s3 = &S{}; return s3.X }()
+	_ = x3
+	_ = s3.Y
+
+	if s4 != nil {
+		x4 := s4.X + pureFunc()
+		_ = x4
+		_ = s4.Y
+	}
+
+	if s5 != nil {
+		x5 := idInt(s5.X)
+		_ = x5
+		_ = s5.Y
+	}
+
+	if s6 != nil {
+		_ = s6.X > 0 && resetInt(&s6) > 0
+	}
+
+	var s7 *S
+	if func() bool { s7 = &S{}; return false }() || s7.X > 0 {
+		_ = s7.Y
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "sameslot")
+}

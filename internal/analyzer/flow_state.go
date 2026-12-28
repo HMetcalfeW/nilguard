@@ -1606,27 +1606,38 @@ func (f *funcFlow) canHoldClosure(t types.Type) bool {
 	if cached, ok := f.closureTypeCache[t]; ok {
 		return cached
 	}
-	res := typeCanHoldClosure(t, f.curPkg())
+	res := typeCanHoldClosure(t)
 	f.closureTypeCache[t] = res
 	return res
 }
 
-// typeCanHoldClosure reports whether a value of type t can store or be a
-// function closure (directly, via a non-error interface, a type parameter, or
-// recursively through accessible composite types). Unexported struct fields of
-// foreign packages are skipped so opaque stdlib handles (e.g. *os.File,
-// *log.Logger, database handles) are not treated as closure holders. Basic
-// types, plain error, and testing harness types return false.
-func typeCanHoldClosure(t types.Type, curPkg *types.Package) bool {
-	return typeCanHoldClosureVisited(t, curPkg, nil)
+// isTestingHarnessType reports whether t is a testing package harness receiver
+// or helper type (*testing.T, *testing.B, *testing.F, *testing.M, *testing.PB,
+// testing.TB, or testing.common) exempt from closure and address-holder taint.
+func isTestingHarnessType(t types.Type) bool {
+	if isTestingReceiverType(t) {
+		return true
+	}
+	pkg, name := namedTypePkgAndName(t)
+	return pkg == "testing" && (name == "M" || name == "PB")
 }
 
-func typeCanHoldClosureVisited(t types.Type, curPkg *types.Package, visited map[*types.Named]bool) bool {
+// typeCanHoldClosure reports whether a value of type t can store or be a
+// function closure (directly, via a non-error interface, a type parameter, or
+// recursively through composite types including unexported struct fields from
+// other packages such as *http.ServeMux). Basic types, plain error, structs
+// without any reachable closure-capable field (such as *os.File), and testing
+// harness types return false.
+func typeCanHoldClosure(t types.Type) bool {
+	return typeCanHoldClosureVisited(t, nil)
+}
+
+func typeCanHoldClosureVisited(t types.Type, visited map[*types.Named]bool) bool {
 	if t == nil {
 		return false
 	}
 	t = types.Unalias(t)
-	if types.Identical(t, errorType) || isTestingReceiverType(t) {
+	if types.Identical(t, errorType) || isTestingHarnessType(t) {
 		return false
 	}
 	switch u := t.(type) {
@@ -1635,29 +1646,25 @@ func typeCanHoldClosureVisited(t types.Type, curPkg *types.Package, visited map[
 	case *types.Signature, *types.Interface, *types.TypeParam:
 		return true
 	case *types.Pointer:
-		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
+		return typeCanHoldClosureVisited(u.Elem(), visited)
 	case *types.Slice:
-		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
+		return typeCanHoldClosureVisited(u.Elem(), visited)
 	case *types.Array:
-		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
+		return typeCanHoldClosureVisited(u.Elem(), visited)
 	case *types.Chan:
-		return typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
+		return typeCanHoldClosureVisited(u.Elem(), visited)
 	case *types.Map:
-		return typeCanHoldClosureVisited(u.Key(), curPkg, visited) || typeCanHoldClosureVisited(u.Elem(), curPkg, visited)
+		return typeCanHoldClosureVisited(u.Key(), visited) || typeCanHoldClosureVisited(u.Elem(), visited)
 	case *types.Struct:
 		for i := range u.NumFields() {
-			field := u.Field(i)
-			if !field.Exported() && curPkg != nil && field.Pkg() != curPkg {
-				continue
-			}
-			if typeCanHoldClosureVisited(field.Type(), curPkg, visited) {
+			if typeCanHoldClosureVisited(u.Field(i).Type(), visited) {
 				return true
 			}
 		}
 		return false
 	case *types.Tuple:
 		for i := range u.Len() {
-			if typeCanHoldClosureVisited(u.At(i).Type(), curPkg, visited) {
+			if typeCanHoldClosureVisited(u.At(i).Type(), visited) {
 				return true
 			}
 		}
@@ -1670,7 +1677,7 @@ func typeCanHoldClosureVisited(t types.Type, curPkg *types.Package, visited map[
 			visited = make(map[*types.Named]bool)
 		}
 		visited[u] = true
-		return typeCanHoldClosureVisited(u.Underlying(), curPkg, visited)
+		return typeCanHoldClosureVisited(u.Underlying(), visited)
 	default:
 		return false
 	}
@@ -1725,7 +1732,7 @@ func typeHasMutableAddrContainerVisited(t types.Type, curPkg *types.Package, vis
 		return false
 	}
 	t = types.Unalias(t)
-	if types.Identical(t, errorType) || isTestingReceiverType(t) {
+	if types.Identical(t, errorType) || isTestingHarnessType(t) {
 		return false
 	}
 	switch u := t.(type) {
@@ -1780,7 +1787,7 @@ func typeCanHoldAddrVisited(t types.Type, curPkg *types.Package, visited map[*ty
 		return false
 	}
 	t = types.Unalias(t)
-	if types.Identical(t, errorType) || isTestingReceiverType(t) {
+	if types.Identical(t, errorType) || isTestingHarnessType(t) {
 		return false
 	}
 	switch u := t.(type) {
@@ -1854,7 +1861,7 @@ func typeMayContainPtrToVisited(t, target types.Type, curPkg *types.Package, vis
 		return false
 	}
 	t = types.Unalias(t)
-	if isTestingReceiverType(t) {
+	if isTestingHarnessType(t) {
 		return false
 	}
 	switch u := t.(type) {

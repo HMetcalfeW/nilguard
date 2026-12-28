@@ -1284,3 +1284,356 @@ func recordLitAliasesAndUnsafeFallback(b []byte, n int) {
 	}
 	runFlowPackageBothModes(t, files, "closureparityedge")
 }
+
+func TestForeignOpaqueReceiverAndBuilderClosureTaint(t *testing.T) {
+	files := map[string]string{
+		"extserver/extserver.go": `package extserver
+
+type RemoteServer struct {
+	onReset func()
+}
+
+func NewRemoteServer(fn func()) *RemoteServer {
+	return &RemoteServer{onReset: fn}
+}
+
+func (s *RemoteServer) Reset() {
+	if s != nil && s.onReset != nil {
+		s.onReset()
+	}
+}
+`,
+		"extbuilder/extbuilder.go": `package extbuilder
+
+import "extserver"
+
+type Builder struct {
+	onReset func()
+}
+
+type Server struct {
+	onReset func()
+}
+
+type Config struct {
+	Host string
+}
+
+func (c *Config) Validate() {}
+
+type Resetter interface {
+	Reset()
+}
+
+func NewBuilder() *Builder { return &Builder{} }
+
+func (b *Builder) OnReset(fn func()) *Builder {
+	if b != nil {
+		b.onReset = fn
+	}
+	return b
+}
+
+func (b *Builder) WithTimeout(_ int) *Builder { return b }
+
+func (b *Builder) Build() *Server {
+	if b == nil {
+		return &Server{}
+	}
+	return &Server{onReset: b.onReset}
+}
+
+func (b *Builder) BuildRemote() *extserver.RemoteServer {
+	if b == nil {
+		return extserver.NewRemoteServer(nil)
+	}
+	return extserver.NewRemoteServer(b.onReset)
+}
+
+func (b *Builder) BuildErr() (*Server, error) {
+	return b.Build(), nil
+}
+
+func (b *Builder) BuildIface() Resetter {
+	return b.Build()
+}
+
+func (b *Builder) Count() int      { return 0 }
+func (b *Builder) Err() error      { return nil }
+func (b *Builder) Config() *Config { return &Config{} }
+
+func (s *Server) Reset() {
+	if s != nil && s.onReset != nil {
+		s.onReset()
+	}
+}
+`,
+		"foreignclosure/foreignclosure.go": `package foreignclosure
+
+import (
+	"extbuilder"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+type S struct{ X int }
+
+type LocalBuilder struct {
+	onReset func()
+}
+
+type LocalServer struct {
+	onReset func()
+}
+
+type LocalConfig struct {
+	Host string
+}
+
+func (c *LocalConfig) Validate() {}
+
+func NewLocalBuilder() *LocalBuilder { return &LocalBuilder{} }
+
+func (b *LocalBuilder) OnReset(fn func()) *LocalBuilder {
+	if b != nil {
+		b.onReset = fn
+	}
+	return b
+}
+
+func (b *LocalBuilder) WithTimeout(_ int) *LocalBuilder { return b }
+
+func (b *LocalBuilder) Build() *LocalServer {
+	if b == nil {
+		return &LocalServer{}
+	}
+	return &LocalServer{onReset: b.onReset}
+}
+
+func (b *LocalBuilder) Count() int           { return 0 }
+func (b *LocalBuilder) Err() error           { return nil }
+func (b *LocalBuilder) Config() *LocalConfig { return &LocalConfig{} }
+
+func (s *LocalServer) Reset() {
+	if s != nil && s.onReset != nil {
+		s.onReset()
+	}
+}
+
+// --- 1(a): foreign-package opaque receiver (*http.ServeMux) ---
+
+func httpServeMuxHandleFuncKillsNG001(w http.ResponseWriter, r *http.Request) {
+	var p *S
+	mux := http.NewServeMux()
+	if mux == nil {
+		return
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { p = nil })
+	p = &S{}
+	mux.ServeHTTP(w, r)
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+func httpServeMuxHandleFuncKillsNG004(p *S, w http.ResponseWriter, r *http.Request) {
+	if p == nil {
+		return
+	}
+	mux := http.NewServeMux()
+	if mux == nil {
+		return
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { p = nil })
+	p = &S{}
+	mux.ServeHTTP(w, r)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func httpServeMuxHandleAndInterfaceAliasKills(p *S, w http.ResponseWriter, r *http.Request) {
+	if p == nil {
+		return
+	}
+	mux := &http.ServeMux{}
+	var h http.Handler = mux
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { p = nil }))
+	p = &S{}
+	h.ServeHTTP(w, r)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func httptestClientKillsOnSubsequentGet(p *S) {
+	if p == nil {
+		return
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		p = nil
+	}))
+	if srv == nil {
+		return
+	}
+	c := srv.Client()
+	if c == nil {
+		return
+	}
+	p = &S{}
+	_, _ = c.Get(srv.URL)
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+// --- 1(b): same-package Builder -> Server ---
+
+func samePkgBuilderToServerChainedAndNamed(p1, p2, p3 *S) {
+	if p1 == nil || p2 == nil || p3 == nil {
+		return
+	}
+	b := &LocalBuilder{}
+	srv1 := b.OnReset(func() { p1 = nil }).Build()
+	if srv1 == nil {
+		return
+	}
+	p1 = &S{}
+	srv1.Reset()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Chained call without intermediate Builder variable.
+	srv2 := NewLocalBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build()
+	if srv2 == nil {
+		return
+	}
+	p2 = &S{}
+	srv2.Reset()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Separate statements: taint builder, then build server.
+	b3 := &LocalBuilder{}
+	b3.OnReset(func() { p3 = nil })
+	srv3 := b3.Build()
+	if srv3 == nil {
+		return
+	}
+	p3 = &S{}
+	srv3.Reset()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+}
+
+func samePkgBuilderToServerNG001() {
+	var p *S
+	b := &LocalBuilder{}
+	srv := b.OnReset(func() { p = nil }).Build()
+	if srv == nil {
+		return
+	}
+	p = &S{}
+	srv.Reset()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+}
+
+// --- 1(b): cross-package Builder -> Server ---
+
+func crossPkgBuilderToServerVariants(p1, p2, p3, p4, p5, p6 *S) {
+	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil {
+		return
+	}
+	b1 := extbuilder.NewBuilder()
+	if b1 == nil {
+		return
+	}
+	srv1 := b1.OnReset(func() { p1 = nil }).Build()
+	if srv1 == nil {
+		return
+	}
+	p1 = &S{}
+	srv1.Reset()
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Chained cross-package call without intermediate Builder variable.
+	srv2 := extbuilder.NewBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build()
+	if srv2 == nil {
+		return
+	}
+	p2 = &S{}
+	srv2.Reset()
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Separate statements on foreign-package builder.
+	b3 := extbuilder.NewBuilder()
+	if b3 == nil {
+		return
+	}
+	b3.OnReset(func() { p3 = nil })
+	srv3 := b3.Build()
+	if srv3 == nil {
+		return
+	}
+	p3 = &S{}
+	srv3.Reset()
+	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+
+	// Multi-return (*Server, error) and interface Resetter return.
+	srv4, err4 := extbuilder.NewBuilder().OnReset(func() { p4 = nil }).BuildErr()
+	if err4 != nil {
+		return
+	}
+	p4 = &S{}
+	srv4.Reset()
+	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+
+	r5 := extbuilder.NewBuilder().OnReset(func() { p5 = nil }).BuildIface()
+	p5 = &S{}
+	r5.Reset()
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Distinct foreign packages: extbuilder.Builder -> extserver.RemoteServer.
+	srv6 := extbuilder.NewBuilder().OnReset(func() { p6 = nil }).BuildRemote()
+	if srv6 == nil {
+		return
+	}
+	p6 = &S{}
+	srv6.Reset()
+	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+}
+
+// --- Negative controls: non-holding return types & testing harness exemptions ---
+
+func nonHoldingReturnsAndTestingExemptionsSafe(t *testing.T, p *S) {
+	if p == nil {
+		return
+	}
+	b := extbuilder.NewBuilder()
+	if b == nil {
+		return
+	}
+	n := b.OnReset(func() { p = nil }).Count()
+	err := b.OnReset(func() { p = nil }).Err()
+	cfg := b.OnReset(func() { p = nil }).Config()
+	if cfg == nil {
+		return
+	}
+	p = &S{}
+	_ = n
+	_ = err
+	cfg.Validate()
+	_ = p.X
+
+	lb := &LocalBuilder{}
+	ln := lb.OnReset(func() { p = nil }).Count()
+	lerr := lb.OnReset(func() { p = nil }).Err()
+	lcfg := lb.OnReset(func() { p = nil }).Config()
+	if lcfg == nil {
+		return
+	}
+	p = &S{}
+	_ = ln
+	_ = lerr
+	lcfg.Validate()
+	_ = p.X
+
+	t.Cleanup(func() { p = nil })
+	p = &S{}
+	t.Log("ok")
+	_ = p.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "foreignclosure")
+}

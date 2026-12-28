@@ -59,47 +59,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		return true
 	})
 
-	sub := &funcFlow{
-		pass:                  f.pass,
-		info:                  f.info,
-		cfg:                   f.cfg,
-		noLint:                f.noLint,
-		fileIndex:             f.fileIndex,
-		inCgoFile:             f.inCgoFile,
-		paths:                 newPathTable(),
-		mutVars:               newPathTable(),
-		refKeys:               newHolderKeyTable(),
-		starKeys:              newStarWriteTable(),
-		hasNilCheck:           make(map[types.Object]bool),
-		errorsAsAddrExprs:     make(map[*ast.UnaryExpr]bool),
-		addrTakenSet:          make(map[types.Object]bool),
-		caseToSwitch:          make(map[*ast.CaseClause]*ast.SwitchStmt),
-		caseToTypeSwitch:      make(map[*ast.CaseClause]*ast.TypeSwitchStmt),
-		assignToTypeSwitch:    make(map[ast.Stmt]*ast.TypeSwitchStmt),
-		switchTagMutatedExpr:  make(map[ast.Expr]bool),
-		selectComms:           make(map[ast.Stmt]bool),
-		rangeKeyVal:           make(map[ast.Expr]bool),
-		guaranteedForStmts:    make(map[*ast.ForStmt]bool),
-		guaranteedRangeStmts:  make(map[*ast.RangeStmt]bool),
-		localDefs:             make(map[types.Object]bool),
-		usedVars:              make(map[types.Object]bool),
-		closureMutates:        make(map[*ast.FuncLit]bitSet),
-		closureNonNilWrites:   make(map[*ast.FuncLit]bitSet),
-		closureRefs:           make(map[*ast.FuncLit]bitSet),
-		closureRetRefs:        make(map[*ast.FuncLit]bitSet),
-		closureStarWrites:     make(map[*ast.FuncLit]bitSet),
-		closureWrites:         make(map[*ast.FuncLit]closureWriteMap),
-		closureReturns:        make(map[*ast.FuncLit]holderTaint),
-		closureReturnAddrs:    make(map[*ast.FuncLit]bitSet),
-		closureReturnAddrRefs: make(map[*ast.FuncLit]bitSet),
-		closureTypeCache:      f.closureTypeCache,
-		addrTypeCache:         f.addrTypeCache,
-		mutableAddrTypeCache:  f.mutableAddrTypeCache,
-		typeCaches:            f.typeCaches,
-		iifeDepth:             f.iifeDepth + 1,
-		emitted:               make(map[emittedKey]bool),
-		emittedPluginLine:     make(map[emittedLineKey]bool),
-	}
+	sub := f.newChildFuncFlow()
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}

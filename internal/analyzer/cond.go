@@ -451,9 +451,10 @@ func (f *funcFlow) evalSubExprs(expr ast.Expr, state *flowState, emit bool, reco
 // sequence relative to each other: all calls, channel receives, and binary
 // logical &&/|| run left-to-right in Phase 1, then remaining unsequenced
 // dereferences are checked in Phase 2 against the post-call state. Any nonNil
-// fact newly proved by a Phase-2 dereference at an index earlier than a
-// Phase-1 kill of the same variable is reverted so subsequent statements still
-// observe the kill.
+// fact newly proved by a Phase-2 dereference at an index less than or equal to
+// a Phase-1 kill of the same variable (covering both earlier slots and
+// same-slot unsequenced binary operands) is reverted so subsequent statements
+// still observe the kill.
 func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, emit bool, recorded map[types.Object]bool) {
 	if !state.reachable || len(exprs) == 0 {
 		return
@@ -550,7 +551,10 @@ func hideLaterPhase1Inits(state *flowState, firstInitIdx map[pathID]int, slotIdx
 		return
 	}
 	for pid, initIdx := range firstInitIdx {
-		if initIdx > slotIdx && state.nonNil.has(pid) {
+		// Every deref reached in Phase 2 lies outside all calls, channel
+		// receives, and &&/||, so a Phase-1 init in the same or a later slot
+		// is unsequenced with it and must stay hidden.
+		if initIdx >= slotIdx && state.nonNil.has(pid) {
 			hiddenNN.set(pid)
 			if state.policyTrusted.has(pid) {
 				hiddenPT.set(pid)
@@ -583,7 +587,7 @@ func revertKilledPhase2NonNil(state *flowState, postPhase1NonNil bitSet, lastKil
 		if postPhase1NonNil.has(pid) || !state.nonNil.has(pid) {
 			continue
 		}
-		if provedIdx, ok := provedAtIdx[pid]; ok && provedIdx < killIdx {
+		if provedIdx, ok := provedAtIdx[pid]; ok && provedIdx <= killIdx {
 			state.nonNil.clear(pid)
 			state.policyTrusted.clear(pid)
 		}

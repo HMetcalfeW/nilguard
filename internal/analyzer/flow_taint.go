@@ -3469,7 +3469,7 @@ func (f *funcFlow) walkCallReturnParts(call *ast.CallExpr, visitFun, visitVal fu
 		if sel := f.info.Selections[selExpr]; sel != nil {
 			switch sel.Kind() {
 			case types.MethodVal:
-				if methodReturnInheritsReceiver(f.info.TypeOf(call), sel.Recv()) {
+				if f.methodReturnInheritsReceiver(f.info.TypeOf(call)) {
 					visitVal(selExpr.X)
 				}
 				for _, arg := range call.Args {
@@ -3477,7 +3477,7 @@ func (f *funcFlow) walkCallReturnParts(call *ast.CallExpr, visitFun, visitVal fu
 				}
 				return
 			case types.MethodExpr:
-				if len(call.Args) > 0 && methodReturnInheritsReceiver(f.info.TypeOf(call), sel.Recv()) {
+				if len(call.Args) > 0 && f.methodReturnInheritsReceiver(f.info.TypeOf(call)) {
 					visitVal(call.Args[0])
 				}
 				for i := 1; i < len(call.Args); i++ {
@@ -4001,7 +4001,12 @@ func collectReachableEnclosingRoots(src *enclosingKillSummary, usedVars map[type
 	return roots
 }
 
-func methodReturnInheritsReceiver(retType, recvType types.Type) bool {
+// methodReturnInheritsReceiver reports whether a method call's return type can
+// carry closure taint inherited from its receiver (including builder-to-product
+// returns such as (*Builder).Build() *Server across same or different packages,
+// while excluding primitive scalars, plain error, non-closure-holding structs,
+// and *http.Response values returned from HTTP client requests).
+func (f *funcFlow) methodReturnInheritsReceiver(retType types.Type) bool {
 	if retType == nil {
 		return false
 	}
@@ -4009,15 +4014,10 @@ func methodReturnInheritsReceiver(retType, recvType types.Type) bool {
 		if t == nil {
 			return false
 		}
-		if _, isTP := t.(*types.TypeParam); !isTP {
-			if _, isSig := t.Underlying().(*types.Signature); isSig {
-				return true
-			}
-		}
-		if recvType == nil {
+		if pkg, name := namedTypePkgAndName(t); pkg == "net/http" && name == "Response" {
 			return false
 		}
-		return types.Identical(derefType(t), derefType(recvType))
+		return f.canHoldClosure(t)
 	}
 	if tuple, ok := retType.(*types.Tuple); ok {
 		for i := range tuple.Len() {

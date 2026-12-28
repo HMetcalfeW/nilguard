@@ -798,7 +798,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
 		t.Error("assert helpers should return false/nil for nil")
 	}
-	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil, nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -840,6 +840,10 @@ type OpaqueWithFn struct {
 	fn func()
 }
 
+type OpaquePlain struct {
+	id int
+}
+
 type ExportedWithFn struct {
 	Fn func()
 }
@@ -849,6 +853,7 @@ type ExportedWithFn struct {
 import (
 	"foreign"
 	"log"
+	"net/http"
 	"os"
 	"testing"
 )
@@ -884,12 +889,16 @@ var (
 	vErrAlias   ErrAlias
 	vPlainErr   PlainErr
 	vNamedInt   NamedInt
-	vTestingT   *testing.T
-	vTestingTB  testing.TB
-	vOSFile     *os.File
-	vLogger     *log.Logger
-	vForeignOpq *foreign.OpaqueWithFn
-	vForeignExp *foreign.ExportedWithFn
+	vTestingT     *testing.T
+	vTestingTB    testing.TB
+	vTestingM     *testing.M
+	vTestingPB    *testing.PB
+	vOSFile       *os.File
+	vLogger       *log.Logger
+	vServeMux     *http.ServeMux
+	vForeignOpq   *foreign.OpaqueWithFn
+	vForeignPlain *foreign.OpaquePlain
+	vForeignExp   *foreign.ExportedWithFn
 	vFunc       func()
 	vAny        any
 	vPtrInt     *int
@@ -965,9 +974,13 @@ func genericParam[T any](x T) { _ = x }
 		{name: "named int", typ: varType("vNamedInt"), want: false},
 		{name: "*testing.T", typ: varType("vTestingT"), want: false},
 		{name: "testing.TB", typ: varType("vTestingTB"), want: false},
+		{name: "*testing.M", typ: varType("vTestingM"), want: false},
+		{name: "*testing.PB", typ: varType("vTestingPB"), want: false},
 		{name: "*os.File", typ: varType("vOSFile"), want: false},
-		{name: "*log.Logger", typ: varType("vLogger"), want: false},
-		{name: "foreign unexported func field", typ: varType("vForeignOpq"), want: false},
+		{name: "*log.Logger", typ: varType("vLogger"), want: true},
+		{name: "*http.ServeMux", typ: varType("vServeMux"), want: true},
+		{name: "foreign unexported func field", typ: varType("vForeignOpq"), want: true},
+		{name: "foreign unexported plain field", typ: varType("vForeignPlain"), want: false},
 		{name: "foreign exported func field", typ: varType("vForeignExp"), want: true},
 		{name: "func", typ: varType("vFunc"), want: true},
 		{name: "any", typ: varType("vAny"), want: true},
@@ -992,7 +1005,7 @@ func genericParam[T any](x T) { _ = x }
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := typeCanHoldClosure(tc.typ, pkg); got != tc.want {
+			if got := typeCanHoldClosure(tc.typ); got != tc.want {
 				t.Errorf("typeCanHoldClosure(%v) = %v, want %v", tc.typ, got, tc.want)
 			}
 		})

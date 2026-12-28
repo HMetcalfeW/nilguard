@@ -11,8 +11,9 @@ import (
 )
 
 type S struct {
-	X    int
-	Next *S
+	X     int
+	Ready bool
+	Next  *S
 }
 
 func (s *S) Method()   {}
@@ -1469,4 +1470,26 @@ func directIIFEDeferRecoverVarAndUnknownParam(fn func(), err error) {
 		cfg2 = &S{}
 	}()
 	_ = cfg2.X // want "pointer \"cfg2\" is used in this function but never nil-checked"
+}
+
+// --- F1-01 / F1-11: bool-guard overwritten by call before check (NG004) ---
+
+func other() bool { return false }
+
+func boolGuardOverwrittenByCall(p *S) {
+	valid := p != nil
+	valid = other()
+	if !valid {
+		return
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+}
+
+func compoundBoolGuardOverwrittenByCall(p *S) {
+	ok := p != nil && p.Ready
+	ok = other()
+	if !ok {
+		return
+	}
+	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }

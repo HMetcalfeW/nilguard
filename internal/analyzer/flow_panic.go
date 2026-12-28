@@ -646,72 +646,12 @@ func selectionDerefsEmbeddedPtr(sel *types.Selection) bool {
 }
 
 func (f *funcFlow) forEachEvaluatedNodeExpr(n ast.Node, fn func(ast.Expr)) {
-	if n == nil {
-		return
-	}
-	if expr, ok := n.(ast.Expr); ok && f.rangeKeyVal[expr] {
-		return
-	}
-	if stmt, ok := n.(ast.Stmt); ok && f.selectComms[stmt] {
-		switch s := stmt.(type) {
-		case *ast.AssignStmt:
-			for _, r := range s.Rhs {
-				fn(r)
-			}
-		case *ast.SendStmt:
-			fn(s.Chan)
-			fn(s.Value)
-		case *ast.ExprStmt:
-			fn(s.X)
-		}
-		return
-	}
-	switch s := n.(type) {
-	case *ast.AssignStmt:
-		for _, r := range s.Rhs {
-			fn(r)
-		}
-		for _, l := range s.Lhs {
-			fn(l)
-		}
-	case *ast.ValueSpec:
-		for _, v := range s.Values {
-			fn(v)
-		}
-	case *ast.ExprStmt:
-		fn(s.X)
-	case *ast.ReturnStmt:
-		for _, r := range s.Results {
-			fn(r)
-		}
-	case *ast.SendStmt:
-		fn(s.Chan)
-		fn(s.Value)
-	case *ast.IncDecStmt:
-		fn(s.X)
-	case *ast.GoStmt:
-		if s.Call != nil {
-			if _, isLit := unwrapParen(s.Call.Fun).(*ast.FuncLit); !isLit {
-				fn(s.Call.Fun)
-			}
-			for _, arg := range s.Call.Args {
-				fn(arg)
-			}
-		}
-	case *ast.DeferStmt:
-		if s.Call != nil {
-			if _, isLit := unwrapParen(s.Call.Fun).(*ast.FuncLit); !isLit {
-				fn(s.Call.Fun)
-			}
-			for _, arg := range s.Call.Args {
-				if _, isLit := unwrapParen(arg).(*ast.FuncLit); !isLit {
-					fn(arg)
-				}
-			}
-		}
-	case ast.Expr:
-		fn(s)
-	}
+	f.visitNodeEffects(n, nodeEffectsVisitor{
+		onExpr: func(expr ast.Expr) bool {
+			fn(expr)
+			return true
+		},
+	})
 }
 
 func (f *funcFlow) nodeHasPanickingCall(n ast.Node) bool {
