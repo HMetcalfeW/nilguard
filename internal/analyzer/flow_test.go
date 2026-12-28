@@ -206,9 +206,11 @@ func TestFlowStateLattice(t *testing.T) {
 	mutB.set(1)
 	e1 := flowState{reachable: true}
 	e1.priorNilCheck.set(0)
+	e1.maskedPriorCheck.set(0)
 	e1.addHolderMutates(kOk, mutA)
 	e2 := flowState{reachable: true}
 	e2.priorNilCheck.set(1)
+	e2.maskedPriorCheck.set(1)
 	e2.addHolderMutates(kOk, mutB)
 	e2.setHolderMutates(kErr, mutA)
 	if e1.equal(e2) {
@@ -217,6 +219,9 @@ func TestFlowStateLattice(t *testing.T) {
 	eMerged := meetFlowState(e1, e2)
 	if !eMerged.priorNilCheck.has(0) || !eMerged.priorNilCheck.has(1) {
 		t.Fatalf("meetFlowState should union priorNilCheck, got %+v", eMerged.priorNilCheck)
+	}
+	if !eMerged.maskedPriorCheck.has(0) || !eMerged.maskedPriorCheck.has(1) {
+		t.Fatalf("meetFlowState should union maskedPriorCheck, got %+v", eMerged.maskedPriorCheck)
 	}
 	if !eMerged.holderMutates[kOk].has(0) || !eMerged.holderMutates[kOk].has(1) {
 		t.Fatalf("meetFlowState should union holderMutates[kOk], got %+v", eMerged.holderMutates[kOk])
@@ -9113,5 +9118,598 @@ func TestAdoptIIFEExitStateDropsAllLocalDefs(t *testing.T) {
 	parent.adoptIIFEExitState(exit, sub, nil, nil, &stateNoLocals, nil)
 	if !stateNoLocals.holderMutates[holderKey{root: localSrv1}].has(parentPID) {
 		t.Fatalf("empty localDefs fast path failed to remap holderMutates")
+	}
+}
+
+func TestRev13SurgicalReviewFixes(t *testing.T) {
+	files := map[string]string{
+		"flow1rev13/flow1rev13.go": `package flow1rev13
+
+import (
+	"encoding/json"
+	"log"
+)
+
+type S struct {
+	X    int
+	Next *S
+}
+
+type Config struct {
+	Name string
+}
+
+type ConfigWithAny struct {
+	Name string
+	Meta any
+}
+
+type ConfigBox struct {
+	PP **Config
+}
+
+func (b *ConfigBox) Fill()  {}
+func (b *ConfigBox) Clear() {}
+
+func keep(_ any)                    {}
+func mutatePP(_ **S)                {}
+func mutateConfigPP(_ **Config)     {}
+func getPP() **S                    { return nil }
+func getConfigPP() **Config         { return nil }
+func fillConfigPP(_ ***Config)      {}
+func fillConfigChan(_ chan **Config) {}
+func fillConfigSlice(_ []**Config)  {}
+func lookup(_ **S) *S               { return nil }
+func next() *S                      { return nil }
+func done() bool                    { return false }
+
+// --- Finding 1: Precise address-source resolution in summarizeFuncLit & callCanMutateAnyTargetViaAddr ---
+
+func finding1ClosureLocalAddrClean(b1, b2 []byte) {
+	// Repro 1(a): closure-local &c passed to json.Unmarshal must not kill outer a.
+	var a *Config
+	_ = json.Unmarshal(b1, &a)
+	if a == nil {
+		return
+	}
+	parse := func(b []byte) error {
+		var c *Config
+		return json.Unmarshal(b, &c)
+	}
+	_ = parse(b2)
+	_ = a.Name
+
+	// Nested closure with local &c must also stay clean.
+	outer := func() {
+		var c *Config
+		inner := func(b []byte) error {
+			return json.Unmarshal(b, &c)
+		}
+		_ = inner(b2)
+	}
+	outer()
+	_ = a.Name
+
+	// Closure-local &c where struct has an any field must still stay clean.
+	var a2 *ConfigWithAny
+	_ = json.Unmarshal(b1, &a2)
+	if a2 == nil {
+		return
+	}
+	parseAny := func(b []byte) error {
+		var c *ConfigWithAny
+		return json.Unmarshal(b, &c)
+	}
+	_ = parseAny(b2)
+	_ = a2.Name
+
+	// Distinct outer variable &q must not kill outer a.
+	var q *Config
+	parseQ := func(b []byte) error {
+		return json.Unmarshal(b, &q)
+	}
+	_ = parseQ(b2)
+	_ = a.Name
+
+	// By-value pointer param &c points to the param slot, not outer a.
+	parseValParam := func(c *Config) error {
+		return json.Unmarshal(b2, &c)
+	}
+	_ = parseValParam(a)
+	_ = a.Name
+}
+
+func finding1ClosurePositiveControls(b1, b2 []byte) {
+	// Positive control 1: direct &a inside closure MUST kill a.
+	var a1 *Config
+	_ = json.Unmarshal(b1, &a1)
+	if a1 == nil {
+		return
+	}
+	parse1 := func(b []byte) error {
+		return json.Unmarshal(b, &a1)
+	}
+	_ = parse1(b2)
+	_ = a1.Name // want "pointer \"a1\" has a nil check that may not cover this use"
+
+	// Positive control 2: param dst any aliased to caller arg &a2 MUST kill a2.
+	var a2 *Config
+	_ = json.Unmarshal(b1, &a2)
+	if a2 == nil {
+		return
+	}
+	parse2 := func(dst any) error {
+		return json.Unmarshal(b2, dst)
+	}
+	_ = parse2(&a2)
+	_ = a2.Name // want "pointer \"a2\" has a nil check that may not cover this use"
+
+	// Positive control 2b: param pp **Config called with unknown source MUST kill a3.
+	var a3 *Config
+	_ = json.Unmarshal(b1, &a3)
+	if a3 == nil {
+		return
+	}
+	parse3 := func(pp **Config) {
+		mutateConfigPP(pp)
+	}
+	parse3(getConfigPP())
+	_ = a3.Name // want "pointer \"a3\" has a nil check that may not cover this use"
+
+	// Positive control 3: pp := getConfigPP(); mutateConfigPP(pp) MUST kill a4.
+	var a4 *Config
+	_ = json.Unmarshal(b1, &a4)
+	if a4 == nil {
+		return
+	}
+	parse4 := func() {
+		pp := getConfigPP()
+		mutateConfigPP(pp)
+	}
+	parse4()
+	_ = a4.Name // want "pointer \"a4\" has a nil check that may not cover this use"
+
+	// Positive control 3b: nested closure capturing pp := getConfigPP() and pp := &a.
+	var a5 *Config
+	_ = json.Unmarshal(b1, &a5)
+	if a5 == nil {
+		return
+	}
+	outer5 := func() {
+		pp := getConfigPP()
+		inner := func() {
+			mutateConfigPP(pp)
+		}
+		inner()
+	}
+	outer5()
+	_ = a5.Name // want "pointer \"a5\" has a nil check that may not cover this use"
+
+	var a6 *Config
+	_ = json.Unmarshal(b1, &a6)
+	if a6 == nil {
+		return
+	}
+	outer6 := func() {
+		pp := &a6
+		inner := func() {
+			mutateConfigPP(pp)
+		}
+		inner()
+	}
+	outer6()
+	_ = a6.Name // want "pointer \"a6\" has a nil check that may not cover this use"
+
+	// Positive control 3c: local holder widened via call / channel / slice inside closure.
+	var a7 *Config
+	_ = json.Unmarshal(b1, &a7)
+	if a7 == nil {
+		return
+	}
+	parse7 := func() {
+		var pp **Config
+		fillConfigPP(&pp)
+		mutateConfigPP(pp)
+	}
+	parse7()
+	_ = a7.Name // want "pointer \"a7\" has a nil check that may not cover this use"
+
+	var a8 *Config
+	_ = json.Unmarshal(b1, &a8)
+	if a8 == nil {
+		return
+	}
+	parse8 := func() {
+		ch := make(chan **Config, 1)
+		fillConfigChan(ch)
+		mutateConfigPP(<-ch)
+	}
+	parse8()
+	_ = a8.Name // want "pointer \"a8\" has a nil check that may not cover this use"
+
+	var a9 *Config
+	_ = json.Unmarshal(b1, &a9)
+	if a9 == nil {
+		return
+	}
+	parse9 := func() {
+		xs := make([]**Config, 1)
+		fillConfigSlice(xs)
+		mutateConfigPP(xs[0])
+	}
+	parse9()
+	_ = a9.Name // want "pointer \"a9\" has a nil check that may not cover this use"
+
+	// Nested closure widening an enclosing closure's local pp holder.
+	var a10 *Config
+	_ = json.Unmarshal(b1, &a10)
+	if a10 == nil {
+		return
+	}
+	outer10 := func() {
+		var pp **Config
+		initPP := func() {
+			fillConfigPP(&pp)
+		}
+		initPP()
+		mutateConfigPP(pp)
+	}
+	outer10()
+	_ = a10.Name // want "pointer \"a10\" has a nil check that may not cover this use"
+
+	// Nested closure capturing enclosing closure's **Config parameter.
+	var a11 *Config
+	_ = json.Unmarshal(b1, &a11)
+	if a11 == nil {
+		return
+	}
+	outer11 := func(pp **Config) {
+		inner := func() {
+			mutateConfigPP(pp)
+		}
+		inner()
+	}
+	outer11(getConfigPP())
+	_ = a11.Name // want "pointer \"a11\" has a nil check that may not cover this use"
+
+	// Pointer-receiver method widening a local struct value inside closure.
+	var a12 *Config
+	_ = json.Unmarshal(b1, &a12)
+	if a12 == nil {
+		return
+	}
+	parse12 := func() {
+		var box ConfigBox
+		box.Fill()
+		box.Clear()
+	}
+	parse12()
+	_ = a12.Name // want "pointer \"a12\" has a nil check that may not cover this use"
+}
+
+func finding1PostUseAndSwitchTag(p1, p2, p3, p4, p5, p6 *S, extPP **S) {
+	// Repro 1(b): mutatePP(&q) does not write p1 -> post-use NG004 (not NG001).
+	var q1 *S
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	mutatePP(&q1)
+	if p1 == nil {
+		return
+	}
+	keep(&p1)
+
+	// Local alias qq := &q2 also does not write p2 -> post-use NG004.
+	var q2 *S
+	qq2 := &q2
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	mutatePP(qq2)
+	if p2 == nil {
+		return
+	}
+	keep(&p2)
+
+	// Positive control: unknown extPP can mutate addr-taken p3 -> NG001.
+	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	mutatePP(extPP)
+	if p3 == nil {
+		return
+	}
+	keep(&p3)
+
+	// Positive control: unknown getPP() can mutate addr-taken p4 -> NG001.
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	mutatePP(getPP())
+	if p4 == nil {
+		return
+	}
+	keep(&p4)
+
+	// Repro 1(c): switch case lookup(&q5) cannot mutate addr-taken p5 -> default stays clean.
+	keep(&p5)
+	var q5 *S
+	switch p5 {
+	case lookup(&q5):
+		return
+	case nil:
+		return
+	default:
+		_ = p5.X
+	}
+
+	// Positive control: switch case lookup(getPP()) can mutate addr-taken p6 -> default flags.
+	keep(&p6)
+	switch p6 {
+	case lookup(getPP()):
+		return
+	case nil:
+		return
+	default:
+		_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	}
+}
+
+// --- Finding 2: Ordered *ast.StarExpr kills in parallel assignment ---
+
+func finding2ParallelStarAssign(p2 *S) {
+	// Repro 2(a): p, *pp = &S{}, nil leaves p == nil at runtime -> MUST report.
+	var p1 *S
+	pp1 := &p1
+	p1, *pp1 = &S{}, nil
+	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+
+	// Checked variant -> NG004.
+	if p2 == nil {
+		return
+	}
+	pp2 := &p2
+	p2, *pp2 = &S{}, nil
+	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+
+	// Reverse slot order: *pp, p = nil, &S{} leaves p non-nil -> MUST stay clean.
+	var p3 *S
+	pp3 := &p3
+	*pp3, p3 = nil, &S{}
+	_ = p3.X
+
+	// Rebinding pp in slot 0 while *pp writes original p in slot 1:
+	// Go evaluates LHS pp before any LHS store, so *pp overwrites p4 (not other4).
+	var p4, other4 *S
+	pp4 := &p4
+	p4 = &S{}
+	other4 = &S{}
+	pp4, *pp4 = &other4, nil
+	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	_ = other4.X
+
+	// Guaranteed non-nil RHS on *pp preserves non-nil p5.
+	var p5 *S
+	pp5 := &p5
+	p5, *pp5 = &S{}, &S{}
+	_ = p5.X
+
+	// Swap/copy ordering with *pp.
+	var p6 *S
+	pp6 := &p6
+	p6 = &S{}
+	*pp6, p6 = nil, p6
+	_ = p6.X
+
+	var p7 *S
+	pp7 := &p7
+	p7 = &S{}
+	p7, *pp7 = p7, nil
+	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+}
+
+// --- Finding 3: Restore masked priorNilCheck on ALL natural-loop exit edges ---
+
+func finding3MultiBlockLoopExits(verbose bool, n int, p4 *S) {
+	// Repro 3(a): multi-block loop with break before write -> NG004.
+	var p1 *S
+	for {
+		if verbose {
+			log.Print("iter")
+		}
+		if done() {
+			break
+		}
+		p1 = next()
+		if p1 == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+
+	// Repro 3(b): post-write break kills maskedPriorCheck so unrelated check does not over-restore -> NG001.
+	var p2 *S
+	for {
+		p2 = next()
+		if done() {
+			break
+		}
+		p2 = next()
+		if p2 == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	// Repro 3(b2): multi-block loop with write before break kills maskedPriorCheck -> NG001.
+	var p2b *S
+	for {
+		if verbose {
+			p2b = next()
+			if p2b == nil {
+				log.Print("nil")
+			}
+			continue
+		}
+		p2b = next()
+		if done() {
+			break
+		}
+	}
+	_ = p2b.X // want "pointer \"p2b\" is used in this function but never nil-checked"
+
+	// Repro 3(d): inner loop not checking p4 must not prematurely restore outer mask.
+	for {
+		for i := 0; i < n; i++ {
+			log.Print(i)
+		}
+		_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+		p4 = next()
+		if p4 == nil {
+			log.Print("nil")
+		}
+		if done() {
+			break
+		}
+	}
+
+	// Repro 3(e): labeled break exiting outer loop restores masked priorNilCheck -> NG004.
+	var p5 *S
+outer:
+	for {
+		for i := 0; i < n; i++ {
+			if done() {
+				break outer
+			}
+		}
+		p5 = next()
+		if p5 == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+
+	// Repro 3(f): direct IIFE writing p6 before break kills maskedPriorCheck -> NG001.
+	var p6 *S
+	for {
+		func() {
+			p6 = next()
+		}()
+		if done() {
+			break
+		}
+		p6 = next()
+		if p6 == nil {
+			log.Print("nil")
+		}
+	}
+	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+}
+
+func finding3InLoopMultiBlockF115(verbose bool, p3 *S) {
+	// Repro 3(c): multi-block in-loop use before write (F1-15) stays NG001.
+	for {
+		if verbose {
+			log.Print("iter")
+		}
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+		p3 = next()
+		if p3 == nil {
+			return
+		}
+	}
+}
+
+// --- Alignment check: cond.go p == q / p != q and ok == false / ok != true ---
+
+func alignmentCondChecks(p, q *S, flag bool) {
+	if q == nil || p != q {
+		return
+	}
+	_ = p.X
+
+	ok1 := p != nil
+	if ok1 == false {
+		return
+	}
+	_ = p.X
+
+	var r *S
+	if flag {
+		r = &S{}
+	}
+	ok2 := r != nil
+	if ok2 != true {
+		return
+	}
+	_ = r.X
+
+	var s *S
+	if flag {
+		s = &S{}
+	}
+	ok3 := s != nil
+	if ok3 == true {
+		_ = s.X
+	}
+
+	var u *S
+	if flag {
+		u = &S{}
+	}
+	ok4 := u != nil
+	if ok4 != false {
+		_ = u.X
+	}
+}
+`,
+	}
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeTestFiles(t, files)
+			results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "flow1rev13")
+			if len(results) != 1 {
+				t.Fatalf("strict=%v: got %d results, want 1", strict, len(results))
+			}
+			wantCats := []string{
+				// Finding 1 positive controls (a1..a12)
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				// Finding 1 post-use & switch tag (p1, p2, p3, p4, p6)
+				CategoryIncompleteGuard,
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+				// Finding 2 parallel *pp assign (p1, p2, p4, p7)
+				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				// Finding 3 multi-block loop exits (p1, p2, p2b, p4, p5, p6, p3)
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+				CategoryIncompleteGuard,
+				CategoryUnguardedPointer,
+				CategoryUnguardedPointer,
+			}
+			diags := results[0].Diagnostics
+			if len(diags) != len(wantCats) {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want %d", strict, len(diags), diags, len(wantCats))
+			}
+			for i, d := range diags {
+				if d.Category != wantCats[i] {
+					t.Errorf("strict=%v diag[%d] %q category = %q, want %q", strict, i, d.Message, d.Category, wantCats[i])
+				}
+			}
+		})
 	}
 }
