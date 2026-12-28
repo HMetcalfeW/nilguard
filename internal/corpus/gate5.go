@@ -153,13 +153,22 @@ func validateGate5Report(i int, rep *Report, seenRepos map[string]int, platform 
 	return nil
 }
 
-func validateGate5ManifestCoverage(seenRepos map[string]int) error {
+func normalizePackagePatterns(in []string) []string {
+	out := make([]string, len(in))
+	for i, p := range in {
+		out[i] = strings.TrimSpace(p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func validateGate5ManifestCoverage(reports []*Report, seenRepos map[string]int) error {
 	manifest := DefaultManifest()
-	expected := make(map[string]struct{}, len(manifest))
+	expected := make(map[string]RepoSpec, len(manifest))
 	var missing []string
 	for _, spec := range manifest {
 		name := strings.TrimSpace(spec.Name)
-		expected[name] = struct{}{}
+		expected[name] = spec
 		if _, ok := seenRepos[name]; !ok {
 			missing = append(missing, name)
 		}
@@ -177,6 +186,26 @@ func validateGate5ManifestCoverage(seenRepos map[string]int) error {
 	if len(extra) > 0 {
 		slices.Sort(extra)
 		return fmt.Errorf("reports contain unknown non-manifest repo(s): %s", strings.Join(extra, ", "))
+	}
+	for _, spec := range manifest {
+		name := strings.TrimSpace(spec.Name)
+		idx := seenRepos[name]
+		rep := reports[idx]
+		commit := strings.TrimSpace(rep.Commit)
+		if commit == "" {
+			return fmt.Errorf("reports[%d] (%q) must have a non-empty Commit matching manifest %s", idx, name, spec.Commit)
+		}
+		if commit != spec.Commit {
+			return fmt.Errorf("reports[%d] (%q) Commit %q does not match manifest commit %q", idx, name, commit, spec.Commit)
+		}
+		if len(rep.Packages) == 0 {
+			return fmt.Errorf("reports[%d] (%q) must have non-empty Packages matching manifest %v", idx, name, spec.Packages)
+		}
+		gotPkgs := normalizePackagePatterns(rep.Packages)
+		wantPkgs := normalizePackagePatterns(spec.Packages)
+		if !slices.Equal(gotPkgs, wantPkgs) {
+			return fmt.Errorf("reports[%d] (%q) Packages %v do not match manifest packages %v", idx, name, gotPkgs, wantPkgs)
+		}
 	}
 	return nil
 }
@@ -382,7 +411,8 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 // that every report in reports is a Gate-5-conforming default-mode, non-test,
 // non-generated Report (with default DisableNoLint=false, empty TrustedTypes,
 // and consistent non-empty GOOS/GOARCH/GoVersion), that the report set covers
-// every repository in DefaultManifest() exactly (no missing or unknown repos),
+// every repository in DefaultManifest() exactly (matching each repo's pinned
+// Commit and normalized Packages, with no missing or unknown repos),
 // that audited covers strictly either min(DefaultGate5SampleSize, total) or the
 // full population total, verifies that audited matches the expected sample
 // 1-to-1 in exact seeded order (Index, Repo, File, Line, Col, Category,
@@ -409,7 +439,7 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 		totalFindings += len(rep.Findings)
 		totalLOC += rep.NonEmptyLOC
 	}
-	if err := validateGate5ManifestCoverage(seenRepos); err != nil {
+	if err := validateGate5ManifestCoverage(reports, seenRepos); err != nil {
 		return Gate5Summary{}, err
 	}
 	if totalFindings == 0 {

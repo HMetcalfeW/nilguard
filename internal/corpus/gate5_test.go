@@ -570,6 +570,8 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			for _, spec := range manifest {
 				out = append(out, &Report{
 					Repo:         spec.Name,
+					Commit:       spec.Commit,
+					Packages:     slices.Clone(spec.Packages),
 					ExcludeTests: true,
 					GOOS:         "linux",
 					GOARCH:       "amd64",
@@ -638,7 +640,13 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		}
 
 		// Zero findings across all 5 manifest repos passes cleanly and records seed/platform.
+		// Also verify reordered/whitespace-trimmed Packages match the manifest cleanly.
 		zeroReports := makeManifestReports(nil, 1000)
+		for _, rep := range zeroReports {
+			if rep.Repo == "pgx" {
+				rep.Packages = []string{" ./pgxpool ", "./pgconn", "./pgtype"}
+			}
+		}
 		zeroSummary, err := ComputeGate5SummaryFromReports(zeroReports, DefaultGate5Seed, nil)
 		if err != nil {
 			t.Fatalf("ComputeGate5SummaryFromReports(zero): %v", err)
@@ -724,6 +732,31 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 		mixedGoVerReports := makeManifestReports(nil, 1000)
 		mixedGoVerReports[1].GoVersion = "go1.24.0"
 
+		// Empty/wrong Commit or empty/subset/extra/duplicate Packages must fail Gate 5 manifest enforcement.
+		emptyCommitReports := makeManifestReports(nil, 1000)
+		emptyCommitReports[0].Commit = "   "
+
+		wrongCommitReports := makeManifestReports(nil, 1000)
+		wrongCommitReports[0].Commit = "0000000000000000000000000000000000000000"
+
+		upperCommitReports := makeManifestReports(nil, 1000)
+		upperCommitReports[0].Commit = strings.ToUpper(upperCommitReports[0].Commit)
+
+		shortCommitReports := makeManifestReports(nil, 1000)
+		shortCommitReports[0].Commit = shortCommitReports[0].Commit[:12]
+
+		emptyPackagesReports := makeManifestReports(nil, 1000)
+		emptyPackagesReports[0].Packages = nil
+
+		subsetPackagesReports := makeManifestReports(nil, 1000)
+		subsetPackagesReports[0].Packages = []string{"./middleware"}
+
+		wrongMultiPackagesReports := makeManifestReports(nil, 1000)
+		wrongMultiPackagesReports[1].Packages = []string{"./pgconn", "./pgtype"}
+
+		duplicatePackagesReports := makeManifestReports(nil, 1000)
+		duplicatePackagesReports[0].Packages = []string{"./...", "./..."}
+
 		errCases := []struct {
 			name       string
 			reports    []*Report
@@ -750,6 +783,14 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"mismatched GoVersion rejected", mixedGoVerReports, DefaultGate5Seed, nil, "does not match"},
 			{"missing manifest repo rejected", missingManifestRepo, DefaultGate5Seed, audited, "missing required corpus manifest repo(s): cobra"},
 			{"extra unknown repo rejected", extraUnknownRepo, DefaultGate5Seed, nil, "unknown non-manifest repo(s): unknown-repo"},
+			{"empty Commit rejected", emptyCommitReports, DefaultGate5Seed, nil, "must have a non-empty Commit"},
+			{"wrong Commit rejected", wrongCommitReports, DefaultGate5Seed, nil, "does not match manifest commit"},
+			{"uppercase Commit rejected", upperCommitReports, DefaultGate5Seed, nil, "does not match manifest commit"},
+			{"short Commit rejected", shortCommitReports, DefaultGate5Seed, nil, "does not match manifest commit"},
+			{"empty Packages rejected", emptyPackagesReports, DefaultGate5Seed, nil, "must have non-empty Packages"},
+			{"subset Packages rejected", subsetPackagesReports, DefaultGate5Seed, nil, "do not match manifest packages"},
+			{"missing package from multi-package manifest rejected", wrongMultiPackagesReports, DefaultGate5Seed, nil, "do not match manifest packages"},
+			{"duplicate Packages rejected", duplicatePackagesReports, DefaultGate5Seed, nil, "do not match manifest packages"},
 			{"negative NonEmptyLOC rejected", []*Report{{Repo: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: -1}}, DefaultGate5Seed, nil, "negative NonEmptyLOC"},
 			{"zero summed NonEmptyLOC rejected", zeroLOCReports, DefaultGate5Seed, nil, "nonEmptyLOC"},
 			{"audited entries supplied for zero findings rejected", zeroReports, DefaultGate5Seed, audited[:1], "exceeds totalFindings (0)"},

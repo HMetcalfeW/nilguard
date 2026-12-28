@@ -2231,16 +2231,21 @@ func TestAnalyzePackages(t *testing.T) {
 			t.Errorf("AnalyzePackages(./clean) got Files=%d Findings=%d, want 1 and 0", rep.Files, len(rep.Findings))
 		}
 
-		multi, err := AnalyzePackagesWithOptions("testdata", []string{"./clean", "./findings"}, AnalyzeOptions{
+		inputPatterns := []string{" ./clean ", "./findings"}
+		multi, err := AnalyzePackagesWithOptions("testdata", inputPatterns, AnalyzeOptions{
 			Repo:   "custom-repo",
+			Commit: " 0123456789abcdef0123456789abcdef01234567 ",
 			Config: nilguard.Config{ExcludeTests: true},
 		})
 		if err != nil {
 			t.Fatalf("AnalyzePackagesWithOptions(./clean, ./findings) unexpected error: %v", err)
 		}
-		if multi.Repo != "custom-repo" || !multi.ExcludeTests || multi.IncludeGenerated {
-			t.Errorf("multi metadata = (Repo=%q ExcludeTests=%t IncludeGenerated=%t), want (\"custom-repo\", true, false)",
-				multi.Repo, multi.ExcludeTests, multi.IncludeGenerated)
+		inputPatterns[0] = "mutated"
+		if multi.Repo != "custom-repo" || multi.Commit != "0123456789abcdef0123456789abcdef01234567" ||
+			!slices.Equal(multi.Packages, []string{"./clean", "./findings"}) ||
+			!multi.ExcludeTests || multi.IncludeGenerated {
+			t.Errorf("multi metadata = (Repo=%q Commit=%q Packages=%v ExcludeTests=%t IncludeGenerated=%t), want (\"custom-repo\", 0123..., [./clean ./findings], true, false)",
+				multi.Repo, multi.Commit, multi.Packages, multi.ExcludeTests, multi.IncludeGenerated)
 		}
 		if multi.Files != 2 || len(multi.Findings) != 4 || multi.Suppressions != 2 {
 			t.Errorf("multi report = Files:%d Findings:%d Suppressions:%d, want 2, 4, 2",
@@ -2910,7 +2915,8 @@ func TestOptInLocalCorpus(t *testing.T) {
 
 		t.Run(spec.Name, func(t *testing.T) {
 			defaultRep, err := AnalyzePackagesWithOptions(repoDir, spec.Packages, AnalyzeOptions{
-				Repo: spec.Name,
+				Repo:   spec.Name,
+				Commit: spec.Commit,
 				Config: nilguard.Config{
 					ExcludeTests:     true,
 					IncludeGenerated: false,
@@ -2926,6 +2932,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 			strictCfg := nilguard.Config{ExcludeTests: true, Strict: true}
 			strictRep, err := AnalyzePackagesWithOptions(repoDir, spec.Packages, AnalyzeOptions{
 				Repo:   spec.Name,
+				Commit: spec.Commit,
 				Config: strictCfg,
 			})
 			if err != nil {
@@ -3050,6 +3057,16 @@ func TestOptInLocalCorpus(t *testing.T) {
 		wantLen := min(DefaultGate5SampleSize, totalFindings)
 		if len(sample) != wantLen {
 			t.Fatalf("SampleFindings() len = %d, want %d (totalFindings=%d)", len(sample), wantLen, totalFindings)
+		}
+		seenRepos := make(map[string]int, len(defaultReports))
+		var platform gate5Platform
+		for i, rep := range defaultReports {
+			if err := validateGate5Report(i, rep, seenRepos, &platform); err != nil {
+				t.Fatalf("validateGate5Report(%d, %s) unexpected error: %v", i, rep.Repo, err)
+			}
+		}
+		if err := validateGate5ManifestCoverage(defaultReports, seenRepos); err != nil {
+			t.Fatalf("validateGate5ManifestCoverage(defaultReports) unexpected error: %v", err)
 		}
 		byRepo := make(map[string]int, len(defaultReports))
 		var worksheet strings.Builder

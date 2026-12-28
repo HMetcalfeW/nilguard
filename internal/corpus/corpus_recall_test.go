@@ -18663,3 +18663,1056 @@ func TestClassifyUnsupportedGuardEnclosingAndGotoAccounting(t *testing.T) {
 		t.Errorf("total unsupported = %d (%v), want 9 (5 negative controls must remain excluded)", totalUnsupported, unsupported)
 	}
 }
+
+func TestNestedLoopsSiblingExitAndPostLoopRedundancyOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/nestedloops\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package nestedloops`,
+		``,
+		`type S struct {`,
+		`	X int`,
+		`}`,
+		`func nextS() *S { return nil }`,
+		``,
+		// 1. Nested for-loop inside if: BOTH outer and inner-loop guards Eligible & Detected.
+		`func NestedForInIfEligible(p *S, c, cond bool) int {`,
+		`	if p == nil { // G:if-for-outer`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // G:if-for-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return p.X // D:if-for`,
+		`}`,
+		``,
+		// 2. Redundant post-loop guard after nested for-loop inside if -> Ineligible ("already guarded by dominating nil check").
+		`func NestedForInIfRedundantPostLoop(p *S, c, cond bool) int {`,
+		`	if p == nil { // I:if-for-red-outer`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // I:if-for-red-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	if p == nil { // I:if-for-red-post`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 3. Nested range-loop inside if: BOTH outer and inner guards Eligible & Detected.
+		`func NestedRangeInIfEligible(p *S, c bool, xs []int) int {`,
+		`	if p == nil { // G:if-range-outer`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		for _, x := range xs {`,
+		`			_ = x`,
+		`			p = nextS()`,
+		`			if p == nil { // G:if-range-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return p.X // D:if-range`,
+		`}`,
+		``,
+		// 4. Redundant post-loop guard after nested range-loop inside if -> Ineligible ("already guarded by dominating nil check").
+		`func NestedRangeInIfRedundantPostLoop(p *S, c bool, xs []int) int {`,
+		`	if p == nil { // I:if-range-red-outer`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		for _, x := range xs {`,
+		`			_ = x`,
+		`			p = nextS()`,
+		`			if p == nil { // I:if-range-red-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	if p == nil { // I:if-range-red-post`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 5. Nested for-loop inside switch: BOTH outer and inner guards Eligible & Detected.
+		`func NestedForInSwitchEligible(p *S, k int, cond bool) int {`,
+		`	if p == nil { // G:sw-for-outer`,
+		`		return 0`,
+		`	}`,
+		`	switch k {`,
+		`	case 1:`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // G:sw-for-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return p.X // D:sw-for`,
+		`}`,
+		``,
+		// 6. Redundant post-loop guard after nested for-loop inside switch -> Ineligible ("already guarded by dominating nil check").
+		`func NestedForInSwitchRedundantPostLoop(p *S, k int, cond bool) int {`,
+		`	if p == nil { // I:sw-for-red-outer`,
+		`		return 0`,
+		`	}`,
+		`	switch k {`,
+		`	case 1:`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // I:sw-for-red-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	if p == nil { // I:sw-for-red-post`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 7. Nested for-loop inside select: BOTH outer and inner guards Eligible & Detected.
+		`func NestedForInSelectEligible(p *S, ch <-chan struct{}, cond bool) int {`,
+		`	if p == nil { // G:sel-for-outer`,
+		`		return 0`,
+		`	}`,
+		`	select {`,
+		`	case <-ch:`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // G:sel-for-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	default:`,
+		`	}`,
+		`	return p.X // D:sel-for`,
+		`}`,
+		``,
+		// 8. Redundant post-loop guard after nested for-loop inside select -> Ineligible ("already guarded by dominating nil check").
+		`func NestedForInSelectRedundantPostLoop(p *S, ch <-chan struct{}, cond bool) int {`,
+		`	if p == nil { // I:sel-for-red-outer`,
+		`		return 0`,
+		`	}`,
+		`	select {`,
+		`	case <-ch:`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // I:sel-for-red-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	default:`,
+		`	}`,
+		`	if p == nil { // I:sel-for-red-post`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 9. Nested for-loop inside outer for-loop: BOTH outer and inner guards Eligible & Detected.
+		`func NestedForInOuterForEligible(p *S, outer, inner bool) int {`,
+		`	if p == nil { // G:loop-for-outer`,
+		`		return 0`,
+		`	}`,
+		`	for outer {`,
+		`		for inner {`,
+		`			p = nextS()`,
+		`			if p == nil { // G:loop-for-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return p.X // D:loop-for`,
+		`}`,
+		``,
+		// 10. Redundant post-loop guard after nested for-loop inside outer for-loop -> Ineligible ("already guarded by dominating nil check").
+		`func NestedForInOuterForRedundantPostLoop(p *S, outer, inner bool) int {`,
+		`	if p == nil { // I:loop-for-red-outer`,
+		`		return 0`,
+		`	}`,
+		`	for outer {`,
+		`		for inner {`,
+		`			p = nextS()`,
+		`			if p == nil { // I:loop-for-red-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	if p == nil { // I:loop-for-red-post`,
+		`		return 0`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 11. Negative control: no outer guard before if + nested loop -> inner guard Ineligible (non-dominating).
+		`func NestedForInIfNoOuterGuardNegative(p *S, c, cond bool) int {`,
+		`	if c {`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if p == nil { // I:if-for-no-outer`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 12. Negative control: unguarded break before inner guard -> inner guard Ineligible (reassigned on next-iter break / unguarded sibling), outer guard baseline Ineligible.
+		`func NestedForInIfUnguardedBreakNegative(p *S, c, cond, abort bool) int {`,
+		`	if p == nil { // B:if-for-break-outer`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		for cond {`,
+		`			p = nextS()`,
+		`			if abort {`,
+		`				break`,
+		`			}`,
+		`			if p == nil { // I:if-for-break-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	}`,
+		`	return p.X // U:if-for-break`,
+		`}`,
+		``,
+		// 13. Negative control: sibling else branch has unguarded nested loop -> inner guard Ineligible (non-dominating), outer guard baseline Ineligible.
+		`func NestedForInIfElseUnguardedLoopNegative(p *S, c, cond1, cond2 bool) int {`,
+		`	if p == nil { // B:if-for-else-outer`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		for cond1 {`,
+		`			p = nextS()`,
+		`			if p == nil { // I:if-for-else-inner`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`	} else {`,
+		`		for cond2 {`,
+		`			p = nextS()`,
+		`		}`,
+		`	}`,
+		`	return p.X // U:if-for-else`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "nestedloops.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+	colOf := func(line int, tok string) int {
+		idx := strings.Index(srcLines[line-1], tok)
+		if idx < 0 {
+			t.Fatalf("token %q not found on line %d (%q)", tok, line, srcLines[line-1])
+		}
+		return idx + 1
+	}
+
+	type oracleRule struct {
+		guardMarker string
+		diagMarker  string
+	}
+	ruleSpecs := []oracleRule{
+		{"G:if-for-outer", "D:if-for"},
+		{"G:if-for-inner", "D:if-for"},
+		{"G:if-range-outer", "D:if-range"},
+		{"G:if-range-inner", "D:if-range"},
+		{"G:sw-for-outer", "D:sw-for"},
+		{"G:sw-for-inner", "D:sw-for"},
+		{"G:sel-for-outer", "D:sel-for"},
+		{"G:sel-for-inner", "D:sel-for"},
+		{"G:loop-for-outer", "D:loop-for"},
+		{"G:loop-for-inner", "D:loop-for"},
+	}
+	type resolvedRule struct {
+		guardLine int
+		diagLine  int
+		diagCol   int
+	}
+	rules := make([]resolvedRule, 0, len(ruleSpecs))
+	wantEligible := make([]int, 0, len(ruleSpecs))
+	for _, sp := range ruleSpecs {
+		gl := lineOf(sp.guardMarker)
+		dl := lineOf(sp.diagMarker)
+		dc := colOf(dl, "p.X")
+		rules = append(rules, resolvedRule{guardLine: gl, diagLine: dl, diagCol: dc})
+		wantEligible = append(wantEligible, gl)
+	}
+	slices.Sort(wantEligible)
+
+	baselineUseMarkers := []string{"U:if-for-break", "U:if-for-else"}
+
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "nested_loops_oracle",
+			Doc:  "independent oracle for nested loops in sibling exits and post-loop redundancy",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					for _, um := range baselineUseMarkers {
+						ul := lineOf(um)
+						uc := colOf(ul, "p.X")
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(ul) + token.Pos(uc-1),
+							Category: nilguard.CategoryUnguardedPointer,
+							Message:  `unguarded use of pointer "p"`,
+						})
+					}
+					for _, r := range rules {
+						if mutatedLines[r.guardLine] {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(r.diagLine) + token.Pos(r.diagCol-1),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  `unguarded use of pointer "p"`,
+							})
+						}
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	oracleRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(nestedloops oracle): %v", err)
+	}
+	gotEligible := make([]int, 0, len(oracleRep.Results))
+	for _, r := range oracleRep.Results {
+		gotEligible = append(gotEligible, r.Site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("nestedloops eligible lines = %v, want %v\nresults=%+v\nineligible=%+v\nunsupported=%v",
+			gotEligible, wantEligible, oracleRep.Results, oracleRep.IneligibleGuards, oracleRep.UnsupportedByReason)
+	}
+	if oracleRep.TotalGuards != len(wantEligible) || oracleRep.Detected != len(wantEligible) || oracleRep.Missed != 0 ||
+		oracleRep.BaselineConflicts != 0 || oracleRep.Errors != 0 || oracleRep.Unsupported != 0 || oracleRep.RecallRate != 1.0 {
+		t.Fatalf("nestedloops oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Unsupported:%d Recall:%.2f",
+			oracleRep.TotalGuards, oracleRep.Detected, oracleRep.Missed, oracleRep.BaselineConflicts, oracleRep.Errors, oracleRep.Unsupported, oracleRep.RecallRate)
+	}
+
+	ineligByLine := make(map[int]string, len(oracleRep.IneligibleGuards))
+	for _, ig := range oracleRep.IneligibleGuards {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	for _, m := range []string{
+		"I:if-for-red-post",
+		"I:if-range-red-post",
+		"I:sw-for-red-post",
+		"I:sel-for-red-post",
+		"I:loop-for-red-post",
+	} {
+		ln := lineOf(m)
+		if got := ineligByLine[ln]; got != "already guarded by dominating nil check" {
+			t.Errorf("redundant post-loop guard %s (line %d) reason = %q, want %q", m, ln, got, "already guarded by dominating nil check")
+		}
+	}
+	for _, m := range []string{
+		"I:if-for-no-outer",
+		"I:if-for-else-inner",
+	} {
+		ln := lineOf(m)
+		if got := ineligByLine[ln]; got != "non-dominating branch guard: sibling path reaches use unguarded" {
+			t.Errorf("non-dominating guard %s (line %d) reason = %q, want %q", m, ln, got, "non-dominating branch guard: sibling path reaches use unguarded")
+		}
+	}
+	if ln := lineOf("I:if-for-break-inner"); ineligByLine[ln] != "reassigned before dereference" {
+		t.Errorf("unguarded-break guard I:if-for-break-inner (line %d) reason = %q, want %q", ln, ineligByLine[ln], "reassigned before dereference")
+	}
+	for _, m := range []string{"B:if-for-break-outer", "B:if-for-else-outer"} {
+		ln := lineOf(m)
+		if got := ineligByLine[ln]; got != "already reported in baseline" {
+			t.Errorf("baseline-invalidated guard %s (line %d) reason = %q, want %q", m, ln, got, "already reported in baseline")
+		}
+	}
+
+	// Verify real analyzer also has zero errors and zero baseline conflicts.
+	realRep, err := RunGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("RunGuardDeletionPackages(nestedloops real): %v", err)
+	}
+	if realRep.BaselineConflicts != 0 || realRep.Errors != 0 {
+		t.Fatalf("RunGuardDeletionPackages(nestedloops real) = Conflicts:%d Errors:%d; results=%+v",
+			realRep.BaselineConflicts, realRep.Errors, realRep.Results)
+	}
+}
+
+func TestPostStopAliasReassignAndInvalidationOracle(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/poststop\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package poststop`,
+		``,
+		`type S struct {`,
+		`	X int`,
+		`	Y int`,
+		`}`,
+		`func lookup() *S { return nil }`,
+		`func mutate(pp **S) { *pp = nil }`,
+		`func nextFrom(x int) *S { _ = x; return nil }`,
+		`func useAndMutate(x int, pp **S) int { *pp = nil; return x }`,
+		``,
+		// 1. Raw reassignment AFTER aliasStoppedByUse -> p.X clean (invalidated=false), p.Y invalidated=true.
+		`func PostUseReassignRaw(c bool, p *S) int {`,
+		`	if p == nil { // G:reassign`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		_ = p.X // U1:reassign`,
+		`		p = lookup()`,
+		`	}`,
+		`	return p.Y // U2:reassign`,
+		`}`,
+		``,
+		// 2. Addr-taken invalidation AFTER aliasStoppedByUse -> p.X clean (invalidated=false), p.Y invalidated=true.
+		`func PostUseMutateAddr(c bool, p *S) int {`,
+		`	if p == nil { // G:mutate`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		_ = p.X // U1:mutate`,
+		`		mutate(&p)`,
+		`	}`,
+		`	return p.Y // U2:mutate`,
+		`}`,
+		``,
+		// 3. Negative control: guaranteed non-nil reassignment `&S{}` AFTER aliasStoppedByUse -> BOTH p.X and p.Y clean (invalidated=false).
+		`func PostUseReassignNonNilControl(c bool, p *S) int {`,
+		`	if p == nil { // G:nonnil`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		_ = p.X // U1:nonnil`,
+		`		p = &S{}`,
+		`	}`,
+		`	return p.Y // U2:nonnil`,
+		`}`,
+		``,
+		// 4. Same-statement RHS deref + LHS raw reassignment -> p.X clean, p.Y invalidated=true.
+		`func PostUseSameStmtReassign(c bool, p *S) int {`,
+		`	if p == nil { // G:samestmt`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		p = nextFrom(p.X) // U1:samestmt`,
+		`	}`,
+		`	return p.Y // U2:samestmt`,
+		`}`,
+		``,
+		// 5. Same-call arg0 deref + arg1 &p invalidation -> p.X clean, p.Y invalidated=true.
+		`func PostUseSameCallMutate(c bool, p *S) int {`,
+		`	if p == nil { // G:samecall`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		_ = useAndMutate(p.X, &p) // U1:samecall`,
+		`	}`,
+		`	return p.Y // U2:samecall`,
+		`}`,
+		``,
+		// 6. Post-use raw reassignment followed by re-guard before branch exit -> BOTH p.X and p.Y clean.
+		`func PostUseReassignThenReguard(c bool, p *S) int {`,
+		`	if p == nil { // G:reguard`,
+		`		return 0`,
+		`	}`,
+		`	if c {`,
+		`		_ = p.X // U1:reguard`,
+		`		p = lookup()`,
+		`		if p == nil { // G:reguard-inner`,
+		`			return 0`,
+		`		}`,
+		`	}`,
+		`	return p.Y // U2:reguard`,
+		`}`,
+		``,
+		// 7. Post-use raw reassignment before escaping switch break -> p.X clean, p.Y invalidated=true.
+		`func PostUseSwitchBreakReassign(k int, c bool, p *S) int {`,
+		`	switch k {`,
+		`	case 1:`,
+		`		if p == nil { // G:swbreak`,
+		`			return 0`,
+		`		}`,
+		`		if c {`,
+		`			_ = p.X // U1:swbreak`,
+		`			p = lookup()`,
+		`			break`,
+		`		}`,
+		`	default:`,
+		`		return 0`,
+		`	}`,
+		`	return p.Y // U2:swbreak`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "poststop.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+	colOf := func(line int, tok string) int {
+		idx := strings.Index(srcLines[line-1], tok)
+		if idx < 0 {
+			t.Fatalf("token %q not found on line %d (%q)", tok, line, srcLines[line-1])
+		}
+		return idx + 1
+	}
+
+	targets, rawInelig, rawUnsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(poststop): %v", err)
+	}
+	if len(rawInelig) != 0 || len(rawUnsupported) != 0 {
+		t.Fatalf("poststop unexpected rawInelig=%+v rawUnsupported=%v", rawInelig, rawUnsupported)
+	}
+	targetByLine := make(map[int]guardTarget, len(targets))
+	for _, tgt := range targets {
+		targetByLine[tgt.site.Line] = tgt
+	}
+
+	type useExpect struct {
+		guardMarker string
+		u1Marker    string
+		u2Marker    string
+		u2Inval     bool
+	}
+	expects := []useExpect{
+		{"G:reassign", "U1:reassign", "U2:reassign", true},
+		{"G:mutate", "U1:mutate", "U2:mutate", true},
+		{"G:nonnil", "U1:nonnil", "U2:nonnil", false},
+		{"G:samestmt", "U1:samestmt", "U2:samestmt", true},
+		{"G:samecall", "U1:samecall", "U2:samecall", true},
+		{"G:reguard", "U1:reguard", "U2:reguard", false},
+		{"G:swbreak", "U1:swbreak", "U2:swbreak", true},
+	}
+	for _, tc := range expects {
+		gl := lineOf(tc.guardMarker)
+		u1l := lineOf(tc.u1Marker)
+		u2l := lineOf(tc.u2Marker)
+		tgt, ok := targetByLine[gl]
+		if !ok {
+			t.Fatalf("guard %s (line %d) missing from findGuardTargets", tc.guardMarker, gl)
+		}
+		if len(tgt.postUses) != 2 {
+			t.Fatalf("guard %s (line %d) postUses len = %d (%+v), want 2", tc.guardMarker, gl, len(tgt.postUses), tgt.postUses)
+		}
+		if tgt.postUses[0].line != u1l || tgt.postUses[0].invalidated {
+			t.Errorf("guard %s postUses[0] = (line=%d, invalidated=%v), want (line=%d, invalidated=false)",
+				tc.guardMarker, tgt.postUses[0].line, tgt.postUses[0].invalidated, u1l)
+		}
+		if tgt.postUses[1].line != u2l || tgt.postUses[1].invalidated != tc.u2Inval {
+			t.Errorf("guard %s postUses[1] = (line=%d, invalidated=%v), want (line=%d, invalidated=%v)",
+				tc.guardMarker, tgt.postUses[1].line, tgt.postUses[1].invalidated, u2l, tc.u2Inval)
+		}
+	}
+
+	// Independent -strict [R-JOIN] oracle: reports baseline U2 whenever u2Inval=true,
+	// and reports deleted-guard U1 (plus U2 when clean) when each guard is deleted.
+	reguardInnerLine := lineOf("G:reguard-inner")
+	reguardU2Line := lineOf("U2:reguard")
+	oracleFactory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+		return &analysis.Analyzer{
+			Name: "poststop_strict_oracle",
+			Doc:  "independent -strict oracle for post-stop reassignments and invalidations",
+			Run: func(pass *analysis.Pass) (any, error) {
+				for _, f := range pass.Files {
+					tf := pass.Fset.File(f.Pos())
+					if tf == nil {
+						continue
+					}
+					mutatedLines := make(map[int]bool)
+					ast.Inspect(f, func(n ast.Node) bool {
+						if ifStmt, ok := n.(*ast.IfStmt); ok {
+							if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" {
+								mutatedLines[tf.Line(ifStmt.Pos())] = true
+							}
+						}
+						return true
+					})
+					report := func(line int, tok string) {
+						col := colOf(line, tok)
+						pass.Report(analysis.Diagnostic{
+							Pos:      tf.LineStart(line) + token.Pos(col-1),
+							Category: nilguard.CategoryUnguardedPointer,
+							Message:  `unguarded use of pointer "p"`,
+						})
+					}
+					for _, tc := range expects {
+						gl := lineOf(tc.guardMarker)
+						u1l := lineOf(tc.u1Marker)
+						u2l := lineOf(tc.u2Marker)
+						if tc.u2Inval {
+							report(u2l, "p.Y")
+						}
+						if mutatedLines[gl] {
+							report(u1l, "p.X")
+							if !tc.u2Inval {
+								report(u2l, "p.Y")
+							}
+						}
+					}
+					if mutatedLines[reguardInnerLine] {
+						report(reguardU2Line, "p.Y")
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	oracleRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true}, oracleFactory)
+	if err != nil {
+		t.Fatalf("runGuardDeletionPackages(poststop oracle): %v", err)
+	}
+	wantTotal := len(expects) + 1 // 7 outer guards + G:reguard-inner
+	if oracleRep.TotalGuards != wantTotal || oracleRep.Detected != wantTotal || oracleRep.Missed != 0 ||
+		oracleRep.BaselineConflicts != 0 || oracleRep.Errors != 0 || oracleRep.RecallRate != 1.0 {
+		t.Fatalf("poststop oracle report = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Recall:%.2f; results=%+v",
+			oracleRep.TotalGuards, oracleRep.Detected, oracleRep.Missed, oracleRep.BaselineConflicts, oracleRep.Errors, oracleRep.RecallRate, oracleRep.Results)
+	}
+
+	realRep, err := RunGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("RunGuardDeletionPackages(poststop real): %v", err)
+	}
+	if realRep.BaselineConflicts != 0 || realRep.Errors != 0 {
+		t.Fatalf("RunGuardDeletionPackages(poststop real) = Conflicts:%d Errors:%d; results=%+v",
+			realRep.BaselineConflicts, realRep.Errors, realRep.Results)
+	}
+}
+
+func TestGotoTargetLabelsInPostGuardCollection(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/gototarget\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package gototarget`,
+		``,
+		`type S struct {`,
+		`	X int`,
+		`}`,
+		`func lookup() *S { return nil }`,
+		``,
+		// 1. Forward bypass: `if c { goto use }` bypasses guard -> Unsupported[untracked-control-flow].
+		`func GotoForwardBypass(c bool, p *S) int {`,
+		`	if c {`,
+		`		goto use`,
+		`	}`,
+		`	if p == nil { // U:forward-bypass`,
+		`		return 0`,
+		`	}`,
+		`use:`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 2. Backward re-entry: `goto use` re-enters `use: _ = p.X` after `p = lookup()` -> Unsupported[untracked-control-flow].
+		`func GotoBackwardReentry(cond bool, p *S) int {`,
+		`	if p == nil { // U:backward-reentry`,
+		`		return 0`,
+		`	}`,
+		`use:`,
+		`	_ = p.X`,
+		`	if cond {`,
+		`		p = lookup()`,
+		`		goto use`,
+		`	}`,
+		`	return 0`,
+		`}`,
+		``,
+		// 3. Guard inside if-branch whose enclosing continuation starts at a goto-targeted label -> Unsupported[untracked-control-flow].
+		`func GotoEnclosingContinuationLabelBypass(c, d bool, p *S) int {`,
+		`	if c {`,
+		`		goto use`,
+		`	}`,
+		`	if d {`,
+		`		if p == nil { // U:enclosing-bypass`,
+		`			return 0`,
+		`		}`,
+		`	} else {`,
+		`		return 0`,
+		`	}`,
+		`use:`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 4. Stacked goto-targeted labels -> Unsupported[untracked-control-flow].
+		`func GotoStackedLabelBypass(c, d bool, p *S) int {`,
+		`	if c {`,
+		`		goto inner`,
+		`	}`,
+		`	if d {`,
+		`		goto outer`,
+		`	}`,
+		`	if p == nil { // U:stacked-bypass`,
+		`		return 0`,
+		`	}`,
+		`outer:`,
+		`inner:`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 5. Positive control: non-bypassing `goto done` AFTER dereference `x := p.X` -> Eligible & Detected.
+		`func GotoNonBypassingDonePositive(p *S) int {`,
+		`	if p == nil { // G:non-bypass-done`,
+		`		return 0`,
+		`	}`,
+		`	x := p.X`,
+		`	goto done`,
+		`done:`,
+		`	return x`,
+		`}`,
+		``,
+		// 6. Positive control: non-goto break label `loop:` in a function with an unrelated `goto done` -> Eligible & Detected.
+		`func BreakLabelWithUnrelatedGotoPositive(p *S) int {`,
+		`	if p == nil { // G:break-label-unrelated-goto`,
+		`		return 0`,
+		`	}`,
+		`	x := 0`,
+		`loop:`,
+		`	for i := 0; i < 1; i++ {`,
+		`		x = p.X`,
+		`		break loop`,
+		`	}`,
+		`	goto done`,
+		`done:`,
+		`	return x`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "gototarget.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(gototarget): %v", err)
+	}
+	if len(ineligible) != 0 {
+		t.Fatalf("gototarget ineligible = %+v, want empty", ineligible)
+	}
+	wantEligible := []int{
+		lineOf("G:non-bypass-done"),
+		lineOf("G:break-label-unrelated-goto"),
+	}
+	slices.Sort(wantEligible)
+	gotEligible := make([]int, 0, len(targets))
+	for _, tgt := range targets {
+		gotEligible = append(gotEligible, tgt.site.Line)
+	}
+	slices.Sort(gotEligible)
+	if !slices.Equal(gotEligible, wantEligible) {
+		t.Fatalf("gototarget eligible lines = %v, want %v (targets=%+v, unsupported=%v)",
+			gotEligible, wantEligible, targets, unsupported)
+	}
+	if got := unsupported[unsupportedUntrackedControlFlow]; got != 4 {
+		t.Errorf("gototarget unsupported[untracked-control-flow] = %d, want 4 (all=%v)", got, unsupported)
+	}
+	if len(unsupported) != 1 {
+		t.Errorf("gototarget unexpected unsupported reasons: %v", unsupported)
+	}
+
+	// Verify positive controls are cleanly detected by real nilguard with 0 conflicts/errors.
+	realRep, err := RunGuardDeletionPackages(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("RunGuardDeletionPackages(gototarget): %v", err)
+	}
+	if realRep.TotalGuards != 2 || realRep.Detected != 2 || realRep.Missed != 0 ||
+		realRep.BaselineConflicts != 0 || realRep.Errors != 0 || realRep.UnsupportedByReason[unsupportedUntrackedControlFlow] != 4 {
+		t.Fatalf("gototarget realRep = Total:%d Detected:%d Missed:%d Conflicts:%d Errors:%d Unsupported:%v",
+			realRep.TotalGuards, realRep.Detected, realRep.Missed, realRep.BaselineConflicts, realRep.Errors, realRep.UnsupportedByReason)
+	}
+}
+
+func TestNestedLoopWideningGotoFallbackAndRangeTargets(t *testing.T) {
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/loopedges\n\ngo 1.24\n")
+
+	srcLines := []string{
+		`package loopedges`,
+		``,
+		`import "errors"`,
+		``,
+		`type S struct {`,
+		`	X   int`,
+		`	Sub *S`,
+		`}`,
+		`func (s *S) Reset() { s.Sub = nil }`,
+		`type Holder struct {`,
+		`	A *S`,
+		`	B *S`,
+		`	K int`,
+		`	N int`,
+		`}`,
+		`type customErr struct{ Msg string }`,
+		`func (e *customErr) Error() string { return e.Msg }`,
+		`func nextS() *S { return nil }`,
+		`func mutate(pp **S) { *pp = nil }`,
+		`func sink(any) {}`,
+		``,
+		// 1. Nested range-loop (including all-non-nil composite lit) + for-false + infinite-for-break inside outer for-loop.
+		`func NestedRangeAndSpecialForsInOuterFor(p *S, outer, cond bool, xs []int) int {`,
+		`	if p == nil { // G:outer-nested-range`,
+		`		return 0`,
+		`	}`,
+		`	var v *S`,
+		`	for outer {`,
+		`		for _, v = range []*S{{X: 1}, {X: 2}} {`,
+		`			_ = v.X`,
+		`			p = nextS()`,
+		`			if p == nil { // G:inner-nested-range`,
+		`				return 0`,
+		`			}`,
+		`		}`,
+		`		for _, x := range xs {`,
+		`			_ = x`,
+		`			if cond {`,
+		`				break`,
+		`			}`,
+		`		}`,
+		`		for false {`,
+		`			p = nil`,
+		`		}`,
+		`		for {`,
+		`			if cond {`,
+		`				break`,
+		`			}`,
+		`			break`,
+		`		}`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+		``,
+		// 2. 5-variable shift loop exercising maxLoopFactsPasses widening fallback.
+		`func FiveVarCyclicShiftWidening(cond bool) int {`,
+		`	a, b, c, d, e := &S{X: 1}, &S{X: 2}, &S{X: 3}, &S{X: 4}, &S{X: 5}`,
+		`	for cond {`,
+		`		a = b`,
+		`		b = c`,
+		`		c = d`,
+		`		d = e`,
+		`		e = nextS()`,
+		`	}`,
+		`	if a == nil { // G:widened-shift`,
+		`		return 0`,
+		`	}`,
+		`	return a.X`,
+		`}`,
+		``,
+		// 3. Value-struct copy divergence inside loop (exercises eqPeerDivergedEqual & segsSliceEqual).
+		`func ValueStructDivergedInLoop(h Holder, cond bool) int {`,
+		`	if h.A == nil { // G:div-outer`,
+		`		return 0`,
+		`	}`,
+		`	cp := h`,
+		`	cp.B = nil`,
+		`	for cond {`,
+		`		cp.B = &S{X: 1}`,
+		`		_ = cp.B`,
+		`	}`,
+		`	return h.A.X`,
+		`}`,
+		``,
+		// 4. Range header targets: selector, index, and star deref.
+		`func RangeHeaderTargetsInvalidated(h *Holder, arr [2]*S, vp **S, items []*S) int {`,
+		`	if h == nil { // G:range-hdr-h`,
+		`		return 0`,
+		`	}`,
+		`	if vp == nil { // G:range-hdr-vp`,
+		`		return 0`,
+		`	}`,
+		`	h.A = &S{X: 1}`,
+		`	arr[1] = &S{X: 2}`,
+		`	*vp = &S{X: 3}`,
+		`	for h.K, h.A = range items {`,
+		`	}`,
+		`	for _, arr[1] = range items {`,
+		`	}`,
+		`	for _, *vp = range items {`,
+		`	}`,
+		`	if h.A == nil { // G:range-hdr-ha`,
+		`		return 0`,
+		`	}`,
+		`	if arr[1] == nil { // G:range-hdr-arr`,
+		`		return 0`,
+		`	}`,
+		`	return h.A.X + arr[1].X + (*vp).X`,
+		`}`,
+		``,
+		// 5. Goto-labeled for and range loops exercising invalidateMutatedVars fallback paths.
+		`func GotoLabeledLoopsFallback(p, q, r, keep *S, h Holder, arr [2]*S, pp **S, items []*S, ch chan *S, err error, cond bool) int {`,
+		`	if p == nil { // G:goto-loop-p`,
+		`		return 0`,
+		`	}`,
+		`	if q == nil { // G:goto-loop-q`,
+		`		return 0`,
+		`	}`,
+		`	if r == nil { // U:goto-loop-r`,
+		`		return 0`,
+		`	}`,
+		`	if keep == nil { // G:goto-loop-keep`,
+		`		return 0`,
+		`	}`,
+		`	if pp == nil { // G:goto-loop-pp`,
+		`		return 0`,
+		`	}`,
+		`	var ce *customErr`,
+		`	fn := func() { q = nil }`,
+		`	rp := &r`,
+		`	s2 := &S{X: 1}`,
+		`	for i := 0; cond; i++ {`,
+		`		if i == 1 {`,
+		`			goto inFor`,
+		`		}`,
+		`	inFor:`,
+		`		keep = &S{X: 9}`,
+		`		p = &S{X: 1}`,
+		`		h.A = nil`,
+		`		h.N++`,
+		`		arr[0] = nil`,
+		`		*pp = nil`,
+		`		mutate(&p)`,
+		`		s2.Reset()`,
+		`		fn()`,
+		`		func() { _ = rp }()`,
+		`		_ = errors.As(err, &ce)`,
+		`		sink([]any{&q, fn, s2.Reset})`,
+		`		ch <- p`,
+		`		for _, p = range items {`,
+		`		}`,
+		`	}`,
+		`	for range items {`,
+		`		if cond {`,
+		`			goto inRange`,
+		`		}`,
+		`	inRange:`,
+		`		r = nil`,
+		`	}`,
+		`	if r == nil { // G:goto-loop-after-r`,
+		`		return 0`,
+		`	}`,
+		`	return r.X + p.X + q.X + keep.X + (*pp).X`,
+		`}`,
+		``,
+		// 6. Unguarded-sibling stopped alias inside enclosing continuation with labeled break/continue loops.
+		`func UnguardedSiblingStoppedInsideContinuationLoop(c, cond, flag bool, p *S) int {`,
+		`	if c {`,
+		`		if p == nil { // I:sibling-cont-loop`,
+		`			return 0`,
+		`		}`,
+		`	}`,
+		`outer:`,
+		`	for cond {`,
+		`		if flag {`,
+		`			for {`,
+		`				break outer`,
+		`			}`,
+		`		}`,
+		`		if cond {`,
+		`			for {`,
+		`				continue outer`,
+		`			}`,
+		`		}`,
+		`		return p.X`,
+		`	}`,
+		`	return p.X`,
+		`}`,
+	}
+	src := strings.Join(srcLines, "\n") + "\n"
+	writeTestFile(t, filepath.Join(tmp, "loopedges.go"), src)
+
+	lineOf := func(marker string) int {
+		for i, line := range srcLines {
+			if strings.Contains(line, marker) {
+				return i + 1
+			}
+		}
+		t.Fatalf("marker %q not found", marker)
+		return 0
+	}
+
+	targets, ineligible, unsupported, err := findGuardTargets(tmp, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+	if err != nil {
+		t.Fatalf("findGuardTargets(loopedges): %v", err)
+	}
+	if len(unsupported) != 1 || unsupported[unsupportedUntrackedControlFlow] != 1 {
+		t.Fatalf("loopedges unsupported = %v, want map[untracked-control-flow:1]", unsupported)
+	}
+	targetLines := make(map[int]bool, len(targets))
+	for _, tgt := range targets {
+		targetLines[tgt.site.Line] = true
+	}
+	for _, m := range []string{
+		"G:outer-nested-range",
+		"G:inner-nested-range",
+		"G:widened-shift",
+		"G:div-outer",
+		"G:range-hdr-h",
+		"G:range-hdr-vp",
+		"G:range-hdr-ha",
+		"G:range-hdr-arr",
+		"G:goto-loop-keep",
+		"G:goto-loop-after-r",
+	} {
+		ln := lineOf(m)
+		if !targetLines[ln] {
+			t.Errorf("expected guard %s (line %d) to be in targets; targets=%+v ineligible=%+v", m, ln, targets, ineligible)
+		}
+	}
+	ineligByLine := make(map[int]string, len(ineligible))
+	for _, ig := range ineligible {
+		ineligByLine[ig.Site.Line] = ig.Reason
+	}
+	if got := ineligByLine[lineOf("I:sibling-cont-loop")]; got != "non-dominating branch guard: sibling path reaches use unguarded" {
+		t.Errorf("I:sibling-cont-loop reason = %q, want non-dominating branch guard", got)
+	}
+}

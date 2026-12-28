@@ -33,6 +33,8 @@ type Finding struct {
 // requires-suppression findings across the corpus.
 type Report struct {
 	Repo                string
+	Commit              string
+	Packages            []string
 	Target              string
 	Strict              bool
 	ExcludeTests        bool
@@ -52,10 +54,11 @@ type Report struct {
 }
 
 // AnalyzeOptions configures a corpus analysis run with an optional canonical
-// repository identifier (used for machine-independent Gate 5 sampling) and
-// nilguard analyzer configuration.
+// repository identifier and pinned commit SHA (used for machine-independent
+// Gate 5 sampling and verification) and nilguard analyzer configuration.
 type AnalyzeOptions struct {
 	Repo   string
+	Commit string
 	Config nilguard.Config
 }
 
@@ -134,6 +137,8 @@ func analyzePackagesWithAnalyzer(
 	}
 	report := Report{
 		Repo:             repo,
+		Commit:           strings.TrimSpace(opts.Commit),
+		Packages:         slices.Clone(cleanPatterns),
 		Target:           filepath.Clean(dir),
 		Strict:           cfg.Strict,
 		ExcludeTests:     cfg.ExcludeTests,

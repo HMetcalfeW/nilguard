@@ -857,12 +857,7 @@ func scanNestedStmtGuardsWithLabel(
 		return scanForStmtGuards(ctx, s, facts, label)
 
 	case *ast.RangeStmt:
-		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
-		ctx.continueStack = append(ctx.continueStack, breakTarget{label: label})
-		scanRangeStmtGuards(ctx, s, facts, label)
-		ctx.continueStack = ctx.continueStack[:len(ctx.continueStack)-1]
-		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
-		return facts, false
+		return scanRangeStmtGuards(ctx, s, facts, label)
 
 	case *ast.SwitchStmt:
 		return scanSwitchStmtGuards(ctx, s, facts, label)
@@ -1218,48 +1213,55 @@ func scanForStmtGuards(
 	facts map[pathID]ptrFacts,
 	label string,
 ) (map[pathID]ptrFacts, bool) {
-	info := ctx.pkg.TypesInfo
 	preLoopFacts := maps.Clone(facts)
 	if s.Init != nil {
 		updateFactsForSimpleStmt(ctx, preLoopFacts, s.Init)
 	}
-	loopHeadFacts := maps.Clone(preLoopFacts)
-	invalidateMutatedVars(ctx, loopHeadFacts, s.Cond)
-	invalidateMutatedVars(ctx, loopHeadFacts, s.Post)
-	invalidateMutatedVars(ctx, loopHeadFacts, s.Body)
-	// s.Cond executes unconditionally at the loop head before entering s.Body
-	// or exiting via the condition's false edge.
-	recordUnconditionalDerefs(ctx, loopHeadFacts, s.Cond)
-	applyClosureCallsInExpr(ctx, loopHeadFacts, s.Cond, callSiteNormal)
-	branchErrorsAs := collectBranchControlledErrorsAsCalls(info, s.Cond)
-	invalidateAddrTakenVarsWithSkip(ctx, loopHeadFacts, s.Cond, false, branchErrorsAs)
+
+	var loopHeadFacts, exitFacts map[pathID]ptrFacts
+	var exitsEarly bool
+	if ctx.funcScope != nil && ctx.funcScope.hasGoto && loopHasGotoTargetLabel(s, ctx.funcScope) {
+		loopHeadFacts = maps.Clone(preLoopFacts)
+		invalidateMutatedVars(ctx, loopHeadFacts, s.Cond)
+		invalidateMutatedVars(ctx, loopHeadFacts, s.Post)
+		invalidateMutatedVars(ctx, loopHeadFacts, s.Body)
+		applyForCondEvalFacts(ctx, loopHeadFacts, s.Cond)
+
+		exitFacts = maps.Clone(facts)
+		if s.Init != nil {
+			invalidateMutatedVars(ctx, exitFacts, s.Init)
+		}
+		recordUnconditionalDerefs(ctx, exitFacts, s.Cond)
+		applyClosureCallsInExpr(ctx, exitFacts, s.Cond, callSiteNormal)
+		invalidateAddrTakenVars(ctx, exitFacts, s.Cond, false)
+		invalidateMutatedVars(ctx, exitFacts, s.Cond)
+		invalidateMutatedVars(ctx, exitFacts, s.Post)
+		invalidateMutatedVars(ctx, exitFacts, s.Body)
+	} else {
+		loopHeadFacts, exitFacts, exitsEarly = evalForLoopFacts(ctx, s, label, preLoopFacts)
+	}
+	if ctx.factsOnly {
+		return exitFacts, exitsEarly
+	}
 
 	bodyFacts := maps.Clone(loopHeadFacts)
 	applyCondTrueFacts(ctx, bodyFacts, s.Cond)
 
-	col := &loopBreakCollector{}
-	ctx.breakStack = append(ctx.breakStack, breakTarget{
-		label:     label,
-		collector: col,
-	})
+	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
 	ctx.continueStack = append(ctx.continueStack, breakTarget{label: label})
 	ctx.activeLoops[s] = true
-	if !ctx.factsOnly {
-		ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
-			kind:          frameLoop,
-			label:         label,
-			loopNode:      s,
-			preLoopFacts:  preLoopFacts,
-			loopHeadFacts: loopHeadFacts,
-		})
-	}
+	ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+		kind:          frameLoop,
+		label:         label,
+		loopNode:      s,
+		preLoopFacts:  preLoopFacts,
+		loopHeadFacts: loopHeadFacts,
+	})
 	scanExprFuncLits(ctx, s.Cond, bodyFacts)
 	if s.Body != nil {
 		scanStmtListGuards(ctx, s.Body.List, bodyFacts)
 	}
-	if !ctx.factsOnly {
-		ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
-	}
+	ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 	if s.Post != nil {
 		scanExprFuncLits(ctx, s.Post, bodyFacts)
 	}
@@ -1267,41 +1269,38 @@ func scanForStmtGuards(
 	ctx.continueStack = ctx.continueStack[:len(ctx.continueStack)-1]
 	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
-	if ctx.funcScope != nil && ctx.funcScope.hasGoto {
-		if s.Init != nil {
-			invalidateMutatedVars(ctx, facts, s.Init)
-		}
-		recordUnconditionalDerefs(ctx, facts, s.Cond)
-		applyClosureCallsInExpr(ctx, facts, s.Cond, callSiteNormal)
-		invalidateAddrTakenVars(ctx, facts, s.Cond, false)
-		invalidateMutatedVars(ctx, facts, s.Cond)
-		invalidateMutatedVars(ctx, facts, s.Post)
-		invalidateMutatedVars(ctx, facts, s.Body)
-		return facts, false
-	}
-
-	var exitEdges []map[pathID]ptrFacts
-	if s.Cond != nil {
-		if val, isConst := boolConstValue(info, s.Cond); !isConst || !val {
-			condFalseFacts := maps.Clone(loopHeadFacts)
-			applyCondFalseFacts(ctx, condFalseFacts, s.Cond)
-			exitEdges = append(exitEdges, condFalseFacts)
-		}
-	}
-	exitEdges = append(exitEdges, col.breakFacts...)
-	if len(exitEdges) == 0 {
-		return loopHeadFacts, true
-	}
-	merged := exitEdges[0]
-	for _, next := range exitEdges[1:] {
-		merged = joinFacts(ctx.paths, merged, next)
-	}
-	return merged, false
+	return exitFacts, exitsEarly
 }
 
-func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]ptrFacts, label string) {
+func applyRangeMapEntryNonNil(ctx *fileGuardCtx, s *ast.RangeStmt, out map[pathID]ptrFacts) {
 	info := ctx.pkg.TypesInfo
-	scanExprFuncLits(ctx, s.X, facts)
+	// Policy [R-JOIN] / F2-23: on entry to a `for range m` body, the map base m
+	// (and any path currently must-equal to m) is proven non-nil in both modes
+	// until m itself is reassigned or invalidated (including on a back-edge).
+	if mapPath, st := resolveGuardPath(info, s.X); st == pathOK && mapPath.isMap {
+		if len(mapPath.segs) == 0 || effectivePathDepth(ctx, mapPath, out) <= maxTrackedPathDepth {
+			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, out, ctx.paths.intern(mapPath)) {
+				pf := out[memberID]
+				if !isProvenNonNil(pf) {
+					pf.nonNilOrigin = "map range body entry"
+				}
+				pf.knownNil = false
+				pf.localNilEvidence = false
+				out[memberID] = pf
+			}
+		}
+	}
+}
+
+func scanRangeStmtGuards(
+	ctx *fileGuardCtx,
+	s *ast.RangeStmt,
+	facts map[pathID]ptrFacts,
+	label string,
+) (map[pathID]ptrFacts, bool) {
+	info := ctx.pkg.TypesInfo
+	preLoopFacts := maps.Clone(facts)
+	scanExprFuncLits(ctx, s.X, preLoopFacts)
 	if !isUnevaluatedRangeExpr(info, s) {
 		var arrRangePath guardPath
 		isArrRange := false
@@ -1309,56 +1308,52 @@ func scanRangeStmtGuards(ctx *fileGuardCtx, s *ast.RangeStmt, facts map[pathID]p
 		if gp, st := resolveGuardPath(info, s.X); st == pathOK && !gp.isMap && isPanickingArrayRange(info, s, gp) {
 			isArrRange = true
 			arrRangePath = gp
-			hadUnsafePrefix = hasUnsafeStrictPointerPrefix(ctx, gp, facts)
+			hadUnsafePrefix = hasUnsafeStrictPointerPrefix(ctx, gp, preLoopFacts)
 		}
-		recordUnconditionalDerefs(ctx, facts, s.X)
-		applyClosureCallsInExpr(ctx, facts, s.X, callSiteNormal)
-		invalidateAddrTakenVars(ctx, facts, s.X, false)
+		recordUnconditionalDerefs(ctx, preLoopFacts, s.X)
+		applyClosureCallsInExpr(ctx, preLoopFacts, s.X, callSiteNormal)
+		invalidateAddrTakenVars(ctx, preLoopFacts, s.X, false)
 		if isArrRange && !hadUnsafePrefix {
 			if !ctx.isPosNoLintSuppressed(s.Pos()) && !ctx.isPosNoLintSuppressed(s.X.Pos()) {
-				markPathDereferenced(ctx, facts, arrRangePath, s.Pos())
+				markPathDereferenced(ctx, preLoopFacts, arrRangePath, s.Pos())
 			}
 		}
 	}
 
-	preLoopFacts := maps.Clone(facts)
-	loopFacts := maps.Clone(facts)
-	// Policy [R-JOIN] / F2-23: on entry to a `for range m` body, the map base m
-	// (and any path currently must-equal to m) is proven non-nil in both modes
-	// until m itself is reassigned or invalidated (including on a back-edge).
-	if mapPath, st := resolveGuardPath(info, s.X); st == pathOK && mapPath.isMap {
-		if len(mapPath.segs) == 0 || effectivePathDepth(ctx, mapPath, loopFacts) <= maxTrackedPathDepth {
-			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, loopFacts, ctx.paths.intern(mapPath)) {
-				pf := loopFacts[memberID]
-				if !isProvenNonNil(pf) {
-					pf.nonNilOrigin = "map range body entry"
-				}
-				pf.knownNil = false
-				pf.localNilEvidence = false
-				loopFacts[memberID] = pf
-			}
-		}
+	var bodyHeadFacts, exitFacts map[pathID]ptrFacts
+	if ctx.funcScope != nil && ctx.funcScope.hasGoto && loopHasGotoTargetLabel(s, ctx.funcScope) {
+		bodyHeadFacts = maps.Clone(preLoopFacts)
+		applyRangeMapEntryNonNil(ctx, s, bodyHeadFacts)
+		invalidateMutatedVars(ctx, bodyHeadFacts, s)
+		applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, bodyHeadFacts)
+
+		exitFacts = maps.Clone(preLoopFacts)
+		invalidateMutatedVars(ctx, exitFacts, s)
+	} else {
+		bodyHeadFacts, exitFacts = evalRangeLoopFacts(ctx, s, label, preLoopFacts)
 	}
-	invalidateMutatedVars(ctx, loopFacts, s)
-	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, loopFacts)
+	if ctx.factsOnly {
+		return exitFacts, false
+	}
+
+	ctx.breakStack = append(ctx.breakStack, breakTarget{label: label})
+	ctx.continueStack = append(ctx.continueStack, breakTarget{label: label})
 	ctx.activeLoops[s] = true
-	if !ctx.factsOnly {
-		ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
-			kind:          frameLoop,
-			label:         label,
-			loopNode:      s,
-			preLoopFacts:  preLoopFacts,
-			loopHeadFacts: loopFacts,
-		})
-	}
+	ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
+		kind:          frameLoop,
+		label:         label,
+		loopNode:      s,
+		preLoopFacts:  preLoopFacts,
+		loopHeadFacts: bodyHeadFacts,
+	})
 	if s.Body != nil {
-		scanStmtListGuards(ctx, s.Body.List, loopFacts)
+		scanStmtListGuards(ctx, s.Body.List, maps.Clone(bodyHeadFacts))
 	}
-	if !ctx.factsOnly {
-		ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
-	}
+	ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 	delete(ctx.activeLoops, s)
-	invalidateMutatedVars(ctx, facts, s)
+	ctx.continueStack = ctx.continueStack[:len(ctx.continueStack)-1]
+	ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
+	return exitFacts, false
 }
 
 func recordTypeSwitchAssignDerefs(ctx *fileGuardCtx, facts map[pathID]ptrFacts, assign ast.Stmt) {
