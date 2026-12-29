@@ -1401,7 +1401,7 @@ func indexWriteMayInvalidatePathWithEq(
 	if indexWriteMayInvalidatePath(info, lhsIdx, rhsExpr, rhsNonNil, target) {
 		return true
 	}
-	if paths == nil || (preEq.isEmpty() && len(sliceBases) == 0) {
+	if paths == nil {
 		return false
 	}
 	baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, lhsIdx.X)

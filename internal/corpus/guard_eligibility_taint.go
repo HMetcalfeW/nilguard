@@ -59,7 +59,7 @@ func invalidateAssignLHS(
 			constIdx := -1
 			hasConstIdx := false
 			if !isInlineSlice && !isMapType(base.typ) {
-				if idxVal, ok := nonNegIntConst(info, l.Index); ok && idxVal < maxZeroIndexedElems {
+				if idxVal, ok := nonNegIntConst(info, l.Index); ok && int64(int(idxVal)) == idxVal {
 					constIdx = int(idxVal)
 					hasConstIdx = true
 				}
@@ -335,7 +335,9 @@ func invalidateFieldAliases(
 	for id, pf := range facts {
 		gp := ctx.paths.get(id)
 		if !fieldWriteMayInvalidatePath(info, ctx.funcScope, lhsSel, rhsExpr, rhsNonNil, gp) {
-			if rhsNonNil && (hasPendingLinks(pf) || len(pf.eqAliases) > 0 || pf.hasAllElemsNonNil()) &&
+			hasContainerState := pf.hasAllElemsNonNil() || pf.initConstIndices != 0 || pf.softInitConstIndices != 0 ||
+				pf.overwrittenConstIndices != 0 || pf.knownLenPlusOne != 0 || pf.localFreshContainer || pf.hasZeroedSpareCap
+			if rhsNonNil && (hasPendingLinks(pf) || len(pf.eqAliases) > 0 || hasContainerState) &&
 				fieldWriteMayInvalidatePath(info, ctx.funcScope, lhsSel, nil, false, gp) {
 				toClearLinks = append(toClearLinks, id)
 			}
@@ -345,12 +347,15 @@ func invalidateFieldAliases(
 	}
 	for _, id := range toClearLinks {
 		unlinkEqAlias(facts, id)
-		if pf, ok := facts[id]; ok && (hasPendingLinks(pf) || pf.hasAllElemsNonNil() || pf.elemsWrittenNilMask != 0) {
+		if pf, ok := facts[id]; ok {
 			pf.allElemsHardNonNil = false
 			pf.allElemsSoftNonNil = false
 			pf.initConstIndices = 0
 			pf.softInitConstIndices = 0
 			pf.overwrittenConstIndices = 0
+			pf.knownLenPlusOne = 0
+			pf.localFreshContainer = false
+			pf.hasZeroedSpareCap = false
 			pf.foldWrittenNilMaskToOverflow()
 			clearAllPendingLinksOnFact(facts, id, pf)
 		}
@@ -507,15 +512,9 @@ func applyContainerTargetingTransfer(
 			pf.allElemsSoftNonNil = true
 			changed = true
 		}
-		if retainLen {
-			if pf.initConstIndices != 0 {
-				pf.softInitConstIndices |= pf.initConstIndices
-				pf.initConstIndices = 0
-				changed = true
-			}
-		} else if pf.initConstIndices != 0 || pf.softInitConstIndices != 0 {
+		if pf.initConstIndices != 0 {
+			pf.softInitConstIndices |= pf.initConstIndices
 			pf.initConstIndices = 0
-			pf.softInitConstIndices = 0
 			changed = true
 		}
 	}
@@ -544,9 +543,9 @@ func applyContainerTargetingTransfer(
 
 // applyNonTargetingContainerDemotion applies Policy [R-COPY] / [R-COND]
 // NonTargetingOps container demotion to a single container's ptrFacts:
-//   - Demotes allElemsHard -> allElemsSoft when !containerUnescaped.
-//   - Demotes initConstIndices -> softInitConstIndices whenever knownConstLen
-//     is retained (isUnescapedLocalHeader, containerUnescaped, OR [N]*T/*[N]*T!).
+//   - Demotes allElemsHard -> allElemsSoft and initConstIndices ->
+//     softInitConstIndices (even when knownConstLen becomes top) when
+//     !containerUnescaped.
 //   - Clears overwrittenConstIndices, hasZeroedSpareCap, and folds
 //     elemsWrittenNilMask -> elemsOverflowWrittenNil whenever !retainHeader.
 func applyNonTargetingContainerDemotion(
@@ -556,7 +555,6 @@ func applyNonTargetingContainerDemotion(
 	pf *ptrFacts,
 ) bool {
 	retainHeader := isUnescapedLocalHeaderInScope(scope, gp) || containerUnescaped
-	retainConstLen := containerRetainsConstLen(scope, gp, false) || containerUnescaped
 	changed := false
 	if !containerUnescaped {
 		if pf.allElemsHardNonNil {
@@ -564,15 +562,9 @@ func applyNonTargetingContainerDemotion(
 			pf.allElemsSoftNonNil = true
 			changed = true
 		}
-		if retainConstLen {
-			if pf.initConstIndices != 0 {
-				pf.softInitConstIndices |= pf.initConstIndices
-				pf.initConstIndices = 0
-				changed = true
-			}
-		} else if pf.initConstIndices != 0 || pf.softInitConstIndices != 0 {
+		if pf.initConstIndices != 0 {
+			pf.softInitConstIndices |= pf.initConstIndices
 			pf.initConstIndices = 0
-			pf.softInitConstIndices = 0
 			changed = true
 		}
 		if !retainHeader && (pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0) {
@@ -711,19 +703,63 @@ func clearContainerLocalFresh(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cont
 	}
 }
 
-func clearAllElemsNonNilOnPrefixes(
+func clearContainerConstSlotOnExact(
 	ctx *fileGuardCtx,
 	facts map[pathID]ptrFacts,
-	targets []guardPath,
+	parent guardPath,
+	constIdx int,
+	clearContainerProves bool,
 ) {
-	var indexedParents []guardPath
-	for _, tp := range targets {
-		if len(tp.segs) > 0 {
-			last := tp.segs[len(tp.segs)-1]
-			if last.kind == segIndexConst || last.kind == segIndexVar || last.kind == segIndexPath {
-				if parent, ok := tp.parentPath(); ok && !containsGuardPath(indexedParents, parent) {
-					indexedParents = append(indexedParents, parent)
+	exact, mayAlias := expandSliceStorageAliases(ctx.paths, eqPartitionFromFacts(facts), sliceBasesFromFacts(facts), parent, false)
+	for _, ec := range exact {
+		cid := ctx.paths.intern(ec)
+		if cid == 0 {
+			continue
+		}
+		pf, ok := facts[cid]
+		if !ok {
+			continue
+		}
+		if clearContainerProves {
+			if n, hasN := constContainerLen(ec, pf.knownLenPlusOne); hasN {
+				if fullMask, mok := fullConstIndexMask(n); mok {
+					if pf.allElemsHardNonNil {
+						pf.initConstIndices |= fullMask
+						pf.softInitConstIndices |= fullMask
+						pf.overwrittenConstIndices |= fullMask
+					} else if pf.allElemsSoftNonNil {
+						pf.softInitConstIndices |= fullMask
+						pf.overwrittenConstIndices |= fullMask
+					}
 				}
+			}
+			pf.allElemsHardNonNil = false
+			pf.allElemsSoftNonNil = false
+			if constIdx >= 0 && constIdx < maxZeroIndexedElems {
+				bit := uint64(1) << uint(constIdx)
+				pf.initConstIndices &^= bit
+				pf.softInitConstIndices &^= bit
+				pf.overwrittenConstIndices &^= bit
+			}
+		}
+		if constIdx >= 0 && constIdx < maxWrittenNilMaskElems {
+			pf.elemsWrittenNilMask &^= uint16(1) << uint(constIdx)
+		}
+		if pf.isEmpty() {
+			delete(facts, cid)
+		} else {
+			facts[cid] = pf
+		}
+	}
+	if !clearContainerProves {
+		return
+	}
+	var fields []*types.Var
+	for _, c := range append(exact, mayAlias...) {
+		if len(c.segs) > 0 && c.segs[len(c.segs)-1].kind == segField &&
+			!isNonAliasingValueStructPath(ctx.funcScope, c, len(c.segs)) {
+			if fld := c.segs[len(c.segs)-1].field; fld != nil && !slices.Contains(fields, fld) {
+				fields = append(fields, fld)
 			}
 		}
 	}
@@ -732,25 +768,59 @@ func clearAllElemsNonNilOnPrefixes(
 			continue
 		}
 		gp := ctx.paths.get(id)
-		for _, tp := range targets {
-			if tp.hasStrictPrefix(gp) {
-				pf.allElemsHardNonNil = false
-				pf.allElemsSoftNonNil = false
-				pf.initConstIndices = 0
-				pf.softInitConstIndices = 0
-				pf.overwrittenConstIndices = 0
-				pf.foldWrittenNilMaskToOverflow()
-				if pf.isEmpty() {
-					delete(facts, id)
-				} else {
-					facts[id] = pf
-				}
+		if containsGuardPath(exact, gp) {
+			continue
+		}
+		shouldClear := false
+		for _, c := range mayAlias {
+			if gp.hasPrefix(c) {
+				shouldClear = true
 				break
 			}
 		}
+		if !shouldClear && len(fields) > 0 && len(gp.segs) > 0 && gp.segs[len(gp.segs)-1].kind == segField &&
+			slices.Contains(fields, gp.segs[len(gp.segs)-1].field) &&
+			!isNonAliasingValueStructPath(ctx.funcScope, gp, len(gp.segs)) {
+			shouldClear = true
+		}
+		if shouldClear {
+			pf.allElemsHardNonNil = false
+			pf.allElemsSoftNonNil = false
+			pf.initConstIndices = 0
+			pf.softInitConstIndices = 0
+			pf.overwrittenConstIndices = 0
+			pf.foldWrittenNilMaskToOverflow()
+			if pf.isEmpty() {
+				delete(facts, id)
+			} else {
+				facts[id] = pf
+			}
+		}
 	}
-	for _, parent := range indexedParents {
-		clearContainerAllElemsNonNil(ctx, facts, parent)
+}
+
+func clearAllElemsNonNilOnPrefixes(
+	ctx *fileGuardCtx,
+	facts map[pathID]ptrFacts,
+	targets []guardPath,
+) {
+	for _, tp := range targets {
+		if len(tp.segs) == 0 {
+			continue
+		}
+		last := tp.segs[len(tp.segs)-1]
+		if last.kind != segIndexConst && last.kind != segIndexVar && last.kind != segIndexPath {
+			continue
+		}
+		parent, ok := tp.parentPath()
+		if !ok {
+			continue
+		}
+		if constIdx, hasConst := segNonNegConstInt(last); hasConst && !isMapType(parent.typ) {
+			clearContainerConstSlotOnExact(ctx, facts, parent, constIdx, true)
+		} else {
+			clearContainerAllElemsNonNil(ctx, facts, parent)
+		}
 	}
 }
 
@@ -901,15 +971,31 @@ func invalidateIndexedSiblingsOptsMode(
 			cpf := facts[cid]
 			isMap := isMapType(c.typ)
 			n, hasN := constContainerLen(c, cpf.knownLenPlusOne)
-			inRangeConst := !isMap && hasConstIdx && hasN && writtenConstIdx >= 0 && writtenConstIdx < n
+			if !isMap && hasN {
+				if fullMask, ok := fullConstIndexMask(n); ok {
+					if cpf.allElemsHardNonNil {
+						cpf.initConstIndices |= fullMask
+						cpf.softInitConstIndices |= fullMask
+						cpf.overwrittenConstIndices |= fullMask
+					} else if cpf.allElemsSoftNonNil {
+						cpf.softInitConstIndices |= fullMask
+						cpf.overwrittenConstIndices |= fullMask
+					}
+				}
+			}
+			isConstIdx := !isMap && hasConstIdx && writtenConstIdx >= 0
+			validConstSlot := isConstIdx && writtenConstIdx < maxZeroIndexedElems
+			inRangeConst := isConstIdx && hasN && writtenConstIdx < n
 			switch {
 			case rhsHardNonNil:
+				if validConstSlot {
+					bit := uint64(1) << uint(writtenConstIdx)
+					cpf.initConstIndices |= bit
+					cpf.softInitConstIndices |= bit
+				}
 				if inRangeConst {
-					if writtenConstIdx < maxZeroIndexedElems {
-						bit := uint64(1) << uint(writtenConstIdx)
-						cpf.initConstIndices |= bit
-						cpf.softInitConstIndices |= bit
-						cpf.overwrittenConstIndices |= bit
+					if validConstSlot {
+						cpf.overwrittenConstIndices |= uint64(1) << uint(writtenConstIdx)
 					}
 					if writtenConstIdx < maxWrittenNilMaskElems {
 						cpf.elemsWrittenNilMask &^= uint16(1) << uint(writtenConstIdx)
@@ -941,12 +1027,17 @@ func invalidateIndexedSiblingsOptsMode(
 					cpf.allElemsHardNonNil = false
 					cpf.allElemsSoftNonNil = true
 				}
+				if validConstSlot {
+					bit := uint64(1) << uint(writtenConstIdx)
+					cpf.initConstIndices &^= bit
+					cpf.softInitConstIndices |= bit
+				} else if !isMap && !isConstIdx {
+					cpf.softInitConstIndices |= cpf.initConstIndices
+					cpf.initConstIndices = 0
+				}
 				if inRangeConst {
-					if writtenConstIdx < maxZeroIndexedElems {
-						bit := uint64(1) << uint(writtenConstIdx)
-						cpf.initConstIndices &^= bit
-						cpf.softInitConstIndices |= bit
-						cpf.overwrittenConstIndices |= bit
+					if validConstSlot {
+						cpf.overwrittenConstIndices |= uint64(1) << uint(writtenConstIdx)
 					}
 					if writtenConstIdx < maxWrittenNilMaskElems {
 						cpf.elemsWrittenNilMask &^= uint16(1) << uint(writtenConstIdx)
@@ -965,18 +1056,22 @@ func invalidateIndexedSiblingsOptsMode(
 						}
 					}
 				} else if !isMap {
-					cpf.initConstIndices = 0
 					cpf.overwrittenConstIndices = 0
 				}
 			case !rhsExplicitNil && !rhsLocalNilEvidence:
 				cpf.allElemsHardNonNil = false
 				cpf.allElemsSoftNonNil = false
+				if validConstSlot {
+					bit := uint64(1) << uint(writtenConstIdx)
+					cpf.initConstIndices &^= bit
+					cpf.softInitConstIndices &^= bit
+				} else if !isMap && !isConstIdx {
+					cpf.initConstIndices = 0
+					cpf.softInitConstIndices = 0
+				}
 				if inRangeConst {
-					if writtenConstIdx < maxZeroIndexedElems {
-						bit := uint64(1) << uint(writtenConstIdx)
-						cpf.initConstIndices &^= bit
-						cpf.softInitConstIndices &^= bit
-						cpf.overwrittenConstIndices |= bit
+					if validConstSlot {
+						cpf.overwrittenConstIndices |= uint64(1) << uint(writtenConstIdx)
 					}
 					if writtenConstIdx < maxWrittenNilMaskElems {
 						cpf.elemsWrittenNilMask &^= uint16(1) << uint(writtenConstIdx)
@@ -989,8 +1084,6 @@ func invalidateIndexedSiblingsOptsMode(
 						}
 					}
 				} else if !isMap {
-					cpf.initConstIndices = 0
-					cpf.softInitConstIndices = 0
 					cpf.overwrittenConstIndices = 0
 				}
 			default:
@@ -999,12 +1092,17 @@ func invalidateIndexedSiblingsOptsMode(
 				cpf.allElemsSoftNonNil = false
 				if !isMap {
 					ctx.recordContainerNilWrite(cid)
+					if validConstSlot {
+						bit := uint64(1) << uint(writtenConstIdx)
+						cpf.initConstIndices &^= bit
+						cpf.softInitConstIndices &^= bit
+					} else if !isConstIdx {
+						cpf.initConstIndices = 0
+						cpf.softInitConstIndices = 0
+					}
 					if inRangeConst {
-						if writtenConstIdx < maxZeroIndexedElems {
-							bit := uint64(1) << uint(writtenConstIdx)
-							cpf.initConstIndices &^= bit
-							cpf.softInitConstIndices &^= bit
-							cpf.overwrittenConstIndices &^= bit
+						if validConstSlot {
+							cpf.overwrittenConstIndices &^= uint64(1) << uint(writtenConstIdx)
 						}
 						if n <= maxWrittenNilMaskElems && writtenConstIdx < maxWrittenNilMaskElems {
 							cpf.elemsWrittenNilMask |= uint16(1) << uint(writtenConstIdx)
@@ -1012,8 +1110,6 @@ func invalidateIndexedSiblingsOptsMode(
 							cpf.elemsOverflowWrittenNil = true
 						}
 					} else {
-						cpf.initConstIndices = 0
-						cpf.softInitConstIndices = 0
 						cpf.overwrittenConstIndices = 0
 						cpf.foldWrittenNilMaskToOverflow()
 						cpf.elemsOverflowWrittenNil = true
@@ -2403,6 +2499,8 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 				}
 				recordBranchNilEvidence(ctx, facts, x)
 			case *ast.RangeStmt:
+				preRangeEq := eqPartitionFromFacts(facts)
+				preRangeSB := sliceBasesFromFacts(facts)
 				for _, l := range []ast.Expr{x.Key, x.Value} {
 					if id, ok := unwrapParens(l).(*ast.Ident); ok && id.Name != "_" {
 						if v, ok := info.ObjectOf(id).(*types.Var); ok {
@@ -2410,6 +2508,7 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 						}
 					}
 				}
+				applyRangeValueSliceBasesToFacts(ctx, x, preRangeEq, preRangeSB, facts)
 			case *ast.IncDecStmt:
 				switch ux := unwrapParens(x.X).(type) {
 				case *ast.Ident:
@@ -2691,9 +2790,11 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 		isMap                 bool
 		hasAnyWrite           bool
 		hasNonGuaranteedWrite bool
+		hasUnknownIndexWrite  bool
 		hasWholeNonNilWrite   bool
 		hasWholeNilWrite      bool
 		constNonNilSlots      []int64
+		constUnprovenSlots    []int64
 		constNilSlots         []int64
 		constNonNilPaths      []guardPath
 	}
@@ -2762,6 +2863,7 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 							w := closureContainerWrites[cid]
 							w.hasAnyWrite = true
 							w.hasNonGuaranteedWrite = true
+							w.hasUnknownIndexWrite = true
 							w.hasWholeNilWrite = true
 							closureContainerWrites[cid] = w
 						}
@@ -2889,6 +2991,9 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 												w.constNilSlots = addUniqueInt64(w.constNilSlots, constIdx)
 											} else {
 												w.constNonNilSlots = addUniqueInt64(w.constNonNilSlots, constIdx)
+												if !rhsNonNil {
+													w.constUnprovenSlots = addUniqueInt64(w.constUnprovenSlots, constIdx)
+												}
 												if elemPath, ok := resolveGuardPath(info, ul); ok == pathOK && elemPath.root != nil {
 													// Also cover live undemoted exact alias element paths.
 													if rebased, ok := c.appendSuffix(elemPath, len(base.segs)); ok && rebased.depth <= maxTrackedPathDepth {
@@ -2896,11 +3001,16 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 													}
 												}
 											}
-										} else if isNilOrNilEv {
-											w.hasWholeNilWrite = true
 										} else {
-											w.hasWholeNonNilWrite = true
+											w.hasUnknownIndexWrite = true
+											if isNilOrNilEv {
+												w.hasWholeNilWrite = true
+											} else {
+												w.hasWholeNonNilWrite = true
+											}
 										}
+									} else {
+										w.hasUnknownIndexWrite = true
 									}
 									closureContainerWrites[cid] = w
 								}
@@ -2912,6 +3022,7 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 									w := closureContainerWrites[cid]
 									w.isMap = isMap
 									w.hasAnyWrite = true
+									w.hasUnknownIndexWrite = true
 									if !rhsNonNil {
 										w.hasNonGuaranteedWrite = true
 									}
@@ -3121,24 +3232,71 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 			}
 			// Phase 1a/1b/2a weak-update container transfers.
 			pf.hasZeroedSpareCap = false
-			pf.overwrittenConstIndices = 0
-			if w.hasNonGuaranteedWrite || w.hasWholeNilWrite || len(w.constNilSlots) > 0 {
-				pf.allElemsHardNonNil = false
-				pf.allElemsSoftNonNil = false
-				pf.initConstIndices = 0
-				pf.softInitConstIndices = 0
-			} else {
-				if pf.allElemsHardNonNil {
-					pf.allElemsHardNonNil = false
-					pf.allElemsSoftNonNil = true
-				}
-				if !w.isMap {
-					if _, hasN := constContainerLen(gp, pf.knownLenPlusOne); hasN {
-						pf.softInitConstIndices |= pf.initConstIndices
-					} else {
-						pf.softInitConstIndices = 0
+			n, hasN := constContainerLen(gp, pf.knownLenPlusOne)
+			if !w.isMap && !w.hasUnknownIndexWrite && !w.hasWholeNilWrite {
+				if hasN {
+					if fullMask, mok := fullConstIndexMask(n); mok {
+						if pf.allElemsHardNonNil {
+							pf.initConstIndices |= fullMask
+							pf.softInitConstIndices |= fullMask
+							pf.overwrittenConstIndices |= fullMask
+						} else if pf.allElemsSoftNonNil {
+							pf.softInitConstIndices |= fullMask
+							pf.overwrittenConstIndices |= fullMask
+						}
 					}
+				}
+				pf.softInitConstIndices |= pf.initConstIndices
+				var allWrittenBits, badSoftBits, nilBits uint64
+				for _, c := range w.constNonNilSlots {
+					if c >= 0 && c < maxZeroIndexedElems {
+						allWrittenBits |= uint64(1) << uint(c)
+					}
+				}
+				for _, c := range w.constUnprovenSlots {
+					if c >= 0 && c < maxZeroIndexedElems {
+						badSoftBits |= uint64(1) << uint(c)
+					}
+				}
+				for _, c := range w.constNilSlots {
+					if c >= 0 && c < maxZeroIndexedElems {
+						bit := uint64(1) << uint(c)
+						allWrittenBits |= bit
+						badSoftBits |= bit
+						nilBits |= bit
+					}
+				}
+				if !w.hasNonGuaranteedWrite && len(w.constNilSlots) == 0 {
+					if pf.allElemsHardNonNil {
+						pf.allElemsSoftNonNil = true
+					}
+				} else {
+					pf.allElemsSoftNonNil = false
+				}
+				pf.allElemsHardNonNil = false
+				pf.initConstIndices &^= allWrittenBits
+				pf.softInitConstIndices &^= badSoftBits
+				if hasN {
+					pf.overwrittenConstIndices &^= nilBits
+				} else {
+					pf.overwrittenConstIndices = 0
+				}
+			} else {
+				pf.overwrittenConstIndices = 0
+				if w.hasNonGuaranteedWrite || w.hasWholeNilWrite || len(w.constNilSlots) > 0 {
+					pf.allElemsHardNonNil = false
+					pf.allElemsSoftNonNil = false
 					pf.initConstIndices = 0
+					pf.softInitConstIndices = 0
+				} else {
+					if pf.allElemsHardNonNil {
+						pf.allElemsHardNonNil = false
+						pf.allElemsSoftNonNil = true
+					}
+					if !w.isMap {
+						pf.softInitConstIndices |= pf.initConstIndices
+						pf.initConstIndices = 0
+					}
 				}
 			}
 			// Phase 2 container & per-slot nil-evidence updates (non-map containers).
@@ -3200,7 +3358,6 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 					pf.elemsOverflowWrittenNil = true
 					ctx.recordContainerNilWrite(cid)
 				}
-				n, hasN := constContainerLen(gp, pf.knownLenPlusOne)
 				for _, c := range w.constNilSlots {
 					if hasN && n <= maxWrittenNilMaskElems && c >= 0 && c < maxWrittenNilMaskElems {
 						pf.elemsWrittenNilMask |= uint16(1) << uint(c)
@@ -3818,7 +3975,15 @@ func invalidateAddrTakenVarsWithSkip(
 		if !handledRecvExpr {
 			invalidateAddrTakenVarsWithSkip(ctx, facts, e.Fun, addrEscapeNone, skipErrorsAs)
 		}
-		for _, arg := range e.Args {
+		var directLit *ast.FuncLit
+		isDirectSyncIIFE := false
+		if lit, isLit := unwrapParens(e.Fun).(*ast.FuncLit); isLit && !e.Ellipsis.IsValid() {
+			directLit = lit
+			if ctx.funcScope != nil && hasSyncIIFE(ctx.funcScope, lit) {
+				isDirectSyncIIFE = true
+			}
+		}
+		for idx, arg := range e.Args {
 			if isErrorsAsTargetAddr(info, e, arg) {
 				if !skipErrorsAs[e] {
 					if targetVar := matchErrorsAsTarget(info, e); targetVar != nil {
@@ -3842,11 +4007,9 @@ func invalidateAddrTakenVarsWithSkip(
 				continue
 			}
 			invalidateAddrTakenVarsWithSkip(ctx, facts, arg, addrEscapeCall, skipErrorsAs)
-			clearCallArgContainerAllElems(ctx, facts, arg)
-		}
-		isDirectSyncIIFE := false
-		if lit, isLit := unwrapParens(e.Fun).(*ast.FuncLit); isLit && ctx.funcScope != nil && hasSyncIIFE(ctx.funcScope, lit) {
-			isDirectSyncIIFE = true
+			if directLit == nil || !directLitArgSkipsCallerContainerClear(info, ctx.funcScope, directLit, e.Args, idx, arg, isDirectSyncIIFE) {
+				clearCallArgContainerAllElems(ctx, facts, arg)
+			}
 		}
 		if !isDirectSyncIIFE {
 			demoteFactsForNonTargetingOp(ctx, facts)
@@ -4464,6 +4627,26 @@ func demoteFactsForNonTargetingOp(ctx *fileGuardCtx, facts map[pathID]ptrFacts) 
 // slice elemsZeroNilEvidence) on target and its strict sub-paths, demoting any
 // hardProvenNonNil fact to optimistic softNonNil and surviving links to {T}
 // ([R-DOWNGRADE] item 5, [R-COND]).
+func materializeZeroElemOverwrittenOnTargets(ctx *fileGuardCtx, facts map[pathID]ptrFacts, targets []guardPath) {
+	for _, tp := range targets {
+		if tp.depth > maxTrackedPathDepth || !isPtrOrMapType(tp.typ) || tp.isMapLookup() {
+			continue
+		}
+		if !hasElemsZeroNilPrefix(ctx, tp, facts) {
+			continue
+		}
+		tid := ctx.paths.intern(tp)
+		if tid == 0 {
+			continue
+		}
+		pf := facts[tid]
+		if !isProvenNonNil(pf) && !pf.localNilEvidence && !pf.knownNil {
+			pf.zeroElemOverwritten = true
+			facts[tid] = pf
+		}
+	}
+}
+
 func downgradePathNilEvidenceOnly(ctx *fileGuardCtx, facts map[pathID]ptrFacts, target guardPath) {
 	preEq := eqPartitionFromFacts(facts)
 	targets := expandStorageWriteTargets(ctx.paths, preEq, target)
@@ -4488,6 +4671,17 @@ func downgradePathNilEvidenceOnly(ctx *fileGuardCtx, facts map[pathID]ptrFacts, 
 			facts[id] = pf
 		}
 	}
+	for _, tp := range targets {
+		if len(tp.segs) > 0 {
+			last := tp.segs[len(tp.segs)-1]
+			if constIdx, hasConst := segNonNegConstInt(last); hasConst {
+				if parent, ok := tp.parentPath(); ok && !isMapType(parent.typ) {
+					clearContainerConstSlotOnExact(ctx, facts, parent, constIdx, false)
+				}
+			}
+		}
+	}
+	materializeZeroElemOverwrittenOnTargets(ctx, facts, targets)
 	demoteLinksTargetingPred(ctx, facts, func(gp guardPath) bool {
 		return pathInvalidatedByWriteTargets(gp, targets)
 	})
@@ -4507,6 +4701,7 @@ func downgradePathToUnknown(ctx *fileGuardCtx, facts map[pathID]ptrFacts, target
 		deleteFact(facts, id)
 	}
 	clearAllElemsNonNilOnPrefixes(ctx, facts, targets)
+	materializeZeroElemOverwrittenOnTargets(ctx, facts, targets)
 	for _, tp := range targets {
 		if len(tp.segs) == 0 {
 			clearPendingVarLinks(facts, tp.root)

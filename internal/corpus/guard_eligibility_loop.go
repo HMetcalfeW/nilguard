@@ -842,21 +842,27 @@ func (sim *loopBackEdgeSim) evalLoopCondDirtyBranch(
 	)
 }
 
-func (d *loopDirtyState) mapRef() mapFlowStateRef {
+func (d *loopDirtyState) mapRef(scope *funcScopeInfo) mapFlowStateRef {
 	return mapFlowStateRef{
-		indepNonNil:   d.indepNonNil,
-		nonNilPaths:   d.nonNilPaths,
-		knownNilPaths: d.knownNilPaths,
-		boolNilLinks:  d.boolNilLinks,
-		errLinks:      d.errLinks,
-		eqAliases:     &d.eqAliases,
+		scope:               scope,
+		indepNonNil:         d.indepNonNil,
+		nonNilPaths:         d.nonNilPaths,
+		knownNilPaths:       d.knownNilPaths,
+		allElemsNonNil:      d.allElemsNonNil,
+		localFreshContainer: d.localFreshContainer,
+		knownSliceLen:       d.knownSliceLen,
+		constInitElems:      d.constInitElems,
+		sliceBases:          d.sliceBases,
+		boolNilLinks:        d.boolNilLinks,
+		errLinks:            d.errLinks,
+		eqAliases:           &d.eqAliases,
 	}
 }
 
 func (sim *loopBackEdgeSim) applyAtomicCondDirty(st *loopCondBranchState, cond ast.Expr, condTrue bool) {
 	d := st.dirty
 	impliedNonNil := applyAtomicCondToMapState(
-		sim.c.ctx, d.mapRef(), &st.eqPairs, &st.uneqPairs, cond, condTrue, true,
+		sim.c.ctx, d.mapRef(sim.c.curScope), &st.eqPairs, &st.uneqPairs, cond, condTrue, true,
 		func(vars []*types.Var) {
 			sim.probeInto(d, func(probe *postFlowState) {
 				for _, ptrVar := range vars {
@@ -1527,7 +1533,7 @@ func (sim *loopBackEdgeSim) markLoopDirtyImpliedAliases(impliedNonNil map[pathID
 
 func (sim *loopBackEdgeSim) applyTestifyRequireDirty(expr ast.Expr, d *loopDirtyState) {
 	applyTestifyRequireToMapState(
-		sim.c.ctx, d.mapRef(), expr,
+		sim.c.ctx, d.mapRef(sim.c.curScope), expr,
 		func(implied map[pathID]bool) { sim.markLoopDirtyImpliedAliases(implied, d) },
 		func(arg ast.Expr, condTrue bool) { sim.applyCondDirty(arg, condTrue, d) },
 	)
@@ -1720,6 +1726,29 @@ func invalidateRangeHeaderTarget(ctx *fileGuardCtx, facts map[pathID]ptrFacts, l
 	}
 }
 
+func applyRangeValueSliceBasesToFacts(
+	ctx *fileGuardCtx,
+	s *ast.RangeStmt,
+	preEq eqPartition,
+	preSliceBases map[pathID][]pathID,
+	facts map[pathID]ptrFacts,
+) {
+	if ctx == nil || s == nil || facts == nil {
+		return
+	}
+	bindings := collectRangeValueSliceBaseBindings(ctx.pkg.TypesInfo, ctx.paths, preEq, preSliceBases, s)
+	for dstID, bases := range bindings {
+		if len(bases) == 0 {
+			continue
+		}
+		pf := facts[dstID]
+		pf.sliceBases = unionSortedPathIDs(pf.sliceBases, removePathID(bases, dstID))
+		if !pf.isEmpty() {
+			facts[dstID] = pf
+		}
+	}
+}
+
 func buildRangeIter0BodyFacts(ctx *fileGuardCtx, s *ast.RangeStmt, preLoopFacts map[pathID]ptrFacts) map[pathID]ptrFacts {
 	out := maps.Clone(preLoopFacts)
 	if isChanOrFuncRange(ctx.pkg.TypesInfo, s) {
@@ -1729,9 +1758,12 @@ func buildRangeIter0BodyFacts(ctx *fileGuardCtx, s *ast.RangeStmt, preLoopFacts 
 	if assignLHSMayPanic(ctx.pkg.TypesInfo, s.Key) || assignLHSMayPanic(ctx.pkg.TypesInfo, s.Value) {
 		ctx.recordExplicitRecoverPrePanic(out)
 	}
+	preEq := eqPartitionFromFacts(out)
+	preSB := sliceBasesFromFacts(out)
 	invalidateRangeHeaderTarget(ctx, out, s.Key)
 	invalidateRangeHeaderTarget(ctx, out, s.Value)
 	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, out)
+	applyRangeValueSliceBasesToFacts(ctx, s, preEq, preSB, out)
 	applyRangeBodyEntryEqLink(ctx, s, out)
 	return out
 }
@@ -1847,9 +1879,12 @@ func buildRangeBackEdgeBodyFacts(ctx *fileGuardCtx, s *ast.RangeStmt, preLoopFac
 	if assignLHSMayPanic(ctx.pkg.TypesInfo, s.Key) || assignLHSMayPanic(ctx.pkg.TypesInfo, s.Value) {
 		ctx.recordExplicitRecoverPrePanic(out)
 	}
+	preEq := eqPartitionFromFacts(out)
+	preSB := unionSliceBaseMaps(sliceBasesFromFacts(preLoopFacts), sliceBasesFromFacts(out))
 	invalidateRangeHeaderTarget(ctx, out, s.Key)
 	invalidateRangeHeaderTarget(ctx, out, s.Value)
 	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, out)
+	applyRangeValueSliceBasesToFacts(ctx, s, preEq, preSB, out)
 	applyRangeBodyEntryEqLinkWithDemotion(ctx, s, out, backEdgeDem)
 	return out
 }
@@ -2052,6 +2087,7 @@ func evalLoopBodyPasses(
 				invalidateMutatedVars(ctx, widened, forStmt.Body)
 			} else {
 				invalidateMutatedVars(ctx, widened, rangeStmt)
+				applyRangeValueSliceBasesToFacts(ctx, rangeStmt, eqPartitionFromFacts(preLoopFacts), sliceBasesFromFacts(preLoopFacts), widened)
 				applyRangeBodyEntryEqLinkWithDemotion(ctx, rangeStmt, widened, rangeLoopBodyFallbackDemotionForRange(ctx, rangeStmt))
 			}
 			prePost, postPost, breaks, writtenNil = runPass(widened)

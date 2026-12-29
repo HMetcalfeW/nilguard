@@ -1607,9 +1607,12 @@ func scanRangeStmtGuards(
 		if isChanOrFuncRange(info, s) {
 			demoteFactsForNonTargetingOp(ctx, bodyHeadFacts)
 		}
+		preGotoEq := eqPartitionFromFacts(preLoopFacts)
+		preGotoSB := sliceBasesFromFacts(preLoopFacts)
 		applyRangeMapEntryNonNil(ctx, s, bodyHeadFacts)
 		invalidateMutatedVars(ctx, bodyHeadFacts, s)
 		applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, bodyHeadFacts)
+		applyRangeValueSliceBasesToFacts(ctx, s, preGotoEq, preGotoSB, bodyHeadFacts)
 		applyRangeBodyEntryEqLinkWithDemotion(ctx, s, bodyHeadFacts, rangeLoopBodyFallbackDemotionForRange(ctx, s))
 
 		exitFacts = maps.Clone(preLoopFacts)
@@ -1617,6 +1620,7 @@ func scanRangeStmtGuards(
 			demoteFactsForNonTargetingOp(ctx, exitFacts)
 		}
 		invalidateMutatedVars(ctx, exitFacts, s)
+		applyRangeValueSliceBasesToFacts(ctx, s, preGotoEq, preGotoSB, exitFacts)
 		if ctx.factsOnly {
 			recordGotoLoopIIFEExitsAndDefers(ctx, s.Body, exitFacts)
 		}

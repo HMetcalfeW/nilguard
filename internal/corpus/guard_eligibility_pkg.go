@@ -1984,7 +1984,7 @@ func finalizeClosureTracker(scope *funcScopeInfo, ct *scopeClosureTracker) {
 	}
 	propagateDerivedBackingBool(scope.nonClosureEscapedContainers)
 	for v, ws := range scope.writes {
-		if len(ws) > 0 && typeMayContainContainer(v.Type()) {
+		if len(ws) > 0 && typeContainsInPlaceArray(v.Type()) {
 			scope.containerMutated[v] = true
 		}
 	}
@@ -2144,6 +2144,66 @@ func classifyFreshContainerRHS(info *types.Info, expr ast.Expr) (isFresh bool, s
 	return false, nil
 }
 
+func typeContainsInPlaceArray(t types.Type) bool {
+	return typeContainsInPlaceArrayVisited(t, nil)
+}
+
+func typeContainsInPlaceArrayVisited(t types.Type, seen map[*types.Struct]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return true
+	case *types.Struct:
+		if seen[u] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[u] = true
+		for i := range u.NumFields() {
+			if typeContainsInPlaceArrayVisited(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func typeMayContainSharedBackingContainer(t types.Type) bool {
+	return typeMayContainSharedBackingVisited(t, nil)
+}
+
+func typeMayContainSharedBackingVisited(t types.Type, seen map[*types.Struct]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Interface, *types.TypeParam:
+		return true
+	case *types.Pointer:
+		return true
+	case *types.Array:
+		return typeMayContainSharedBackingVisited(u.Elem(), seen)
+	case *types.Struct:
+		if seen[u] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[u] = true
+		for i := range u.NumFields() {
+			if typeMayContainSharedBackingVisited(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func typeMayContainContainer(t types.Type) bool {
 	return typeMayContainContainerVisited(t, nil)
 }
@@ -2208,8 +2268,9 @@ func extractContainerBaseVars(info *types.Info, expr ast.Expr) []*types.Var {
 		case *ast.CallExpr:
 			if tv, ok := info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
 				// Go 1.20+ slice-to-value-array conversion `[N]T(s)` copies elements
-				// into independent value storage and does not alias s's backing array.
-				if isArrayType(info.TypeOf(x)) {
+				// into independent value storage unless T itself carries shared backing
+				// headers (`[N][]*T(grid)`).
+				if arr, isArr := info.TypeOf(x).Underlying().(*types.Array); isArr && !typeMayContainSharedBackingContainer(arr.Elem()) {
 					return
 				}
 				visit(x.Args[0])
@@ -2479,6 +2540,63 @@ func walkFuncScopeNode(
 							}
 						}
 					}
+				} else if lit, isDirectLit := unwrapParens(x.Fun).(*ast.FuncLit); isDirectLit && !x.Ellipsis.IsValid() {
+					// Direct FuncLit call (`func(q){...}(xs)`, `go func(q){...}(xs)`,
+					// `defer func(q){...}(xs)`): link matched parameter bindings in
+					// containerCopiedTo instead of treating the call as an opaque escape.
+					bindings := matchDirectFuncLitParamArgs(info, lit.Type, x.Args)
+					isNonSync := st.inClosure || st.nonSyncCalls[x]
+					nonVariadicCount := 0
+					isTupleSpread := false
+					if lit.Type != nil && lit.Type.Params != nil {
+						if len(x.Args) == 1 {
+							if _, isTuple := info.TypeOf(x.Args[0]).(*types.Tuple); isTuple {
+								isTupleSpread = true
+							}
+						}
+						if !isTupleSpread {
+							for _, field := range lit.Type.Params.List {
+								if _, isEll := field.Type.(*ast.Ellipsis); isEll {
+									break
+								}
+								if len(field.Names) == 0 {
+									nonVariadicCount++
+								} else {
+									nonVariadicCount += len(field.Names)
+								}
+							}
+						}
+					}
+					for idx, arg := range x.Args {
+						if idx >= nonVariadicCount {
+							markEscapedContainerExpr(info, scope, arg)
+							continue
+						}
+						if isNonSync && st.ct != nil {
+							for _, srcVar := range extractContainerBaseVars(info, arg) {
+								if !slices.Contains(st.ct.litCapturedContainers[lit], srcVar) {
+									st.ct.litCapturedContainers[lit] = append(st.ct.litCapturedContainers[lit], srcVar)
+								}
+							}
+						}
+					}
+					if st.ct != nil {
+						for _, pb := range bindings {
+							if !typeMayContainSharedBackingContainer(pb.param.Type()) {
+								continue
+							}
+							for _, srcVar := range extractContainerBaseVars(info, pb.arg) {
+								if srcVar != pb.param && !slices.Contains(st.ct.containerCopiedTo[srcVar], pb.param) {
+									st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], pb.param)
+								}
+							}
+							if !isNonSync && isSliceOrMapType(pb.param.Type()) {
+								if fresh, _ := classifyFreshContainerRHS(info, pb.arg); fresh {
+									st.ct.freshContainerDefs[pb.param] = true
+								}
+							}
+						}
+					}
 				} else {
 					for _, arg := range x.Args {
 						markEscapedContainerExpr(info, scope, arg)
@@ -2547,7 +2665,9 @@ func walkFuncScopeNode(
 			}
 			for _, target := range []ast.Expr{x.Key, x.Value} {
 				if id, ok := unwrapParens(target).(*ast.Ident); ok && id.Name != "_" {
+					var targetVar *types.Var
 					if v, ok := info.Uses[id].(*types.Var); ok {
+						targetVar = v
 						recordScopeWrite(scope, v, x, headerEnd, st.inClosure, st.ownerLit, nextLoops, x, nil, nil, false)
 						if st.ct != nil {
 							st.ct.varNonLitWrite[v] = true
@@ -2556,9 +2676,18 @@ func walkFuncScopeNode(
 							}
 						}
 					} else if v, ok := info.Defs[id].(*types.Var); ok {
+						targetVar = v
 						scope.loopHeaderDefVars[v] = x
 						if st.ct != nil && isSliceOrMapType(v.Type()) {
 							st.ct.nonFreshContainers[v] = true
+						}
+					}
+					if target == x.Value && x.X != nil && st.ct != nil && targetVar != nil && !isPackageScopeVar(targetVar) &&
+						typeMayContainSharedBackingContainer(targetVar.Type()) {
+						for _, srcVar := range extractContainerBaseVars(info, x.X) {
+							if srcVar != targetVar && !slices.Contains(st.ct.containerCopiedTo[srcVar], targetVar) {
+								st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], targetVar)
+							}
 						}
 					}
 				}
@@ -3024,6 +3153,133 @@ type funcLitParamArg struct {
 	arg   ast.Expr
 }
 
+func isContainerVarReadOnlyInScope(scope *funcScopeInfo, v *types.Var) bool {
+	if scope == nil || v == nil || isPackageScopeVar(v) {
+		return false
+	}
+	for s := scope; s != nil; s = s.parent {
+		if s.addrTaken[v] || s.elemAliased[v] || s.containerMutated[v] || s.nonClosureEscapedContainers[v] {
+			return false
+		}
+	}
+	return true
+}
+
+func isDirectFuncLitContainerArgReadOnly(info *types.Info, scope *funcScopeInfo, param *types.Var, arg ast.Expr) bool {
+	if info == nil || scope == nil || param == nil || arg == nil {
+		return false
+	}
+	if !isContainerVarReadOnlyInScope(scope, param) {
+		return false
+	}
+	var checkExpr func(e ast.Expr) bool
+	checkExpr = func(e ast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		switch x := unwrapParens(e).(type) {
+		case *ast.Ident:
+			if isExplicitNilExpr(info, x) {
+				return true
+			}
+			v, ok := info.ObjectOf(x).(*types.Var)
+			return ok && isContainerVarReadOnlyInScope(scope, v)
+		case *ast.CompositeLit:
+			return true
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				if extractCompositeLit(info, x.X) != nil {
+					return true
+				}
+				return checkExpr(x.X)
+			}
+			return false
+		case *ast.SliceExpr:
+			return checkExpr(x.X)
+		case *ast.SelectorExpr:
+			gp, st := decomposePath(info, x)
+			if st != pathOK || gp.root == nil || !isDirectValueStructPrefix(gp, len(gp.segs)) {
+				return false
+			}
+			return isContainerVarReadOnlyInScope(scope, gp.root)
+		case *ast.CallExpr:
+			if tv, isT := info.Types[x.Fun]; isT && tv.IsType() && len(x.Args) == 1 {
+				if isExplicitNilExpr(info, x.Args[0]) {
+					return true
+				}
+				if arr, isArr := tv.Type.Underlying().(*types.Array); isArr && !typeMayContainSharedBackingContainer(arr.Elem()) {
+					return true
+				}
+				return checkExpr(x.Args[0])
+			}
+			if bName, isB := resolveBuiltinCallName(info, x); isB {
+				switch bName {
+				case "make", "new":
+					return true
+				case "append":
+					if len(x.Args) >= 1 {
+						return checkExpr(x.Args[0])
+					}
+				}
+			}
+			return false
+		}
+		return false
+	}
+	return checkExpr(arg)
+}
+
+// canSeedDirectFuncLitContainerArg reports whether a direct FuncLit invocation
+// parameter `param` bound to `arg` (`func(q){...}(arg)`, `go func(q){...}(arg)`,
+// `defer func(q){...}(arg)`) inherits full call-site container state per
+// Policy [R-CLOSURE]:
+//   - Direct synchronous IIFEs inherit full container state unconditionally.
+//   - Value arrays (`[N]E`) copy elements by value synchronously at the call
+//     site and inherit full container state unconditionally.
+//   - Non-IIFE slice, map, and array-pointer arguments inherit full container
+//     state (stripping localFreshContainer / hasZeroedSpareCap) iff neither the
+//     parameter nor any underlying argument backing container is mutated or
+//     escaped outside read-only closure passing.
+func canSeedDirectFuncLitContainerArg(
+	info *types.Info,
+	scope *funcScopeInfo,
+	param *types.Var,
+	arg ast.Expr,
+	isSyncIIFE bool,
+) (allowFull, isContainer bool) {
+	if param == nil || param.Type() == nil || !isContainerType(param.Type()) {
+		return false, false
+	}
+	if isSyncIIFE || isArrayType(param.Type()) {
+		return true, true
+	}
+	return isDirectFuncLitContainerArgReadOnly(info, scope, param, arg), true
+}
+
+func directLitArgSkipsCallerContainerClear(
+	info *types.Info,
+	scope *funcScopeInfo,
+	lit *ast.FuncLit,
+	args []ast.Expr,
+	argIdx int,
+	arg ast.Expr,
+	isSyncIIFE bool,
+) bool {
+	if isSyncIIFE {
+		return true
+	}
+	if lit == nil || argIdx < 0 || argIdx >= len(args) {
+		return false
+	}
+	for _, pb := range matchDirectFuncLitParamArgs(info, lit.Type, args) {
+		if pb.arg == arg {
+			allowFull, isCont := canSeedDirectFuncLitContainerArg(info, scope, pb.param, pb.arg, false)
+			return isCont && allowFull
+		}
+	}
+	return false
+}
+
 // matchDirectFuncLitParamArgs pairs each named non-variadic parameter of fnType
 // with its corresponding call-site argument expression, skipping blank/unnamed
 // parameters, variadic `...` parameters, and single-argument multi-return
@@ -3154,47 +3410,77 @@ func seedDirectFuncLitParamFacts(
 					rebaseSubPathFacts(ctx, childFacts, enclosingFacts, paramPath, srcBase)
 				}
 			}
+		}
+
+		allowFullContainer, isContainerParam := canSeedDirectFuncLitContainerArg(info, ctx.funcScope, pb.param, pb.arg, isSyncIIFE)
+		if isSyncIIFE || isContainerParam {
 			enclEq := eqPartitionFromFacts(enclosingFacts)
 			ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, enclosingFacts, enclEq), pb.arg, paramPath.typ)
-			sb := evalSliceBasesForRHS(info, ctx.paths, enclEq, sliceBasesFromFacts(enclosingFacts), pb.arg)
-			if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.hasElemsWrittenNilEvidence() || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || ci.localFreshContainer || len(sb) > 0 {
-				pf := childFacts[paramID]
-				if ci.allElemsHardNonNil {
-					pf.allElemsHardNonNil = true
-					pf.allElemsSoftNonNil = false
-				} else if ci.allElemsSoftNonNil {
-					pf.allElemsSoftNonNil = true
+			var sb []pathID
+			if isSyncIIFE {
+				sb = evalSliceBasesForRHS(info, ctx.paths, enclEq, sliceBasesFromFacts(enclosingFacts), pb.arg)
+			}
+			if allowFullContainer || isSyncIIFE {
+				stripFreshAndSpareCap := !isSyncIIFE && !isArrayType(paramPath.typ)
+				if stripFreshAndSpareCap {
+					ci.localFreshContainer = false
+					ci.hasZeroedSpareCap = false
 				}
-				if ci.elemsZeroNilEvidence {
-					pf.elemsZeroNilEvidence = true
-					pf.allElemsHardNonNil = false
-					pf.allElemsSoftNonNil = false
+				if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.hasElemsWrittenNilEvidence() || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || ci.localFreshContainer || len(sb) > 0 {
+					pf := childFacts[paramID]
+					if ci.allElemsHardNonNil {
+						pf.allElemsHardNonNil = true
+						pf.allElemsSoftNonNil = false
+					} else if ci.allElemsSoftNonNil {
+						pf.allElemsSoftNonNil = true
+					}
+					if ci.elemsZeroNilEvidence {
+						pf.elemsZeroNilEvidence = true
+						pf.allElemsHardNonNil = false
+						pf.allElemsSoftNonNil = false
+					}
+					if ci.elemsWrittenNilMask != 0 {
+						pf.elemsWrittenNilMask = ci.elemsWrittenNilMask
+					}
+					if ci.elemsOverflowWrittenNil {
+						pf.elemsOverflowWrittenNil = true
+					}
+					if ci.hasZeroedSpareCap {
+						pf.hasZeroedSpareCap = true
+					}
+					if ci.localFreshContainer {
+						pf.localFreshContainer = true
+					}
+					if ci.knownLenPlusOne > 0 {
+						pf.knownLenPlusOne = ci.knownLenPlusOne
+					}
+					pf.initConstIndices = ci.initConstIndices
+					pf.softInitConstIndices = ci.softInitConstIndices
+					pf.overwrittenConstIndices = ci.overwrittenConstIndices
+					if len(sb) > 0 {
+						pf.sliceBases = removePathID(sb, paramID)
+					}
+					if n, hasN := constContainerLen(paramPath, pf.knownLenPlusOne); !hasN || n > maxWrittenNilMaskElems {
+						pf.foldWrittenNilMaskToOverflow()
+					}
+					childFacts[paramID] = pf
 				}
-				if ci.elemsWrittenNilMask != 0 {
-					pf.elemsWrittenNilMask = ci.elemsWrittenNilMask
+			} else {
+				hasPostNil := hasPostCreationContainerNilWrite(pb.param, lit, ctx.activeLoops, ctx.funcScope)
+				if !hasPostNil {
+					for _, srcVar := range extractContainerBaseVars(info, pb.arg) {
+						if hasPostCreationContainerNilWrite(srcVar, lit, ctx.activeLoops, ctx.funcScope) {
+							hasPostNil = true
+							break
+						}
+					}
 				}
-				if ci.elemsOverflowWrittenNil {
-					pf.elemsOverflowWrittenNil = true
+				if ci.elemsZeroNilEvidence || ci.hasElemsWrittenNilEvidence() || hasPostNil {
+					pf := childFacts[paramID]
+					pf.elemsZeroNilEvidence = ci.elemsZeroNilEvidence
+					pf.elemsOverflowWrittenNil = ci.hasElemsWrittenNilEvidence() || hasPostNil
+					childFacts[paramID] = pf
 				}
-				if ci.hasZeroedSpareCap {
-					pf.hasZeroedSpareCap = true
-				}
-				if ci.localFreshContainer {
-					pf.localFreshContainer = true
-				}
-				if ci.knownLenPlusOne > 0 {
-					pf.knownLenPlusOne = ci.knownLenPlusOne
-				}
-				pf.initConstIndices = ci.initConstIndices
-				pf.softInitConstIndices = ci.softInitConstIndices
-				pf.overwrittenConstIndices = ci.overwrittenConstIndices
-				if len(sb) > 0 {
-					pf.sliceBases = removePathID(sb, paramID)
-				}
-				if n, hasN := constContainerLen(paramPath, pf.knownLenPlusOne); !hasN || n > maxWrittenNilMaskElems {
-					pf.foldWrittenNilMaskToOverflow()
-				}
-				childFacts[paramID] = pf
 			}
 		}
 

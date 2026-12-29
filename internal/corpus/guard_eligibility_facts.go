@@ -1612,17 +1612,102 @@ func unionSliceBaseMaps(a, b map[pathID][]pathID) map[pathID][]pathID {
 	return out
 }
 
+func pathHasIndexSeg(gp guardPath) bool {
+	for _, seg := range gp.segs {
+		if seg.kind == segIndexConst || seg.kind == segIndexVar || seg.kind == segIndexPath {
+			return true
+		}
+	}
+	return false
+}
+
+// mayEqualContainerPath implements Policy [R-ADDR]'s symmetric may-equal nested
+// container path relation: two distinct indexed/keyed container paths a != b of
+// compatible container type match iff they share identical trailing field
+// selectors and their enclosing indexed/keyed outer containers are either:
+//   - exact/must-equal outer containers without distinct compile-time constant
+//     indices/keys (`grid[i]` and `grid[0]`, `boxes[i].Items` and `boxes[0].Items`), OR
+//   - derivedBacking/demoted outer containers (preserving distinct constant keys
+//     on maps, while never exempting distinct constant indices across shifted/
+//     derived outer slices such as `sub := grid[1:]; sub[0]` vs `grid[1]`).
+func mayEqualContainerPath(
+	paths *pathTable,
+	eq eqPartition,
+	sliceBases map[pathID][]pathID,
+	a, b guardPath,
+) bool {
+	if paths == nil || a.root == nil || b.root == nil || a.equal(b) {
+		return false
+	}
+	if !containersMaySpeculativelyAlias(a.typ, b.typ) {
+		return false
+	}
+	aLen := len(a.segs)
+	bLen := len(b.segs)
+	for aLen > 0 && bLen > 0 && a.segs[aLen-1].kind == segField && b.segs[bLen-1].kind == segField {
+		if a.segs[aLen-1].field == nil || a.segs[aLen-1].field != b.segs[bLen-1].field {
+			return false
+		}
+		aLen--
+		bLen--
+	}
+	if aLen == 0 || bLen == 0 {
+		return false
+	}
+	aSeg := a.segs[aLen-1]
+	bSeg := b.segs[bLen-1]
+	if (aSeg.kind != segIndexConst && aSeg.kind != segIndexVar && aSeg.kind != segIndexPath) ||
+		(bSeg.kind != segIndexConst && bSeg.kind != segIndexVar && bSeg.kind != segIndexPath) {
+		return false
+	}
+	aPrefixes := a.prefixPaths()
+	bPrefixes := b.prefixPaths()
+	aOuter := aPrefixes[aLen-1]
+	bOuter := bPrefixes[bLen-1]
+	distinctConsts := aSeg.kind == segIndexConst && bSeg.kind == segIndexConst && aSeg.indexKey != bSeg.indexKey
+
+	outerExact, outerMay := expandSliceStorageAliasesCore(paths, eq, sliceBases, aOuter, false, false)
+	if containsGuardPath(outerExact, bOuter) {
+		return !distinctConsts
+	}
+	if containsGuardPath(outerMay, bOuter) {
+		if isMapType(aOuter.typ) && distinctConsts {
+			return false
+		}
+		return true
+	}
+	if mayEqualContainerPath(paths, eq, sliceBases, aOuter, bOuter) {
+		if isMapType(aOuter.typ) && distinctConsts {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 // expandSliceStorageAliases splits all containers sharing backing storage with
 // container into:
 //   - exact: must-equal container aliases (same element index mapping);
-//   - mayAlias: sub-slices, array-slices, underlying bases, and sibling slices
-//     whose element index offsets may differ from container.
+//   - mayAlias: sub-slices, array-slices, pointer-to-array, nested may-equal
+//     containers, range-value header copies, underlying bases, and sibling
+//     slices whose element index offsets may differ from container.
 func expandSliceStorageAliases(
 	paths *pathTable,
 	eq eqPartition,
 	sliceBases map[pathID][]pathID,
 	container guardPath,
 	isInlineSliceExpr bool,
+) (exact, mayAlias []guardPath) {
+	return expandSliceStorageAliasesCore(paths, eq, sliceBases, container, isInlineSliceExpr, true)
+}
+
+func expandSliceStorageAliasesCore(
+	paths *pathTable,
+	eq eqPartition,
+	sliceBases map[pathID][]pathID,
+	container guardPath,
+	isInlineSliceExpr bool,
+	includeMayEqual bool,
 ) (exact, mayAlias []guardPath) {
 	if container.root == nil {
 		return nil, nil
@@ -1639,8 +1724,26 @@ func expandSliceStorageAliases(
 			mayAlias = append(mayAlias, dp)
 		}
 	}
-	if paths == nil || len(sliceBases) == 0 {
+	if paths == nil {
 		return exact, mayAlias
+	}
+
+	seedContainers := make([]guardPath, 0, len(aliases)+len(demotedPeers))
+	seedContainers = append(seedContainers, aliases...)
+	seedContainers = append(seedContainers, demotedPeers...)
+	if len(sliceBases) == 0 {
+		hasIndexed := false
+		if includeMayEqual && len(paths.containerPaths) > 1 {
+			for _, c := range seedContainers {
+				if pathHasIndexSeg(c) {
+					hasIndexed = true
+					break
+				}
+			}
+		}
+		if !hasIndexed {
+			return exact, mayAlias
+		}
 	}
 
 	seedBases := make(map[pathID]bool, len(aliases)*2)
@@ -1650,9 +1753,6 @@ func expandSliceStorageAliases(
 		}
 		mayAlias = append(mayAlias, gp)
 	}
-	seedContainers := make([]guardPath, 0, len(aliases)+len(demotedPeers))
-	seedContainers = append(seedContainers, aliases...)
-	seedContainers = append(seedContainers, demotedPeers...)
 	for _, c := range seedContainers {
 		cid := paths.intern(c)
 		if cid == 0 {
@@ -1673,6 +1773,53 @@ func expandSliceStorageAliases(
 						seedBases[baid] = true
 					}
 					addMayAlias(ba)
+				}
+			}
+		}
+	}
+
+	// Policy [R-ADDR] derivedBacking clause (2): match mayEqualContainerPath(a, b)
+	// against original ancestors a ->* container (without chaining non-transitive
+	// mayEqualContainerPath steps grid[0] ~ grid[i] ~ grid[1]).
+	if includeMayEqual && len(paths.containerPaths) > 1 {
+		var indexedAncestors []guardPath
+		for aid := range seedBases {
+			if agp := paths.get(aid); agp.root != nil && pathHasIndexSeg(agp) {
+				indexedAncestors = append(indexedAncestors, agp)
+			}
+		}
+		if len(indexedAncestors) > 0 {
+			for _, candID := range paths.containerPaths {
+				if seedBases[candID] {
+					continue
+				}
+				cand := paths.get(candID)
+				if cand.root == nil || !pathHasIndexSeg(cand) {
+					continue
+				}
+				matched := false
+				for _, anc := range indexedAncestors {
+					if mayEqualContainerPath(paths, eq, sliceBases, anc, cand) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+				seedBases[candID] = true
+				addMayAlias(cand)
+				for _, ca := range expandContainerAliases(paths, eq, cand) {
+					if caid := paths.intern(ca); caid != 0 {
+						seedBases[caid] = true
+					}
+					addMayAlias(ca)
+				}
+				for _, ca := range expandDemotedContainerPeers(paths, eq, cand) {
+					if caid := paths.intern(ca); caid != 0 {
+						seedBases[caid] = true
+					}
+					addMayAlias(ca)
 				}
 			}
 		}
@@ -1753,6 +1900,7 @@ func evalSliceBasesForRHS(
 			}
 			if tv, isT := info.Types[call.Fun]; isT && tv.IsType() &&
 				((isSliceType(info.TypeOf(call)) && isSliceType(info.TypeOf(call.Args[0]))) ||
+					(isArrayPointer(info.TypeOf(call)) && isArrayPointer(info.TypeOf(call.Args[0]))) ||
 					(isMapType(info.TypeOf(call)) && isMapType(info.TypeOf(call.Args[0])))) {
 				sawSliceConv = true
 				cur = unwrapParens(call.Args[0])
@@ -1761,7 +1909,14 @@ func evalSliceBasesForRHS(
 		}
 		break
 	}
+	_ = sawSliceConv
 	switch e := cur.(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			if bp, st := decomposePath(info, e.X); st == pathOK && isArrayType(bp.typ) {
+				addWithEqAndTransitive(bp)
+			}
+		}
 	case *ast.SliceExpr:
 		baseExpr, _ := unwrapSliceBaseExpr(info, e)
 		if bp, st := decomposePath(info, baseExpr); st == pathOK {
@@ -1779,20 +1934,128 @@ func evalSliceBasesForRHS(
 		}
 	default:
 		if sp, st := decomposePath(info, e); st == pathOK {
-			if isMapOrMapParamType(sp.typ) {
+			if isMapOrMapParamType(sp.typ) || isSliceType(sp.typ) || isArrayPointer(sp.typ) {
 				addWithEqAndTransitive(sp)
-			} else if isSliceType(sp.typ) || isArrayPointer(sp.typ) {
-				if sawSliceConv {
-					addWithEqAndTransitive(sp)
-				} else {
-					allPeers := append(expandContainerAliases(paths, preEq, sp), expandDemotedContainerPeers(paths, preEq, sp)...)
-					for _, c := range allPeers {
-						if cid := paths.intern(c); cid != 0 && len(preSliceBases[cid]) > 0 {
-							out = unionSortedPathIDs(out, preSliceBases[cid])
-						}
-					}
-				}
 			}
+		}
+	}
+	return out
+}
+
+// collectRangeValueSliceBaseBindings computes the Policy [R-ADDR] directed
+// backing-derivation edges (`outer[k] -> row` and `outer[k].<suffix> -> row.<suffix>`)
+// established by `for _, row := range outer` when `row` is a slice, map,
+// array pointer (`*[N]E`), or value struct containing shallow-copied slice/map/
+// array-pointer fields (excluding independent value arrays `[N]E`).
+func collectRangeValueSliceBaseBindings(
+	info *types.Info,
+	paths *pathTable,
+	preEq eqPartition,
+	preSliceBases map[pathID][]pathID,
+	s *ast.RangeStmt,
+) map[pathID][]pathID {
+	if info == nil || paths == nil || s == nil || s.Value == nil || s.X == nil || isBlankIdent(unwrapParens(s.Value)) {
+		return nil
+	}
+	valPath, vst := decomposePath(info, s.Value)
+	if vst != pathOK || valPath.root == nil || valPath.depth > maxTrackedPathDepth {
+		return nil
+	}
+	if !isTrackedContainerBaseType(valPath.typ) && !isStructType(valPath.typ) {
+		return nil
+	}
+	curX := unwrapParens(s.X)
+	isInlineSlice := false
+	for curX != nil {
+		if sl, ok := curX.(*ast.SliceExpr); ok {
+			isInlineSlice = true
+			curX = unwrapParens(sl.X)
+			continue
+		}
+		if u, ok := curX.(*ast.UnaryExpr); ok && u.Op == token.AND && isArrayType(info.TypeOf(u.X)) {
+			curX = unwrapParens(u.X)
+			continue
+		}
+		if call, ok := curX.(*ast.CallExpr); ok && len(call.Args) == 1 {
+			if isNonEmptySliceToArrayPtrConv(info, call) {
+				curX = unwrapParens(call.Args[0])
+				continue
+			}
+			if tv, isT := info.Types[call.Fun]; isT && tv.IsType() {
+				curX = unwrapParens(call.Args[0])
+				continue
+			}
+		}
+		break
+	}
+	outerPath, ost := decomposePath(info, curX)
+	if ost != pathOK || outerPath.root == nil || (!isSliceOrMapType(outerPath.typ) && !isArrayOrArrayPtrType(outerPath.typ)) {
+		return nil
+	}
+	outerExact, outerMay := expandSliceStorageAliases(paths, preEq, preSliceBases, outerPath, isInlineSlice)
+	allOuters := append(outerExact, outerMay...)
+	if len(allOuters) == 0 {
+		return nil
+	}
+
+	var out map[pathID][]pathID
+	addEdge := func(dst, src guardPath) {
+		if dst.depth > maxTrackedPathDepth {
+			return
+		}
+		dstID := paths.intern(dst)
+		srcID := paths.intern(src)
+		if dstID == 0 || srcID == 0 || dstID == srcID {
+			return
+		}
+		if out == nil {
+			out = make(map[pathID][]pathID)
+		}
+		bases := []pathID{srcID}
+		if trans := preSliceBases[srcID]; len(trans) > 0 {
+			bases = unionSortedPathIDs(bases, trans)
+		}
+		out[dstID] = unionSortedPathIDs(out[dstID], removePathID(bases, dstID))
+	}
+
+	if isTrackedContainerBaseType(valPath.typ) {
+		for _, oc := range allOuters {
+			addEdge(valPath, oc.appendAnyIndex(valPath.typ, isMapType(oc.typ)))
+		}
+		return out
+	}
+
+	var walkStructFields func(dstPrefix, srcPrefix guardPath, st *types.Struct, seen map[*types.Struct]bool)
+	walkStructFields = func(dstPrefix, srcPrefix guardPath, st *types.Struct, seen map[*types.Struct]bool) {
+		if st == nil || seen[st] || dstPrefix.depth > maxTrackedPathDepth {
+			return
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[st] = true
+		for i := range st.NumFields() {
+			fld := st.Field(i)
+			ft := fld.Type()
+			if ft == nil {
+				continue
+			}
+			nextDst := dstPrefix.appendField(fld)
+			if nextDst.depth > maxTrackedPathDepth {
+				continue
+			}
+			nextSrc := srcPrefix.appendField(fld)
+			if isTrackedContainerBaseType(ft) {
+				addEdge(nextDst, nextSrc)
+			} else if subSt, isSt := ft.Underlying().(*types.Struct); isSt {
+				walkStructFields(nextDst, nextSrc, subSt, seen)
+			}
+		}
+		delete(seen, st)
+	}
+	if rootSt, ok := valPath.typ.Underlying().(*types.Struct); ok {
+		for _, oc := range allOuters {
+			walkStructFields(valPath, oc.appendAnyIndex(valPath.typ, isMapType(oc.typ)), rootSt, nil)
 		}
 	}
 	return out
@@ -2822,9 +3085,35 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 			joinedWrittenNilMask = 0
 		}
 	}
-	joinedInitConst := a.initConstIndices & b.initConstIndices
-	joinedSoftInitConst := (a.softInitConstIndices | a.initConstIndices) & (b.softInitConstIndices | b.initConstIndices)
-	joinedOverwrittenConst := a.overwrittenConstIndices & b.overwrittenConstIndices
+	joinedAllNonNil := joinedAllElemsHard || joinedAllElemsSoft
+	aInit := a.initConstIndices
+	bInit := b.initConstIndices
+	if !joinedAllElemsHard {
+		if a.allElemsHardNonNil {
+			aInit = ^uint64(0)
+		}
+		if b.allElemsHardNonNil {
+			bInit = ^uint64(0)
+		}
+	}
+	joinedInitConst := aInit & bInit
+
+	aSoft := a.softInitConstIndices | a.initConstIndices
+	bSoft := b.softInitConstIndices | b.initConstIndices
+	if !joinedAllNonNil {
+		if a.hasAllElemsNonNil() {
+			aSoft = ^uint64(0)
+		}
+		if b.hasAllElemsNonNil() {
+			bSoft = ^uint64(0)
+		}
+	}
+	joinedSoftInitConst := aSoft & bSoft
+
+	var joinedOverwrittenConst uint64
+	if a.knownLenPlusOne == b.knownLenPlusOne {
+		joinedOverwrittenConst = a.overwrittenConstIndices & b.overwrittenConstIndices
+	}
 	joinedClosures := unionFuncLits(a.closureLits, b.closureLits)
 	joinedAddrs := unionPathIDs(a.addrTargets, b.addrTargets)
 	joinedMethodRecvs := unionPathIDs(a.methodRecvPaths, b.methodRecvPaths)

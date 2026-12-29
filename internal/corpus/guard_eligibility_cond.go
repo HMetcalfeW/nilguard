@@ -71,13 +71,191 @@ func knownNilFromMap(
 	}
 }
 
+func collectCondDemotedBoolNilPaths(
+	info *types.Info,
+	expr ast.Expr,
+	condTrue bool,
+	paths *pathTable,
+	boolLinks map[*types.Var]*boolGuardLink,
+) []guardPath {
+	if len(boolLinks) == 0 || paths == nil || expr == nil {
+		return nil
+	}
+	switch e := unwrapParens(expr).(type) {
+	case *ast.Ident:
+		v, ok := info.ObjectOf(e).(*types.Var)
+		if !ok {
+			return nil
+		}
+		link := boolLinks[v]
+		if link.isEmpty() || !link.effectiveDemotion().isDemoted() {
+			return nil
+		}
+		ids := link.branch(condTrue).knownNil
+		if len(ids) == 0 {
+			return nil
+		}
+		out := make([]guardPath, 0, len(ids))
+		for _, id := range ids {
+			if gp := paths.get(id); gp.root != nil {
+				out = append(out, gp)
+			}
+		}
+		return out
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			return collectCondDemotedBoolNilPaths(info, e.X, !condTrue, paths, boolLinks)
+		}
+	case *ast.BinaryExpr:
+		if (condTrue && e.Op == token.LAND) || (!condTrue && e.Op == token.LOR) {
+			left := collectCondDemotedBoolNilPaths(info, e.X, condTrue, paths, boolLinks)
+			right := collectCondDemotedBoolNilPaths(info, e.Y, condTrue, paths, boolLinks)
+			return appendUniquePaths(left, right)
+		}
+		if (condTrue && e.Op == token.LOR) || (!condTrue && e.Op == token.LAND) {
+			left := collectCondDemotedBoolNilPaths(info, e.X, condTrue, paths, boolLinks)
+			if len(left) == 0 {
+				return nil
+			}
+			right := collectCondDemotedBoolNilPaths(info, e.Y, condTrue, paths, boolLinks)
+			if len(right) == 0 {
+				return nil
+			}
+			var out []guardPath
+			for _, lp := range left {
+				if containsGuardPath(right, lp) && !containsGuardPath(out, lp) {
+					out = append(out, lp)
+				}
+			}
+			return out
+		}
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			if other, val, isBoolConst := matchBoolConstComparison(info, e); isBoolConst {
+				wantTrue := (condTrue == (e.Op == token.EQL)) == val
+				return collectCondDemotedBoolNilPaths(info, other, wantTrue, paths, boolLinks)
+			}
+		}
+	}
+	return nil
+}
+
+func isPostContainerUnescapedInMaps(
+	paths *pathTable,
+	scope *funcScopeInfo,
+	pkgNonNilVars map[*types.Var]string,
+	eq eqPartition,
+	sliceBases map[pathID][]pathID,
+	localFresh map[pathID]bool,
+	id pathID,
+	gp guardPath,
+) bool {
+	if !isUnescapedLocalStorageInScope(scope, pkgNonNilVars, gp) || isContainerEscapedInScope(scope, gp.root) {
+		return false
+	}
+	if isArrayType(gp.typ) {
+		if isVarElemAliased(scope, gp.root) {
+			return false
+		}
+	} else if !localFresh[id] {
+		return false
+	}
+	for _, peer := range eq.peers[id] {
+		pgp := paths.get(peer)
+		if !isUnescapedLocalStorageInScope(scope, pkgNonNilVars, pgp) || isContainerEscapedInScope(scope, pgp.root) {
+			return false
+		}
+	}
+	for _, bid := range sliceBases[id] {
+		bgp := paths.get(bid)
+		if !isUnescapedLocalStorageInScope(scope, pkgNonNilVars, bgp) || isContainerEscapedInScope(scope, bgp.root) {
+			return false
+		}
+	}
+	return true
+}
+
+func revokePostContainerElemOnNilBranch(
+	paths *pathTable,
+	scope *funcScopeInfo,
+	pkgNonNilVars map[*types.Var]string,
+	curEq eqPartition,
+	sliceBases map[pathID][]pathID,
+	localFresh map[pathID]bool,
+	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
+	constInitElems map[pathID]uint64,
+	elemGP guardPath,
+	viaDemotedLink bool,
+) {
+	if paths == nil || (len(allElemsNonNil) == 0 && len(constInitElems) == 0) || len(elemGP.segs) == 0 {
+		return
+	}
+	last := elemGP.segs[len(elemGP.segs)-1]
+	if last.kind != segIndexConst && last.kind != segIndexVar && last.kind != segIndexPath {
+		return
+	}
+	parent, ok := elemGP.parentPath()
+	if !ok {
+		return
+	}
+	isMap := isMapType(parent.typ)
+	constIdx, hasConst := segNonNegConstInt(last)
+	for _, ec := range expandContainerAliases(paths, curEq, parent) {
+		cid := paths.intern(ec)
+		if cid == 0 {
+			continue
+		}
+		if !allElemsNonNil[cid] && constInitElems[cid] == 0 {
+			continue
+		}
+		if viaDemotedLink && isPostContainerUnescapedInMaps(paths, scope, pkgNonNilVars, curEq, sliceBases, localFresh, cid, ec) {
+			continue
+		}
+		mask := constInitElems[cid]
+		if allElemsNonNil[cid] && !isMap {
+			kl := 0
+			if knownSliceLen != nil {
+				if n, hasLen := knownSliceLen[cid]; hasLen {
+					kl = n + 1
+				}
+			}
+			if n, hasN := constContainerLen(ec, kl); hasN {
+				if fullMask, mok := fullConstIndexMask(n); mok {
+					mask |= fullMask
+				}
+			}
+		}
+		delete(allElemsNonNil, cid)
+		if !isMap && constInitElems != nil {
+			if hasConst {
+				if constIdx < maxZeroIndexedElems {
+					mask &^= uint64(1) << uint(constIdx)
+				}
+				if mask == 0 {
+					delete(constInitElems, cid)
+				} else {
+					constInitElems[cid] = mask
+				}
+			} else {
+				delete(constInitElems, cid)
+			}
+		}
+	}
+}
+
 func applyCondNonNilPaths(
 	info *types.Info,
+	scope *funcScopeInfo,
 	paths *pathTable,
 	cond ast.Expr,
 	condTrue bool,
 	nonNilPaths map[pathID]bool,
 	knownNilPaths map[pathID]bool,
+	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
+	constInitElems map[pathID]uint64,
+	localFresh map[pathID]bool,
+	sliceBases map[pathID][]pathID,
 	boolLinks map[*types.Var]*boolGuardLink,
 	errLinks map[pathID]*types.Var,
 	eqAliases *eqPartition,
@@ -99,14 +277,32 @@ func applyCondNonNilPaths(
 			delete(knownNilPaths, mid)
 		}
 	}
-	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, false, paths, boolLinks, nil, knownNil, eqL) {
+	undemotedNil := collectCondImpliedPathsWithKnown(info, cond, condTrue, false, paths, boolLinks, nil, knownNil, eqL)
+	for _, gp := range undemotedNil {
 		for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(paths, eqL, paths.intern(gp)) {
+			epGP := paths.get(ep.id)
+			revokePostContainerElemOnNilBranch(paths, scope, pkgNonNilVars, curEq, sliceBases, localFresh, allElemsNonNil, knownSliceLen, constInitElems, epGP, ep.demoted)
 			if ep.demoted {
+				if !isUnescapedLocalStorageInScope(scope, pkgNonNilVars, epGP) {
+					delete(nonNilPaths, ep.id)
+				}
 				continue
 			}
 			delete(nonNilPaths, ep.id)
 			if knownNilPaths != nil {
 				knownNilPaths[ep.id] = true
+			}
+		}
+	}
+	for _, gp := range collectCondDemotedBoolNilPaths(info, cond, condTrue, paths, boolLinks) {
+		if containsGuardPath(undemotedNil, gp) {
+			continue
+		}
+		for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(paths, eqL, paths.intern(gp)) {
+			epGP := paths.get(ep.id)
+			revokePostContainerElemOnNilBranch(paths, scope, pkgNonNilVars, curEq, sliceBases, localFresh, allElemsNonNil, knownSliceLen, constInitElems, epGP, true)
+			if !isUnescapedLocalStorageInScope(scope, pkgNonNilVars, epGP) {
+				delete(nonNilPaths, ep.id)
 			}
 		}
 	}
@@ -653,14 +849,27 @@ func killAllElemsNonNilForAssignLHSWithEq(
 		return
 	}
 	ul := unwrapParens(lhs)
+	var exactConstContainers []guardPath
 	var indexedContainers []guardPath
 	var indexedFields []*types.Var
+	hasExactConstSlot := false
+	var exactConstSlot int64
 	if idx, ok := ul.(*ast.IndexExpr); ok {
 		baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idx.X)
 		if base, st := decomposePath(info, baseExpr); st == pathOK {
 			exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, base, isInlineSlice)
-			indexedContainers = append(exact, mayAlias...)
-			for _, c := range indexedContainers {
+			if !isInlineSlice && !isMapType(base.typ) && (isSliceType(base.typ) || isArrayOrArrayPtrType(base.typ)) {
+				if cVal, hasC := nonNegIntConst(info, idx.Index); hasC && cVal >= 0 {
+					hasExactConstSlot = true
+					exactConstSlot = cVal
+					exactConstContainers = exact
+					indexedContainers = mayAlias
+				}
+			}
+			if !hasExactConstSlot {
+				indexedContainers = append(exact, mayAlias...)
+			}
+			for _, c := range append(exact, mayAlias...) {
 				if len(c.segs) > 0 && c.segs[len(c.segs)-1].kind == segField &&
 					!isNonAliasingValueStructPath(scope, c, len(c.segs)) {
 					if fld := c.segs[len(c.segs)-1].field; fld != nil && !slices.Contains(indexedFields, fld) {
@@ -673,11 +882,47 @@ func killAllElemsNonNilForAssignLHSWithEq(
 		_, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, lp, false)
 		indexedContainers = append(indexedContainers, mayAlias...)
 	}
+	if hasExactConstSlot {
+		for _, ec := range exactConstContainers {
+			cid := paths.intern(ec)
+			if cid == 0 {
+				continue
+			}
+			mask := constInitElems[cid]
+			if allElemsNonNil[cid] && constInitElems != nil {
+				kl := 0
+				if knownSliceLen != nil {
+					if n, ok := knownSliceLen[cid]; ok {
+						kl = n + 1
+					}
+				}
+				if n, hasN := constContainerLen(ec, kl); hasN {
+					if fullMask, mok := fullConstIndexMask(n); mok {
+						mask |= fullMask
+					}
+				}
+			}
+			delete(allElemsNonNil, cid)
+			if constInitElems != nil {
+				if exactConstSlot < maxZeroIndexedElems {
+					mask &^= uint64(1) << uint(exactConstSlot)
+				}
+				if mask == 0 {
+					delete(constInitElems, cid)
+				} else {
+					constInitElems[cid] = mask
+				}
+			}
+		}
+	}
 	var starExpr *ast.StarExpr
 	if s, ok := ul.(*ast.StarExpr); ok {
 		starExpr = s
 	}
 	matchesContainerKill := func(gp guardPath) bool {
+		if hasExactConstSlot && containsGuardPath(exactConstContainers, gp) {
+			return false
+		}
 		if lhsInvalidatesPath(info, lhs, gp) ||
 			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) {
@@ -689,7 +934,7 @@ func killAllElemsNonNilForAssignLHSWithEq(
 			}
 		}
 		for _, c := range indexedContainers {
-			if gp.hasPrefix(c) {
+			if gp.equal(c) {
 				return true
 			}
 		}
@@ -876,23 +1121,43 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 	if allElemsNonNil == nil && knownSliceLen == nil && constInitElems == nil {
 		return
 	}
-	// Preserve constant-index non-nil slot tracking for exact slice/array element
-	// writes (`xs[c] = v`) before general invalidation.
+	// Preserve constant-index non-nil slot tracking and non-nil element writes
+	// (`xs[c] = v`, `xs[j] = v`) before general invalidation.
 	if idx, ok := unwrapParens(lhs).(*ast.IndexExpr); ok {
 		baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idx.X)
-		if !isInlineSlice {
-			if base, st := decomposePath(info, baseExpr); st == pathOK && !isMapType(base.typ) && (isSliceType(base.typ) || isArrayOrArrayPtrType(base.typ)) {
+		if base, st := decomposePath(info, baseExpr); st == pathOK {
+			exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, base, isInlineSlice)
+			if !isInlineSlice && !isMapType(base.typ) && (isSliceType(base.typ) || isArrayOrArrayPtrType(base.typ)) {
 				if cVal, hasC := nonNegIntConst(info, idx.Index); hasC && cVal < maxZeroIndexedElems {
-					exact, _ := expandSliceStorageAliases(paths, preEq, sliceBases, base, false)
-					savedAll := make(map[pathID]bool, len(exact))
+					savedAll := make(map[pathID]bool, len(exact)+len(mayAlias))
 					savedMasks := make(map[pathID]uint64, len(exact))
 					for _, c := range exact {
 						cid := paths.intern(c)
+						m := constInitElems[cid]
 						if allElemsNonNil[cid] {
 							savedAll[cid] = true
+							kl := 0
+							if knownSliceLen != nil {
+								if n, ok := knownSliceLen[cid]; ok {
+									kl = n + 1
+								}
+							}
+							if n, hasN := constContainerLen(c, kl); hasN {
+								if fullMask, ok := fullConstIndexMask(n); ok {
+									m |= fullMask
+								}
+							}
 						}
-						if m := constInitElems[cid]; m != 0 {
+						if m != 0 {
 							savedMasks[cid] = m
+						}
+					}
+					if rhsNonNil {
+						for _, mc := range mayAlias {
+							mcID := paths.intern(mc)
+							if allElemsNonNil[mcID] {
+								savedAll[mcID] = true
+							}
 						}
 					}
 					killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
@@ -925,11 +1190,50 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 							nextMask := savedMasks[cid] &^ bit
 							if nextMask != 0 {
 								constInitElems[cid] = nextMask
+							} else {
+								delete(constInitElems, cid)
+							}
+						}
+					}
+					if rhsNonNil && allElemsNonNil != nil {
+						for _, mc := range mayAlias {
+							if mcID := paths.intern(mc); mcID != 0 && savedAll[mcID] {
+								allElemsNonNil[mcID] = true
 							}
 						}
 					}
 					goto applyRHSContainer
 				}
+			}
+			if rhsNonNil && (isSliceOrMapType(base.typ) || isArrayOrArrayPtrType(base.typ)) {
+				savedAll := make(map[pathID]bool, len(exact)+len(mayAlias))
+				savedMasks := make(map[pathID]uint64, len(exact))
+				for _, c := range append(exact, mayAlias...) {
+					cid := paths.intern(c)
+					if allElemsNonNil[cid] {
+						savedAll[cid] = true
+					}
+				}
+				if !isInlineSlice && !isMapType(base.typ) {
+					for _, c := range exact {
+						cid := paths.intern(c)
+						if m := constInitElems[cid]; m != 0 {
+							savedMasks[cid] = m
+						}
+					}
+				}
+				killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
+				if allElemsNonNil != nil {
+					for cid := range savedAll {
+						allElemsNonNil[cid] = true
+					}
+				}
+				if constInitElems != nil {
+					for cid, m := range savedMasks {
+						constInitElems[cid] = m
+					}
+				}
+				goto applyRHSContainer
 			}
 		}
 	}
@@ -1117,12 +1421,18 @@ func propagateMapCondPairs(
 }
 
 type mapFlowStateRef struct {
-	indepNonNil   map[pathID]bool
-	nonNilPaths   map[pathID]bool
-	knownNilPaths map[pathID]bool
-	boolNilLinks  map[*types.Var]*boolGuardLink
-	errLinks      map[pathID]*types.Var
-	eqAliases     *eqPartition
+	scope               *funcScopeInfo
+	indepNonNil         map[pathID]bool
+	nonNilPaths         map[pathID]bool
+	knownNilPaths       map[pathID]bool
+	allElemsNonNil      map[pathID]bool
+	localFreshContainer map[pathID]bool
+	knownSliceLen       map[pathID]int
+	constInitElems      map[pathID]uint64
+	sliceBases          map[pathID][]pathID
+	boolNilLinks        map[*types.Var]*boolGuardLink
+	errLinks            map[pathID]*types.Var
+	eqAliases           *eqPartition
 }
 
 func applyAtomicCondToMapState(
@@ -1169,8 +1479,8 @@ func applyAtomicCondToMapState(
 	indepErrLinks := maps.Clone(ref.errLinks)
 	indepEq := ref.eqAliases.clone()
 	indepKnownNil := maps.Clone(ref.knownNilPaths)
-	applyCondNonNilPaths(info, ctx.paths, cond, condTrue, ref.indepNonNil, indepKnownNil, ref.boolNilLinks, indepErrLinks, &indepEq, ctx.pkgNonNilVars)
-	applyCondNonNilPaths(info, ctx.paths, cond, condTrue, ref.nonNilPaths, ref.knownNilPaths, ref.boolNilLinks, ref.errLinks, ref.eqAliases, ctx.pkgNonNilVars)
+	applyCondNonNilPaths(info, ref.scope, ctx.paths, cond, condTrue, ref.indepNonNil, indepKnownNil, nil, nil, nil, ref.localFreshContainer, ref.sliceBases, ref.boolNilLinks, indepErrLinks, &indepEq, ctx.pkgNonNilVars)
+	applyCondNonNilPaths(info, ref.scope, ctx.paths, cond, condTrue, ref.nonNilPaths, ref.knownNilPaths, ref.allElemsNonNil, ref.knownSliceLen, ref.constInitElems, ref.localFreshContainer, ref.sliceBases, ref.boolNilLinks, ref.errLinks, ref.eqAliases, ctx.pkgNonNilVars)
 
 	if len(mayMatchAllErrorsAs) > 0 {
 		onMayMatchErrorsAs(mayMatchAllErrorsAs)
@@ -1542,6 +1852,71 @@ func rebuildKnownNilFact(pf ptrFacts) ptrFacts {
 	}
 }
 
+func revokeSoftNonNilFact(pf ptrFacts) (ptrFacts, bool) {
+	if !isProvenNonNil(pf) || isHardProvenNonNil(pf) {
+		return pf, false
+	}
+	pf.nonNilOrigin = ""
+	pf.errGuarded = false
+	pf.errorsAsGuarded = false
+	pf.nilGuarded = false
+	pf.inheritedNonNil = false
+	pf.softNonNil = false
+	pf.dereferenced = false
+	return pf, true
+}
+
+func revokeSoftContainerElemOnNilBranch(ctx *fileGuardCtx, facts map[pathID]ptrFacts, elemGP guardPath) {
+	if ctx == nil || len(facts) == 0 || len(elemGP.segs) == 0 {
+		return
+	}
+	last := elemGP.segs[len(elemGP.segs)-1]
+	if last.kind != segIndexConst && last.kind != segIndexVar && last.kind != segIndexPath {
+		return
+	}
+	parent, ok := elemGP.parentPath()
+	if !ok {
+		return
+	}
+	isMap := isMapType(parent.typ)
+	constIdx, hasConst := segNonNegConstInt(last)
+	for _, ec := range expandContainerAliases(ctx.paths, eqPartitionFromFacts(facts), parent) {
+		cid := ctx.paths.intern(ec)
+		if cid == 0 {
+			continue
+		}
+		cpf, ok := facts[cid]
+		if !ok || (!cpf.allElemsSoftNonNil && cpf.softInitConstIndices == 0) {
+			continue
+		}
+		if cpf.allElemsSoftNonNil && !isMap {
+			if n, hasN := constContainerLen(ec, cpf.knownLenPlusOne); hasN {
+				if fullMask, mok := fullConstIndexMask(n); mok {
+					cpf.softInitConstIndices |= fullMask
+				}
+			}
+		}
+		cpf.allElemsSoftNonNil = false
+		if !isMap {
+			if hasConst {
+				if constIdx < maxZeroIndexedElems {
+					bit := uint64(1) << uint(constIdx)
+					if cpf.initConstIndices&bit == 0 {
+						cpf.softInitConstIndices &^= bit
+					}
+				}
+			} else {
+				cpf.softInitConstIndices = cpf.initConstIndices
+			}
+		}
+		if cpf.isEmpty() {
+			delete(facts, cid)
+		} else {
+			facts[cid] = cpf
+		}
+	}
+}
+
 // applyPureCondFactsReachable applies branch refinements for cond without
 // re-evaluating expression side effects and reports whether the edge is feasible.
 func applyPureCondFactsReachable(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr, condTrue bool) bool {
@@ -1619,11 +1994,35 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 	}
 	for _, gp := range impliedNil {
 		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+			revokeSoftContainerElemOnNilBranch(ctx, facts, ctx.paths.get(ep.id))
 			if ep.demoted {
-				// Demoted links NEVER propagate knownNil (Policy [R-COND]).
+				// Demoted links NEVER propagate knownNil (Policy [R-COND]),
+				// while revoking optimistic softNonNil on the tested == nil edge.
+				if next, changed := revokeSoftNonNilFact(facts[ep.id]); changed {
+					if next.isEmpty() {
+						delete(facts, ep.id)
+					} else {
+						facts[ep.id] = next
+					}
+				}
 				continue
 			}
 			facts[ep.id] = rebuildKnownNilFact(facts[ep.id])
+		}
+	}
+	for _, gp := range collectCondDemotedBoolNilPaths(info, cond, condTrue, ctx.paths, boolLinks) {
+		if containsGuardPath(impliedNil, gp) {
+			continue
+		}
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+			revokeSoftContainerElemOnNilBranch(ctx, facts, ctx.paths.get(ep.id))
+			if next, changed := revokeSoftNonNilFact(facts[ep.id]); changed {
+				if next.isEmpty() {
+					delete(facts, ep.id)
+				} else {
+					facts[ep.id] = next
+				}
+			}
 		}
 	}
 	for _, ptrVar := range collectCondMayMatchErrorsAsTargets(info, cond, condTrue, boolLinks) {

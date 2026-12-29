@@ -124,6 +124,22 @@ func (p guardPath) appendConstIndex(key string, elemType types.Type, isMapIndex 
 	}
 }
 
+func (p guardPath) appendAnyIndex(elemType types.Type, isMapIndex bool) guardPath {
+	depth := p.depth + segmentDepthDelta(segIndexPath, elemType)
+	name := "[*]"
+	return guardPath{
+		root:         p.root,
+		segs:         append(slices.Clone(p.segs), pathSeg{kind: segIndexPath, indexKey: "*", isMapIndex: isMapIndex}),
+		segNames:     append(slices.Clone(p.segNames), name),
+		segTypes:     append(slices.Clone(p.segTypes), elemType),
+		typ:          elemType,
+		isMap:        isMapType(elemType),
+		depth:        depth,
+		display:      p.display + name,
+		canonDisplay: p.canonDisplay + name,
+	}
+}
+
 func (p guardPath) equal(other guardPath) bool {
 	return p.root == other.root && slices.EqualFunc(p.segs, other.segs, pathSeg.equal)
 }
@@ -329,9 +345,10 @@ func bareVarPath(v *types.Var) guardPath {
 // pathTable interns canonical guardPaths to integer pathIDs so per-statement
 // fact maps stay compact and comparable by *types.Var identity.
 type pathTable struct {
-	paths    []guardPath
-	bareVars map[*types.Var]pathID
-	byRoot   map[*types.Var][]pathID
+	paths          []guardPath
+	bareVars       map[*types.Var]pathID
+	byRoot         map[*types.Var][]pathID
+	containerPaths []pathID
 }
 
 func newPathTable() *pathTable {
@@ -354,6 +371,30 @@ func (pt *pathTable) bareVar(v *types.Var) pathID {
 	pt.paths = append(pt.paths, gp)
 	pt.bareVars[v] = id
 	pt.byRoot[v] = append(pt.byRoot[v], id)
+	if isContainerType(gp.typ) {
+		pt.containerPaths = append(pt.containerPaths, id)
+	}
+	return id
+}
+
+func (pt *pathTable) internSingle(gp guardPath) pathID {
+	if gp.root == nil {
+		return 0
+	}
+	if len(gp.segs) == 0 {
+		return pt.bareVar(gp.root)
+	}
+	for _, existingID := range pt.byRoot[gp.root] {
+		if pt.paths[existingID].equal(gp) {
+			return existingID
+		}
+	}
+	id := pathID(len(pt.paths))
+	pt.paths = append(pt.paths, gp)
+	pt.byRoot[gp.root] = append(pt.byRoot[gp.root], id)
+	if isContainerType(gp.typ) {
+		pt.containerPaths = append(pt.containerPaths, id)
+	}
 	return id
 }
 
@@ -369,10 +410,17 @@ func (pt *pathTable) intern(gp guardPath) pathID {
 			return existingID
 		}
 	}
-	id := pathID(len(pt.paths))
-	pt.paths = append(pt.paths, gp)
-	pt.byRoot[gp.root] = append(pt.byRoot[gp.root], id)
-	return id
+	for i := 0; i < len(gp.segs)-1; i++ {
+		if isContainerType(gp.segTypes[i]) {
+			for _, pref := range gp.prefixPaths()[1:len(gp.segs)] {
+				if isContainerType(pref.typ) {
+					pt.internSingle(pref)
+				}
+			}
+			break
+		}
+	}
+	return pt.internSingle(gp)
 }
 
 func (pt *pathTable) get(id pathID) guardPath {

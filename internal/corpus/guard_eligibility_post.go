@@ -210,8 +210,14 @@ func intersectConstInitElems(aAll, bAll map[pathID]bool, aMask, bMask map[pathID
 		}
 		return m[id]
 	}
+	joinID := func(id pathID) uint64 {
+		if aAll[id] && bAll[id] {
+			return aMask[id] & bMask[id]
+		}
+		return maskOf(aAll, aMask, id) & maskOf(bAll, bMask, id)
+	}
 	for id := range aMask {
-		if joined := maskOf(aAll, aMask, id) & maskOf(bAll, bMask, id); joined != 0 {
+		if joined := joinID(id); joined != 0 {
 			out[id] = joined
 		}
 	}
@@ -219,7 +225,7 @@ func intersectConstInitElems(aAll, bAll map[pathID]bool, aMask, bMask map[pathID
 		if _, seen := out[id]; seen {
 			continue
 		}
-		if joined := maskOf(aAll, aMask, id) & maskOf(bAll, bMask, id); joined != 0 {
+		if joined := joinID(id); joined != 0 {
 			out[id] = joined
 		}
 	}
@@ -772,21 +778,27 @@ func (c *postUseCollector) evalPostCondBranch(
 	)
 }
 
-func (s *postFlowState) mapRef() mapFlowStateRef {
+func (s *postFlowState) mapRef(scope *funcScopeInfo) mapFlowStateRef {
 	return mapFlowStateRef{
-		indepNonNil:   s.indepNonNil,
-		nonNilPaths:   s.nonNilPaths,
-		knownNilPaths: s.knownNilPaths,
-		boolNilLinks:  s.boolNilLinks,
-		errLinks:      s.errLinks,
-		eqAliases:     &s.eqAliases,
+		scope:               scope,
+		indepNonNil:         s.indepNonNil,
+		nonNilPaths:         s.nonNilPaths,
+		knownNilPaths:       s.knownNilPaths,
+		allElemsNonNil:      s.allElemsNonNil,
+		localFreshContainer: s.localFreshContainer,
+		knownSliceLen:       s.knownSliceLen,
+		constInitElems:      s.constInitElems,
+		sliceBases:          s.sliceBases,
+		boolNilLinks:        s.boolNilLinks,
+		errLinks:            s.errLinks,
+		eqAliases:           &s.eqAliases,
 	}
 }
 
 func (c *postUseCollector) applyAtomicCondToPostState(st *postCondBranchState, cond ast.Expr, condTrue bool) {
 	state := st.state
 	impliedNonNil := applyAtomicCondToMapState(
-		c.ctx, state.mapRef(), &st.eqPairs, &st.uneqPairs, cond, condTrue, false,
+		c.ctx, state.mapRef(c.curScope), &st.eqPairs, &st.uneqPairs, cond, condTrue, false,
 		func(vars []*types.Var) {
 			for _, ptrVar := range vars {
 				c.invalidateStrictSubPathsByVar(ptrVar, state)
@@ -3019,6 +3031,14 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 					}
 				}
 			}
+		}
+		allowFullContainer, _ := canSeedDirectFuncLitContainerArg(info, c.curScope, pb.param, pb.arg, isSyncIIFE)
+		if isSyncIIFE || allowFullContainer {
+			if !isSyncIIFE {
+				if cl := extractCompositeLit(info, pb.arg); cl != nil {
+					markCompositeLitAllElemsNonNil(info, c.ctx.paths, paramPath, cl, nil, state.indepNonNil, childAllElemsNonNil, childKnownSliceLen, childConstInitElems)
+				}
+			}
 			ci := evalContainerElemsExpr(postContainerElemsEnv(info, c.ctx.paths, state.eqAliases, state.indepNonNil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems, state.knownNilPaths, c.ctx.pkgNonNilVars), pb.arg, paramPath.typ)
 			if ci.hasAllElemsNonNil() {
 				childAllElemsNonNil[paramID] = true
@@ -3029,11 +3049,13 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 			if mask := ci.initConstIndices | ci.softInitConstIndices; mask != 0 {
 				childConstInitElems[paramID] = mask
 			}
-			if sb := removePathID(evalSliceBasesForRHS(info, c.ctx.paths, state.eqAliases, state.sliceBases, pb.arg), paramID); len(sb) > 0 {
-				if childSliceBases == nil {
-					childSliceBases = make(map[pathID][]pathID)
+			if isSyncIIFE {
+				if sb := removePathID(evalSliceBasesForRHS(info, c.ctx.paths, state.eqAliases, state.sliceBases, pb.arg), paramID); len(sb) > 0 {
+					if childSliceBases == nil {
+						childSliceBases = make(map[pathID][]pathID)
+					}
+					childSliceBases[paramID] = sb
 				}
-				childSliceBases[paramID] = sb
 			}
 		}
 		if src, srcOK := resolveEqCopyPath(info, pb.arg); srcOK &&
@@ -3408,29 +3430,13 @@ func (c *postUseCollector) invalidateByAddrPath(addrPath guardPath, state *postF
 		}
 	}
 	for id := range state.allElemsNonNil {
-		gp := c.ctx.paths.get(id)
-		if pathInvalidatedByWriteTargets(gp, targets) {
+		if pathInvalidatedByWriteTargets(c.ctx.paths.get(id), targets) {
 			delete(state.allElemsNonNil, id)
-			continue
-		}
-		for _, tp := range targets {
-			if tp.hasStrictPrefix(gp) {
-				delete(state.allElemsNonNil, id)
-				break
-			}
 		}
 	}
 	for id := range state.constInitElems {
-		gp := c.ctx.paths.get(id)
-		if pathInvalidatedByWriteTargets(gp, targets) {
+		if pathInvalidatedByWriteTargets(c.ctx.paths.get(id), targets) {
 			delete(state.constInitElems, id)
-			continue
-		}
-		for _, tp := range targets {
-			if tp.hasStrictPrefix(gp) {
-				delete(state.constInitElems, id)
-				break
-			}
 		}
 	}
 	for _, tp := range targets {
@@ -3438,7 +3444,11 @@ func (c *postUseCollector) invalidateByAddrPath(addrPath guardPath, state *postF
 			last := tp.segs[len(tp.segs)-1]
 			if last.kind == segIndexConst || last.kind == segIndexVar || last.kind == segIndexPath {
 				if parent, ok := tp.parentPath(); ok {
-					clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, preEq, state.sliceBases, parent, state.allElemsNonNil, state.constInitElems)
+					if constIdx, hasConst := segNonNegConstInt(last); hasConst && !isMapType(parent.typ) {
+						clearPostMapContainerConstSlotOnExact(c.ctx.paths, c.curScope, preEq, state.sliceBases, parent, constIdx, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
+					} else {
+						clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, preEq, state.sliceBases, parent, state.allElemsNonNil, state.constInitElems)
+					}
 				}
 			}
 		}
@@ -3898,7 +3908,15 @@ func (c *postUseCollector) applyCallInvalidation(
 		}
 		return
 	}
-	for _, arg := range call.Args {
+	var directLit *ast.FuncLit
+	isDirectSyncIIFE := false
+	if lit, isLit := unwrapParens(call.Fun).(*ast.FuncLit); isLit && !call.Ellipsis.IsValid() {
+		directLit = lit
+		if c.curScope != nil && hasSyncIIFE(c.curScope, lit) {
+			isDirectSyncIIFE = true
+		}
+	}
+	for idx, arg := range call.Args {
 		if isErrorsAsTargetAddr(info, call, arg) {
 			if !skipErrorsAs[call] {
 				if targetVar := matchErrorsAsTarget(info, call); targetVar != nil {
@@ -3913,7 +3931,9 @@ func (c *postUseCollector) applyCallInvalidation(
 			continue
 		}
 		c.applyCallArgInvalidationVisited(arg, state, visited)
-		c.clearPostCallArgAllElemsNonNil(arg, state)
+		if directLit == nil || !directLitArgSkipsCallerContainerClear(info, c.curScope, directLit, call.Args, idx, arg, isDirectSyncIIFE) {
+			c.clearPostCallArgAllElemsNonNil(arg, state)
+		}
 	}
 	c.demotePostStateForNonTargetingOp(state)
 }
@@ -4061,19 +4081,18 @@ func seedPostClosureContainers(
 
 // applyPostContainerTargetingMask applies Policy [R-COPY] Row 4a vs Row 4b
 // softInit retention to postFlowState.constInitElems using the same shared
-// isContainerTargetingRow4b / containerRetainsConstLen helpers as forward
-// ptrFacts: Row 4a retains constInitElems (softInit' = softInit | init)
-// whenever knownConstLen is retained; Row 4b or lost knownConstLen clears it.
+// isContainerTargetingRow4b helper as forward ptrFacts: Row 4a retains
+// constInitElems (softInit' = softInit | init) even when knownConstLen becomes
+// top; Row 4b clears it.
 func applyPostContainerTargetingMask(
-	scope *funcScopeInfo,
+	_ *funcScopeInfo,
 	id pathID,
 	gp guardPath,
 	state *postFlowState,
 	clearSoft bool,
 	isStrictSub bool,
 ) {
-	row4b := isContainerTargetingRow4b(gp, clearSoft, isStrictSub)
-	if row4b || !containerRetainsConstLen(scope, gp, row4b) {
+	if isContainerTargetingRow4b(gp, clearSoft, isStrictSub) {
 		delete(state.constInitElems, id)
 	}
 }
@@ -4338,10 +4357,10 @@ func (c *postUseCollector) demotePostStateForNonTargetingOp(state *postFlowState
 		}
 	}
 	// Policy [R-COND]/[R-COPY]: NonTargetingOps demotes allElemsHard -> allElemsSoft
-	// (keeping optimistic allElemsNonNil intact) while retaining knownSliceLen and
-	// constInitElems whenever knownConstLen is retained (unescaped local header,
-	// unescaped local container, OR [N]*T / *[N]*T whose length is type-invariant)
-	// and demoting surviving eq/bool links {U} -> {NT}.
+	// and initConstIndices -> softInitConstIndices (keeping optimistic
+	// allElemsNonNil and constInitElems intact even when knownConstLen becomes top)
+	// while retaining knownSliceLen whenever knownConstLen is retained and demoting
+	// surviving eq/bool links {U} -> {NT}.
 	retainPostConstLen := func(id pathID, gp guardPath) bool {
 		return containerRetainsConstLen(c.curScope, gp, false) || c.isPostContainerUnescapedLocal(state, id, gp)
 	}
@@ -4349,12 +4368,6 @@ func (c *postUseCollector) demotePostStateForNonTargetingOp(state *postFlowState
 		gp := c.ctx.paths.get(id)
 		if !retainPostConstLen(id, gp) {
 			delete(state.knownSliceLen, id)
-		}
-	}
-	for id := range state.constInitElems {
-		gp := c.ctx.paths.get(id)
-		if !retainPostConstLen(id, gp) {
-			delete(state.constInitElems, id)
 		}
 	}
 	state.eqAliases.demotePairsMatching(c.ctx.paths, linkNonTargeting, func(gp guardPath) bool {
@@ -4473,6 +4486,86 @@ func collectScopedClosuresAndAddrs(
 	return closures, addrs
 }
 
+func clearPostMapContainerConstSlotOnExact(
+	paths *pathTable,
+	scope *funcScopeInfo,
+	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
+	container guardPath,
+	constIdx int,
+	allElemsNonNil map[pathID]bool,
+	knownSliceLen map[pathID]int,
+	constInitElems map[pathID]uint64,
+) {
+	if len(allElemsNonNil) == 0 && len(constInitElems) == 0 {
+		return
+	}
+	exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, container, false)
+	for _, ec := range exact {
+		cid := paths.intern(ec)
+		if cid == 0 {
+			continue
+		}
+		mask := constInitElems[cid]
+		if allElemsNonNil[cid] && constInitElems != nil {
+			kl := 0
+			if knownSliceLen != nil {
+				if n, ok := knownSliceLen[cid]; ok {
+					kl = n + 1
+				}
+			}
+			if n, hasN := constContainerLen(ec, kl); hasN {
+				if fullMask, mok := fullConstIndexMask(n); mok {
+					mask |= fullMask
+				}
+			}
+		}
+		delete(allElemsNonNil, cid)
+		if constInitElems != nil {
+			if constIdx >= 0 && constIdx < maxZeroIndexedElems {
+				mask &^= uint64(1) << uint(constIdx)
+			}
+			if mask == 0 {
+				delete(constInitElems, cid)
+			} else {
+				constInitElems[cid] = mask
+			}
+		}
+	}
+	var fields []*types.Var
+	for _, c := range append(exact, mayAlias...) {
+		if len(c.segs) > 0 && c.segs[len(c.segs)-1].kind == segField &&
+			!isNonAliasingValueStructPath(scope, c, len(c.segs)) {
+			if fld := c.segs[len(c.segs)-1].field; fld != nil && !slices.Contains(fields, fld) {
+				fields = append(fields, fld)
+			}
+		}
+	}
+	shouldClear := func(gp guardPath) bool {
+		if containsGuardPath(exact, gp) {
+			return false
+		}
+		for _, c := range mayAlias {
+			if gp.hasPrefix(c) {
+				return true
+			}
+		}
+		return len(fields) > 0 && len(gp.segs) > 0 && gp.segs[len(gp.segs)-1].kind == segField &&
+			slices.Contains(fields, gp.segs[len(gp.segs)-1].field) &&
+			!isNonAliasingValueStructPath(scope, gp, len(gp.segs))
+	}
+	for id := range allElemsNonNil {
+		if shouldClear(paths.get(id)) {
+			delete(allElemsNonNil, id)
+		}
+	}
+	for id := range constInitElems {
+		if shouldClear(paths.get(id)) {
+			delete(constInitElems, id)
+		}
+	}
+}
+
 func clearPostMapContainerAllElemsNonNil(
 	paths *pathTable,
 	scope *funcScopeInfo,
@@ -4537,6 +4630,8 @@ func (c *postUseCollector) isRangeSourceAllElemsNonNil(
 func (c *postUseCollector) applyRangeHeaderInvalidation(rs *ast.RangeStmt, state *postFlowState, valAllNonNil bool) {
 	info := c.ctx.pkg.TypesInfo
 	scope := c.curScope
+	origEq := state.eqAliases.clone()
+	origSliceBases := maps.Clone(state.sliceBases)
 	for _, l := range []ast.Expr{rs.Key, rs.Value} {
 		if l == nil {
 			continue
@@ -4547,6 +4642,13 @@ func (c *postUseCollector) applyRangeHeaderInvalidation(rs *ast.RangeStmt, state
 		if lp, st := decomposePath(info, l); st == pathOK && isTrackedContainerBaseType(lp.typ) {
 			removeSliceBaseInMap(state.sliceBases, c.ctx.paths.intern(lp))
 			delete(state.sliceBases, c.ctx.paths.intern(lp))
+		} else if lp, st := decomposePath(info, l); st == pathOK && isStructType(lp.typ) && len(state.sliceBases) > 0 {
+			for sid := range state.sliceBases {
+				if c.ctx.paths.get(sid).hasPrefix(lp) {
+					removeSliceBaseInMap(state.sliceBases, sid)
+					delete(state.sliceBases, sid)
+				}
+			}
 		}
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, rhsNonNil, state.nonNilPaths)
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, rhsNonNil, state.indepNonNil)
@@ -4578,6 +4680,16 @@ func (c *postUseCollector) applyRangeHeaderInvalidation(rs *ast.RangeStmt, state
 				if a.prefixSafe[j] && assignLHSMayInvalidateTargetWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, rhsNonNil, pref) {
 					a.prefixSafe[j] = false
 				}
+			}
+		}
+	}
+	if bindings := collectRangeValueSliceBaseBindings(info, c.ctx.paths, origEq, origSliceBases, rs); len(bindings) > 0 {
+		if state.sliceBases == nil {
+			state.sliceBases = make(map[pathID][]pathID, len(bindings))
+		}
+		for dstID, bases := range bindings {
+			if kept := removePathID(bases, dstID); len(kept) > 0 {
+				state.sliceBases[dstID] = unionSortedPathIDs(state.sliceBases[dstID], kept)
 			}
 		}
 	}
@@ -4659,10 +4771,70 @@ func (c *postUseCollector) applyNodeInvalidationToState(
 				if isDirect && isEscapingAssignLHS(l) {
 					c.applyStorageEscapeInvalidationVisited(rhsExpr, state, visited)
 				}
+				var prevAllElems bool
+				var prevConstMask uint64
+				var prevKnownLen int
+				var hasPrevKnownLen bool
+				var lhsDecomp guardPath
+				var hasLHSDecomp bool
+				if isDirect && rhsExpr != nil {
+					if lp, st := decomposePath(info, l); st == pathOK && lp.depth <= maxTrackedPathDepth {
+						id := c.ctx.paths.intern(lp)
+						lhsDecomp = lp
+						hasLHSDecomp = true
+						prevAllElems = state.allElemsNonNil[id]
+						prevConstMask = state.constInitElems[id]
+						prevKnownLen, hasPrevKnownLen = state.knownSliceLen[id]
+					}
+				}
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, isDirect && rhsNonNil, state.nonNilPaths)
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, isDirect && rhsNonNil, state.indepNonNil)
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, false, state.knownNilPaths)
 				killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
+				if hasLHSDecomp && (prevAllElems || prevConstMask != 0) {
+					id := c.ctx.paths.intern(lhsDecomp)
+					seededMask := prevConstMask
+					if prevAllElems && hasPrevKnownLen {
+						if full, ok := fullConstIndexMask(prevKnownLen); ok {
+							seededMask |= full
+						}
+					}
+					synElemNonNil := func(elemType types.Type, valExpr ast.Expr) bool {
+						if isElidedPtrCompositeLit(elemType, valExpr) || guaranteedNonNilOrigin(info, valExpr) != "" {
+							return true
+						}
+						if gp, st := resolveGuardPath(info, unwrapTransparentPtrConv(info, valExpr)); st == pathOK && gp.depth == 0 && c.ctx.pkgNonNilVars[gp.root] != "" {
+							return true
+						}
+						return false
+					}
+					synEnv := containerElemsEnv{
+						info:             info,
+						paths:            c.ctx.paths,
+						isElemHardNonNil: synElemNonNil,
+						isElemSoftNonNil: synElemNonNil,
+						lookupAllElemsHard: func(qid pathID) bool {
+							return qid == id && prevAllElems
+						},
+						lookupAllElemsSoft: func(qid pathID) bool {
+							return qid == id && prevAllElems
+						},
+						lookupKnownLen: func(pathID) int { return 0 },
+						lookupConstMasks: func(qid pathID) (uint64, uint64, uint64) {
+							if qid == id {
+								return seededMask, seededMask, 0
+							}
+							return 0, 0, 0
+						},
+					}
+					ci := evalContainerElemsExpr(synEnv, rhsExpr, lhsDecomp.typ)
+					if prevAllElems && ci.hasAllElemsNonNil() && state.allElemsNonNil != nil {
+						state.allElemsNonNil[id] = true
+					}
+					if kept := seededMask & (ci.initConstIndices | ci.softInitConstIndices); kept != 0 && state.constInitElems != nil {
+						state.constInitElems[id] = kept
+					}
+				}
 				killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, state.boolNilLinks)
 				killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, state.errLinks)
 				killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, &state.eqAliases, preSliceBases)
@@ -4786,7 +4958,7 @@ func (c *postUseCollector) markPostStateImpliedNonNilAliases(impliedNonNil map[p
 
 func (c *postUseCollector) applyTestifyRequirePostCallState(expr ast.Expr, state *postFlowState) {
 	applyTestifyRequireToMapState(
-		c.ctx, state.mapRef(), expr,
+		c.ctx, state.mapRef(c.curScope), expr,
 		func(implied map[pathID]bool) { c.markPostStateImpliedNonNilAliases(implied, state) },
 		func(arg ast.Expr, condTrue bool) { c.applyCondToState(c.ctx.pkg.TypesInfo, arg, condTrue, state) },
 	)

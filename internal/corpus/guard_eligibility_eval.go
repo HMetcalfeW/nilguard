@@ -39,6 +39,28 @@ func markCompositeLitAllElemsNonNil(
 		}
 		return false
 	}
+	markNonLitNestedContainer := func(elemPath guardPath, elemType types.Type, valExpr ast.Expr) {
+		if !isSliceOrMapType(elemType) && !isArrayOrArrayPtrType(elemType) {
+			return
+		}
+		env := postContainerElemsEnv(info, paths, eqPartition{}, preNonNil, allElemsNonNil, knownSliceLen, constInitElems, nil, nil)
+		ci := evalContainerElemsExpr(env, valExpr, elemType)
+		if !ci.hasAllElemsNonNil() && ci.knownLenPlusOne == 0 && (ci.initConstIndices|ci.softInitConstIndices) == 0 {
+			return
+		}
+		eid := paths.intern(elemPath)
+		if allElemsNonNil != nil && ci.hasAllElemsNonNil() {
+			allElemsNonNil[eid] = true
+		}
+		if knownSliceLen != nil && ci.knownLenPlusOne > 0 {
+			knownSliceLen[eid] = ci.knownLenPlusOne - 1
+		}
+		if constInitElems != nil {
+			if mask := ci.initConstIndices | ci.softInitConstIndices; mask != 0 {
+				constInitElems[eid] = mask
+			}
+		}
+	}
 	switch u := contentType.Underlying().(type) {
 	case *types.Struct:
 		provided := make(map[*types.Var]ast.Expr, len(lit.Elts))
@@ -65,6 +87,8 @@ func markCompositeLitAllElemsNonNil(
 			}
 			if innerLit := extractCompositeLitForElem(info, fld.Type(), valExpr); innerLit != nil {
 				markCompositeLitAllElemsNonNil(info, paths, fieldPath, innerLit, fld.Type(), preNonNil, allElemsNonNil, knownSliceLen, constInitElems)
+			} else {
+				markNonLitNestedContainer(fieldPath, fld.Type(), valExpr)
 			}
 		}
 
@@ -85,6 +109,8 @@ func markCompositeLitAllElemsNonNil(
 				if elemPath.depth <= maxTrackedPathDepth {
 					if innerLit := extractCompositeLitForElem(info, elemType, kv.Value); innerLit != nil {
 						markCompositeLitAllElemsNonNil(info, paths, elemPath, innerLit, elemType, preNonNil, allElemsNonNil, knownSliceLen, constInitElems)
+					} else {
+						markNonLitNestedContainer(elemPath, elemType, kv.Value)
 					}
 				}
 			}
@@ -124,6 +150,8 @@ func markCompositeLitAllElemsNonNil(
 			if elemPath.depth <= maxTrackedPathDepth {
 				if innerLit := extractCompositeLitForElem(info, elemType, valExpr); innerLit != nil {
 					markCompositeLitAllElemsNonNil(info, paths, elemPath, innerLit, elemType, preNonNil, allElemsNonNil, knownSliceLen, constInitElems)
+				} else {
+					markNonLitNestedContainer(elemPath, elemType, valExpr)
 				}
 			}
 		}
@@ -1846,6 +1874,60 @@ func structAssignTargetPath(info *types.Info, lhs ast.Expr) (guardPath, bool) {
 	return bp, st == pathOK
 }
 
+func applyNestedCompositeElemContainerFacts(
+	ctx *fileGuardCtx,
+	facts map[pathID]ptrFacts,
+	preAssignFacts map[pathID]ptrFacts,
+	elemPath guardPath,
+	valExpr ast.Expr,
+	elemType types.Type,
+) {
+	info := ctx.pkg.TypesInfo
+	preEq := eqPartitionFromFacts(preAssignFacts)
+	ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, preAssignFacts, preEq), valExpr, elemType)
+	sb := evalSliceBasesForRHS(info, ctx.paths, preEq, sliceBasesFromFacts(preAssignFacts), valExpr)
+	if !ci.allElemsHardNonNil && !ci.allElemsSoftNonNil && !ci.elemsZeroNilEvidence && !ci.hasElemsWrittenNilEvidence() &&
+		!ci.hasZeroedSpareCap && ci.knownLenPlusOne <= 0 && ci.initConstIndices == 0 && ci.softInitConstIndices == 0 &&
+		ci.overwrittenConstIndices == 0 && len(sb) == 0 {
+		return
+	}
+	eid := ctx.paths.intern(elemPath)
+	epf := facts[eid]
+	if ci.allElemsHardNonNil {
+		epf.allElemsHardNonNil = true
+		epf.allElemsSoftNonNil = false
+	} else if ci.allElemsSoftNonNil {
+		epf.allElemsSoftNonNil = true
+	}
+	if ci.elemsZeroNilEvidence {
+		epf.elemsZeroNilEvidence = true
+		epf.allElemsHardNonNil = false
+		epf.allElemsSoftNonNil = false
+	}
+	if ci.elemsWrittenNilMask != 0 {
+		epf.elemsWrittenNilMask = ci.elemsWrittenNilMask
+	}
+	if ci.elemsOverflowWrittenNil {
+		epf.elemsOverflowWrittenNil = true
+	}
+	if ci.hasZeroedSpareCap {
+		epf.hasZeroedSpareCap = true
+	}
+	if ci.knownLenPlusOne > 0 {
+		epf.knownLenPlusOne = ci.knownLenPlusOne
+	}
+	epf.initConstIndices = ci.initConstIndices
+	epf.softInitConstIndices = ci.softInitConstIndices
+	epf.overwrittenConstIndices = ci.overwrittenConstIndices
+	if len(sb) > 0 {
+		epf.sliceBases = removePathID(sb, eid)
+	}
+	if n, hasN := constContainerLen(elemPath, epf.knownLenPlusOne); !hasN || n > maxWrittenNilMaskElems {
+		epf.foldWrittenNilMaskToOverflow()
+	}
+	facts[eid] = epf
+}
+
 func propagateCompositeLitElements(
 	ctx *fileGuardCtx,
 	facts map[pathID]ptrFacts,
@@ -1913,46 +1995,7 @@ func propagateCompositeLitElements(
 				fpf.elemsZeroNilEvidence = true
 				facts[fid] = fpf
 			} else {
-				preEq := eqPartitionFromFacts(preAssignFacts)
-				ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, preAssignFacts, preEq), valExpr, fld.Type())
-				sb := evalSliceBasesForRHS(info, ctx.paths, preEq, sliceBasesFromFacts(preAssignFacts), valExpr)
-				if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.hasElemsWrittenNilEvidence() || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || len(sb) > 0 {
-					fid := ctx.paths.intern(fieldPath)
-					fpf := facts[fid]
-					if ci.allElemsHardNonNil {
-						fpf.allElemsHardNonNil = true
-						fpf.allElemsSoftNonNil = false
-					} else if ci.allElemsSoftNonNil {
-						fpf.allElemsSoftNonNil = true
-					}
-					if ci.elemsZeroNilEvidence {
-						fpf.elemsZeroNilEvidence = true
-						fpf.allElemsHardNonNil = false
-						fpf.allElemsSoftNonNil = false
-					}
-					if ci.elemsWrittenNilMask != 0 {
-						fpf.elemsWrittenNilMask = ci.elemsWrittenNilMask
-					}
-					if ci.elemsOverflowWrittenNil {
-						fpf.elemsOverflowWrittenNil = true
-					}
-					if ci.hasZeroedSpareCap {
-						fpf.hasZeroedSpareCap = true
-					}
-					if ci.knownLenPlusOne > 0 {
-						fpf.knownLenPlusOne = ci.knownLenPlusOne
-					}
-					fpf.initConstIndices = ci.initConstIndices
-					fpf.softInitConstIndices = ci.softInitConstIndices
-					fpf.overwrittenConstIndices = ci.overwrittenConstIndices
-					if len(sb) > 0 {
-						fpf.sliceBases = removePathID(sb, fid)
-					}
-					if n, hasN := constContainerLen(fieldPath, fpf.knownLenPlusOne); !hasN || n > maxWrittenNilMaskElems {
-						fpf.foldWrittenNilMaskToOverflow()
-					}
-					facts[fid] = fpf
-				}
+				applyNestedCompositeElemContainerFacts(ctx, facts, preAssignFacts, fieldPath, valExpr, fld.Type())
 			}
 		}
 
@@ -2003,6 +2046,8 @@ func propagateCompositeLitElements(
 				epf := facts[eid]
 				epf.elemsZeroNilEvidence = true
 				facts[eid] = epf
+			} else {
+				applyNestedCompositeElemContainerFacts(ctx, facts, preAssignFacts, elemPath, kv.Value, elemType)
 			}
 		}
 		if basePath.depth <= maxTrackedPathDepth && (allHard || allSoft || len(lit.Elts) == 0 || isUnescapedLocalStorage(ctx, basePath)) {
@@ -2104,6 +2149,8 @@ func propagateCompositeLitElements(
 				epf := facts[eid]
 				epf.elemsZeroNilEvidence = true
 				facts[eid] = epf
+			} else {
+				applyNestedCompositeElemContainerFacts(ctx, facts, preAssignFacts, elemPath, valExpr, elemType)
 			}
 		}
 		if hasOmitted && !badKey && totalLen <= maxZeroIndexedElems {
@@ -2277,50 +2324,47 @@ func shiftAndPromoteContainerSlice(
 	var outWrittenMask uint16
 	var initMask, softMask, overMask uint64
 
-	if outLen > 1 {
-		lPrime := outLen - 1
-		baseInit := baseInfo.initConstIndices
-		baseSoft := baseInfo.softInitConstIndices | baseInfo.initConstIndices
-		baseOver := baseInfo.overwrittenConstIndices
-		if baseKnownLen > 1 {
-			if bMask, bok := fullConstIndexMask(baseKnownLen - 1); bok {
-				if baseInfo.allElemsHardNonNil {
-					baseInit |= bMask
-					baseSoft |= bMask
-					baseOver |= bMask
-				} else if baseInfo.allElemsSoftNonNil {
-					baseSoft |= bMask
-					baseOver |= bMask
-				}
+	baseInit := baseInfo.initConstIndices
+	baseSoft := baseInfo.softInitConstIndices | baseInfo.initConstIndices
+	baseOver := baseInfo.overwrittenConstIndices
+	if baseKnownLen > 1 {
+		if bMask, bok := fullConstIndexMask(baseKnownLen - 1); bok {
+			if baseInfo.allElemsHardNonNil {
+				baseInit |= bMask
+				baseSoft |= bMask
+				baseOver |= bMask
+			} else if baseInfo.allElemsSoftNonNil {
+				baseSoft |= bMask
+				baseOver |= bMask
 			}
 		}
-		mask, hasMask := fullConstIndexMask(lPrime)
-		if hasLoConst && loConst >= 0 {
-			if outAllHard {
-				if hasMask {
-					initMask = mask
-					softMask = mask
-					overMask = mask
-				}
-			} else if outAllSoft {
-				if hasMask {
-					softMask = mask
-					overMask = mask
-				}
-			} else if loConst < maxZeroIndexedElems {
-				shiftedInit := baseInit >> uint(loConst)
-				shiftedSoft := baseSoft >> uint(loConst)
-				shiftedOver := baseOver >> uint(loConst)
-				if hasMask {
-					initMask = shiftedInit & mask
-					softMask = shiftedSoft & mask
-					overMask = shiftedOver & mask
-				} else {
-					initMask = shiftedInit
-					softMask = shiftedSoft
-					overMask = shiftedOver
-				}
+	}
+
+	lPrime := -1
+	var mask uint64
+	hasMask := false
+	if outLen > 1 {
+		lPrime = outLen - 1
+		mask, hasMask = fullConstIndexMask(lPrime)
+	}
+	inKnownBounds := lPrime >= 1 && baseKnownLen > 0 && hasLoConst && loConst >= 0 && int64(baseKnownLen-1) >= loConst+int64(lPrime)
+
+	if hasLoConst && loConst >= 0 {
+		if loConst < maxZeroIndexedElems {
+			shiftedInit := baseInit >> uint(loConst)
+			shiftedSoft := baseSoft >> uint(loConst)
+			if hasMask {
+				initMask = shiftedInit & mask
+				softMask = shiftedSoft & mask
+			} else {
+				initMask = shiftedInit
+				softMask = shiftedSoft
 			}
+			if inKnownBounds && hasMask {
+				overMask = (baseOver >> uint(loConst)) & mask
+			}
+		}
+		if inKnownBounds {
 			if loConst < maxWrittenNilMaskElems {
 				shiftedWritten := baseInfo.elemsWrittenNilMask >> uint(loConst)
 				if lPrime <= maxWrittenNilMaskElems {
@@ -2333,28 +2377,38 @@ func shiftAndPromoteContainerSlice(
 		} else if baseInfo.elemsWrittenNilMask != 0 {
 			outOverflowWritten = true
 		}
-
-		if hasMask {
-			if !outAllHard && initMask&mask == mask {
-				outAllHard = true
-				outAllSoft = false
-				outZeroEv = false
-				outWrittenMask = 0
-				outOverflowWritten = false
-			} else if !outAllHard && !outAllSoft && softMask&mask == mask {
-				outAllSoft = true
-				outZeroEv = false
-				outWrittenMask = 0
-				outOverflowWritten = false
-			} else if overMask&mask == mask {
-				outZeroEv = false
-				if lPrime <= maxWrittenNilMaskElems {
-					outOverflowWritten = false
-				}
-			}
-		}
 	} else if baseInfo.elemsWrittenNilMask != 0 {
 		outOverflowWritten = true
+	}
+
+	if hasMask {
+		if outAllHard {
+			initMask = mask
+			softMask = mask
+			overMask = mask
+		} else if outAllSoft {
+			softMask = mask
+			if inKnownBounds {
+				overMask = mask
+			}
+		}
+		if !outAllHard && initMask&mask == mask {
+			outAllHard = true
+			outAllSoft = false
+			outZeroEv = false
+			outWrittenMask = 0
+			outOverflowWritten = false
+		} else if !outAllHard && !outAllSoft && softMask&mask == mask {
+			outAllSoft = true
+			outZeroEv = false
+			outWrittenMask = 0
+			outOverflowWritten = false
+		} else if overMask&mask == mask {
+			outZeroEv = false
+			if lPrime <= maxWrittenNilMaskElems {
+				outOverflowWritten = false
+			}
+		}
 	}
 
 	if outAllHard || outAllSoft {
@@ -2795,7 +2849,19 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 						}
 						otherInfo := evalContainerElemsExpr(env, call.Args[1], ct)
 						knownLen := 0
-						var initMask, softMask, overMask uint64
+						initMask := baseInfo.initConstIndices
+						softMask := baseInfo.softInitConstIndices | baseInfo.initConstIndices
+						var overMask uint64
+						if baseInfo.knownLenPlusOne > 0 {
+							if bMask, ok := fullConstIndexMask(baseInfo.knownLenPlusOne - 1); ok {
+								if baseInfo.allElemsHardNonNil {
+									initMask |= bMask
+									softMask |= bMask
+								} else if baseInfo.allElemsSoftNonNil {
+									softMask |= bMask
+								}
+							}
+						}
 						var writtenMask uint16
 						overflowWritten := baseInfo.elemsOverflowWrittenNil || otherInfo.elemsOverflowWrittenNil
 						if baseInfo.knownLenPlusOne > 0 && otherInfo.knownLenPlusOne > 0 {
@@ -2803,8 +2869,6 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 							otherLen := otherInfo.knownLenPlusOne - 1
 							totalLen := baseLen + otherLen
 							knownLen = totalLen + 1
-							initMask = baseInfo.initConstIndices
-							softMask = baseInfo.softInitConstIndices | baseInfo.initConstIndices
 							overMask = baseInfo.overwrittenConstIndices
 							if bMask, ok := fullConstIndexMask(baseLen); ok {
 								if baseInfo.allElemsHardNonNil {
@@ -2874,11 +2938,12 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 					writtenMask := baseInfo.elemsWrittenNilMask
 					overflowWritten := baseInfo.elemsOverflowWrittenNil
 					initMask := baseInfo.initConstIndices
-					softMask := baseInfo.softInitConstIndices
-					overMask := baseInfo.overwrittenConstIndices
+					softMask := baseInfo.softInitConstIndices | baseInfo.initConstIndices
+					var overMask uint64
 					baseLen := -1
 					totalLen := -1
 					if baseInfo.knownLenPlusOne > 0 {
+						overMask = baseInfo.overwrittenConstIndices
 						baseLen = baseInfo.knownLenPlusOne - 1
 						totalLen = baseLen + (len(call.Args) - 1)
 						if mask, ok := fullConstIndexMask(baseLen); ok {
