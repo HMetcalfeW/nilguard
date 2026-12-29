@@ -275,6 +275,7 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 	if p, st := resolveNilComparePath(f.info, target); st == pathOK && isNilForCompareType(f.info, p.typ, nilCand) {
 		if pid, found := f.paths.lookupPath(p); found {
 			f.applyNilComparePID(pid, eqBranch, neqBranch, hardOnly, suppressPrior)
+			f.onNilCompareBranchPolicy(pid, target.Pos(), eqBranch, neqBranch, hardOnly, suppressPrior, false, false)
 		}
 		if p.isBare() && !hardOnly {
 			if eqBranch.reachable {
@@ -282,6 +283,7 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 			}
 			if neqBranch.reachable {
 				f.promoteErrNotNilLink(neqBranch, p.root)
+				f.onErrCompareBranchPolicy(p.root, target.Pos(), neqBranch, hardOnly)
 			}
 		}
 		f.proveMapBaseFromElemNotNil(target, neqBranch, hardOnly)
@@ -297,6 +299,7 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 				}
 				if neqBranch.reachable {
 					f.promoteErrNotNilLink(neqBranch, obj)
+					f.onErrCompareBranchPolicy(obj, target.Pos(), neqBranch, hardOnly)
 				}
 			}
 		}
@@ -472,6 +475,7 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState, ec *evalCtx) (flowStat
 				whenFalse.applyErrorsAsRestore(r, hardOnly)
 			}
 		}
+		f.onOkIdentBranchPolicy(obj, id.Pos(), &whenTrue, &whenFalse, hardOnly)
 	}
 	return whenTrue, whenFalse
 }
@@ -540,6 +544,10 @@ func (f *funcFlow) captureErrorsAsRestore(state flowState, pid pathID, hardOnly 
 				sr.postReportNonNil = state.postReportNonNil.has(spid)
 				sr.priorNilCheck = state.priorNilCheck.has(spid)
 				sr.transferredPriorCheck = state.transferredPriorCheck.has(spid)
+				if sps, okSPS := state.getPathPolicy(spid); okSPS {
+					sr.savedPolicy = sps
+					sr.hasSavedPolicy = true
+				}
 			}
 			if !sr.isEmpty() {
 				if r.subPaths == nil {
@@ -602,6 +610,17 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, ec *evalCtx, recor
 				whenTrue.setPolicyTrustedNonNil(targetPID)
 			}
 			whenFalse.applyErrorsAsRestore(saved, hardOnly)
+			if !hardOnly && whenFalse.reachable && !whenFalse.nonNil.has(targetPID) {
+				ps := f.effectivePathPolicy(targetPID, whenFalse)
+				if ps.tier == TierAuto || ps.tier >= Tier5BranchOrFallThrough {
+					ps.clearActiveTier()
+					ps.tier = Tier5BranchOrFallThrough
+					ps.tier5Sub = Tier5SubNotErrorsAsFallThrough
+					ps.writePos = call.Pos()
+					ps.writeLine = f.lineOf(call.Pos())
+					whenFalse.setPathPolicy(targetPID, ps)
+				}
+			}
 		}
 		return whenTrue, whenFalse
 	}
@@ -973,6 +992,7 @@ func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState, ec
 		if p, st := resolveNilComparePath(f.info, target); st == pathOK && isNilForCompareType(f.info, p.typ, nilCand) {
 			if pid, ok := f.paths.lookupPath(p); ok {
 				f.propagatePriorCheck(state, pid)
+				state.recordDirectCheckPolicy(pid, f.lineOf(target.Pos()))
 			}
 			return true
 		}
@@ -1070,11 +1090,35 @@ func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 	argState.postReportNonNil.andNot(mask.postReportNonNil)
 	argState.knownNil.andNot(mask.knownNil)
 	argState.priorNilCheck.andNot(mask.priorNilCheck)
+	mask.nonNil.forEach(func(pid pathID) {
+		argState.onRevokeNonNilReseed(pid)
+	})
+	mask.priorNilCheck.forEach(func(pid pathID) {
+		if ps, ok := argState.getPathPolicy(pid); ok {
+			ps.checkBits &^= chkActiveMask
+			ps.checkLine = 0
+			if ps.tier >= Tier5BranchOrFallThrough {
+				ps.clearActiveTier()
+			}
+			argState.setPathPolicy(pid, ps)
+		}
+	})
 	for obj := range mask.mutated {
 		if deps := f.paths.pathsDependingOnVar(obj); !deps.isEmpty() {
 			argState.clearPathsLinks(deps)
+			deps.forEach(func(pid pathID) {
+				if ps, ok := argState.getPathPolicy(pid); ok {
+					ps.checkBits &^= chkActiveMask
+					ps.checkLine = 0
+					if ps.tier >= Tier5BranchOrFallThrough {
+						ps.clearActiveTier()
+					}
+					argState.setPathPolicy(pid, ps)
+				}
+			})
 		}
 		argState.clearKeyLinks(obj)
+		argState.clearOkCompanionPolicy(obj)
 	}
 }
 

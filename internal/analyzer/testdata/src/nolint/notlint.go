@@ -31,5 +31,5 @@ func multiLinterSuppression(p *S) {
 //
 // This function SHOULD trigger a diagnostic from nilguard.
 func noSuppressionOtherLinter(p *S) {
-	_ = p.X // nolint:foo,bar // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // nolint:foo,bar // want "unguarded use of (pointer|non-stable expression) \"p\""
 }

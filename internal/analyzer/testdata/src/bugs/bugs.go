@@ -21,13 +21,13 @@ func typeExprNotFlagged() {
 // aliasVarUnchecked verifies that a variable whose type is a pointer alias is
 // still flagged when dereferenced without a nil check.
 func aliasVarUnchecked(p SPtr) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // namedPtrUnchecked verifies that a defined pointer type variable dereferenced
 // without a nil check is flagged.
 func namedPtrUnchecked(p NamedSPtr) {
-	_ = *p // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = *p // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // namedPtrGuarded verifies that a defined pointer type variable dereferenced
@@ -43,7 +43,7 @@ func namedPtrGuarded(p NamedSPtr) {
 func shadowedNilNeq(p *S) {
 	nil := &S{}
 	if p != nil {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 }
 
@@ -54,7 +54,7 @@ func shadowedNilEql(p *S) {
 	if nil == p {
 		return
 	}
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // parenNilChecks verifies that parenthesized operands on either side of == / !=
@@ -72,10 +72,10 @@ func parenNilChecks(p, q *S) {
 // multiOrder exercises deterministic diagnostic ordering when a single function
 // has many unchecked pointers.
 func multiOrder(a, b, c, d, e, f *S) {
-	_ = a.X // want "pointer \"a\" is used in this function but never nil-checked"
-	_ = b.X // want "pointer \"b\" is used in this function but never nil-checked"
-	_ = c.X // want "pointer \"c\" is used in this function but never nil-checked"
-	_ = d.X // want "pointer \"d\" is used in this function but never nil-checked"
-	_ = e.X // want "pointer \"e\" is used in this function but never nil-checked"
-	_ = f.X // want "pointer \"f\" is used in this function but never nil-checked"
+	_ = a.X // want "unguarded use of (pointer|non-stable expression) \"a\""
+	_ = b.X // want "unguarded use of (pointer|non-stable expression) \"b\""
+	_ = c.X // want "unguarded use of (pointer|non-stable expression) \"c\""
+	_ = d.X // want "unguarded use of (pointer|non-stable expression) \"d\""
+	_ = e.X // want "unguarded use of (pointer|non-stable expression) \"e\""
+	_ = f.X // want "unguarded use of (pointer|non-stable expression) \"f\""
 }

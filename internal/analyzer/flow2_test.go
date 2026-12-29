@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
-	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -17,16 +16,10 @@ import (
 )
 
 func expectedDiagCategory(msg string) string {
-	switch {
-	case strings.Contains(msg, "may not cover"):
-		return CategoryIncompleteGuard
-	case strings.Contains(msg, "map ") && strings.Contains(msg, "is written to"):
-		return CategoryNilMapWrite
-	case strings.Contains(msg, "path ") && strings.Contains(msg, "never nil-checked"):
-		return CategoryUnguardedPath
-	default:
-		return CategoryUnguardedPointer
+	if cat, ok := inferCategoryFromMessagePattern(msg); ok {
+		return cat
 	}
+	return CategoryUnguardedPointer
 }
 
 func TestFlow2GoldenFixtures(t *testing.T) {
@@ -46,19 +39,23 @@ func TestFlow2GoldenFixtures(t *testing.T) {
 				t.Fatalf("flow2ok (%s): got %d diagnostics, want 0: %+v", mode, got, results[0].Diagnostics)
 			}
 		})
-
-		t.Run("flow2bad/"+mode, func(t *testing.T) {
-			results := analysistest.Run(t, testdata, NewAnalyzer(Config{Strict: strict}), "flow2bad")
-			if len(results) != 1 {
-				t.Fatalf("got %d results, want 1", len(results))
-			}
-			for _, d := range results[0].Diagnostics {
-				if want := expectedDiagCategory(d.Message); d.Category != want {
-					t.Errorf("flow2bad (%s): diagnostic %q category = %q, want %q", mode, d.Message, d.Category, want)
-				}
-			}
-		})
 	}
+
+	t.Run("flow2bad", func(t *testing.T) {
+		results := analysistest.Run(t, testdata, NewAnalyzer(Config{Strict: true}), "flow2bad")
+		if len(results) != 1 {
+			t.Fatalf("got %d results, want 1", len(results))
+		}
+		for _, d := range results[0].Diagnostics {
+			if want := expectedDiagCategory(d.Message); d.Category != want {
+				t.Errorf("flow2bad (strict): diagnostic %q category = %q, want %q", d.Message, d.Category, want)
+			}
+		}
+		defaultSnaps := assertDefaultSubsetOfStrict(t, results[0].Pass, results[0].Diagnostics)
+		if len(defaultSnaps) == 0 {
+			t.Fatal("flow2bad (default): expected default-mode diagnostics on local nil-evidence cases, got 0")
+		}
+	})
 
 	t.Run("flow2strict/default", func(t *testing.T) {
 		// Copy flow2strict without // want comments by running directly on a clean pass.
@@ -106,7 +103,6 @@ func TestFlow2Determinism(t *testing.T) {
 	}{
 		{"flow2ok", false},
 		{"flow2ok", true},
-		{"flow2bad", false},
 		{"flow2bad", true},
 		{"flow2strict", true},
 	} {
@@ -115,19 +111,27 @@ func TestFlow2Determinism(t *testing.T) {
 			name = tc.pkg + "/strict"
 		}
 		t.Run(name, func(t *testing.T) {
-			var baseline []diagSnapshot
+			var baseline, defaultBaseline []diagSnapshot
 			for iter := range 5 {
 				results := analysistest.Run(t, testdata, NewAnalyzer(Config{Strict: tc.strict}), tc.pkg)
 				if len(results) != 1 {
 					t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
 				}
 				snap := snapshotDiagnostics(results[0])
+				var defSnap []diagSnapshot
+				if tc.pkg == "flow2bad" {
+					defSnap = assertDefaultSubsetOfStrict(t, results[0].Pass, results[0].Diagnostics)
+				}
 				if iter == 0 {
 					baseline = snap
+					defaultBaseline = defSnap
 					continue
 				}
 				if !slices.Equal(snap, baseline) {
 					t.Fatalf("iter %d: non-deterministic diagnostics:\ngot:  %+v\nwant: %+v", iter, snap, baseline)
+				}
+				if tc.pkg == "flow2bad" && !slices.Equal(defSnap, defaultBaseline) {
+					t.Fatalf("iter %d: non-deterministic default diagnostics:\ngot:  %+v\nwant: %+v", iter, defSnap, defaultBaseline)
 				}
 			}
 		})
@@ -396,8 +400,8 @@ var (
 func pkgVarDisqualifiedEdge() {
 	_ = addrHolder
 	_ = closHolder
-	_ = addrTakenPkg.X // want "pointer \"addrTakenPkg\" is used in this function but never nil-checked"
-	_ = closWritePkg.X // want "pointer \"closWritePkg\" is used in this function but never nil-checked"
+	_ = addrTakenPkg.X // want "unguarded use of (pointer|non-stable expression) \"addrTakenPkg\""
+	_ = closWritePkg.X // want "unguarded use of (pointer|non-stable expression) \"closWritePkg\""
 }
 
 func lenCompareMapProofVariants(m1, m2, m3, m4, m5, m6 map[string]int, k string) {
@@ -441,7 +445,7 @@ func containerAppendResliceCopyAndRevokeEdge(items []*Item, n, k int, cond bool)
 		_ = v.X
 	}
 	np2 := new([2]*Item)
-	_ = np2[0].X // want "path \"np2\\[0\\]\" is used in this function but never nil-checked"
+	_ = np2[0].X // want "unguarded use of (path|non-stable map lookup) \"np2\\[0\\]\""
 
 	// Safe reslices: len(xs), len(xs)-1, xs[k:k], and unsafe reslice xs[:n].
 	for _, v := range a[0:len(a)] {
@@ -455,7 +459,7 @@ func containerAppendResliceCopyAndRevokeEdge(items []*Item, n, k int, cond bool)
 	}
 	un := a[:n]
 	for _, v := range un {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 
 	// copy(dst, nilSrc) and copy(dst, allNonNilSrc).
@@ -463,7 +467,7 @@ func containerAppendResliceCopyAndRevokeEdge(items []*Item, n, k int, cond bool)
 	nilSrc := []*Item{nil}
 	copy(dst1, nilSrc)
 	for _, v := range dst1 {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 	dst2 := []*Item{{}}
 	copy(dst2, a)
@@ -475,7 +479,7 @@ func containerAppendResliceCopyAndRevokeEdge(items []*Item, n, k int, cond bool)
 	bak := []*Item{{}}
 	_ = append(bak[:0], nil)
 	for _, v := range bak {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 	bak2 := []*Item{{}}
 	_ = append(bak2[:0], &Item{})
@@ -488,7 +492,7 @@ func containerAppendResliceCopyAndRevokeEdge(items []*Item, n, k int, cond bool)
 	fill(sf)
 	if sf[0] == nil {
 		log.Print()
-		_ = sf[0].X // want "path \"sf\\[0\\]\" has a nil check that may not cover this use"
+		_ = sf[0].X // want "unguarded (use of (pointer|path)|write to map) \"sf\\[0\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 
 	_ = items
@@ -502,7 +506,7 @@ func sharedStorageDemotedAndRangeDemotingEdge(s *Srv, req *Req, ch chan int, ite
 		s.mu.Lock()
 		m2["a"] = nil
 		_ = s.m["b"].X
-		_ = s.m["a"].X // want "path \"s\\.m\\[\\\\\"a\\\\\"\\]\" has a nil check that may not cover this use"
+		_ = s.m["a"].X // want "unguarded (use of (pointer|path)|write to map) \"s\\.m\\[\\\\\"a\\\\\"\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 
 	// Undemoted shared storage non-nil and unproven writes.
@@ -511,7 +515,7 @@ func sharedStorageDemotedAndRangeDemotingEdge(s *Srv, req *Req, ch chan int, ite
 		r.User = &User{}
 		_ = req.User.Name
 		r.User = lookupUser()
-		_ = req.User.Name // want "path \"req\\.User\" is used in this function but never nil-checked"
+		_ = req.User.Name // want "unguarded use of (path|non-stable map lookup) \"req\\.User\""
 	}
 
 	// Range body with channel send/go (bodyHasDemotingOp).
@@ -551,7 +555,7 @@ func namedDeferErrStatusAndDirectArgsEdge(mode int, ro []*Item, p *Item, cond bo
 	xsClr := []*Item{{}}
 	go func() {
 		for _, v := range xsClr {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	clear(xsClr)
@@ -559,7 +563,7 @@ func namedDeferErrStatusAndDirectArgsEdge(mode int, ro []*Item, p *Item, cond bo
 	xsCpy := []*Item{{}}
 	go func() {
 		for _, v := range xsCpy {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	copy(xsCpy, ro)
@@ -567,7 +571,7 @@ func namedDeferErrStatusAndDirectArgsEdge(mode int, ro []*Item, p *Item, cond bo
 	xsFill := []*Item{{}}
 	go func() {
 		for _, v := range xsFill {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	fill(xsFill)
@@ -575,7 +579,7 @@ func namedDeferErrStatusAndDirectArgsEdge(mode int, ro []*Item, p *Item, cond bo
 	xsSib := []*Item{{}}
 	go func() {
 		for _, v := range xsSib {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	go func() {
@@ -713,20 +717,20 @@ func item1MeetEmptyAndPartialSlice(c bool) int {
 		xs = []*T{&T{}, nil}
 	}
 	xs = append(xs, nil)
-	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	return xs[0].X // want "unguarded use of (path|non-stable map lookup) \"xs\\[0\\]\""
 }
 
 // Item 2: clear(xs[:1]), clear(empty)+append, and direct self-append inBounds.
 func item2ClearAndDirectSelfAppendInBounds(h *Holder, other *T, i int) {
 	xs1 := []*T{&T{}}
 	clear(xs1[:1])
-	_ = xs1[0].X // want "path \"xs1\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs1[0].X // want "unguarded use of (path|non-stable map lookup) \"xs1\\[0\\]\""
 
 	var xs2 []*T
 	clear(xs2)
 	xs2 = append(xs2, &T{})
 	if xs2[0] != nil {
-		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+		_ = other.X // want "unguarded use of (pointer|non-stable expression) \"other\""
 	}
 
 	// Positive inBounds: unescaped local xs3[i] guarded before log.Print() + direct self-append preserves nonNil.
@@ -742,14 +746,14 @@ func item2ClearAndDirectSelfAppendInBounds(h *Holder, other *T, i int) {
 	if h != nil && h.items[i] != nil {
 		h.mu.Lock()
 		h.items = append(h.items, nil)
-		_ = h.items[i].X // want "path \"h\\.items\\[i\\]\" has a nil check that may not cover this use"
+		_ = h.items[i].X // want "unguarded (use of (pointer|path)|write to map) \"h\\.items\\[i\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
 // Item 3 (both-modes part): *(*int)(nil) and (map[string]int)(nil)["a"] = 1.
 func item3TypedNilPtrAndMapConv() {
-	_ = *(*int)(nil) // want "pointer \"\\(\\*int\\)\\(nil\\)\" is used in this function but never nil-checked"
-	(map[string]int)(nil)["a"] = 1 // want "map \"\\(map\\[string\\]int\\)\\(nil\\)\" is written to in this function without a nil check"
+	_ = *(*int)(nil) // want "unguarded use of (pointer|non-stable expression) \"\\(\\*int\\)\\(nil\\)\""
+	(map[string]int)(nil)["a"] = 1 // want "unguarded write to map \"\\(map\\[string\\]int\\)\\(nil\\)\""
 }
 
 // Item 4 (both-modes part): promoted c.Lock() does NOT target sibling c.items.
@@ -764,19 +768,19 @@ func item4PromotedMutexLockPreservesItems() int {
 func item5BuiltinCopyPartialKnownNilAndBacking(other *T) {
 	xs := []*T{&T{}, &T{}}
 	copy(xs[:1], []*T{nil})
-	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs[0].X // want "unguarded use of (path|non-stable map lookup) \"xs\\[0\\]\""
 
 	kn := []*T{nil}
 	good := []*T{&T{}}
 	copy(kn, good)
 	if kn[0] != nil {
-		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+		_ = other.X // want "unguarded use of (pointer|non-stable expression) \"other\""
 	}
 
 	orig := []*T{&T{}}
 	sub := orig[:]
 	copy(sub, []*T{nil})
-	_ = orig[0].X // want "path \"orig\\[0\\]\" is used in this function but never nil-checked"
+	_ = orig[0].X // want "unguarded use of (path|non-stable map lookup) \"orig\\[0\\]\""
 }
 
 // Item 6: Phase-0 [R-ADDR] range box rebasing, 2D subslice derivedBacking, (*[N]*T)(s), var b = a.
@@ -785,36 +789,36 @@ func item6Phase0BackingAndRebase() {
 	for _, b := range boxes {
 		b.Items[0] = nil
 	}
-	_ = boxes[0].Items[0].X // want "path \"boxes\\[0\\]\\.Items\\[0\\]\" is used in this function but never nil-checked"
+	_ = boxes[0].Items[0].X // want "unguarded use of (path|non-stable map lookup) \"boxes\\[0\\]\\.Items\\[0\\]\""
 
 	boxes2 := []Box{{Items: []*T{&T{}}}}
 	subBoxes := boxes2[:]
 	for _, b := range subBoxes {
 		b.Items[0] = nil
 	}
-	_ = boxes2[0].Items[0].X // want "path \"boxes2\\[0\\]\\.Items\\[0\\]\" is used in this function but never nil-checked"
+	_ = boxes2[0].Items[0].X // want "unguarded use of (path|non-stable map lookup) \"boxes2\\[0\\]\\.Items\\[0\\]\""
 
 	grid := [][]*T{{&T{}}, {&T{}}}
 	sub := grid[1:]
 	sub[0][0] = nil
-	_ = grid[1][0].X // want "path \"grid\\[1\\]\\[0\\]\" is used in this function but never nil-checked"
+	_ = grid[1][0].X // want "unguarded use of (path|non-stable map lookup) \"grid\\[1\\]\\[0\\]\""
 
 	s := []*T{&T{}, &T{}}
 	ap := (*[2]*T)(s)
 	ap[0] = nil
-	_ = s[0].X // want "path \"s\\[0\\]\" is used in this function but never nil-checked"
+	_ = s[0].X // want "unguarded use of (path|non-stable map lookup) \"s\\[0\\]\""
 
 	a := []*T{&T{}}
 	var b = a
 	b[0] = nil
-	_ = a[0].X // want "path \"a\\[0\\]\" is used in this function but never nil-checked"
+	_ = a[0].X // want "unguarded use of (path|non-stable map lookup) \"a\\[0\\]\""
 
 	// Row 4a unwrap of arr[:] demotes allElemsHard -> allElemsSoft so nil check is reachable.
 	arr := [2]*T{&T{}, &T{}}
 	fill(arr[:])
 	if arr[0] == nil {
 		log.Print()
-		_ = arr[0].X // want "path \"arr\\[0\\]\" has a nil check that may not cover this use"
+		_ = arr[0].X // want "unguarded (use of (pointer|path)|write to map) \"arr\\[0\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
@@ -829,7 +833,7 @@ func item7FieldAliasingInvalidation() string {
 	good.Inner.DB = &DB{}
 	q := &good.Inner
 	q.DB = nil
-	return good.Inner.DB.Host // want "path \"good\\.Inner\\.DB\" is used in this function but never nil-checked"
+	return good.Inner.DB.Host // want "unguarded use of (path|non-stable map lookup) \"good\\.Inner\\.DB\""
 }
 
 // Item 8: applyRangeCopyAlias suppression on (&m).Reset() and aliased value-array mutation.
@@ -840,7 +844,7 @@ func item8RangeCopyAliasSuppression() {
 			continue
 		}
 		m.Reset()
-		_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+		_ = m[k].X // want "unguarded use of (path|non-stable map lookup) \"m\\[k\\]\""
 	}
 
 	arr := [2]*T{&T{}, &T{}}
@@ -850,7 +854,7 @@ func item8RangeCopyAliasSuppression() {
 			continue
 		}
 		sub[i] = nil
-		_ = arr[i].X // want "path \"arr\\[i\\]\" is used in this function but never nil-checked"
+		_ = arr[i].X // want "unguarded use of (path|non-stable map lookup) \"arr\\[i\\]\""
 	}
 }
 
@@ -868,7 +872,7 @@ func item9DefinedPtrDerefAndTypeAliases(x SPtr, am AliasMap) int {
 	}
 	if x != nil {
 		*x = S{}
-		return *x.F // want "path \"x\\.F\" is used in this function but never nil-checked"
+		return *x.F // want "unguarded use of (path|non-stable map lookup) \"x\\.F\""
 	}
 	return 0
 }
@@ -880,8 +884,8 @@ func item10ArrayPtrNilAndArrayConv() {
 	_ = arr[1].X
 
 	apNil := (*[2]*T)(nil)
-	for _, v := range apNil { // want "pointer \"apNil\" is used in this function but never nil-checked"
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	for _, v := range apNil { // want "unguarded use of (pointer|non-stable expression) \"apNil\""
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 }
 
@@ -901,7 +905,7 @@ func item11PrefixAndSliceHeaderAliases(req *Resp, items []*T) {
 	}
 	ys = append(ys, &T{})
 	if ys[1] != nil {
-		_ = items[1].X // want "path \"items\\[1\\]\" is used in this function but never nil-checked"
+		_ = items[1].X // want "unguarded use of (path|non-stable map lookup) \"items\\[1\\]\""
 	}
 }
 
@@ -922,7 +926,7 @@ func item12GenericEmbedMap[M MapEmbedConstraint](m M, k string) {
 func item12GenericMixedAndFloat[M1 MapMixedConstraint, M2 MapFloatConstraint](m1 M1, m2 M2) {
 	_ = m1
 	if m2 != nil {
-		_ = m2[1.5].X // want "path \"m2\\[3/2\\]\" is used in this function but never nil-checked"
+		_ = m2[1.5].X // want "unguarded use of (path|non-stable map lookup) \"m2\\[3/2\\]\""
 	}
 }
 
@@ -941,7 +945,7 @@ func item12StarDecomposeAndAnyMapConstKeys(x *S, arrPtr *[2]*T) {
 	delete(m, int64(1))
 	_ = m[1].X
 	delete(m, 1)
-	_ = m[1].X // want "path \"m\\[1\\]\" is used in this function but never nil-checked"
+	_ = m[1].X // want "unguarded use of (path|non-stable map lookup) \"m\\[1\\]\""
 }
 
 // Item 13: seedZeroValueSubPaths on &Resp{} and new(Resp).
@@ -953,7 +957,7 @@ func item13NewStructAndOmittedSliceField(c bool) int {
 	r2 := new(Resp)
 	r2.Items = append(r2.Items, &T{X: 2})
 	if c {
-		return r2.User.X // want "path \"r2\\.User\" is used in this function but never nil-checked"
+		return r2.User.X // want "unguarded use of (path|non-stable map lookup) \"r2\\.User\""
 	}
 	return r2.Items[0].X
 }
@@ -963,32 +967,32 @@ func item15ClosureCompoundAndContainerWrites(idx int) {
 	h := &Holder{conn: &T{}}
 	killConn := func() { h.conn = nil }
 	killConn()
-	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	_ = h.conn.X // want "unguarded use of (path|non-stable map lookup) \"h\\.conn\""
 
 	var box Box
 	box.Ptr = &T{}
 	reg := &Registry{}
 	reg.Register(func() { box.Ptr = nil })
 	reg.Trigger()
-	_ = box.Ptr.X // want "path \"box\\.Ptr\" is used in this function but never nil-checked"
+	_ = box.Ptr.X // want "unguarded use of (path|non-stable map lookup) \"box\\.Ptr\""
 
 	m := map[string]*T{"a": &T{}}
 	killMap := func() { m["a"] = nil }
 	killMap()
-	_ = m["a"].X // want "path \"m\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = m["a"].X // want "unguarded use of (path|non-stable map lookup) \"m\\[\\\\\"a\\\\\"\\]\""
 
 	// Trigger (e): constant index write in closure invalidates slot 0 ONLY, preserving slot 1!
 	xs := []*T{&T{}, &T{}}
 	writeSlot0 := func() { xs[0] = nil }
 	writeSlot0()
 	_ = xs[1].X
-	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs[0].X // want "unguarded use of (path|non-stable map lookup) \"xs\\[0\\]\""
 
 	// Non-constant index write in closure invalidates all slots.
 	xs2 := []*T{&T{}, &T{}}
 	writeVar := func() { xs2[idx] = nil }
 	writeVar()
-	_ = xs2[1].X // want "path \"xs2\\[1\\]\" is used in this function but never nil-checked"
+	_ = xs2[1].X // want "unguarded use of (path|non-stable map lookup) \"xs2\\[1\\]\""
 }
 
 // Item 16: restoreUnmutatedPolicyTrusted & restoreUnmutatedPostReportNonNil honor killedPaths
@@ -997,45 +1001,45 @@ func item16KilledPathsNotRestored(tb *testing.T, h *Holder, cond bool) {
 	if h == nil {
 		return
 	}
-	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	_ = h.conn.X // want "unguarded use of (path|non-stable map lookup) \"h\\.conn\""
 	_ = cond && mutateBool(&h.conn)
-	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	_ = h.conn.X // want "unguarded use of (path|non-stable map lookup) \"h\\.conn\""
 	_ = assert.True(tb, cond, mutateBool(&h.conn))
-	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	_ = h.conn.X // want "unguarded use of (path|non-stable map lookup) \"h\\.conn\""
 
 	c, err := dial()
 	if err == nil {
 		h.conn = c
 		ok := cond && mutateBool(&h.conn)
 		_ = ok
-		_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+		_ = h.conn.X // want "unguarded use of (path|non-stable map lookup) \"h\\.conn\""
 	}
 	c2, err2 := dial()
 	if err2 == nil {
 		h.conn = c2
 		_ = assert.NotNil(tb, c2, mutateBool(&h.conn))
-		_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+		_ = h.conn.X // want "unguarded use of (path|non-stable map lookup) \"h\\.conn\""
 	}
 }
 
 // Item 17: callTargetsCompoundPath breaks [R-CHECK] kinds (b) and (c) (emits NG002, NOT NG004!).
 func item17InterveningTargetingCallBreaksForwardAndSameExprCheck(h1, h2, h3 *Holder) {
 	if h1 != nil {
-		_ = h1.conn.X // want "path \"h1\\.conn\" is used in this function but never nil-checked"
+		_ = h1.conn.X // want "unguarded use of (path|non-stable map lookup) \"h1\\.conn\""
 		h1.reset()
 		if h1.conn == nil {
 			return
 		}
 	}
 	if h2 != nil {
-		_ = h2.conn.X // want "path \"h2\\.conn\" is used in this function but never nil-checked"
+		_ = h2.conn.X // want "unguarded use of (path|non-stable map lookup) \"h2\\.conn\""
 		mutatePtr(&h2.conn)
 		if h2.conn == nil {
 			return
 		}
 	}
 	if h3 != nil {
-		if useInt(h3.conn.X) && h3.resetBool() && h3.conn != nil { // want "path \"h3\\.conn\" is used in this function but never nil-checked"
+		if useInt(h3.conn.X) && h3.resetBool() && h3.conn != nil { // want "unguarded use of (path|non-stable map lookup) \"h3\\.conn\""
 			log.Print()
 		}
 	}
@@ -1051,9 +1055,9 @@ func item18DemotedBoolNilCheckLinksAndAliasedSoftRevoke(h *Holder, other *T) {
 			h.mu.Lock()
 			stillMissing := missing
 			if stillMissing {
-				_ = h.conn.X // want "path \"h\\.conn\" has a nil check that may not cover this use"
+				_ = h.conn.X // want "unguarded (use of (pointer|path)|write to map) \"h\\.conn\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 				if h.conn != nil {
-					_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+					_ = other.X // want "unguarded use of (pointer|non-stable expression) \"other\""
 				}
 			}
 		}
@@ -1064,7 +1068,7 @@ func item18DemotedBoolNilCheckLinksAndAliasedSoftRevoke(h *Holder, other *T) {
 	p := xs[0]
 	if p == nil {
 		log.Print()
-		_ = xs[0].X // want "path \"xs\\[0\\]\" has a nil check that may not cover this use"
+		_ = xs[0].X // want "unguarded (use of (pointer|path)|write to map) \"xs\\[0\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
@@ -1084,7 +1088,7 @@ func item19ContainerElemCopyAllNonNilMapOkAndErrCopy(i int, k string, other *T) 
 		// Dead branch because zs is allElemsKnownNil!
 		_ = other.X
 	}
-	_ = pNil.X // want "pointer \"pNil\" has a nil check that may not cover this use"
+	_ = pNil.X // want "unguarded (use of (pointer|path)|write to map) \"pNil\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	m := map[string]*T{"a": &T{}}
 	if v, ok := m[k]; ok {
@@ -1119,12 +1123,12 @@ func item20MapProofAliasesAndRangeMapBodyWrites(m1, m2, m3, m4 map[string]int, m
 
 	for rk := range m3 {
 		m3 = nil
-		m3[rk] = 1 // want "map \"m3\" is written to in this function without a nil check"
+		m3[rk] = 1 // want "unguarded write to map \"m3\""
 	}
 
 	for rk := range mp {
 		mp["x"] = nil
-		_ = mp[rk].X // want "path \"mp\\[rk\\]\" is used in this function but never nil-checked"
+		_ = mp[rk].X // want "unguarded use of (path|non-stable map lookup) \"mp\\[rk\\]\""
 	}
 	_ = m4
 }
@@ -1133,10 +1137,10 @@ func item20MapProofAliasesAndRangeMapBodyWrites(m1, m2, m3, m4 map[string]int, m
 // and honors Phase-1 kills on LHS dereference in Phase 2.
 func item21PhasedCompoundMapAssignCascade(h1, h2 *Holder) {
 	if h1 != nil {
-		h1.ptr.m["a"] += sideEffectInt() // want "path \"h1\\.ptr\" is used in this function but never nil-checked"
+		h1.ptr.m["a"] += sideEffectInt() // want "unguarded use of (path|non-stable map lookup) \"h1\\.ptr\""
 	}
 	if h2 != nil && h2.ptr != nil && h2.ptr.m != nil {
-		h2.ptr.m["a"] += killMapHolderRetInt(&h2.ptr) // want "path \"h2\\.ptr\" has a nil check that may not cover this use"
+		h2.ptr.m["a"] += killMapHolderRetInt(&h2.ptr) // want "unguarded (use of (pointer|path)|write to map) \"h2\\.ptr\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 `,
@@ -1178,9 +1182,9 @@ func mutatePtr(_ **T) {}
 
 // Item 3 (strict-only non-stable conversions): *(*[0]byte)(s) and (*T)(unsafe.Pointer(p)).X.
 func item3StrictNonStableConvs(s []byte, p *int) {
-	_ = *(*[0]byte)(s) // want "pointer \"\\(\\*\\[0\\]byte\\)\\(s\\)\" is used in this function but never nil-checked"
+	_ = *(*[0]byte)(s) // want "unguarded use of (pointer|non-stable expression) \"\\(\\*\\[0\\]byte\\)\\(s\\)\""
 	if p != nil {
-		_ = (*T)(unsafe.Pointer(p)).X // want "pointer \"\\(\\*T\\)\\(unsafe.Pointer\\(p\\)\\)\" is used in this function but never nil-checked"
+		_ = (*T)(unsafe.Pointer(p)).X // want "unguarded use of (pointer|non-stable expression) \"\\(\\*T\\)\\(unsafe.Pointer\\(p\\)\\)\""
 	}
 }
 
@@ -1190,21 +1194,21 @@ func item4AddrElemAndImplicitPtrRecv(s *Srv) {
 	sub := xs[:]
 	mutatePtr(&xs[0])
 	_ = xs[1].X
-	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
-	_ = sub[0].X // want "path \"sub\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs[0].X // want "unguarded use of (path|non-stable map lookup) \"xs\\[0\\]\""
+	_ = sub[0].X // want "unguarded use of (path|non-stable map lookup) \"sub\\[0\\]\""
 
 	items := []Cfg{{DB: &DB{}}}
 	items[0].Reset()
-	_ = items[0].DB.Host // want "path \"items\\[0\\]\\.DB\" is used in this function but never nil-checked"
+	_ = items[0].DB.Host // want "unguarded use of (path|non-stable map lookup) \"items\\[0\\]\\.DB\""
 
 	if s != nil {
 		s.m = MyMap{}
 		s.m.Reset()
-		s.m["a"] = 1 // want "map \"s\\.m\" is written to in this function without a nil check"
+		s.m["a"] = 1 // want "unguarded write to map \"s\\.m\""
 
 		s.cfg.DB = &DB{}
 		s.cfg.Reset()
-		_ = s.cfg.DB.Host // want "path \"s\\.cfg\\.DB\" is used in this function but never nil-checked"
+		_ = s.cfg.DB.Host // want "unguarded use of (path|non-stable map lookup) \"s\\.cfg\\.DB\""
 	}
 }
 
@@ -1217,7 +1221,7 @@ func item6eAnd15ClosureFieldGranularity(other, deadOther *T) {
 	_ = uninvoked
 	log.Print()
 	if lp1.A == nil {
-		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+		_ = other.X // want "unguarded use of (pointer|non-stable expression) \"other\""
 	}
 	if lp1.B == nil {
 		// Dead branch: lp1.B is NOT closure-mutated so hardProvenNonNil survives log.Print()!
@@ -1231,13 +1235,13 @@ func item6eAnd15ClosureFieldGranularity(other, deadOther *T) {
 	go fn()
 	log.Print()
 	_ = lp2.B.X
-	_ = lp2.A.X // want "path \"lp2\\.A\" is used in this function but never nil-checked"
+	_ = lp2.A.X // want "unguarded use of (path|non-stable map lookup) \"lp2\\.A\""
 
 	xs := []*T{&T{}, &T{}}
 	writeSoft0 := func() { xs[0] = lookupT() }
 	writeSoft0()
 	_ = xs[1].X
-	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs[0].X // want "unguarded use of (path|non-stable map lookup) \"xs\\[0\\]\""
 }
 `,
 	}
@@ -1378,7 +1382,7 @@ func closureCompoundBranches(
 		}
 	}
 	fnLocalIdx()
-	_ = boxes[0].Ptr.X // want "path \"boxes\\[0\\]\\.Ptr\" is used in this function but never nil-checked"
+	_ = boxes[0].Ptr.X // want "unguarded use of (path|non-stable map lookup) \"boxes\\[0\\]\\.Ptr\""
 
 	// Closure delete(m, "a"), delete(m, dynKey), clear(m) with map alias & external speculative alias.
 	m := map[string]*T{"a": &T{}, "b": &T{}}
@@ -1386,16 +1390,16 @@ func closureCompoundBranches(
 	delConst := func() { delete(m, "a") }
 	delConst()
 	_ = m["b"].X
-	_ = mAlias["a"].X // want "path \"mAlias\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = mAlias["a"].X // want "unguarded use of (path|non-stable map lookup) \"mAlias\\[\\\\\"a\\\\\"\\]\""
 
 	delDyn := func() { delete(m, dynKey) }
 	delDyn()
-	_ = m["b"].X // want "path \"m\\[\\\\\"b\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = m["b"].X // want "unguarded use of (path|non-stable map lookup) \"m\\[\\\\\"b\\\\\"\\]\""
 
 	m["b"] = &T{}
 	clrMap := func() { clear(m) }
 	clrMap()
-	_ = m["b"].X // want "path \"m\\[\\\\\"b\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = m["b"].X // want "unguarded use of (path|non-stable map lookup) \"m\\[\\\\\"b\\\\\"\\]\""
 
 	if extM1["a"] != nil && extM2["a"] != nil {
 		fnExtMap := func() {
@@ -1430,7 +1434,7 @@ func closureCompoundBranches(
 		fnExtSlice()
 		if extS2[0] == nil {
 			log.Print()
-			_ = extS2[0].X // want "path \"extS2\\[0\\]\" has a nil check that may not cover this use"
+			_ = extS2[0].X // want "unguarded (use of (pointer|path)|write to map) \"extS2\\[0\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 		}
 	}
 
@@ -1446,8 +1450,8 @@ func closureCompoundBranches(
 			}
 		}
 		fnDerefAndEA()
-		_ = h.errP.Msg // want "path \"h\\.errP\" is used in this function but never nil-checked"
-		_ = h.sub.Ptr.X // want "path \"h\\.sub\\.Ptr\" is used in this function but never nil-checked"
+		_ = h.errP.Msg // want "unguarded use of (path|non-stable map lookup) \"h\\.errP\""
+		_ = h.sub.Ptr.X // want "unguarded use of (path|non-stable map lookup) \"h\\.sub\\.Ptr\""
 	}
 }
 
@@ -1455,35 +1459,35 @@ func closureCompoundBranches(
 // map value receiver, slice value receiver, errors.As(&sub), &xs[0].
 func interveningTargetingCallsBreakChecks(h *Holder, err error, k string) {
 	m1 := ValMap{"a": &T{}}
-	_ = m1[k].X // want "path \"m1\\[k\\]\" is used in this function but never nil-checked"
+	_ = m1[k].X // want "unguarded use of (path|non-stable map lookup) \"m1\\[k\\]\""
 	delete(m1, "a")
 	if m1[k] == nil {
 		log.Print()
 	}
 
 	m2 := ValMap{"a": &T{}}
-	_ = m2[k].X // want "path \"m2\\[k\\]\" is used in this function but never nil-checked"
+	_ = m2[k].X // want "unguarded use of (path|non-stable map lookup) \"m2\\[k\\]\""
 	clear(m2)
 	if m2[k] == nil {
 		log.Print()
 	}
 
 	m3 := ValMap{"a": &T{}}
-	_ = m3[k].X // want "path \"m3\\[k\\]\" is used in this function but never nil-checked"
+	_ = m3[k].X // want "unguarded use of (path|non-stable map lookup) \"m3\\[k\\]\""
 	m3.Load()
 	if m3[k] == nil {
 		log.Print()
 	}
 
 	xs1 := make(ValSlice, 1)
-	_ = xs1[0].X // want "path \"xs1\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs1[0].X // want "unguarded use of (path|non-stable map lookup) \"xs1\\[0\\]\""
 	clear(xs1)
 	if xs1[0] == nil {
 		log.Print()
 	}
 
 	xs2 := make(ValSlice, 1)
-	_ = xs2[0].X // want "path \"xs2\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs2[0].X // want "unguarded use of (path|non-stable map lookup) \"xs2\\[0\\]\""
 	copy(xs2, []*T{nil})
 	if xs2[0] == nil {
 		log.Print()
@@ -1491,35 +1495,35 @@ func interveningTargetingCallsBreakChecks(h *Holder, err error, k string) {
 
 	xs3 := make(ValSlice, 1)
 	sub3 := xs3[:]
-	_ = sub3[0].X // want "path \"sub3\\[0\\]\" is used in this function but never nil-checked"
+	_ = sub3[0].X // want "unguarded use of (path|non-stable map lookup) \"sub3\\[0\\]\""
 	_ = append(xs3[:0], nil)
 	if sub3[0] == nil {
 		log.Print()
 	}
 
 	xs4 := make(ValSlice, 1)
-	_ = xs4[0].X // want "path \"xs4\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs4[0].X // want "unguarded use of (path|non-stable map lookup) \"xs4\\[0\\]\""
 	xs4.Mut()
 	if xs4[0] == nil {
 		log.Print()
 	}
 
 	xs5 := make([]*T, 1)
-	_ = xs5[0].X // want "path \"xs5\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs5[0].X // want "unguarded use of (path|non-stable map lookup) \"xs5\\[0\\]\""
 	ValSlice(xs5).Mut()
 	if xs5[0] == nil {
 		log.Print()
 	}
 
 	xs6 := make([]*T, 1)
-	_ = xs6[0].X // want "path \"xs6\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs6[0].X // want "unguarded use of (path|non-stable map lookup) \"xs6\\[0\\]\""
 	mutatePtr(&xs6[0])
 	if xs6[0] == nil {
 		log.Print()
 	}
 
 	if h != nil {
-		_ = h.errP.Msg // want "path \"h\\.errP\" is used in this function but never nil-checked"
+		_ = h.errP.Msg // want "unguarded use of (path|non-stable map lookup) \"h\\.errP\""
 		_ = errors.As(err, &h.errP)
 		if h.errP == nil {
 			log.Print()
@@ -1541,7 +1545,7 @@ func containerFreshAppendAndRangeBranches(
 	_ = keyed[0].X
 	partialArr := [2]*T{0: &T{}}
 	_ = partialArr[0].X
-	_ = partialArr[1].X // want "path \"partialArr\\[1\\]\" is used in this function but never nil-checked"
+	_ = partialArr[1].X // want "unguarded use of (path|non-stable map lookup) \"partialArr\\[1\\]\""
 
 	ptrArrLit := &[2]*T{&T{}, &T{}}
 	_ = ptrArrLit[0].X
@@ -1564,8 +1568,8 @@ func containerFreshAppendAndRangeBranches(
 		h.mu.Lock()
 		aliasItems[0] = nil
 		mutatePtr(&aliasItems[1])
-		_ = h.items[0].X // want "path \"h\\.items\\[0\\]\" has a nil check that may not cover this use"
-		_ = h.items[1].X // want "path \"h\\.items\\[1\\]\" has a nil check that may not cover this use"
+		_ = h.items[0].X // want "unguarded (use of (pointer|path)|write to map) \"h\\.items\\[0\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
+		_ = h.items[1].X // want "unguarded (use of (pointer|path)|write to map) \"h\\.items\\[1\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 
 	// Map range body mutations: select comm, *pm = nil, populate(m), m.Load(), mInt[k]++.
@@ -1574,16 +1578,16 @@ func containerFreshAppendAndRangeBranches(
 		case m1 = <-chMap:
 		default:
 		}
-		m1[rk] = &T{} // want "map \"m1\" is written to in this function without a nil check"
+		m1[rk] = &T{} // want "unguarded write to map \"m1\""
 	}
 	pm2 := &m2
 	for rk := range m2 {
 		*pm2 = nil
-		m2[rk] = &T{} // want "map \"m2\" is written to in this function without a nil check"
+		m2[rk] = &T{} // want "unguarded write to map \"m2\""
 	}
 	for rk := range m3 {
 		populate(m3)
-		_ = m3[rk].X // want "path \"m3\\[rk\\]\" is used in this function but never nil-checked"
+		_ = m3[rk].X // want "unguarded use of (path|non-stable map lookup) \"m3\\[rk\\]\""
 	}
 	for rk := range mInt {
 		mInt[rk]++
@@ -1596,7 +1600,7 @@ func containerFreshAppendAndRangeBranches(
 			continue
 		}
 		mutatePtr(&arr1[0])
-		_ = arr1[i].X // want "path \"arr1\\[i\\]\" is used in this function but never nil-checked"
+		_ = arr1[i].X // want "unguarded use of (path|non-stable map lookup) \"arr1\\[i\\]\""
 	}
 	arr2 := [2]*T{&T{}, &T{}}
 	for i, v := range arr2 {
@@ -1604,7 +1608,7 @@ func containerFreshAppendAndRangeBranches(
 			continue
 		}
 		clear(arr2[:])
-		_ = arr2[i].X // want "path \"arr2\\[i\\]\" is used in this function but never nil-checked"
+		_ = arr2[i].X // want "unguarded use of (path|non-stable map lookup) \"arr2\\[i\\]\""
 	}
 	arr3 := [2]*T{&T{}, &T{}}
 	for i, v := range arr3 {
@@ -1612,7 +1616,7 @@ func containerFreshAppendAndRangeBranches(
 			continue
 		}
 		copy(arr3[:], []*T{nil})
-		_ = arr3[i].X // want "path \"arr3\\[i\\]\" is used in this function but never nil-checked"
+		_ = arr3[i].X // want "unguarded use of (path|non-stable map lookup) \"arr3\\[i\\]\""
 	}
 	arr4 := [2]*T{&T{}, &T{}}
 	for i, v := range arr4 {
@@ -1652,7 +1656,7 @@ func containerFreshAppendAndRangeBranches(
 		}
 		writeSub()
 		_ = hAlias.sub.Items
-		_ = hAlias.sub.Ptr.X // want "path \"hAlias\\.sub\\.Ptr\" is used in this function but never nil-checked"
+		_ = hAlias.sub.Ptr.X // want "unguarded use of (path|non-stable map lookup) \"hAlias\\.sub\\.Ptr\""
 	}
 
 	// 5. Direct clear/delete/populate with map aliases, derivedBacking, and evalContainerExprFact literals.
@@ -1663,7 +1667,7 @@ func containerFreshAppendAndRangeBranches(
 	populate(mClr)
 	_ = mClrDerived
 	clear(mClr)
-	_ = mClrAlias["a"].X // want "path \"mClrAlias\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = mClrAlias["a"].X // want "unguarded use of (path|non-stable map lookup) \"mClrAlias\\[\\\\\"a\\\\\"\\]\""
 
 	// evalContainerExprFact on keyed slice literal in copy/append & map composite lit in comma-ok.
 	dst := make([]*T, 2)
@@ -1678,18 +1682,18 @@ func containerFreshAppendAndRangeBranches(
 	for rk := range mRangeRebind {
 		for mRangeRebind = range chMap {
 		}
-		mRangeRebind[rk] = &T{} // want "map \"mRangeRebind\" is written to in this function without a nil check"
+		mRangeRebind[rk] = &T{} // want "unguarded write to map \"mRangeRebind\""
 	}
 	mRangeLoad := ValMap{"a": &T{}}
 	for rk := range mRangeLoad {
 		mRangeLoad.Load()
-		_ = mRangeLoad[rk].X // want "path \"mRangeLoad\\[rk\\]\" is used in this function but never nil-checked"
+		_ = mRangeLoad[rk].X // want "unguarded use of (path|non-stable map lookup) \"mRangeLoad\\[rk\\]\""
 	}
 	mRangeAlias := ValMap{"a": &T{}}
 	mRangeAlias2 := mRangeAlias
 	for rk := range mRangeAlias {
 		mRangeAlias2["x"] = nil
-		_ = mRangeAlias[rk].X // want "path \"mRangeAlias\\[rk\\]\" is used in this function but never nil-checked"
+		_ = mRangeAlias[rk].X // want "unguarded use of (path|non-stable map lookup) \"mRangeAlias\\[rk\\]\""
 	}
 
 	// Whole-array assignment through pointer (*arrPtr = ...), shared-storage conversion
@@ -1702,7 +1706,7 @@ func containerFreshAppendAndRangeBranches(
 	ValSlice(convS)[0] = nil
 	_ = convS[1].X
 	ValSlice(convS)[n+1] = nil
-	_ = convS[1].X // want "path \"convS\\[1\\]\" is used in this function but never nil-checked"
+	_ = convS[1].X // want "unguarded use of (path|non-stable map lookup) \"convS\\[1\\]\""
 
 	softS := []*T{&T{}, &T{}}
 	fill(softS)
@@ -1711,7 +1715,7 @@ func containerFreshAppendAndRangeBranches(
 
 	zeroS := make([]*T, 2)
 	pZero := zeroS[n+1]
-	_ = pZero.X // want "pointer \"pZero\" is used in this function but never nil-checked"
+	_ = pZero.X // want "unguarded use of (pointer|non-stable expression) \"pZero\""
 }
 `,
 	}

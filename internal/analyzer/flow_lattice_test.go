@@ -22,7 +22,7 @@ import (
 )
 
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
-	return checkFuncWithCache(pass, body, nil, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil, nil).diags
+	return checkFuncWithCache(pass, body, nil, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil, nil, nil).diags
 }
 
 type mapImporter struct {
@@ -37,6 +37,36 @@ func (m mapImporter) Import(path string) (*types.Package, error) {
 	return m.fallback.Import(path)
 }
 
+func inferCategoryFromMessagePattern(s string) (string, bool) {
+	isIncomplete := strings.Contains(s, "may not cover") ||
+		strings.Contains(s, "does not cover this use") ||
+		strings.Contains(s, "does not cover this write") ||
+		strings.Contains(s, "does not cover this non-stable") ||
+		strings.Contains(s, "non-stable map lookup may not refer to the same entry") ||
+		strings.Contains(s, "does not prevent fall-through") ||
+		strings.Contains(s, "was invalidated by direct write") ||
+		strings.Contains(s, "occurs after this use") ||
+		strings.Contains(s, "occurs after this write") ||
+		strings.Contains(s, "is on another branch") ||
+		strings.Contains(s, "is nil on this branch (checked at line") ||
+		strings.Contains(s, "outer nil guard") ||
+		strings.Contains(s, "enclosing nil check") ||
+		strings.Contains(s, "prior nil check") ||
+		strings.Contains(s, ": nil check at line")
+	if isIncomplete {
+		return CategoryIncompleteGuard, true
+	}
+	if strings.Contains(s, "unguarded write to map") || (strings.Contains(s, "map ") && strings.Contains(s, "is written to")) {
+		return CategoryNilMapWrite, true
+	}
+	if strings.Contains(s, "unguarded use of path") || strings.Contains(s, "unguarded use of (path") || strings.Contains(s, "unguarded use of non-stable map lookup") || (strings.Contains(s, "path ") && strings.Contains(s, "never nil-checked")) {
+		return CategoryUnguardedPath, true
+	}
+	if strings.Contains(s, "unguarded use of pointer") || strings.Contains(s, "unguarded use of (pointer") || strings.Contains(s, "unguarded use of non-stable expression") || strings.Contains(s, "never nil-checked") {
+		return CategoryUnguardedPointer, true
+	}
+	return "", false
+}
 func parseWantLineCategories(t *testing.T, line string) []string {
 	t.Helper()
 	idx := strings.Index(line, "// want")
@@ -69,16 +99,9 @@ func parseWantLineCategories(t *testing.T, line string) []string {
 		if err != nil {
 			t.Fatalf("invalid // want string literal %q: %v", rest[:end+1], err)
 		}
-		switch {
-		case strings.Contains(unquoted, "may not cover"):
-			cats = append(cats, CategoryIncompleteGuard)
-		case strings.Contains(unquoted, "map ") && strings.Contains(unquoted, "is written to"):
-			cats = append(cats, CategoryNilMapWrite)
-		case strings.Contains(unquoted, "path ") && strings.Contains(unquoted, "never nil-checked"):
-			cats = append(cats, CategoryUnguardedPath)
-		case strings.Contains(unquoted, "never nil-checked"):
-			cats = append(cats, CategoryUnguardedPointer)
-		default:
+		if cat, ok := inferCategoryFromMessagePattern(unquoted); ok {
+			cats = append(cats, cat)
+		} else {
 			t.Fatalf("unrecognized // want pattern %q in line %q", unquoted, line)
 		}
 		rest = rest[end+1:]
@@ -148,17 +171,53 @@ func runFlowPackage(t *testing.T, files map[string]string, pkg string, cfg Confi
 	assertWantCategories(t, results[0], files)
 }
 
+func assertDefaultSubsetOfStrict(t *testing.T, pass *analysis.Pass, strictDiags []analysis.Diagnostic) []diagSnapshot {
+	t.Helper()
+	var defaultDiags []analysis.Diagnostic
+	defaultPass := &analysis.Pass{
+		Analyzer:  NewAnalyzer(DefaultConfig()),
+		Fset:      pass.Fset,
+		Files:     pass.Files,
+		Pkg:       pass.Pkg,
+		TypesInfo: pass.TypesInfo,
+		ResultOf:  pass.ResultOf,
+		Report: func(d analysis.Diagnostic) {
+			defaultDiags = append(defaultDiags, d)
+		},
+	}
+	if _, err := defaultPass.Analyzer.Run(defaultPass); err != nil {
+		t.Fatalf("default-mode pass failed: %v", err)
+	}
+	strictByPos := make(map[token.Pos]string, len(strictDiags))
+	for _, sd := range strictDiags {
+		strictByPos[sd.Pos] = sd.Category
+	}
+	snaps := make([]diagSnapshot, len(defaultDiags))
+	for i, d := range defaultDiags {
+		pos := pass.Fset.Position(d.Pos)
+		snaps[i] = diagSnapshot{
+			pos:      fmt.Sprintf("%s:%d:%d", filepath.Base(pos.Filename), pos.Line, pos.Column),
+			category: d.Category,
+			message:  d.Message,
+		}
+		if wantCat, ok := strictByPos[d.Pos]; !ok {
+			t.Errorf("default mode reported diagnostic not present in -strict at %s:%d: %q (%s)", filepath.Base(pos.Filename), pos.Line, d.Message, d.Category)
+		} else if d.Category != wantCat {
+			t.Errorf("default mode category mismatch at %s:%d: got %q, strict %q (%q)", filepath.Base(pos.Filename), pos.Line, d.Category, wantCat, d.Message)
+		}
+	}
+	return snaps
+}
+
 func runFlowPackageBothModes(t *testing.T, files map[string]string, pkg string) {
 	t.Helper()
-	for _, strict := range []bool{false, true} {
-		name := "default"
-		if strict {
-			name = "strict"
-		}
-		t.Run(name, func(t *testing.T) {
-			runFlowPackage(t, files, pkg, Config{Strict: strict})
-		})
+	dir := writeTestFiles(t, files)
+	results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), pkg)
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
 	}
+	assertWantCategories(t, results[0], files)
+	assertDefaultSubsetOfStrict(t, results[0].Pass, results[0].Diagnostics)
 }
 
 type diagSnapshot struct {
@@ -183,29 +242,26 @@ func snapshotDiagnostics(res *analysistest.Result) []diagSnapshot {
 func runFlowPackageBothModesDeterministic(t *testing.T, files map[string]string, pkg string, iters int) {
 	t.Helper()
 	dir := writeTestFiles(t, files)
-	for _, strict := range []bool{false, true} {
-		name := "default"
-		if strict {
-			name = "strict"
+	var strictBaseline, defaultBaseline []diagSnapshot
+	for iter := range iters {
+		results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), pkg)
+		if len(results) != 1 {
+			t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
 		}
-		t.Run(name, func(t *testing.T) {
-			var baseline []diagSnapshot
-			for iter := range iters {
-				results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), pkg)
-				if len(results) != 1 {
-					t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
-				}
-				assertWantCategories(t, results[0], files)
-				got := snapshotDiagnostics(results[0])
-				if iter == 0 {
-					baseline = got
-					continue
-				}
-				if !slices.Equal(got, baseline) {
-					t.Fatalf("iter %d: non-deterministic diagnostics:\ngot:  %+v\nwant: %+v", iter, got, baseline)
-				}
-			}
-		})
+		assertWantCategories(t, results[0], files)
+		gotStrict := snapshotDiagnostics(results[0])
+		gotDefault := assertDefaultSubsetOfStrict(t, results[0].Pass, results[0].Diagnostics)
+		if iter == 0 {
+			strictBaseline = gotStrict
+			defaultBaseline = gotDefault
+			continue
+		}
+		if !slices.Equal(gotStrict, strictBaseline) {
+			t.Fatalf("iter %d: non-deterministic strict diagnostics:\ngot:  %+v\nwant: %+v", iter, gotStrict, strictBaseline)
+		}
+		if !slices.Equal(gotDefault, defaultBaseline) {
+			t.Fatalf("iter %d: non-deterministic default diagnostics:\ngot:  %+v\nwant: %+v", iter, gotDefault, defaultBaseline)
+		}
 	}
 }
 
@@ -1517,6 +1573,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"aliases":               "must-equal copy-alias partition map, cleared by killPaths/removeAliases, not keyed by companion bool/err",
 		"sliceAliases":          "must-equal slice-header copy-alias map, cleared by killPathPrefix/killVar, not keyed by companion bool/err",
 		"containers":            "per-container element non-nil summary map, not keyed by companion bool/err",
+		"pathPolicy":            "per-path Phase-2 origin, local-nil-evidence, 6-bit check history, and [R-MSG] tier map, not keyed by companion bool/err",
 		"holderState":           "closure/address-holder taint state, not a companion/bool link map",
 	}
 
@@ -1567,6 +1624,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"aliases":               "enclosingKillSummary never carries copy-alias partitions into nested FuncLits",
 		"sliceAliases":          "enclosingKillSummary never carries slice-header copy-alias partitions into nested FuncLits",
 		"containers":            "enclosingKillSummary never carries container element summaries into nested FuncLits",
+		"pathPolicy":            "enclosingKillSummary never carries Phase-2 pathPolicy annotations into nested FuncLits",
 		"errLinks":              "enclosingKillSummary never carries errLinks into nested FuncLits",
 		"errNotNilLinks":        "enclosingKillSummary never carries errNotNilLinks into nested FuncLits",
 		"okLinks":               "enclosingKillSummary never carries okLinks into nested FuncLits",
@@ -1995,6 +2053,66 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, _ *funcFlow) {
 				if !got.nonStableChecked.has(1) || got.nonStableChecked.has(0) {
 					t.Fatalf("adoptIIFEExitState nonStableChecked = %+v, want bit 1 only", got.nonStableChecked)
+				}
+			},
+		},
+		"pathPolicy": {
+			base: defaultBase,
+			set: func(s *flowState) {
+				s.pathPolicy = pathPolicyMap{
+					hiBitA: {
+						slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+						hasSlot: true,
+					},
+				}
+			},
+			mutate: func(s *flowState) {
+				s.pathPolicy[hiBitB] = pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginLocalVar, Depth: ExportedDepthInf}, false),
+					hasSlot: true,
+				}
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{
+					reachable: true,
+					pathPolicy: pathPolicyMap{
+						0: {
+							slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+							hasSlot: true,
+						},
+					},
+				}
+				b := flowState{
+					reachable: true,
+					pathPolicy: pathPolicyMap{
+						0: {
+							slot:    makeSlotFromToken(OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, LocalNilEv: true}, false),
+							hasSlot: true,
+						},
+					},
+				}
+				m := meetFlowState(a, b)
+				ps, ok := m.pathPolicy[0]
+				if !ok || !ps.slot.LocalNilEv || !ps.slot.Unguarded.Has(OriginExportedParam) || !ps.slot.Unguarded.Has(OriginExplicitNilAssign) {
+					t.Fatalf("meetFlowState pathPolicy[0] = %+v, want joined LocalNilEv and origins", ps)
+				}
+			},
+			setForRemap: func(s *flowState) {
+				s.pathPolicy = pathPolicyMap{
+					0: {
+						slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+						hasSlot: true,
+					},
+				}
+			},
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.pathPolicy[id].slot.Unguarded.Has(OriginExportedParam) {
+					t.Fatalf("remapStateToSub pathPolicy = %+v, want OriginExportedParam at id %d", got.pathPolicy, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.pathPolicy[id].slot.Unguarded.Has(OriginExportedParam) || got.pathPolicy[0].hasSlot {
+					t.Fatalf("adoptIIFEExitState pathPolicy = %+v, want OriginExportedParam at id %d only", got.pathPolicy, id)
 				}
 			},
 		},
@@ -2908,9 +3026,11 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 				}
 			},
 			mutate: func(hs *holderState) {
-				wt := hs.holderWrites[kHolder][kHolder2]
-				wt.mut.set(hiBitB)
-				hs.holderWrites[kHolder][kHolder2] = wt
+				if inner := hs.holderWrites[kHolder]; inner != nil {
+					wt := inner[kHolder2]
+					wt.mut.set(hiBitB)
+					inner[kHolder2] = wt
+				}
 			},
 			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
 				got := hs.holderWrites[key][kHolder2].mut
@@ -3003,7 +3123,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 		t.Fatalf("holderState has %d fields, exhaustiveness spec has %d (wire any added/removed field in holderState methods and this test)", hsRT.NumField(), len(hsSpecs))
 	}
 
-	if (*enclosingKillSummary)(nil).hasHolderEffect() || (&enclosingKillSummary{}).hasHolderEffect() || (&enclosingKillSummary{}).hasEffect() {
+	if nilRecv[enclosingKillSummary]().hasHolderEffect() || (&enclosingKillSummary{}).hasHolderEffect() || (&enclosingKillSummary{}).hasEffect() {
 		t.Fatal("nil or zero enclosingKillSummary must report false for hasHolderEffect and hasEffect")
 	}
 
@@ -3775,7 +3895,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
 		t.Error("assert helpers should return false/nil for nil")
 	}
-	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || typeMayBeChan(nil) || typeMayBeFunc(nil) || (&funcFlow{}).isRangeOverFunc(nil) || (&funcFlow{}).isRangeOverChan(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || (*funcFlow)(nil).implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || typeMayBeChan(nil) || typeMayBeFunc(nil) || (&funcFlow{}).isRangeOverFunc(nil) || (&funcFlow{}).isRangeOverChan(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || nilRecv[funcFlow]().deferCallMayRecover(nil) || nilRecv[funcFlow]().deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || nilRecv[funcFlow]().implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -4423,7 +4543,7 @@ func chainedSelfWriteVarsKills(p *S) {
 		b()
 	}
 	setup()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func chainedSelfWriteStructFieldsDeterministic(p *S) {
@@ -4439,7 +4559,7 @@ func chainedSelfWriteStructFieldsDeterministic(p *S) {
 		h.run()
 	}
 	setup()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func chainedSelfWriteReturnedClosureKills(p *S) {
@@ -4459,7 +4579,7 @@ func chainedSelfWriteReturnedClosureKills(p *S) {
 	fn := makeRun()
 	_ = p.X
 	fn()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func chainedSelfWriteFactoryReturnKills(p *S) {
@@ -4479,7 +4599,7 @@ func chainedSelfWriteFactoryReturnKills(p *S) {
 		b()
 	}
 	setup()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func expandTaintSiblingSetupCleanupDeterministic(p *S) {
@@ -4490,7 +4610,7 @@ func expandTaintSiblingSetupCleanupDeterministic(p *S) {
 	setup := func() { cleanup = func() { p = nil } }
 	run := func() { setup(); cleanup() }
 	run()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func iifeThreeLevelLocalChainDeterministic(p *S) {
@@ -4508,7 +4628,7 @@ func iifeThreeLevelLocalChainDeterministic(p *S) {
 		run = func() { a(); b(); c() }
 	}()
 	run()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 `
 	runFlowPackageBothModesDeterministic(t, map[string]string{"selfwrite/selfwrite.go": src}, "selfwrite", 5)

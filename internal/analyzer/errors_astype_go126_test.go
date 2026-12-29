@@ -40,12 +40,12 @@ func edgeReassign(err error) {
 
 func unguardedBlankOk(err error) {
 	e, _ := errors.AsType[*MyErr](err)
-	_ = e.Msg // want "pointer \"e\" is used in this function but never nil-checked"
+	_ = e.Msg // want "unguarded use of (pointer|non-stable expression) \"e\""
 }
 
 func falseBranch(err error) {
 	if e, ok := errors.AsType[*MyErr](err); !ok {
-		_ = e.Msg // want "pointer \"e\" is used in this function but never nil-checked"
+		_ = e.Msg // want "unguarded use of (pointer|non-stable expression) \"e\""
 	}
 }
 
@@ -57,7 +57,7 @@ func shortCircuitOk(err error) bool {
 }
 
 func shortCircuitNotOk(err error) bool {
-	if e, ok := errors.AsType[*MyErr](err); !ok && e.Msg != "" { // want "pointer \"e\" is used in this function but never nil-checked"
+	if e, ok := errors.AsType[*MyErr](err); !ok && e.Msg != "" { // want "unguarded use of (pointer|non-stable expression) \"e\""
 		return true
 	}
 	return false

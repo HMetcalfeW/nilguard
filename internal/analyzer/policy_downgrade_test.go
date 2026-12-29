@@ -338,7 +338,7 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 		}
 
 		// Nil receiver safety on mutating methods.
-		var nilContainer *ContainerPolicyState
+		nilContainer := nilRecv[ContainerPolicyState]()
 		nilContainer.SetConstSlot(0, callSlot)
 		nilContainer.UniversalFold()
 		ApplyLoopExitTriggerA(nil, callSlot, true)

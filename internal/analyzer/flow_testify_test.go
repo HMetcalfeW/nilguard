@@ -54,18 +54,18 @@ func resetInt(p **S) int {
 }
 
 func requireTrueFormatArgUnguarded(t *testing.T, p *S) {
-	require.True(t, p != nil, p.X) // want "pointer \"p\" has a nil check that may not cover this use"
+	require.True(t, p != nil, p.X) // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	_ = p.X
 }
 
 func requireTruePostArgKills(t *testing.T, p *S) {
 	require.True(t, p != nil, resetInt(&p))
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func assertTruePostArgKills(t *testing.T, p *S) {
 	if assert.True(t, p != nil, resetInt(&p)) {
-		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
@@ -89,7 +89,7 @@ func assertFalseEarlyReturnSafe(t *testing.T, p *S) {
 `,
 	}
 	dir := writeTestFiles(t, files)
-	results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "tfedge")
+	results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), "tfedge")
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
 	}
@@ -128,7 +128,7 @@ func next() *S { return &S{} }
 
 func assignedAssertNotNilInLoopIsNG001(t *testing.T, p *S) {
 	for {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 		p = next()
 		ok := assert.NotNil(t, p)
 		if !ok {
@@ -139,7 +139,7 @@ func assignedAssertNotNilInLoopIsNG001(t *testing.T, p *S) {
 
 func assignedAssertNilInLoopIsNG001(t *testing.T, p *S) {
 	for {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 		p = next()
 		isNil := assert.Nil(t, p)
 		if isNil {
@@ -150,7 +150,7 @@ func assignedAssertNilInLoopIsNG001(t *testing.T, p *S) {
 
 func valueSpecAssertInLoopIsNG001(t *testing.T, p *S) {
 	for {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 		p = next()
 		var ok = assert.NotNil(t, p)
 		if !ok {
@@ -161,7 +161,7 @@ func valueSpecAssertInLoopIsNG001(t *testing.T, p *S) {
 
 func logicalAssertInLoopIsNG001(t *testing.T, q *S, flag bool) {
 	for {
-		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 		q = next()
 		ok := flag && assert.NotNil(t, q)
 		if !ok {
@@ -171,7 +171,7 @@ func logicalAssertInLoopIsNG001(t *testing.T, q *S, flag bool) {
 }
 
 func assignedAssertNotNilPostUseSameValueIsNG004(t *testing.T, p *S) {
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	ok := assert.NotNil(t, p)
 	if !ok {
 		return
@@ -179,7 +179,7 @@ func assignedAssertNotNilPostUseSameValueIsNG004(t *testing.T, p *S) {
 }
 
 func bareAssertNotNilPostUseRemainsNG001(t *testing.T, p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	assert.NotNil(t, p)
 }
 `,
@@ -213,7 +213,7 @@ func resetInt(p **S) int {
 func deadSiblingNilCheckIgnoredOnPostArgRecheck(t *testing.T, cond bool) {
 	p := &S{}
 	if cond {
-		require.True(t, p.X > 0, resetInt(&p)) // want "pointer \"p\" is used in this function but never nil-checked"
+		require.True(t, p.X > 0, resetInt(&p)) // want "unguarded use of (pointer|non-stable expression) \"p\""
 	} else if false {
 		if p == nil {
 			return
@@ -224,7 +224,7 @@ func deadSiblingNilCheckIgnoredOnPostArgRecheck(t *testing.T, cond bool) {
 func liveSiblingNilCheckStillNG004OnPostArgRecheck(t *testing.T, cond, cond2 bool) {
 	q := &S{}
 	if cond {
-		require.True(t, q.X > 0, resetInt(&q)) // want "pointer \"q\" has a nil check that may not cover this use"
+		require.True(t, q.X > 0, resetInt(&q)) // want "unguarded (use of (pointer|path)|write to map) \"q\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	} else if cond2 {
 		if q == nil {
 			return

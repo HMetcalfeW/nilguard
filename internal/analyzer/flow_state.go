@@ -169,6 +169,7 @@ type flowTypeCaches struct {
 	pkgFuncRecovers map[*types.Func]bool
 	pkgFuncBuilt    bool
 	pkgVars         *pkgVarIndex
+	trusted         *TrustedTypeMatcher
 }
 
 func newFlowTypeCaches() *flowTypeCaches {
@@ -412,11 +413,14 @@ type errorsAsSubRestore struct {
 	postReportNonNil      bool
 	priorNilCheck         bool
 	transferredPriorCheck bool
+	savedPolicy           pathPolicyState
+	hasSavedPolicy        bool
 }
 
 func (sr errorsAsSubRestore) isEmpty() bool {
 	return !sr.hardProvenNonNil && !sr.policyTrusted && !sr.knownNil &&
-		!sr.postReportNonNil && !sr.priorNilCheck && !sr.transferredPriorCheck
+		!sr.postReportNonNil && !sr.priorNilCheck && !sr.transferredPriorCheck &&
+		!sr.hasSavedPolicy
 }
 
 func (sr errorsAsSubRestore) hardProjection() errorsAsSubRestore {
@@ -524,6 +528,7 @@ type flowState struct {
 	aliases               aliasMap
 	sliceAliases          aliasMap
 	containers            containerStateMap
+	pathPolicy            pathPolicyMap
 	errLinks              map[types.Object]bitSet
 	errNotNilLinks        map[types.Object]bitSet
 	okLinks               map[types.Object]bitSet
@@ -839,6 +844,7 @@ func (s flowState) clone() flowState {
 		aliases:               cloneAliasMap(s.aliases),
 		sliceAliases:          cloneAliasMap(s.sliceAliases),
 		containers:            cloneContainerMap(s.containers),
+		pathPolicy:            clonePathPolicyMap(s.pathPolicy),
 		errLinks:              cloneLinkMap(s.errLinks),
 		errNotNilLinks:        cloneLinkMap(s.errNotNilLinks),
 		okLinks:               cloneLinkMap(s.okLinks),
@@ -879,6 +885,7 @@ func (s flowState) equal(other flowState) bool {
 		aliasMapsEqual(s.aliases, other.aliases) &&
 		aliasMapsEqual(s.sliceAliases, other.sliceAliases) &&
 		containerMapsEqual(s.containers, other.containers) &&
+		pathPolicyMapsEqual(s.pathPolicy, other.pathPolicy) &&
 		linkMapsEqual(s.errLinks, other.errLinks) &&
 		linkMapsEqual(s.errNotNilLinks, other.errNotNilLinks) &&
 		linkMapsEqual(s.okLinks, other.okLinks) &&
@@ -916,8 +923,12 @@ func (s flowState) withoutPolicyTrusted() flowState {
 		return flowState{}
 	}
 	out := s.clone()
+	stripped := out.policyTrusted.clone()
 	out.nonNil.andNot(out.policyTrusted)
 	out.policyTrusted = bitSet{}
+	stripped.forEach(func(pid pathID) {
+		out.onRevokeNonNilReseed(pid)
+	})
 	return out
 }
 
@@ -974,6 +985,7 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.aliases = cloneAliasMap(frozen1a.aliases)
 	s.sliceAliases = cloneAliasMap(frozen1a.sliceAliases)
 	clampContainers(&s.containers, frozen1a.containers)
+	s.clampPathPolicyToPhase1a(frozen1a)
 
 	s.provenOkLinks = cloneLinkMap(frozen1a.provenOkLinks)
 	s.provenFalseOkLinks = cloneLinkMap(frozen1a.provenFalseOkLinks)
@@ -999,6 +1011,7 @@ func (s *flowState) setProvenNonNil(pid pathID) {
 	s.nonNil.set(pid)
 	s.policyTrusted.clear(pid)
 	s.knownNil.clear(pid)
+	s.onSetNonNilPolicy(pid)
 }
 
 func (s *flowState) setPolicyTrustedNonNil(pid pathID) {
@@ -1007,6 +1020,7 @@ func (s *flowState) setPolicyTrustedNonNil(pid pathID) {
 		s.nonNil.set(pid)
 		s.policyTrusted.set(pid)
 	}
+	s.onSetNonNilPolicy(pid)
 }
 
 func (s *flowState) revokePolicyTrusted(pid pathID) {
@@ -1017,6 +1031,7 @@ func (s *flowState) revokePolicyTrusted(pid pathID) {
 	s.policyTrusted.clear(pid)
 	s.clearLinksMatching(linkMapNonNil, linkMapNonNil, pid)
 	clearTargetInErrorsAsRestores(s.errorsAsRestores, pid)
+	s.onRevokeNonNilReseed(pid)
 }
 
 // revokeAndMarkKnownNil demotes a policy-trusted non-nil bit, clears
@@ -1040,9 +1055,14 @@ func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
 	}
 	s.postReportNonNil.clear(pid)
 	s.knownNil.set(pid)
+	s.onRevokeNonNilReseed(pid)
 }
 
 func (f *funcFlow) applyNilLinks(s *flowState, links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
+	applyNilLinksWithFlow(f, s, links, checkLinks, obj, hardOnly, suppressPriorNilCheck)
+}
+
+func applyNilLinksWithFlow(f *funcFlow, s *flowState, links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
 	if s == nil || !s.reachable {
 		return
 	}
@@ -1059,13 +1079,21 @@ func (f *funcFlow) applyNilLinks(s *flowState, links, checkLinks map[types.Objec
 			if !s.reachable {
 				return
 			}
-			f.propagateKnownNil(s, pid, hardOnly, suppressPriorNilCheck || !checkBS.has(pid))
+			hasCheck := !suppressPriorNilCheck && checkBS.has(pid)
+			propagateKnownNilWithFlow(f, s, pid, hardOnly, !hasCheck)
+			if !hardOnly && hasCheck {
+				line := 0
+				if f != nil && obj != nil {
+					line = f.lineOf(obj.Pos())
+				}
+				s.recordDirectCheckPolicy(pid, line)
+			}
 		})
 	}
 }
 
 func (s *flowState) applyNilLinks(links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
-	(*funcFlow)(nil).applyNilLinks(s, links, checkLinks, obj, hardOnly, suppressPriorNilCheck)
+	applyNilLinksWithFlow(nil, s, links, checkLinks, obj, hardOnly, suppressPriorNilCheck)
 }
 
 // demoteEscapedProven demotes proven non-nil bits (and proven ok/falseOk
@@ -1281,6 +1309,10 @@ func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 // strictly monotone in Phase 1b while preserving idiomatic diamond joins such
 // as `if res != nil { defer res.Close() }; if err != nil`.
 func (f *funcFlow) promoteErrLink(s *flowState, obj types.Object) {
+	promoteErrLinkWithFlow(f, s, obj)
+}
+
+func promoteErrLinkWithFlow(f *funcFlow, s *flowState, obj types.Object) {
 	if s == nil || !s.reachable || s.errLinks == nil {
 		return
 	}
@@ -1288,13 +1320,13 @@ func (f *funcFlow) promoteErrLink(s *flowState, obj types.Object) {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			f.propagatePolicyTrusted(s, pid)
+			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
 }
 
 func (s *flowState) promoteErrLink(obj types.Object) {
-	(*funcFlow)(nil).promoteErrLink(s, obj)
+	promoteErrLinkWithFlow(nil, s, obj)
 }
 
 func (f *funcFlow) promoteErrNotNilLink(s *flowState, obj types.Object) {
@@ -1305,12 +1337,16 @@ func (f *funcFlow) promoteErrNotNilLink(s *flowState, obj types.Object) {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			f.propagatePolicyTrusted(s, pid)
+			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
 }
 
 func (f *funcFlow) promoteOkLink(s *flowState, obj types.Object, hardOnly bool) {
+	promoteOkLinkWithFlow(f, s, obj, hardOnly)
+}
+
+func promoteOkLinkWithFlow(f *funcFlow, s *flowState, obj types.Object, hardOnly bool) {
 	if s == nil || !s.reachable {
 		return
 	}
@@ -1321,7 +1357,7 @@ func (f *funcFlow) promoteOkLink(s *flowState, obj types.Object, hardOnly bool) 
 		}
 		bs.forEach(func(pid pathID) {
 			if s.reachable {
-				f.propagateProvenNonNil(s, pid, hardOnly)
+				propagateProvenNonNilWithFlow(f, s, pid, hardOnly)
 			}
 		})
 		if !s.reachable {
@@ -1335,16 +1371,20 @@ func (f *funcFlow) promoteOkLink(s *flowState, obj types.Object, hardOnly bool) 
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			f.propagatePolicyTrusted(s, pid)
+			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
 }
 
 func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
-	(*funcFlow)(nil).promoteOkLink(s, obj, hardOnly)
+	promoteOkLinkWithFlow(nil, s, obj, hardOnly)
 }
 
 func (f *funcFlow) promoteFalseOkLink(s *flowState, obj types.Object, hardOnly bool) {
+	promoteFalseOkLinkWithFlow(f, s, obj, hardOnly)
+}
+
+func promoteFalseOkLinkWithFlow(f *funcFlow, s *flowState, obj types.Object, hardOnly bool) {
 	if s == nil || !s.reachable {
 		return
 	}
@@ -1355,7 +1395,7 @@ func (f *funcFlow) promoteFalseOkLink(s *flowState, obj types.Object, hardOnly b
 		}
 		bs.forEach(func(pid pathID) {
 			if s.reachable {
-				f.propagateProvenNonNil(s, pid, hardOnly)
+				propagateProvenNonNilWithFlow(f, s, pid, hardOnly)
 			}
 		})
 		if !s.reachable {
@@ -1369,13 +1409,13 @@ func (f *funcFlow) promoteFalseOkLink(s *flowState, obj types.Object, hardOnly b
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			f.propagatePolicyTrusted(s, pid)
+			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
 }
 
 func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
-	(*funcFlow)(nil).promoteFalseOkLink(s, obj, hardOnly)
+	promoteFalseOkLinkWithFlow(nil, s, obj, hardOnly)
 }
 
 func (s *flowState) addErrLink(errObj types.Object, pid pathID) {
@@ -1537,6 +1577,9 @@ func (s *flowState) applyErrorsAsRestore(r errorsAsRestore, hardOnly bool) {
 			}
 			if sr.transferredPriorCheck {
 				s.transferredPriorCheck.set(pid)
+			}
+			if sr.hasSavedPolicy {
+				s.setPathPolicy(pid, sr.savedPolicy)
 			}
 		}
 	}
@@ -1767,6 +1810,7 @@ func meetFlowState(a, b flowState) flowState {
 		aliases:               meetAliasMaps(a.aliases, b.aliases),
 		sliceAliases:          meetAliasMaps(a.sliceAliases, b.sliceAliases),
 		containers:            meetContainerMaps(a.containers, b.containers),
+		pathPolicy:            meetPathPolicyMaps(a.pathPolicy, b.pathPolicy, a.nonNil, b.nonNil, a.knownNil, b.knownNil),
 		errLinks:              meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven, nil, nil),
 		errNotNilLinks:        meetLinkMaps(a.errNotNilLinks, b.errNotNilLinks, aProven, bProven, nil, nil),
 		okLinks:               meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
@@ -2275,6 +2319,8 @@ func clampErrorsAsRestores(dst *map[types.Object]errorsAsRestore, frozen map[typ
 				fSub.postReportNonNil = subSR.postReportNonNil
 				fSub.priorNilCheck = subSR.priorNilCheck
 				fSub.transferredPriorCheck = subSR.transferredPriorCheck
+				fSub.savedPolicy = subSR.savedPolicy
+				fSub.hasSavedPolicy = subSR.hasSavedPolicy
 				if !fSub.hardProvenNonNil && !fSub.knownNil {
 					fSub.policyTrusted = subSR.policyTrusted || subSR.hardProvenNonNil
 				}
@@ -2363,6 +2409,14 @@ func meetErrorsAsRestores(a, b map[types.Object]errorsAsRestore) map[types.Objec
 				postReportNonNil:      sA.postReportNonNil && sB.postReportNonNil,
 				priorNilCheck:         sA.priorNilCheck || sB.priorNilCheck,
 				transferredPriorCheck: sA.transferredPriorCheck || sB.transferredPriorCheck,
+			}
+			if sA.hasSavedPolicy || sB.hasSavedPolicy {
+				sm.hasSavedPolicy = true
+				sm.savedPolicy = meetPathPolicyStates(
+					sA.savedPolicy, sB.savedPolicy,
+					sANN, sBNN,
+					sA.knownNil, sB.knownNil,
+				)
 			}
 			if !sm.isEmpty() {
 				if subOut == nil {

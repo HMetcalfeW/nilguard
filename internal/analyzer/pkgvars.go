@@ -24,6 +24,11 @@ type pkgVarIndex struct {
 	// stay default-trusted in default mode, and report in -strict.
 	exportedAllocNonNil map[types.Object]bool
 
+	// nilWritten holds package-level pointer/map vars with an explicit `= nil`
+	// package-level initializer or a package-local literal-nil write (`g = nil`,
+	// `clear(g)` on non-empty slice), seeding local nil-evidence per [R-ORIGIN].
+	nilWritten map[types.Object]bool
+
 	// guaranteedNonNilErrVars holds same-package error vars initialized to a
 	// closed-list provably non-nil error expression with no package-local
 	// nil/unproven write or address-take (used by [R-DEFER] Step 1).
@@ -50,6 +55,7 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 	idx := &pkgVarIndex{
 		guaranteedNonNil:        make(map[types.Object]bool),
 		exportedAllocNonNil:     make(map[types.Object]bool),
+		nilWritten:              make(map[types.Object]bool),
 		guaranteedNonNilErrVars: make(map[types.Object]bool),
 		locallyMutatedPkgVars:   make(map[types.Object]bool),
 		pkgFuncAssignsVar:       make(map[*types.Func]map[types.Object]bool),
@@ -293,6 +299,9 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 		}
 	}
 
+	for v := range nilWritten {
+		idx.nilWritten[v] = true
+	}
 	for v := range ptrMapCandidates {
 		if !addrTaken[v] && !nilWritten[v] && !unprovenWritten[v] {
 			idx.guaranteedNonNil[v] = true

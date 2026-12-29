@@ -1,7 +1,6 @@
 package analyzer
 
 import (
-	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -787,7 +786,7 @@ func (f *funcFlow) prescanDerefBase(base ast.Expr) {
 			return
 		}
 		obj := f.info.ObjectOf(id)
-		if obj == nil || isTestingPointerType(obj.Type()) {
+		if obj == nil {
 			return
 		}
 		f.paths.internVar(obj)
@@ -797,16 +796,13 @@ func (f *funcFlow) prescanDerefBase(base ast.Expr) {
 	p, status := resolveTrackedPath(f.info, base)
 	switch status {
 	case pathOK:
-		if p.root != nil && isTestingPointerType(p.typ) {
-			return
-		}
 		if p.isPtr {
 			f.paths.internPath(p)
 			f.hasTrackedUse = true
 		}
 	case pathNonStable:
 		t := f.info.TypeOf(base)
-		if isPointerType(t) && !isTestingPointerType(t) && exprSegmentDepth(f.info, base) <= maxTrackedPathDepth {
+		if isPointerType(t) && exprSegmentDepth(f.info, base) <= maxTrackedPathDepth {
 			f.nonStable.intern(f.info, f.fset(), base)
 			f.hasTrackedUse = true
 		}
@@ -830,9 +826,6 @@ func (f *funcFlow) prescanSelector(sel *ast.SelectorExpr, isCalled bool) {
 	}
 	if steps, ok := selectorDerefSteps(f.info, sel, isCalled); ok {
 		for _, step := range steps {
-			if isTestingPointerType(step.path.typ) {
-				continue
-			}
 			if step.path.isBare() && f.inCgoFile && isCgoSyntheticIdent(step.path.root.Name()) {
 				continue
 			}
@@ -858,7 +851,7 @@ func (f *funcFlow) prescanSelector(sel *ast.SelectorExpr, isCalled bool) {
 	if selection.Kind() == types.MethodVal && len(selection.Index()) == 1 && isFinalPtrMethodVal(f.info, sel) && !isCalled {
 		return
 	}
-	if isPointerType(selection.Recv()) && !isTestingPointerType(selection.Recv()) && exprSegmentDepth(f.info, sel.X) <= maxTrackedPathDepth {
+	if isPointerType(selection.Recv()) && exprSegmentDepth(f.info, sel.X) <= maxTrackedPathDepth {
 		f.nonStable.intern(f.info, f.fset(), sel.X)
 		f.hasTrackedUse = true
 	}
@@ -1083,6 +1076,30 @@ func (f *funcFlow) exprCanMutateObj(expr ast.Expr, target types.Object) bool {
 	return f.exprCanMutateAnyObj(expr, map[types.Object]bool{target: true})
 }
 
+func (f *funcFlow) cachedMayFlowCallTaint(call *ast.CallExpr) holderTaint {
+	if cached, ok := f.mayFlowCallTaintCache[call]; ok {
+		return cached
+	}
+	taint := f.expandInvokedTaint(f.callTaint(call, f.mayFlowTaint), f.mayFlowTaint)
+	if f.mayFlowCallTaintCache == nil {
+		f.mayFlowCallTaintCache = make(map[*ast.CallExpr]holderTaint)
+	}
+	f.mayFlowCallTaintCache[call] = taint
+	return taint
+}
+
+func (f *funcFlow) cachedMayFlowExprTaint(expr ast.Expr) holderTaint {
+	if cached, ok := f.mayFlowExprTaintCache[expr]; ok {
+		return cached
+	}
+	taint := f.expandInvokedTaint(f.exprTaint(expr, f.mayFlowTaint), f.mayFlowTaint)
+	if f.mayFlowExprTaintCache == nil {
+		f.mayFlowExprTaintCache = make(map[ast.Expr]holderTaint)
+	}
+	f.mayFlowExprTaintCache[expr] = taint
+	return taint
+}
+
 func (f *funcFlow) callCanMutateAnyTarget(call *ast.CallExpr, targets map[types.Object]bool) bool {
 	if f.callCanMutateAnyTargetViaAddr(call, targets) {
 		return true
@@ -1092,7 +1109,7 @@ func (f *funcFlow) callCanMutateAnyTarget(call *ast.CallExpr, targets map[types.
 		len(f.closureReturns) == 0 && !f.mayFlowTaint.hasClosureTaint() {
 		return false
 	}
-	taint := f.expandInvokedTaint(f.callTaint(call, f.mayFlowTaint), f.mayFlowTaint)
+	taint := f.cachedMayFlowCallTaint(call)
 	if taint.mut.isEmpty() && taint.errorsAsWrites.isEmpty() && taint.nonNilWrites.isEmpty() {
 		return false
 	}
@@ -1120,7 +1137,7 @@ func (f *funcFlow) callCanMutatePathViaTaint(call *ast.CallExpr, p canonPath) bo
 		len(f.closureReturns) == 0 && !f.mayFlowTaint.hasClosureTaint() {
 		return false
 	}
-	taint := f.expandInvokedTaint(f.callTaint(call, f.mayFlowTaint), f.mayFlowTaint)
+	taint := f.cachedMayFlowCallTaint(call)
 	return f.taintMutatesCompoundPath(taint, p)
 }
 
@@ -1321,7 +1338,7 @@ func (f *funcFlow) exprTaintMutatesObj(expr ast.Expr, target types.Object) bool 
 	if !ok {
 		return false
 	}
-	taint := f.expandInvokedTaint(f.exprTaint(expr, f.mayFlowTaint), f.mayFlowTaint)
+	taint := f.cachedMayFlowExprTaint(expr)
 	return taint.mut.has(id) || taint.errorsAsWrites.has(id) || taint.nonNilWrites.has(id)
 }
 
@@ -1432,9 +1449,6 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 		return true
 	}
 	p := f.paths.pathOf(pid)
-	if p.root != nil && isTestingPointerType(p.typ) {
-		return true
-	}
 	if p.isBare() && p.root != nil && f.inCgoFile && isCgoSyntheticIdent(p.root.Name()) {
 		return true
 	}
@@ -1444,14 +1458,31 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 	if p.isSliceOrArrayIndex() {
 		f.markSliceElemInBounds(p, state)
 	}
+	trustedExempt := f.isTrustedCanonPath(p)
 	elemHard, elemSoft := f.containerProvesElemNonNil(p, *state, ec != nil && ec.hardOnly)
-	if propagate && ec != nil && ec.trackPanicDerefs && !state.isHardProvenNonNil(pid) && !elemHard {
+	if propagate && ec != nil && ec.trackPanicDerefs && !state.isHardProvenNonNil(pid) && !elemHard && (!trustedExempt || state.knownNil.has(pid)) {
 		ec.sawUnguardedDeref = true
 	}
 	if ec != nil && ec.hardOnly {
 		return true
 	}
 	covered := state.nonNil.has(pid) || state.postReportNonNil.has(pid) || elemHard || (elemSoft && !state.knownNil.has(pid))
+	if covered {
+		return true
+	}
+
+	ps := f.effectivePathPolicy(pid, *state)
+	ck, checkLine := f.classifyPathNilCheck(pid, pos, ps, state, ec)
+	// [R-CHECK]: a qualifying check injects local nil-evidence unless it is a
+	// non-inherited outer closure guard (Tier 2) or an invalidated prior check.
+	checkInjectedNilEv := ck == CheckPostUse || ck == CheckBranchLocal ||
+		(ck == CheckDominatingInvalidated && !ps.isCheckInvalidated() && ps.tier != Tier2OuterClosureGuard)
+	effectiveNilEv := ps.slot.LocalNilEv || checkInjectedNilEv
+
+	if !ShouldReportInMode(f.cfg.Strict, false, trustedExempt, effectiveNilEv, ps.slot.Unguarded) {
+		return true
+	}
+
 	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) {
 		return true
 	}
@@ -1462,7 +1493,7 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 	if f.cfg.DisableNoLint {
 		suppressProp = f.noLint.hasPluginNoLintLine(f.pass.Fset, pos)
 	} else if f.noLint.hasLine(f.pass.Fset, pos) {
-		return covered
+		return false
 	}
 
 	if propagate && !suppressProp {
@@ -1470,9 +1501,6 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 		if ec != nil && ec.phase1Derefed != nil {
 			ec.phase1Derefed.set(pid)
 		}
-	}
-	if covered {
-		return true
 	}
 	if ec == nil || !ec.emit || ec.emitter == nil {
 		return false
@@ -1495,37 +1523,12 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 	}
 	ec.emitter.emitted[key] = true
 
-	incomplete := f.hasIncompleteNilCheckPath(pid, pos, state, ec)
-	f.appendPathDiagnostic(ec.emitter, p, display, pos, incomplete, isMapWrite)
+	category, message := f.buildAndFormatPathDiagnostic(pid, p, display, pos, ps, ck, checkLine, isMapWrite, *state, ec)
+	f.emitFormattedDiagnostic(ec.emitter, pos, category, message)
 	return false
 }
 
-func (f *funcFlow) appendPathDiagnostic(emitter *diagEmitter, p canonPath, display string, pos token.Pos, incomplete, isMapWrite bool) {
-	if display == "" {
-		display = p.display
-	}
-	var category, message string
-	switch {
-	case isMapWrite && incomplete:
-		category = CategoryIncompleteGuard
-		message = fmt.Sprintf("map %q has a nil check that may not cover this write", display)
-	case isMapWrite:
-		category = CategoryNilMapWrite
-		message = fmt.Sprintf("map %q is written to in this function without a nil check", display)
-	case p.depth == 0 && incomplete:
-		category = CategoryIncompleteGuard
-		message = fmt.Sprintf("pointer %q has a nil check that may not cover this use", display)
-	case p.depth == 0:
-		category = CategoryUnguardedPointer
-		message = fmt.Sprintf("pointer %q is used in this function but never nil-checked", display)
-	case incomplete:
-		category = CategoryIncompleteGuard
-		message = fmt.Sprintf("path %q has a nil check that may not cover this use", display)
-	default:
-		category = CategoryUnguardedPath
-		message = fmt.Sprintf("path %q is used in this function but never nil-checked", display)
-	}
-
+func (f *funcFlow) emitFormattedDiagnostic(emitter *diagEmitter, pos token.Pos, category, message string) {
 	posn := f.pass.Fset.Position(pos)
 	emitter.diags = append(emitter.diags, pendingDiagnostic{
 		file:     posn.Filename,
@@ -1544,33 +1547,32 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	if isGuaranteedNonNilExpr(f.info, expr) {
 		return true
 	}
-	t := f.info.TypeOf(expr)
-	if isTestingPointerType(t) {
-		return true
-	}
 	if exprSegmentDepth(f.info, expr) > maxTrackedPathDepth {
 		return true
 	}
+	trustedExempt := f.isTrustedExpr(expr)
+
 	// [R-PATH] Row 0 & concrete container local nil-evidence for non-stable
 	// slice/array indexing `xs[expr]` (never arbitrary map indexing `m[expr]`).
 	elemContainerZeroNil := false
+	var contFact containerFact
+	var contDisp string
 	if idx, isIdx := unwrapParen(expr).(*ast.IndexExpr); isIdx && !isMapType(f.info.TypeOf(idx.X)) {
-		if baseP, st := decomposePath(f.info, idx.X); st == pathOK {
-			if cid, okC := f.containers.lookup(baseP); okC {
-				fact := f.getContainerFact(*state, cid)
-				if fact.allElemsHard {
-					return true
-				}
-				if (ec == nil || !ec.hardOnly) && fact.allElemsSoft {
-					return true
-				}
-				if fact.knownZeroInit {
-					elemContainerZeroNil = true
-				}
-			}
+		contDisp = formatExprDisplay(f.fset(), idx.X)
+		contFact = f.evalContainerExprFact(idx.X, *state, ec != nil && ec.hardOnly)
+		if contFact.allElemsHard {
+			return true
+		}
+		if (ec == nil || !ec.hardOnly) && contFact.allElemsSoft {
+			return true
+		}
+		if contFact.hasPolicy {
+			elemContainerZeroNil = contFact.policy.EffectiveSlotState().LocalNilEv
+		} else if contFact.knownZeroInit {
+			elemContainerZeroNil = true
 		}
 	}
-	if propagate && ec != nil && ec.trackPanicDerefs {
+	if propagate && ec != nil && ec.trackPanicDerefs && (!trustedExempt || isNilExpr(f.info, expr) || elemContainerZeroNil) {
 		ec.sawUnguardedDeref = true
 	}
 	if ec != nil && ec.hardOnly {
@@ -1587,6 +1589,11 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	hasLitNil := isNilExpr(f.info, expr) || (int(nsID) < len(f.nonStable.entries) && state.nonStableLitNil.has(nsID))
 	isCovered := int(nsID) < len(f.nonStable.entries) && state.nonStableCovered.has(nsID)
 	hasCheck := int(nsID) < len(f.nonStable.entries) && state.nonStableChecked.has(nsID)
+
+	hasLocalNilEv := hasLitNil || ((entry.isMapLookup || elemContainerZeroNil) && !isCovered) || (hasCheck && !isCovered)
+	if trustedExempt && !hasLocalNilEv {
+		return true
+	}
 
 	shouldReport := false
 	if hasLitNil {
@@ -1627,9 +1634,6 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	// Classify category per [R-PATH] Authoritative Non-Stable Decision Table.
 	isPathCat := entry.isMapLookup || elemContainerZeroNil
 	if !isPathCat && entry.isFieldOrIdx {
-		// Field extensions (m[fn()].Ptr, items[i+1].Ptr) and index extensions
-		// of non-stable bases (getSlice()[i]) use NG002; bare non-stable slice
-		// indexing (items[i+1]) without container nil-evidence uses NG001.
 		if _, isSel := unwrapParen(expr).(*ast.SelectorExpr); isSel {
 			isPathCat = true
 		} else if idx, isIdx := unwrapParen(expr).(*ast.IndexExpr); isIdx {
@@ -1638,93 +1642,11 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 			}
 		}
 	}
-	var p canonPath
-	if isPathCat {
-		p.depth = 1
-	}
-	f.appendPathDiagnostic(ec.emitter, p, entry.display, pos, hasCheck, isMapWrite)
+	category, message := f.buildAndFormatNonStableDiagnostic(
+		expr, entry, isPathCat, isMapWrite, hasLitNil, isCovered, hasCheck, elemContainerZeroNil, contFact, contDisp, f.lineOf(pos),
+	)
+	f.emitFormattedDiagnostic(ec.emitter, pos, category, message)
 	return false
-}
-
-func (f *funcFlow) hasIncompleteNilCheckPath(pid pathID, usePos token.Pos, state *flowState, ec *evalCtx) bool {
-	if state.priorNilCheck.has(pid) || state.transferredPriorCheck.has(pid) {
-		return true
-	}
-	if f.hasNilCheck.has(pid) && f.hasReachableSameValueNilCheck(ec.curBlock, ec.curNodeIdx, usePos, pid, ec.phase1a) {
-		return true
-	}
-	// Alias-aware forward/sibling check per [R-COPY] & [R-CHECK].
-	foundAliasCheck := false
-	f.forEachEffectivePathAlias(*state, pid, func(other pathID, mask linkDemoteMask) {
-		if foundAliasCheck || !mask.isUndemoted() {
-			return
-		}
-		if f.hasNilCheck.has(other) && f.hasReachableSameValueNilCheck(ec.curBlock, ec.curNodeIdx, usePos, other, ec.phase1a) {
-			foundAliasCheck = true
-		}
-	})
-	return foundAliasCheck
-}
-
-func (f *funcFlow) hasReachableSameValueNilCheck(curBlock *cfg.Block, curNodeIdx int, usePos token.Pos, pid pathID, feas *phase1aFeasibility) bool {
-	if curBlock == nil {
-		return false
-	}
-	p := f.paths.pathOf(pid)
-	if p.root == nil {
-		return false
-	}
-	if f.nodeHasNilCheckAfter(curBlock, curNodeIdx, usePos, p) {
-		return true
-	}
-	curWrites := curNodeIdx >= 0 && f.nodeWritesPath(curBlock, curNodeIdx, p)
-	if curNodeIdx < 0 {
-		curWrites = f.blockEntryWritesPath(curBlock, p)
-	}
-	if !curWrites {
-		written := false
-		for i := curNodeIdx + 1; i < len(curBlock.Nodes); i++ {
-			if f.nodeHasNilCheck(curBlock, i, p) {
-				return true
-			}
-			if f.nodeWritesPath(curBlock, i, p) {
-				written = true
-				break
-			}
-		}
-		if !written {
-			seeds := make([]*cfg.Block, 0, len(curBlock.Succs))
-			for i, succ := range curBlock.Succs {
-				if !feas.isEdgeFeasible(curBlock, i) {
-					continue
-				}
-				target := f.resolveEdgeTarget(curBlock, succ)
-				if f.edgeRangeOverFuncWritesPath(curBlock, target, p) {
-					continue
-				}
-				if feas.isBlockReachable(target) {
-					seeds = append(seeds, target)
-				}
-			}
-			if f.forwardSearchNilCheck(seeds, p, nil, feas) {
-				return true
-			}
-		}
-	}
-
-	if f.blockEntryWritesPath(curBlock, p) {
-		return false
-	}
-	if curNodeIdx > 0 {
-		for i := range curNodeIdx {
-			if f.nodeWritesPath(curBlock, i, p) {
-				return false
-			}
-		}
-	}
-
-	seeds := f.collectSiblingForwardSeeds(curBlock, pid, p, feas)
-	return f.forwardSearchNilCheck(seeds, p, curBlock, feas)
 }
 
 func (f *funcFlow) hasFeasibleEdge(pred, target *cfg.Block, feas *phase1aFeasibility) bool {
@@ -1785,57 +1707,6 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, pid pathID, p
 	return seeds
 }
 
-func (f *funcFlow) forwardSearchNilCheck(seeds []*cfg.Block, p canonPath, skip *cfg.Block, feas *phase1aFeasibility) bool {
-	if len(seeds) == 0 {
-		return false
-	}
-	visited := make(map[*cfg.Block]bool, len(seeds))
-	if skip != nil {
-		visited[skip] = true
-	}
-	queue := make([]*cfg.Block, 0, len(seeds))
-	for _, s := range seeds {
-		if s != nil && !visited[s] && feas.isBlockReachable(s) {
-			visited[s] = true
-			queue = append(queue, s)
-		}
-	}
-	for len(queue) > 0 {
-		blk := queue[0]
-		queue = queue[1:]
-		if f.blockEntryWritesPath(blk, p) {
-			continue
-		}
-		written := false
-		for i := range blk.Nodes {
-			if f.nodeHasNilCheck(blk, i, p) {
-				return true
-			}
-			if f.nodeWritesPath(blk, i, p) {
-				written = true
-				break
-			}
-		}
-		if written {
-			continue
-		}
-		for i, succ := range blk.Succs {
-			if !feas.isEdgeFeasible(blk, i) {
-				continue
-			}
-			target := f.resolveEdgeTarget(blk, succ)
-			if f.edgeRangeOverFuncWritesPath(blk, target, p) {
-				continue
-			}
-			if !visited[target] && feas.isBlockReachable(target) {
-				visited[target] = true
-				queue = append(queue, target)
-			}
-		}
-	}
-	return false
-}
-
 func (f *funcFlow) blockWritesPath(blk *cfg.Block, p canonPath) bool {
 	if f.blockEntryWritesPath(blk, p) {
 		return true
@@ -1867,7 +1738,7 @@ func (f *funcFlow) exprTaintMutatesPath(expr ast.Expr, p canonPath) bool {
 		}
 	}
 	if !p.isBare() {
-		taint := f.expandInvokedTaint(f.exprTaint(expr, f.mayFlowTaint), f.mayFlowTaint)
+		taint := f.cachedMayFlowExprTaint(expr)
 		if f.taintMutatesCompoundPath(taint, p) {
 			return true
 		}

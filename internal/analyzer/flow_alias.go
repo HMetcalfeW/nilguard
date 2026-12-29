@@ -265,6 +265,10 @@ func (s *flowState) forEachAlias(pid pathID, fn func(other pathID, mask linkDemo
 // in s.aliases OR through an aliased strict prefix `a.<suffix> <-> b.<suffix>`
 // (via pointer/map aliases in s.aliases or slice-header aliases in s.sliceAliases).
 func (f *funcFlow) forEachEffectivePathAlias(s flowState, pid pathID, fn func(other pathID, mask linkDemoteMask)) {
+	forEachEffectivePathAliasWithFlow(f, s, pid, fn)
+}
+
+func forEachEffectivePathAliasWithFlow(f *funcFlow, s flowState, pid pathID, fn func(other pathID, mask linkDemoteMask)) {
 	if f == nil {
 		s.forEachAlias(pid, fn)
 		return
@@ -359,12 +363,16 @@ func (f *funcFlow) forEachEffectivePathAlias(s flowState, pid pathID, fn func(ot
 // aliases (including prefix extensions), and (in Phase 1b) sets policyTrusted
 // soft non-nil on demoted live aliases while respecting frozen knownNil dominance.
 func (f *funcFlow) propagateProvenNonNil(s *flowState, pid pathID, hardOnly bool) {
+	propagateProvenNonNilWithFlow(f, s, pid, hardOnly)
+}
+
+func propagateProvenNonNilWithFlow(f *funcFlow, s *flowState, pid pathID, hardOnly bool) {
 	if s == nil || !s.reachable {
 		return
 	}
 	s.setProvenNonNil(pid)
 	snap := *s
-	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
+	forEachEffectivePathAliasWithFlow(f, snap, pid, func(other pathID, mask linkDemoteMask) {
 		if !s.reachable {
 			return
 		}
@@ -383,6 +391,10 @@ func (f *funcFlow) propagateProvenNonNil(s *flowState, pid pathID, hardOnly bool
 // propagatePolicyTrusted sets policyTrusted on pid and all live aliases
 // (undemoted or demoted) where !knownNil holds.
 func (f *funcFlow) propagatePolicyTrusted(s *flowState, pid pathID) {
+	propagatePolicyTrustedWithFlow(f, s, pid)
+}
+
+func propagatePolicyTrustedWithFlow(f *funcFlow, s *flowState, pid pathID) {
 	if s == nil || !s.reachable {
 		return
 	}
@@ -390,7 +402,7 @@ func (f *funcFlow) propagatePolicyTrusted(s *flowState, pid pathID) {
 		s.setPolicyTrustedNonNil(pid)
 	}
 	snap := *s
-	f.forEachEffectivePathAlias(snap, pid, func(other pathID, _ linkDemoteMask) {
+	forEachEffectivePathAliasWithFlow(f, snap, pid, func(other pathID, _ linkDemoteMask) {
 		if !s.knownNil.has(other) {
 			s.setPolicyTrustedNonNil(other)
 		}
@@ -403,6 +415,10 @@ func (f *funcFlow) propagatePolicyTrusted(s *flowState, pid pathID) {
 // optimistic container allElemsSoft/softInitConst on every visited slice/array
 // element path (both undemoted and demoted).
 func (f *funcFlow) propagateKnownNil(s *flowState, pid pathID, hardOnly, suppressPrior bool) {
+	propagateKnownNilWithFlow(f, s, pid, hardOnly, suppressPrior)
+}
+
+func propagateKnownNilWithFlow(f *funcFlow, s *flowState, pid pathID, hardOnly, suppressPrior bool) {
 	if s == nil || !s.reachable {
 		return
 	}
@@ -419,7 +435,7 @@ func (f *funcFlow) propagateKnownNil(s *flowState, pid pathID, hardOnly, suppres
 	}
 	snap := *s
 	contradicted := false
-	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
+	forEachEffectivePathAliasWithFlow(f, snap, pid, func(other pathID, mask linkDemoteMask) {
 		if !mask.isUndemoted() {
 			return
 		}
@@ -445,7 +461,7 @@ func (f *funcFlow) propagateKnownNil(s *flowState, pid pathID, hardOnly, suppres
 	if f != nil && !hardOnly {
 		f.revokeContainerSoftElemOnNilCheck(f.paths.pathOf(pid), s)
 	}
-	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
+	forEachEffectivePathAliasWithFlow(f, snap, pid, func(other pathID, mask linkDemoteMask) {
 		if !s.reachable {
 			return
 		}
@@ -730,10 +746,22 @@ func (f *funcFlow) mayAliasInvalidatePaths(state *flowState, affected bitSet, rh
 	}
 	hardOnly := ec != nil && ec.hardOnly
 	if rhs != nil && f.isGuaranteedNonNilRHS(rhs, *state, hardOnly) {
+		var unproven bitSet
 		affected.forEach(func(pid pathID) {
 			state.clearKnownNilOnPossibleNonNilWrite(pid)
+			if !hardOnly && !state.nonNil.has(pid) {
+				unproven.set(pid)
+			}
 		})
+		if !unproven.isEmpty() {
+			siteNode, sitePos := activeSiteNode(ec)
+			f.onMayAliasInvalidatePolicy(state, unproven, nil, siteNode, sitePos, ec)
+		}
 		return
+	}
+	if !hardOnly {
+		siteNode, sitePos := activeSiteNode(ec)
+		f.onMayAliasInvalidatePolicy(state, affected, rhs, siteNode, sitePos, ec)
 	}
 	if ec != nil && ec.phase1Killed != nil {
 		ec.phase1Killed.union(affected)
@@ -1002,6 +1030,10 @@ func (f *funcFlow) bodyHasTargetingOpOnRangeElem(body *ast.BlockStmt, base, elem
 	if body == nil || base.root == nil {
 		return false
 	}
+	key := rangeTargetCacheKey{body: body, elemCanon: elemPath.canonDisplay}
+	if cached, ok := f.rangeBodyTargetCache[key]; ok {
+		return cached
+	}
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil || found {
@@ -1024,6 +1056,10 @@ func (f *funcFlow) bodyHasTargetingOpOnRangeElem(body *ast.BlockStmt, base, elem
 		}
 		return true
 	})
+	if f.rangeBodyTargetCache == nil {
+		f.rangeBodyTargetCache = make(map[rangeTargetCacheKey]bool)
+	}
+	f.rangeBodyTargetCache[key] = found
 	return found
 }
 
@@ -1100,6 +1136,40 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			// Identical-key direct delete (or undemoted alias delete) drops
 			// transferredPriorCheck on the exact deleted key per [R-JOIN],
 			// whereas non-identical or demoted-link deletes preserve it (NG004).
+			if ec == nil || !ec.hardOnly {
+				delLine := f.lineOf(call.Pos())
+				affected.forEach(func(pid pathID) {
+					p := f.paths.pathOf(pid)
+					isExact := direct && hasExactKey && len(p.segs) == len(targetMap.segs)+1 && p.segs[len(targetMap.segs)].equal(exactKeySeg)
+					ps := f.effectivePathPolicy(pid, *state)
+					if p.isMapLookup() {
+						tok := OriginToken{Kind: OriginMapLookup, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: call.Pos()}
+						ps.slot = makeSlotFromToken(tok, false)
+						ps.hasSlot = true
+					} else {
+						reseedSlotIfNeeded(&ps.slot)
+					}
+					if isExact {
+						ps.invalidateByDirectOrPrefixWrite()
+						if ps.hasPriorCheck() && (ps.tier == TierAuto || ps.tier >= Tier7DirectInvalidation) {
+							ps.clearActiveTier()
+							ps.tier = Tier7DirectInvalidation
+							ps.writePos = call.Pos()
+							ps.writeLine = delLine
+						}
+					} else {
+						ps.invalidateNonAssign()
+						if ps.tier == TierAuto || ps.tier >= Tier4MayAlias {
+							ps.clearActiveTier()
+							ps.tier = Tier4MayAlias
+							ps.tier4Sel = Tier4SelectMutatingCall
+							ps.writePos = call.Pos()
+							ps.writeLine = delLine
+						}
+					}
+					state.setPathPolicy(pid, ps)
+				})
+			}
 			if direct && hasExactKey {
 				affected.forEach(func(pid pathID) {
 					p := f.paths.pathOf(pid)
@@ -1164,6 +1234,39 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 				if affected.isEmpty() {
 					return
 				}
+				if ec == nil || !ec.hardOnly {
+					clrLine := f.lineOf(call.Pos())
+					affected.forEach(func(pid pathID) {
+						ps := f.effectivePathPolicy(pid, *state)
+						p := f.paths.pathOf(pid)
+						if p.isMapLookup() {
+							tok := OriginToken{Kind: OriginMapLookup, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: call.Pos()}
+							ps.slot = makeSlotFromToken(tok, false)
+							ps.hasSlot = true
+						} else if ps.slot.Unguarded.IsEmpty() && !ps.slot.Retained.IsEmpty() {
+							ps.slot.Unguarded = ReseedUnguardedOrigins(ps.slot.Retained)
+						}
+						if direct {
+							ps.invalidateByDirectOrPrefixWrite()
+							if ps.hasPriorCheck() && (ps.tier == TierAuto || ps.tier >= Tier7DirectInvalidation) {
+								ps.clearActiveTier()
+								ps.tier = Tier7DirectInvalidation
+								ps.writePos = call.Pos()
+								ps.writeLine = clrLine
+							}
+						} else {
+							ps.invalidateNonAssign()
+							if ps.tier == TierAuto || ps.tier >= Tier4MayAlias {
+								ps.clearActiveTier()
+								ps.tier = Tier4MayAlias
+								ps.tier4Sel = Tier4SelectMutatingCall
+								ps.writePos = call.Pos()
+								ps.writeLine = clrLine
+							}
+						}
+						state.setPathPolicy(pid, ps)
+					})
+				}
 				f.killPaths(state, affected, ec)
 				if direct {
 					state.transferredPriorCheck.andNot(affected)
@@ -1172,7 +1275,9 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			clearMap(mp, true)
 			if mCID, okC := f.containers.lookup(mp); okC {
 				// Direct clear(m) resets map container state to Empty-init (allElemsHard = true).
-				state.setContainerFact(mCID, containerFact{allElemsHard: true, knownLen: -1})
+				emptyPol := NewContainerPolicyState(OriginSet{})
+				ApplyCompleteOverwriteTriggerD(&emptyPol, false, OriginSet{})
+				state.setContainerFact(mCID, containerFact{allElemsHard: true, knownLen: -1, policy: emptyPol, hasPolicy: ec == nil || !ec.hardOnly})
 			}
 			if mPID, ok := f.paths.lookupPath(mp); ok {
 				state.forEachAlias(mPID, func(otherPID pathID, mask linkDemoteMask) {
@@ -1232,9 +1337,31 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					preLen = pf.knownLen
 					preAllKN = pf.allElemsKnownNil
 				}
+				if preLen == 0 {
+					return
+				}
 				affected := f.paths.pathsInContainer(targetP)
 				if !affected.isEmpty() {
 					if directFull {
+						if !hardOnly {
+							clrLine := f.lineOf(call.Pos())
+							affected.forEach(func(pid pathID) {
+								ps := f.effectivePathPolicy(pid, *state)
+								nilTok := OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: call.Pos()}
+								ps.slot.LocalNilEv = true
+								ps.slot.Unguarded = ps.slot.Unguarded.WithToken(nilTok)
+								ps.slot.Retained = ps.slot.Retained.WithToken(nilTok)
+								ps.hasSlot = true
+								ps.invalidateByDirectOrPrefixWrite()
+								if ps.hasPriorCheck() && (ps.tier == TierAuto || ps.tier >= Tier7DirectInvalidation) {
+									ps.clearActiveTier()
+									ps.tier = Tier7DirectInvalidation
+									ps.writePos = call.Pos()
+									ps.writeLine = clrLine
+								}
+								state.setPathPolicy(pid, ps)
+							})
+						}
 						savedIB := state.inBounds.clone()
 						savedIB.intersect(affected)
 						f.killPaths(state, affected, ec)
@@ -1259,9 +1386,36 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					fact.allElemsSoft = false
 					fact.initConst = bitSet{}
 					fact.softInitConst = bitSet{}
+					fact.overwrittenConst = 0
 					fact.knownZeroInit = true
 					if directFull {
 						fact.allElemsKnownNil = preAllKN || preLen > 0
+						fact.branchMergeLine = 0
+						fact.branchMergePos = token.NoPos
+					}
+					if !hardOnly && isPtrOrMapType(containerElemType(targetP.typ)) {
+						pol := f.effectiveContainerPolicy(cid, *state).Clone()
+						pol.ElemInitNilEv = true
+						pol.ElemInitOrigins = pol.ElemInitOrigins.WithToken(OriginToken{
+							Kind:       OriginExplicitNilAssign,
+							Depth:      ExportedDepthInf,
+							LocalNilEv: true,
+							AssignPos:  call.Pos(),
+						})
+						if directFull {
+							pol.ElemSlots = [MaxTrackedContainerSlots]SlotState{}
+							pol.ElemSlotSet = 0
+						} else {
+							pol.Tier4Imprecision = pol.Tier4Imprecision.Join(Tier4Imprecision{
+								Present:       true,
+								Kind:          ContainerImprecisionMutatingCall,
+								Line:          f.lineOf(call.Pos()),
+								Pos:           call.Pos(),
+								ContainerDisp: targetP.display,
+							})
+						}
+						fact.policy = pol
+						fact.hasPolicy = true
 					}
 					state.setContainerFact(cid, fact)
 				}

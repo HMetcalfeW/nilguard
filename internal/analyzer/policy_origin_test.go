@@ -664,7 +664,7 @@ func checkSelections[P ~*http.Request](r *http.Request, rVal http.Request, pe *P
 		" *example.com/project/testpkg.CustomPtr , app/vendor/example.com/project/testpkg.GenericTrusted ",
 	})
 
-	var nilMatcher *TrustedTypeMatcher
+	nilMatcher := nilRecv[TrustedTypeMatcher]()
 
 	typeTests := []struct {
 		name        string

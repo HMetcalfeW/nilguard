@@ -39,49 +39,49 @@ func f2StrictCases(
 ) {
 	// Comma-ok map lookup on map[K]*T: default trusts v on ok==true, -strict requires nil check.
 	if v, ok := m[k]; ok {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 	if _, ok := m[k]; ok {
-		_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+		_ = m[k].X // want "unguarded use of (path|non-stable map lookup) \"m\\[k\\]\""
 	}
 	if req != nil {
 		if _, ok := m[req.ID]; ok {
-			_ = m[req.ID].X // want "path \"m\\[req\\.ID\\]\" is used in this function but never nil-checked"
+			_ = m[req.ID].X // want "unguarded use of (path|non-stable map lookup) \"m\\[req\\.ID\\]\""
 		}
 	}
 
 	// Map range key presence: default trusts m[k], -strict requires nil check.
 	for rk := range m {
-		m[rk].N++ // want "path \"m\\[rk\\]\" is used in this function but never nil-checked"
+		m[rk].N++ // want "unguarded use of (path|non-stable map lookup) \"m\\[rk\\]\""
 	}
 
 	// Non-map non-stable expressions & covered non-stable maps.
-	_ = getPtr().X   // want "pointer \"getPtr\\(\\)\" is used in this function but never nil-checked"
-	_ = items[i+1].X // want "pointer \"items\\[i\\+1\\]\" is used in this function but never nil-checked"
+	_ = getPtr().X   // want "unguarded use of (pointer|non-stable expression) \"getPtr\\(\\)\""
+	_ = items[i+1].X // want "unguarded use of path \"items\\[i\\+1\\]\""
 	if pp != nil {
-		_ = (*pp).X // want "pointer \"\\*pp\" is used in this function but never nil-checked"
+		_ = (*pp).X // want "unguarded use of (pointer|non-stable expression) \"\\*pp\""
 	}
-	_ = mb[fnKey()].Ptr.X // want "path \"mb\\[fnKey\\(\\)\\]\\.Ptr\" is used in this function but never nil-checked"
-	_ = boxes[i+1].Ptr.X  // want "path \"boxes\\[i\\+1\\]\\.Ptr\" is used in this function but never nil-checked"
-	_ = getBox().Ptr.X    // want "path \"getBox\\(\\)\\.Ptr\" is used in this function but never nil-checked"
+	_ = mb[fnKey()].Ptr.X // want "unguarded use of (path|non-stable map lookup) \"mb\\[fnKey\\(\\)\\]\\.Ptr\""
+	_ = boxes[i+1].Ptr.X  // want "unguarded use of (path|non-stable map lookup) \"boxes\\[i\\+1\\]\\.Ptr\""
+	_ = getBox().Ptr.X    // want "unguarded use of (path|non-stable map lookup) \"getBox\\(\\)\\.Ptr\""
 
 	if m[fnKey()] != nil {
-		_ = m[fnKey()].X // want "path \"m\\[fnKey\\(\\)\\]\" has a nil check that may not cover this use"
+		_ = m[fnKey()].X // want "unguarded (use of (pointer|path)|write to map) \"m\\[fnKey\\(\\)\\]\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 	if m != nil {
 		m[fnKey()] = &Item{}
-		_ = m[fnKey()].X // want "path \"m\\[fnKey\\(\\)\\]\" is used in this function but never nil-checked"
+		_ = m[fnKey()].X // want "unguarded use of (path|non-stable map lookup) \"m\\[fnKey\\(\\)\\]\""
 	}
 
 	// Defer closure inheriting comma-ok companion link.
 	v2, ok2 := m[k]
 	defer func() {
 		if ok2 {
-			_ = v2.X // want "pointer \"v2\" is used in this function but never nil-checked"
+			_ = v2.X // want "unguarded use of (pointer|non-stable expression) \"v2\""
 		}
 	}()
 
 	// Exported allocating package vars.
-	_ = ExportedCfg.Host // want "pointer \"ExportedCfg\" is used in this function but never nil-checked"
-	ExportedMap[k] = 1   // want "map \"ExportedMap\" is written to in this function without a nil check"
+	_ = ExportedCfg.Host // want "unguarded use of (pointer|non-stable expression) \"ExportedCfg\""
+	ExportedMap[k] = 1   // want "unguarded write to map \"ExportedMap\""
 }

@@ -580,20 +580,7 @@ func isNillableType(t types.Type) bool {
 // pointer helper from Section 3's fixed table (aws.String..Time, ptr.To).
 func isBuiltinNonNilConstructor(info *types.Info, call *ast.CallExpr) bool {
 	fn, _ := calleeFunc(info, call)
-	if fn == nil || fn.Pkg() == nil {
-		return false
-	}
-	pkg := stripVendor(fn.Pkg().Path())
-	switch pkg {
-	case "github.com/aws/aws-sdk-go-v2/aws", "github.com/aws/aws-sdk-go/aws":
-		switch fn.Name() {
-		case "String", "Int32", "Int64", "Bool", "Float32", "Float64", "Time":
-			return true
-		}
-	case "k8s.io/utils/ptr":
-		return fn.Name() == "To"
-	}
-	return false
+	return IsBuiltinNonNilConstructor(fn)
 }
 
 // isGuaranteedNonNilMapExpr reports whether expr is guaranteed to evaluate to

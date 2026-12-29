@@ -19,6 +19,15 @@ type containerFact struct {
 	initConst        bitSet
 	softInitConst    bitSet
 	knownZeroInit    bool
+
+	// Phase-2 origin/local-nil-evidence and container imprecision state ([R-COPY], [R-DOWNGRADE]).
+	policy           ContainerPolicyState
+	hasPolicy        bool
+	exportedDepth    ExportedDepth
+	hasExportedDepth bool
+	overwrittenConst uint16
+	branchMergePos   token.Pos
+	branchMergeLine  int
 }
 
 func (c containerFact) isEmpty() bool {
@@ -28,7 +37,11 @@ func (c containerFact) isEmpty() bool {
 		c.knownLen < 0 &&
 		c.initConst.isEmpty() &&
 		c.softInitConst.isEmpty() &&
-		!c.knownZeroInit
+		!c.knownZeroInit &&
+		!c.hasPolicy &&
+		!c.hasExportedDepth &&
+		c.overwrittenConst == 0 &&
+		c.branchMergeLine == 0
 }
 
 func (c containerFact) clone() containerFact {
@@ -40,6 +53,13 @@ func (c containerFact) clone() containerFact {
 		initConst:        c.initConst.clone(),
 		softInitConst:    c.softInitConst.clone(),
 		knownZeroInit:    c.knownZeroInit,
+		policy:           c.policy.Clone(),
+		hasPolicy:        c.hasPolicy,
+		exportedDepth:    c.exportedDepth,
+		hasExportedDepth: c.hasExportedDepth,
+		overwrittenConst: c.overwrittenConst,
+		branchMergePos:   c.branchMergePos,
+		branchMergeLine:  c.branchMergeLine,
 	}
 }
 
@@ -50,7 +70,14 @@ func (c containerFact) equal(other containerFact) bool {
 		c.knownLen == other.knownLen &&
 		c.initConst.equal(other.initConst) &&
 		c.softInitConst.equal(other.softInitConst) &&
-		c.knownZeroInit == other.knownZeroInit
+		c.knownZeroInit == other.knownZeroInit &&
+		c.hasPolicy == other.hasPolicy &&
+		(!c.hasPolicy || c.policy.Equal(other.policy)) &&
+		c.hasExportedDepth == other.hasExportedDepth &&
+		c.exportedDepth == other.exportedDepth &&
+		c.overwrittenConst == other.overwrittenConst &&
+		c.branchMergePos == other.branchMergePos &&
+		c.branchMergeLine == other.branchMergeLine
 }
 
 func (c containerFact) hardProjection() containerFact {
@@ -60,6 +87,9 @@ func (c containerFact) hardProjection() containerFact {
 		knownLen:         c.knownLen,
 		initConst:        c.initConst.clone(),
 		knownZeroInit:    c.knownZeroInit,
+		exportedDepth:    c.exportedDepth,
+		hasExportedDepth: c.hasExportedDepth,
+		overwrittenConst: c.overwrittenConst,
 	}
 	hp.normalize()
 	return hp
@@ -177,6 +207,60 @@ func meetContainerFacts(a, b containerFact) containerFact {
 		softInitConst:    outSoftInit,
 		knownZeroInit:    zeroInit,
 	}
+	if a.hasExportedDepth && b.hasExportedDepth {
+		out.hasExportedDepth = true
+		out.exportedDepth = MinExportedDepth(a.exportedDepth, b.exportedDepth)
+	} else if a.hasExportedDepth {
+		out.hasExportedDepth = true
+		out.exportedDepth = a.exportedDepth
+	} else if b.hasExportedDepth {
+		out.hasExportedDepth = true
+		out.exportedDepth = b.exportedDepth
+	}
+	if knownLen > 0 && knownLen <= MaxTrackedContainerSlots && a.knownLen == b.knownLen {
+		out.overwrittenConst = a.overwrittenConst & b.overwrittenConst
+	}
+	out.branchMergePos = minPos(a.branchMergePos, b.branchMergePos)
+	out.branchMergeLine = minPosLine(a.branchMergeLine, b.branchMergeLine)
+	if a.hasPolicy || b.hasPolicy {
+		pa := a.policy
+		if !a.hasPolicy {
+			pa = NewContainerPolicyState(OriginSet{})
+		} else {
+			pa = pa.Clone()
+		}
+		pb := b.policy
+		if !b.hasPolicy {
+			pb = NewContainerPolicyState(OriginSet{})
+		} else {
+			pb = pb.Clone()
+		}
+		if a.knownLen >= 1 && a.knownLen <= MaxTrackedContainerSlots && (knownLen < 0 || knownLen > MaxTrackedContainerSlots) {
+			pa.UniversalFold()
+		}
+		if b.knownLen >= 1 && b.knownLen <= MaxTrackedContainerSlots && (knownLen < 0 || knownLen > MaxTrackedContainerSlots) {
+			pb.UniversalFold()
+		}
+		if outHard {
+			joined := pa.Join(pb)
+			ApplyCompleteOverwriteTriggerD(&joined, false, OriginSet{})
+			out.policy = joined
+			out.hasPolicy = true
+			out.branchMergePos = token.NoPos
+			out.branchMergeLine = 0
+		} else if outSoft {
+			joined := pa.Join(pb)
+			imprec := joined.Imprecision()
+			ApplyCompleteOverwriteTriggerD(&joined, false, OriginSet{})
+			joined.ClosureImprecision = imprec.ClosureWrite
+			joined.Tier4Imprecision = imprec.Tier4
+			out.policy = joined
+			out.hasPolicy = true
+		} else {
+			out.policy = pa.Join(pb)
+			out.hasPolicy = true
+		}
+	}
 	out.normalize()
 	return out
 }
@@ -258,6 +342,27 @@ func clampContainers(dst *containerStateMap, frozen containerStateMap) {
 		merged.softInitConst = sFact.softInitConst.clone()
 		merged.softInitConst.union(sFact.initConst)
 		merged.softInitConst.union(merged.initConst)
+		if sFact.hasPolicy {
+			merged.policy = sFact.policy.Clone()
+			merged.hasPolicy = true
+			if merged.knownLen < 0 || merged.knownLen > MaxTrackedContainerSlots {
+				merged.policy.UniversalFold()
+			}
+			if merged.allElemsHard {
+				ApplyCompleteOverwriteTriggerD(&merged.policy, false, OriginSet{})
+				merged.branchMergePos = token.NoPos
+				merged.branchMergeLine = 0
+			} else if merged.allElemsSoft {
+				imprec := merged.policy.Imprecision()
+				ApplyCompleteOverwriteTriggerD(&merged.policy, false, OriginSet{})
+				merged.policy.ClosureImprecision = imprec.ClosureWrite
+				merged.policy.Tier4Imprecision = imprec.Tier4
+			}
+		}
+		if !merged.allElemsHard {
+			merged.branchMergePos = sFact.branchMergePos
+			merged.branchMergeLine = sFact.branchMergeLine
+		}
 		merged.normalize()
 		if !merged.isEmpty() {
 			if out == nil {
@@ -1766,11 +1871,15 @@ func (f *funcFlow) applyCompositeLitStructInit(dstPath canonPath, lit *ast.Compo
 		valExpr, provided := initFields[fld]
 		if !provided {
 			f.seedZeroValueField(fieldPath, fld.Type(), out, nil)
+			if ec == nil || !ec.hardOnly {
+				f.applyZeroValuePolicy(fieldPath, fld.Type(), lit.Pos(), true, out, nil)
+			}
 			continue
 		}
 		if isPtrOrMapType(fld.Type()) {
 			if pid, okP := f.paths.lookupPath(fieldPath); okP {
 				f.applyPointerAssignCore(pid, valExpr, preAssign, lhsKilled, allEffects, out, ec, true)
+				f.applyDirectAssignPolicy(pid, valExpr, valExpr, false, preAssign, allEffects, out, ec)
 			}
 		}
 		// Recurse into nested struct literals (&Inner{...} / Inner{...}) or container literals.
@@ -1837,14 +1946,21 @@ func (f *funcFlow) applyRHSCompositeAndContainerInit(
 		newType := f.info.TypeOf(call)
 		if st, isStruct := derefType(newType).Underlying().(*types.Struct); isStruct {
 			f.seedZeroValueSubPaths(dstPath, st, out)
+			if !hardOnly {
+				f.applyZeroValuePolicy(dstPath, derefType(newType), call.Pos(), true, out, nil)
+			}
 			return
 		}
 		if arrLen, isArr := isArrayPtrType(newType); isArr {
 			if dstCID, okD := f.containers.lookup(dstPath); okD {
 				if arrLen == 0 {
-					out.setContainerFact(dstCID, containerFact{allElemsHard: true, knownLen: 0})
+					pol := NewContainerPolicyState(OriginSet{})
+					ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+					out.setContainerFact(dstCID, containerFact{allElemsHard: true, knownLen: 0, policy: pol, hasPolicy: !hardOnly})
 				} else {
-					out.setContainerFact(dstCID, containerFact{knownLen: int(arrLen), knownZeroInit: true, allElemsKnownNil: true})
+					pol := NewContainerPolicyState(OriginSet{})
+					ApplyCompleteOverwriteTriggerD(&pol, true, OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, call.Pos()))
+					out.setContainerFact(dstCID, containerFact{knownLen: int(arrLen), knownZeroInit: true, allElemsKnownNil: true, policy: pol, hasPolicy: !hardOnly})
 				}
 			}
 			if arrLen > 0 && isPtrOrMapType(containerElemType(newType)) {
@@ -1866,13 +1982,20 @@ func (f *funcFlow) applyRHSCompositeAndContainerInit(
 		return
 	}
 	if isNilExpr(f.info, r) {
-		out.setContainerFact(dstCID, nilContainerFactForType(dstPath.typ))
+		nf := nilContainerFactForType(dstPath.typ)
+		if !hardOnly {
+			pol := NewContainerPolicyState(OriginSet{})
+			ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+			nf.policy = pol
+			nf.hasPolicy = true
+		}
+		out.setContainerFact(dstCID, nf)
 		return
 	}
 	switch x := r.(type) {
 	case *ast.CallExpr:
 		if isBuiltinCall(f.info, x, "make") {
-			f.applyMakeContainerInit(dstPath, dstCID, x, out)
+			f.applyMakeContainerInit(dstPath, dstCID, x, out, hardOnly)
 			return
 		}
 		if isBuiltinCall(f.info, x, "append") && len(x.Args) >= 1 {
@@ -1885,7 +2008,12 @@ func (f *funcFlow) applyRHSCompositeAndContainerInit(
 			return
 		}
 		// Opaque call returning container: reset to entry baseline.
-		out.setContainerFact(dstCID, f.defaultContainerFactForType(dstPath.typ))
+		df := f.defaultContainerFactForType(dstPath.typ)
+		if !hardOnly {
+			df.policy = NewContainerPolicyState(OriginSet{})
+			df.hasPolicy = true
+		}
+		out.setContainerFact(dstCID, df)
 		return
 
 	case *ast.SliceExpr:
@@ -1905,7 +2033,12 @@ func (f *funcFlow) applyRHSCompositeAndContainerInit(
 				return
 			}
 		}
-		out.setContainerFact(dstCID, f.defaultContainerFactForType(dstPath.typ))
+		df := f.defaultContainerFactForType(dstPath.typ)
+		if !hardOnly {
+			df.policy = NewContainerPolicyState(OriginSet{})
+			df.hasPolicy = true
+		}
+		out.setContainerFact(dstCID, df)
 	}
 }
 
@@ -1929,9 +2062,17 @@ func (f *funcFlow) defaultContainerFactForType(t types.Type) containerFact {
 	return containerFact{knownLen: -1}
 }
 
-func (f *funcFlow) applyMakeContainerInit(dstPath canonPath, dstCID pathID, call *ast.CallExpr, out *flowState) {
+func (f *funcFlow) applyMakeContainerInit(dstPath canonPath, dstCID pathID, call *ast.CallExpr, out *flowState, hardOnly bool) {
+	emptyPol := NewContainerPolicyState(OriginSet{})
+	ApplyCompleteOverwriteTriggerD(&emptyPol, false, OriginSet{})
+	zeroPol := NewContainerPolicyState(OriginSet{})
+	if isPtrOrMapType(containerElemType(dstPath.typ)) {
+		ApplyCompleteOverwriteTriggerD(&zeroPol, true, OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, call.Pos()))
+	} else {
+		ApplyCompleteOverwriteTriggerD(&zeroPol, false, OriginSet{})
+	}
 	if isMapType(dstPath.typ) {
-		out.setContainerFact(dstCID, containerFact{allElemsHard: true, knownLen: -1})
+		out.setContainerFact(dstCID, containerFact{allElemsHard: true, knownLen: -1, policy: emptyPol, hasPolicy: !hardOnly})
 		return
 	}
 	if !isSliceType(dstPath.typ) || len(call.Args) < 2 {
@@ -1940,10 +2081,10 @@ func (f *funcFlow) applyMakeContainerInit(dstPath canonPath, dstCID pathID, call
 	if val, ok := intConstVal(f.info, call.Args[1]); ok {
 		if n, exact := constant.Int64Val(val); exact && n >= 0 {
 			if n == 0 {
-				out.setContainerFact(dstCID, containerFact{allElemsHard: true, knownLen: 0})
+				out.setContainerFact(dstCID, containerFact{allElemsHard: true, knownLen: 0, policy: emptyPol, hasPolicy: !hardOnly})
 				return
 			}
-			out.setContainerFact(dstCID, containerFact{knownLen: int(n), knownZeroInit: true, allElemsKnownNil: true})
+			out.setContainerFact(dstCID, containerFact{knownLen: int(n), knownZeroInit: true, allElemsKnownNil: true, policy: zeroPol, hasPolicy: !hardOnly})
 			f.paths.pathsInContainer(dstPath).forEach(func(pid pathID) {
 				ep := f.paths.pathOf(pid)
 				if len(ep.segs) == len(dstPath.segs)+1 && (ep.isPtr || ep.isMap) {
@@ -1953,7 +2094,7 @@ func (f *funcFlow) applyMakeContainerInit(dstPath canonPath, dstCID pathID, call
 			return
 		}
 	}
-	out.setContainerFact(dstCID, containerFact{knownLen: -1, knownZeroInit: true, allElemsKnownNil: true})
+	out.setContainerFact(dstCID, containerFact{knownLen: -1, knownZeroInit: true, allElemsKnownNil: true, policy: zeroPol, hasPolicy: !hardOnly})
 }
 
 func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit, preAssign flowState, out *flowState, hardOnly bool) {
@@ -1992,11 +2133,19 @@ func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit
 			}
 		}
 		if hasCID {
-			out.setContainerFact(dstCID, containerFact{
+			outFact := containerFact{
 				allElemsHard: allHard,
 				allElemsSoft: !allHard && allSoft && !hardOnly,
 				knownLen:     -1,
-			})
+			}
+			if !hardOnly {
+				pol, d, _ := f.evalContainerExprPolicy(cl, preAssign, outFact)
+				outFact.policy = pol
+				outFact.hasPolicy = true
+				outFact.exportedDepth = d
+				outFact.hasExportedDepth = true
+			}
+			out.setContainerFact(dstCID, outFact)
 		}
 		return
 	}
@@ -2103,7 +2252,7 @@ func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit
 		hasNilOrOmitted = false
 	}
 	if hasCID {
-		out.setContainerFact(dstCID, containerFact{
+		outFact := containerFact{
 			allElemsHard:     allHard,
 			allElemsSoft:     !allHard && allSoft && !hardOnly,
 			allElemsKnownNil: allKnownNil && totalLen > 0,
@@ -2111,7 +2260,15 @@ func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit
 			initConst:        initHard,
 			softInitConst:    initSoft,
 			knownZeroInit:    hasNilOrOmitted && !allHard && !allSoft,
-		})
+		}
+		if !hardOnly {
+			pol, d, _ := f.evalContainerExprPolicy(cl, preAssign, outFact)
+			outFact.policy = pol
+			outFact.hasPolicy = true
+			outFact.exportedDepth = d
+			outFact.hasExportedDepth = true
+		}
+		out.setContainerFact(dstCID, outFact)
 	}
 }
 
@@ -2151,11 +2308,32 @@ func (f *funcFlow) convertContainerFact(dstType types.Type, srcFact containerFac
 
 func (f *funcFlow) applyContainerConvInit(dstCID pathID, dstType types.Type, arg ast.Expr, preAssign flowState, out *flowState, hardOnly bool) {
 	if isNilExpr(f.info, arg) {
-		out.setContainerFact(dstCID, nilContainerFactForType(dstType))
+		nf := nilContainerFactForType(dstType)
+		if !hardOnly {
+			pol := NewContainerPolicyState(OriginSet{})
+			ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+			nf.policy = pol
+			nf.hasPolicy = true
+		}
+		out.setContainerFact(dstCID, nf)
 		return
 	}
 	srcFact := f.evalContainerExprFact(arg, preAssign, hardOnly)
-	out.setContainerFact(dstCID, f.convertContainerFact(dstType, srcFact, hardOnly))
+	convFact := f.convertContainerFact(dstType, srcFact, hardOnly)
+	if !hardOnly {
+		pol, d, _ := f.evalContainerExprPolicy(arg, preAssign, srcFact)
+		if convFact.knownLen < 0 || convFact.knownLen > MaxTrackedContainerSlots || srcFact.knownLen < 0 || srcFact.knownLen > MaxTrackedContainerSlots {
+			pol.UniversalFold()
+		}
+		if convFact.allElemsHard || convFact.knownLen == 0 {
+			ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+		}
+		convFact.policy = pol
+		convFact.hasPolicy = true
+		convFact.exportedDepth = d
+		convFact.hasExportedDepth = true
+	}
+	out.setContainerFact(dstCID, convFact)
 }
 
 // evalContainerExprFact computes the containerFact for any container-typed
@@ -2325,7 +2503,15 @@ func (f *funcFlow) evalContainerExprFact(expr ast.Expr, preState flowState, hard
 }
 
 func (f *funcFlow) applyResliceContainerInit(dstCID pathID, sl *ast.SliceExpr, preAssign flowState, out *flowState, hardOnly bool) {
-	out.setContainerFact(dstCID, f.evalResliceContainerFact(sl, preAssign, hardOnly))
+	rf := f.evalResliceContainerFact(sl, preAssign, hardOnly)
+	if !hardOnly {
+		pol, d, _ := f.evalContainerExprPolicy(sl, preAssign, rf)
+		rf.policy = pol
+		rf.hasPolicy = true
+		rf.exportedDepth = d
+		rf.hasExportedDepth = true
+	}
+	out.setContainerFact(dstCID, rf)
 }
 
 func (f *funcFlow) evalResliceContainerFact(sl *ast.SliceExpr, preAssign flowState, hardOnly bool) containerFact {
@@ -2446,7 +2632,16 @@ func (f *funcFlow) evalResliceContainerFact(sl *ast.SliceExpr, preAssign flowSta
 }
 
 func (f *funcFlow) applyAppendContainerInit(_ canonPath, dstCID pathID, call *ast.CallExpr, preAssign flowState, out *flowState, ec *evalCtx) {
-	out.setContainerFact(dstCID, f.evalAppendContainerFact(call, preAssign, ec != nil && ec.hardOnly))
+	hardOnly := ec != nil && ec.hardOnly
+	af := f.evalAppendContainerFact(call, preAssign, hardOnly)
+	if !hardOnly {
+		pol, d, _ := f.evalContainerExprPolicy(call, preAssign, af)
+		af.policy = pol
+		af.hasPolicy = true
+		af.exportedDepth = d
+		af.hasExportedDepth = true
+	}
+	out.setContainerFact(dstCID, af)
 }
 
 func (f *funcFlow) evalAppendContainerFact(call *ast.CallExpr, preAssign flowState, hardOnly bool) containerFact {
@@ -2586,6 +2781,12 @@ func (f *funcFlow) applyContainerElementWrite(
 		}
 	}
 
+	var rhsSlot SlotState
+	if !hardOnly && rhs != nil {
+		rps := f.evalExprPolicy(rhs, rhs.Pos(), preAssign, nil, g1b)
+		rhsSlot = rps.slot
+	}
+
 	applyDirectElemFact := func(targetCID pathID) {
 		fact := f.getContainerFact(*out, targetCID).clone()
 		preAllNonNil := fact.allElemsHard || fact.allElemsSoft
@@ -2601,6 +2802,16 @@ func (f *funcFlow) applyContainerElementWrite(
 				fact.allElemsSoft = false
 			} else if !hardOnly && !fact.allElemsHard && preAllNonNil {
 				fact.allElemsSoft = true
+			}
+			if !hardOnly {
+				pol := f.effectiveContainerPolicy(targetCID, *out).Clone()
+				if fact.allElemsHard {
+					ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+				} else if !g1b {
+					pol.ElemOverflow = pol.ElemOverflow.Join(rhsSlot)
+				}
+				fact.policy = pol
+				fact.hasPolicy = true
 			}
 			out.setContainerFact(targetCID, fact)
 			return
@@ -2633,12 +2844,42 @@ func (f *funcFlow) applyContainerElementWrite(
 			}
 			if isLitNil {
 				fact.knownZeroInit = true
+				if cIdx < MaxTrackedContainerSlots {
+					fact.overwrittenConst &^= uint16(1) << uint(cIdx)
+				}
+			} else if fact.knownLen > 0 && fact.knownLen <= MaxTrackedContainerSlots && cIdx < fact.knownLen {
+				fact.overwrittenConst |= uint16(1) << uint(cIdx)
 			}
 			fact.promoteIfComplete()
+			if !hardOnly {
+				pol := f.effectiveContainerPolicy(targetCID, *out).Clone()
+				if fact.knownLen > 0 && fact.knownLen <= MaxTrackedContainerSlots && cIdx < fact.knownLen {
+					slotVal := rhsSlot
+					if g1b {
+						slotVal = DefaultElemSlotState()
+					}
+					pol.SetConstSlot(cIdx, slotVal)
+					fullMask := (uint16(1) << uint(fact.knownLen)) - 1
+					if fact.overwrittenConst == fullMask {
+						ApplyAllConstSlotsOverwritten(&pol)
+						fact.knownZeroInit = false
+						fact.branchMergeLine = 0
+						fact.branchMergePos = token.NoPos
+					}
+				} else if !g1b {
+					pol.ElemOverflow = pol.ElemOverflow.Join(rhsSlot)
+				}
+				if fact.allElemsHard {
+					ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+				}
+				fact.policy = pol
+				fact.hasPolicy = true
+			}
 			out.setContainerFact(targetCID, fact)
 			return
 		}
 		// Non-constant index write xs[j] = rhs.
+		fact.overwrittenConst = 0
 		if !g1a {
 			fact.allElemsHard = false
 			fact.initConst = bitSet{}
@@ -2651,6 +2892,16 @@ func (f *funcFlow) applyContainerElementWrite(
 		}
 		if isLitNil {
 			fact.knownZeroInit = true
+		}
+		if !hardOnly {
+			pol := f.effectiveContainerPolicy(targetCID, *out).Clone()
+			if fact.allElemsHard {
+				ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+			} else if !g1b {
+				pol.ElemOverflow = pol.ElemOverflow.Join(rhsSlot)
+			}
+			fact.policy = pol
+			fact.hasPolicy = true
 		}
 		out.setContainerFact(targetCID, fact)
 	}
@@ -2741,6 +2992,25 @@ func (f *funcFlow) applyContainerElementWrite(
 			if isLitNil && !otherP.isMap {
 				of.knownZeroInit = true
 			}
+			of.overwrittenConst = 0
+			if !hardOnly {
+				_, sitePos := activeSiteNode(ec)
+				pol := f.effectiveContainerPolicy(otherCID, *out).Clone()
+				if !g1b {
+					pol.ElemOverflow = pol.ElemOverflow.Join(rhsSlot)
+				}
+				if !of.allElemsHard {
+					pol.Tier4Imprecision = pol.Tier4Imprecision.Join(Tier4Imprecision{
+						Present:       true,
+						Kind:          ContainerImprecisionAliasingWrite,
+						Line:          f.lineOf(sitePos),
+						Pos:           sitePos,
+						ContainerDisp: otherP.display,
+					})
+				}
+				of.policy = pol
+				of.hasPolicy = true
+			}
 			out.setContainerFact(otherCID, of)
 			// Invalidate per-index/per-key paths on otherP:
 			// Maps keep distinct-constant key exemption; slices NEVER exempt
@@ -2818,6 +3088,26 @@ func (f *funcFlow) applyBuiltinCopy(call *ast.CallExpr, state *flowState, ec *ev
 				}
 			}
 			df.knownZeroInit = (df.knownZeroInit || srcFact.knownZeroInit) && !allHard && !allSoft
+			df.overwrittenConst = 0
+			if fullCopy {
+				df.knownZeroInit = srcFact.knownZeroInit && !allHard && !allSoft
+			}
+			if !hardOnly {
+				srcPol, _, _ := f.evalContainerExprPolicy(call.Args[1], *state, srcFact)
+				dstPol := f.effectiveContainerPolicy(cid, *state).Clone()
+				ApplyFullCopyTriggerB(&dstPol, srcPol, fullCopy)
+				if !df.allElemsHard {
+					dstPol.Tier4Imprecision = dstPol.Tier4Imprecision.Join(Tier4Imprecision{
+						Present:       true,
+						Kind:          ContainerImprecisionMutatingCall,
+						Line:          f.lineOf(call.Pos()),
+						Pos:           call.Pos(),
+						ContainerDisp: targetP.display,
+					})
+				}
+				df.policy = dstPol
+				df.hasPolicy = true
+			}
 			state.setContainerFact(cid, df)
 		}
 
@@ -2849,6 +3139,19 @@ func (f *funcFlow) applyBuiltinCopy(call *ast.CallExpr, state *flowState, ec *ev
 				}
 			} else {
 				f.mayAliasInvalidatePaths(state, directElems, nil, ec)
+				if !hardOnly && !fullCopy {
+					if cid, okC := f.containers.lookup(targetP); okC {
+						effSlot := f.effectiveContainerPolicy(cid, *state).EffectiveSlotState()
+						if effSlot.LocalNilEv {
+							directElems.forEach(func(pid pathID) {
+								ps := f.effectivePathPolicy(pid, *state)
+								ps.slot = ps.slot.Join(effSlot)
+								ps.hasSlot = true
+								state.setPathPolicy(pid, ps)
+							})
+						}
+					}
+				}
 			}
 		}
 	}
@@ -3024,15 +3327,37 @@ func (f *funcFlow) applyRow3AddrTarget(tp canonPath, state *flowState, ec *evalC
 	f.killPathPrefix(state, tp, ec)
 
 	// Clear any containers at or beneath tp (e.g. &xs, s.cfg.Reset() with s.cfg.Items, s.m.Reset()).
+	siteNode, sitePos := activeSiteNode(ec)
+	if !hardOnly {
+		f.onIndirectDowngradePrefix(state, tp, true, siteNode, sitePos, ec)
+	}
 	for cidIdx, cp := range f.containers.paths {
 		if cp.hasPrefix(tp) {
 			cid := pathID(cidIdx)
 			f.clearContainerAllElems(state, cid)
+			if !hardOnly {
+				cf := f.getContainerFact(*state, cid).clone()
+				cf.knownZeroInit = false
+				pol := f.effectiveContainerPolicy(cid, *state).Clone()
+				ApplyOpaqueTargetTriggerC(&pol, ContainerImprecisionMutatingCall, sitePos, f.lineOf(sitePos), cp.display)
+				cf.policy = pol
+				cf.hasPolicy = true
+				state.setContainerFact(cid, cf)
+			}
 			f.killPaths(state, f.paths.pathsInContainer(cp), ec)
 			if cp.isMap && f.cMeta != nil {
 				for otherIdx := range len(f.containers.paths) {
 					if otherCID := pathID(otherIdx); otherCID != cid && f.derivedBacking(cid, otherCID) {
 						f.clearContainerAllElems(state, otherCID)
+						if !hardOnly {
+							otherCP := f.containers.pathOf(otherCID)
+							ocf := f.getContainerFact(*state, otherCID).clone()
+							opol := f.effectiveContainerPolicy(otherCID, *state).Clone()
+							ApplyOpaqueTargetTriggerC(&opol, ContainerImprecisionMutatingCall, sitePos, f.lineOf(sitePos), otherCP.display)
+							ocf.policy = opol
+							ocf.hasPolicy = true
+							state.setContainerFact(otherCID, ocf)
+						}
 					}
 				}
 			}
@@ -3058,14 +3383,48 @@ func (f *funcFlow) applyRow3AddrTarget(tp canonPath, state *flowState, ec *evalC
 						fact.initConst.clear(pathID(cIdx))
 						fact.softInitConst.clear(pathID(cIdx))
 					}
+					if fact.knownLen > 0 && fact.knownLen <= MaxTrackedContainerSlots && cIdx < fact.knownLen {
+						fact.overwrittenConst |= uint16(1) << uint(cIdx)
+					}
 				} else {
 					fact.initConst = bitSet{}
 					fact.softInitConst = bitSet{}
+					fact.overwrittenConst = 0
+				}
+				if !hardOnly {
+					pol := f.effectiveContainerPolicy(cid, *state).Clone()
+					cp := f.containers.pathOf(cid)
+					if isConst && cIdx >= 0 && cIdx < MaxTrackedContainerSlots {
+						pol.ElemSlots[cIdx] = DowngradeLocalNil(pol.SlotAt(cIdx))
+						pol.ElemSlotSet |= uint16(1) << uint(cIdx)
+						if fact.knownLen > 0 && fact.knownLen <= MaxTrackedContainerSlots && fact.overwrittenConst == (uint16(1)<<uint(fact.knownLen))-1 {
+							ApplyAllConstSlotsOverwritten(&pol)
+							fact.knownZeroInit = false
+						}
+					} else {
+						pol.Tier4Imprecision = pol.Tier4Imprecision.Join(Tier4Imprecision{
+							Present:       true,
+							Kind:          ContainerImprecisionMutatingCall,
+							Line:          f.lineOf(sitePos),
+							Pos:           sitePos,
+							ContainerDisp: cp.display,
+						})
+					}
+					fact.policy = pol
+					fact.hasPolicy = true
 				}
 				state.setContainerFact(cid, fact)
 			}
 
-			siblings := f.paths.pathsInContainerExcludingConstKey(parent, constKey, false)
+			var siblings bitSet
+			f.paths.pathsInContainer(parent).forEach(func(pid pathID) {
+				ep := f.paths.pathOf(pid)
+				tSeg := ep.segs[len(parent.segs)]
+				if constKey != "" && tSeg.kind == pathSegConstIdx {
+					return
+				}
+				siblings.set(pid)
+			})
 			siblings.andNot(f.paths.pathsDependingOnPrefix(tp))
 			f.mayAliasInvalidatePaths(state, siblings, nil, ec)
 
@@ -3196,6 +3555,9 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 				state.clearKnownNilForNonTargetingCall(pid, hardOnly)
 			})
 			markKilled(subs)
+			if !hardOnly {
+				f.onMayAliasInvalidatePolicy(state, subs, nil, call, call.Pos(), ec)
+			}
 		}
 		// Paths using a sub-path of prefix as a map key / slice index (e.g. m[req.ID]
 		// across req.rotate()) are invalidated because the key field may have changed.
@@ -3205,12 +3567,24 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 			keyDeps.clear(selfPID)
 		}
 		if !keyDeps.isEmpty() {
+			if !hardOnly {
+				f.onMayAliasInvalidatePolicy(state, keyDeps, nil, call, call.Pos(), ec)
+			}
 			f.killPaths(state, keyDeps, ec)
 		}
 		for cidIdx, cp := range f.containers.paths {
 			if cp.hasStrictPrefix(prefix) || (prefix.isMap && cp.equal(prefix)) {
 				cid := pathID(cidIdx)
 				f.clearContainerAllElems(state, cid)
+				if !hardOnly {
+					cf := f.getContainerFact(*state, cid).clone()
+					cf.knownZeroInit = false
+					pol := f.effectiveContainerPolicy(cid, *state).Clone()
+					ApplyOpaqueTargetTriggerC(&pol, ContainerImprecisionMutatingCall, call.Pos(), f.lineOf(call.Pos()), cp.display)
+					cf.policy = pol
+					cf.hasPolicy = true
+					state.setContainerFact(cid, cf)
+				}
 				state.inBounds.andNot(f.paths.pathsInContainer(cp))
 			}
 		}
@@ -3224,6 +3598,14 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 				if otherCID != cid && f.derivedBacking(cid, otherCID) {
 					f.clearContainerAllElems(state, otherCID)
 					otherMap := f.containers.pathOf(otherCID)
+					if !hardOnly {
+						ocf := f.getContainerFact(*state, otherCID).clone()
+						opol := f.effectiveContainerPolicy(otherCID, *state).Clone()
+						ApplyOpaqueTargetTriggerC(&opol, ContainerImprecisionMutatingCall, call.Pos(), f.lineOf(call.Pos()), otherMap.display)
+						ocf.policy = opol
+						ocf.hasPolicy = true
+						state.setContainerFact(otherCID, ocf)
+					}
 					otherSubs := f.paths.pathsInContainer(otherMap)
 					if !otherSubs.isEmpty() {
 						state.demoteEscapedProven(otherSubs, hardOnly)
@@ -3233,6 +3615,9 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 							state.clearKnownNilForNonTargetingCall(pid, hardOnly)
 						})
 						markKilled(otherSubs)
+						if !hardOnly {
+							f.onMayAliasInvalidatePolicy(state, otherSubs, nil, call, call.Pos(), ec)
+						}
 					}
 				}
 			}
@@ -3243,6 +3628,16 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 		demoteOneSliceContainer := func(cp canonPath, cid pathID) {
 			retainHeader := f.isUnescapedLocalHeader(cp)
 			f.demoteContainer(state, cid, hardOnly, retainHeader)
+			if !hardOnly {
+				cf := f.getContainerFact(*state, cid).clone()
+				cf.knownZeroInit = false
+				cf.overwrittenConst = 0
+				pol := f.effectiveContainerPolicy(cid, *state).Clone()
+				ApplyOpaqueTargetTriggerC(&pol, ContainerImprecisionMutatingCall, call.Pos(), f.lineOf(call.Pos()), cp.display)
+				cf.policy = pol
+				cf.hasPolicy = true
+				state.setContainerFact(cid, cf)
+			}
 			if !retainHeader && isSliceType(cp.typ) {
 				demoteAliasesInMap(&state.sliceAliases, singleBit(cid), linkT)
 			}
@@ -3264,6 +3659,9 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 					state.clearKnownNilForNonTargetingCall(pid, hardOnly)
 				})
 				markKilled(elems)
+				if !hardOnly {
+					f.onMayAliasInvalidatePolicy(state, elems, nil, call, call.Pos(), ec)
+				}
 			}
 		}
 
@@ -3369,9 +3767,18 @@ func (f *funcFlow) applyPkgTargetedPath(tp canonPath, state *flowState, ec *eval
 	if tp.root == nil || state == nil || !state.reachable {
 		return
 	}
+	hardOnly := ec != nil && ec.hardOnly
+	siteNode, sitePos := activeSiteNode(ec)
+	if ec != nil && ec.curCall != nil {
+		siteNode = ec.curCall
+		sitePos = ec.curCall.Pos()
+	}
 	killTargets := func(pids bitSet) {
 		if pids.isEmpty() {
 			return
+		}
+		if !hardOnly {
+			f.onMayAliasInvalidatePolicy(state, pids, nil, siteNode, sitePos, ec)
 		}
 		state.demoteAliases(pids, linkT)
 		state.nonNil.andNot(pids)
@@ -3413,6 +3820,15 @@ func (f *funcFlow) applyPkgTargetedPath(tp canonPath, state *flowState, ec *eval
 		}
 		cid := pathID(cidIdx)
 		f.clearContainerAllElems(state, cid)
+		if !hardOnly {
+			cf := f.getContainerFact(*state, cid).clone()
+			cf.knownZeroInit = false
+			pol := f.effectiveContainerPolicy(cid, *state).Clone()
+			ApplyOpaqueTargetTriggerC(&pol, ContainerImprecisionMutatingCall, sitePos, f.lineOf(sitePos), cp.display)
+			cf.policy = pol
+			cf.hasPolicy = true
+			state.setContainerFact(cid, cf)
+		}
 		state.inBounds.andNot(f.paths.pathsInContainer(cp))
 		if !cp.isMap {
 			continue
@@ -3421,7 +3837,16 @@ func (f *funcFlow) applyPkgTargetedPath(tp canonPath, state *flowState, ec *eval
 			otherCID := pathID(otherIdx)
 			if otherCID != cid && f.derivedBacking(cid, otherCID) {
 				f.clearContainerAllElems(state, otherCID)
-				killTargets(f.paths.pathsInContainer(f.containers.pathOf(otherCID)))
+				otherP := f.containers.pathOf(otherCID)
+				if !hardOnly {
+					ocf := f.getContainerFact(*state, otherCID).clone()
+					opol := f.effectiveContainerPolicy(otherCID, *state).Clone()
+					ApplyOpaqueTargetTriggerC(&opol, ContainerImprecisionMutatingCall, sitePos, f.lineOf(sitePos), otherP.display)
+					ocf.policy = opol
+					ocf.hasPolicy = true
+					state.setContainerFact(otherCID, ocf)
+				}
+				killTargets(f.paths.pathsInContainer(otherP))
 			}
 		}
 	}
@@ -3709,6 +4134,31 @@ func (f *funcFlow) applyNonFreshAppendToOtherContainers(call *ast.CallExpr, preA
 			if hasLitNil {
 				of.knownZeroInit = true
 			}
+			of.overwrittenConst = 0
+			if !hardOnly {
+				pol := f.effectiveContainerPolicy(otherCID, *out).Clone()
+				if call.Ellipsis.IsValid() && len(call.Args) == 2 {
+					argPol, _, _ := f.evalContainerExprPolicy(call.Args[1], preAssign, f.evalContainerExprFact(call.Args[1], preAssign, false))
+					pol.ElemOverflow = pol.ElemOverflow.Join(argPol.EffectiveSlotState())
+				} else {
+					for _, arg := range call.Args[1:] {
+						g := f.isGuaranteedNonNilRHS(arg, preAssign, false)
+						rps := f.evalExprPolicy(arg, arg.Pos(), preAssign, nil, g)
+						pol.ElemOverflow = pol.ElemOverflow.Join(rps.slot)
+					}
+				}
+				if !of.allElemsHard {
+					pol.Tier4Imprecision = pol.Tier4Imprecision.Join(Tier4Imprecision{
+						Present:       true,
+						Kind:          ContainerImprecisionMutatingCall,
+						Line:          f.lineOf(call.Pos()),
+						Pos:           call.Pos(),
+						ContainerDisp: otherP.display,
+					})
+				}
+				of.policy = pol
+				of.hasPolicy = true
+			}
 			out.setContainerFact(otherCID, of)
 			affected := f.paths.pathsInContainer(otherP)
 			if fakeGuaranteed != nil {
@@ -3743,6 +4193,10 @@ func (f *funcFlow) applyNonFreshAppendToOtherContainers(call *ast.CallExpr, preA
 // sub-paths, and removes target from must-equal alias classes.
 func (f *funcFlow) demoteErrorsAsTarget(state *flowState, pid pathID, ec *evalCtx) {
 	hardOnly := ec != nil && ec.hardOnly
+	if !hardOnly {
+		_, callPos := activeSiteNode(ec)
+		f.onErrorsAsCallPolicy(state, pid, callPos, ec)
+	}
 	state.demoteOnErrorsAs(pid, hardOnly)
 	if ec != nil && ec.killedPaths != nil {
 		ec.killedPaths.set(pid)

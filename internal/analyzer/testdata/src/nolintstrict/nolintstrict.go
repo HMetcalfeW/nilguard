@@ -8,7 +8,7 @@ type S struct {
 // fileLevelNotHonored verifies that a top-of-file //nolint:nilguard above
 // package does not suppress diagnostics in functions.
 func fileLevelNotHonored(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // inlineVariants exercises accepted inline //nolint:nilguard forms.
@@ -24,10 +24,10 @@ func inlineVariants(a, b, c, d, e *S) {
 // of a pointer does not hide subsequent unannotated uses of the same pointer.
 func inlineSamePointerDoesNotHideLaterUse(p, q *S) {
 	_ = p.X //nolint:nilguard
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	//nolint:nilguard
 	_ = q.X
-	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
 // lineAboveStandalone verifies that a standalone //nolint:nilguard on line-1
@@ -35,14 +35,14 @@ func inlineSamePointerDoesNotHideLaterUse(p, q *S) {
 func lineAboveStandalone(p, q *S) {
 	//nolint:nilguard // caller guarantees non-nil
 	_ = p.X
-	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
 // inlineDoesNotBleedToNextLine verifies that an inline comment on line N does
 // not suppress line N+1.
 func inlineDoesNotBleedToNextLine(p, q *S) {
 	_ = p.X //nolint:nilguard
-	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
 // blankLineBreaksStandalone verifies that a blank line stops a standalone
@@ -50,7 +50,7 @@ func inlineDoesNotBleedToNextLine(p, q *S) {
 func blankLineBreaksStandalone(p *S) {
 	//nolint:nilguard
 
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 //nolint:nilguard // contract enforced by caller
@@ -86,7 +86,7 @@ func funcDeclTrailingBlockComment(p *S) {
 //nolint:nilguard
 
 func funcDeclBlankLineNotSuppressed(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 func funcLitSuppressed() {
@@ -119,18 +119,18 @@ func funcLitSuppressed() {
 func funcLitInlineDoesNotBleed(p *S) {
 	_ = p.X //nolint:nilguard
 	fn := func(q *S) {
-		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}
 	_ = fn
 }
 
 // rejectedDirectives verifies that non-matching comments do not suppress diagnostics.
 func rejectedDirectives(a, b, c, d, e, f, g *S) {
-	_ = a.X //nolint // want "pointer \"a\" is used in this function but never nil-checked"
-	_ = b.X //nolint // nilguard // want "pointer \"b\" is used in this function but never nil-checked"
-	_ = c.X //nolint:nilguardx // want "pointer \"c\" is used in this function but never nil-checked"
-	_ = d.X // see nolint:nilguard // want "pointer \"d\" is used in this function but never nil-checked"
-	_ = e.X //nolint:foo // nilguard in reason // want "pointer \"e\" is used in this function but never nil-checked"
-	_ = f.X /* nolint:nilguard */ // want "pointer \"f\" is used in this function but never nil-checked"
-	_ = g.X //nolint:errcheck nilguard // want "pointer \"g\" is used in this function but never nil-checked"
+	_ = a.X //nolint // want "unguarded use of (pointer|non-stable expression) \"a\""
+	_ = b.X //nolint // nilguard // want "unguarded use of (pointer|non-stable expression) \"b\""
+	_ = c.X //nolint:nilguardx // want "unguarded use of (pointer|non-stable expression) \"c\""
+	_ = d.X // see nolint:nilguard // want "unguarded use of (pointer|non-stable expression) \"d\""
+	_ = e.X //nolint:foo // nilguard in reason // want "unguarded use of (pointer|non-stable expression) \"e\""
+	_ = f.X /* nolint:nilguard */ // want "unguarded use of (pointer|non-stable expression) \"f\""
+	_ = g.X //nolint:errcheck nilguard // want "unguarded use of (pointer|non-stable expression) \"g\""
 }

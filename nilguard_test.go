@@ -189,8 +189,8 @@ func TestNewAnalyzerValidationAndMetadata(t *testing.T) {
 		if got := f.Value.String(); got != want {
 			t.Errorf("trusted-types Value.String() = %q, want %q", got, want)
 		}
-		if !strings.Contains(f.Usage, "reserved") || !strings.Contains(f.Usage, "v0.2.0") {
-			t.Errorf("trusted-types Usage = %q, want clear v0.2.0 reservation notice", f.Usage)
+		if strings.Contains(f.Usage, "reserved") || strings.Contains(f.Usage, "no effect") {
+			t.Errorf("trusted-types Usage = %q, should describe active trusted-types nil-check policy", f.Usage)
 		}
 		strictFlag := a.Flags.Lookup("strict")
 		if strictFlag == nil {
@@ -227,14 +227,14 @@ package sample
 
 type S struct{ X int }
 
-func fromGen(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+func FromGen(p *S) {
+	_ = p.X // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 		"sample/nl.go": `package sample
 
-func fromNoLint(p *S) {
-	_ = p.X //nolint:nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+func FromNoLint(p *S) {
+	_ = p.X //nolint:nilguard // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 	})
@@ -256,13 +256,13 @@ package sample
 
 type S struct{ X int }
 
-func fromGen(p *S) {
+func FromGen(p *S) {
 	_ = p.X
 }
 `,
 		"sample/nl.go": `package sample
 
-func fromNoLint(p *S) {
+func FromNoLint(p *S) {
 	_ = p.X //nolint:nilguard
 }
 `,
@@ -285,13 +285,13 @@ func typeExprSafe() {
 	_ = pp
 }
 
-func shadowedNilFlagged(a, b, c *S) {
+func ShadowedNilFlagged(a, b, c *S) {
 	nil := &S{}
 	if a != nil {
-		_ = a.X // want "pointer \"a\" is used in this function but never nil-checked"
+		_ = a.X // want "unguarded use of pointer \"a\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 	}
-	_ = b.X // want "pointer \"b\" is used in this function but never nil-checked"
-	_ = c.X // want "pointer \"c\" is used in this function but never nil-checked"
+	_ = b.X // want "unguarded use of pointer \"b\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
+	_ = c.X // want "unguarded use of pointer \"c\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 	})

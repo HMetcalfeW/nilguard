@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
-	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -17,29 +16,25 @@ import (
 
 func TestNilguard(t *testing.T) {
 	testdata := analysistest.TestData()
-	pkgs := []string{"ok", "bad", "nolint", "bugs", "generated", "nolintstrict", "flow1ok", "flow1bad"}
+	allPkgs := []string{"ok", "bad", "nolint", "bugs", "generated", "nolintstrict", "flow1ok", "flow1bad"}
 
 	cases := []struct {
 		name string
 		a    *analysis.Analyzer
+		pkgs []string
 	}{
-		{name: "strict=false", a: Analyzer},
-		{name: "strict=true", a: NewAnalyzer(Config{Strict: true})},
+		{name: "strict=false", a: Analyzer, pkgs: []string{"ok", "flow1ok"}},
+		{name: "strict=true", a: NewAnalyzer(Config{Strict: true}), pkgs: allPkgs},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			results := analysistest.Run(t, testdata, tc.a, pkgs...)
+			results := analysistest.Run(t, testdata, tc.a, tc.pkgs...)
 			for _, res := range results {
 				for _, d := range res.Diagnostics {
-					wantCat := CategoryUnguardedPointer
-					switch {
-					case strings.Contains(d.Message, "may not cover"):
-						wantCat = CategoryIncompleteGuard
-					case strings.Contains(d.Message, "map ") && strings.Contains(d.Message, "is written to"):
-						wantCat = CategoryNilMapWrite
-					case strings.Contains(d.Message, "path ") && strings.Contains(d.Message, "never nil-checked"):
-						wantCat = CategoryUnguardedPath
+					wantCat, ok := inferCategoryFromMessagePattern(d.Message)
+					if !ok {
+						wantCat = CategoryUnguardedPointer
 					}
 					if d.Category != wantCat {
 						t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, wantCat)
@@ -95,7 +90,7 @@ package genpkg
 
 type S struct{ X int }
 
-func f(p *S) {
+func F(p *S) {
 	_ = p.X
 }
 `,
@@ -107,8 +102,8 @@ package genpkg
 
 type S struct{ X int }
 
-func f(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+func F(p *S) {
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 `,
 	}
@@ -165,7 +160,7 @@ package cgopkg
 
 type S struct{ X int }
 
-func fromMockgen(p *S) {
+func FromMockgen(p *S) {
 	_ = p.X
 }
 `, parser.ParseComments)
@@ -180,7 +175,7 @@ func fromMockgen(p *S) {
 
 package cgopkg
 
-func fromCgoGoTypes(p *S) {
+func FromCgoGoTypes(p *S) {
 	_ = p.X
 }
 `, parser.ParseComments)
@@ -195,22 +190,22 @@ func fromCgoGoTypes(p *S) {
 
 package cgopkg
 
-func cgoGlueBeforeLine(p *S) {
+func CgoGlueBeforeLine(p *S) {
 	_ = p.X
 }
 
 //line foo.go:10
-func handwrittenInCgo(p *S) {
+func HandwrittenInCgo(p *S) {
 	_ = p.X
 }
 
 //line foo.cgo2.go:20
-func cgo2Mapped(p *S) {
+func Cgo2Mapped(p *S) {
 	_ = p.X
 }
 
 //line cgo-generated-wrappers:30
-func cgoWrapperMapped(p *S) {
+func CgoWrapperMapped(p *S) {
 	_ = p.X
 }
 `, parser.ParseComments)
@@ -315,12 +310,12 @@ func _cgoCheckPointer(any, any) {}
 func _Cfunc_free(*CData) {}
 
 //line bindings.go:10
-func generatedBinding(p *S) {
+func GeneratedBinding(p *S) {
 	_ = p.X
 }
 
 //line bindings.go:20
-func generatedGuardedCgo(p *S) {
+func GeneratedGuardedCgo(p *S) {
 	if p != nil {
 		func() {
 			_cgo0 := p.ptr
@@ -441,7 +436,7 @@ func cGlobalStdout() {
 }
 
 //line real.go:70
-func unguardedCall(h *Handle) {
+func UnguardedCall(h *Handle) {
 	func() {
 		_cgo0 := h.ptr
 		_cgoCheckPointer(_cgo0, nil)
@@ -450,7 +445,7 @@ func unguardedCall(h *Handle) {
 }
 
 //line real.go:80
-func unguardedDefer(h *Handle) {
+func UnguardedDefer(h *Handle) {
 	defer func() func() {
 		_cgo0 := h.ptr
 		_cgoCheckPointer(_cgo0, nil)
@@ -461,7 +456,7 @@ func unguardedDefer(h *Handle) {
 }
 
 //line real.go:95
-func singleCallUserClosureStillFlagged(h *Handle) {
+func SingleCallUserClosureStillFlagged(h *Handle) {
 	go func() {
 		func() {
 			_cgo0 := h.ptr
@@ -472,7 +467,7 @@ func singleCallUserClosureStillFlagged(h *Handle) {
 }
 
 //line real.go:110
-func singleCallUserClosureNoLint(h *Handle) {
+func SingleCallUserClosureNoLint(h *Handle) {
 	//nolint:nilguard // caller contract
 	go func() {
 		func() {
@@ -572,33 +567,34 @@ func TestDisableNoLintConfig(t *testing.T) {
 type S struct{ X, Y int }
 
 //nolint:nilguard // caller contract
-func declSuppressed(p *S) {
+func DeclSuppressed(p *S) {
 	_ = p.X
 	go func() {
 		_ = p.X
 	}()
 }
 
-func lineSuppressed(a, b *S) {
+func LineSuppressed(a, b *S) {
 	_ = a.X //nolint:nilguard
 	//nolint:nilguard
 	_ = b.X
 	//nolint:nilguard
-	fn := func(c *S) {
+	fn := func() {
+		var c *S
 		_ = c.X
 	}
 	_ = fn
 }
 
-func samePointerFirstSuppressed(p *S) {
+func SamePointerFirstSuppressed(p *S) {
 	_ = p.X //nolint:nilguard
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func samePointerBroadNoLint(p, q *S) {
-	_ = p.X //nolint // want "pointer \"p\" is used in this function but never nil-checked"
+func SamePointerBroadNoLint(p, q *S) {
+	_ = p.X //nolint // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = p.Y
-	_ = q.X //nolint:all // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X //nolint:all // want "unguarded use of (pointer|non-stable expression) \"q\""
 	_ = q.Y
 }
 `
@@ -607,34 +603,35 @@ func samePointerBroadNoLint(p, q *S) {
 type S struct{ X, Y int }
 
 //nolint:nilguard // caller contract
-func declSuppressed(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+func DeclSuppressed(p *S) {
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	go func() {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}()
 }
 
-func lineSuppressed(a, b *S) {
-	_ = a.X + a.Y //nolint:nilguard // want "pointer \"a\" is used in this function but never nil-checked"
+func LineSuppressed(a, b *S) {
+	_ = a.X + a.Y //nolint:nilguard // want "unguarded use of (pointer|non-stable expression) \"a\""
 	//nolint:nilguard
-	_ = b.X // want "pointer \"b\" is used in this function but never nil-checked"
+	_ = b.X // want "unguarded use of (pointer|non-stable expression) \"b\""
 	//nolint:nilguard
-	fn := func(c *S) {
-		_ = c.X // want "pointer \"c\" is used in this function but never nil-checked"
+	fn := func() {
+		var c *S
+		_ = c.X // want "unguarded use of (pointer|non-stable expression) \"c\""
 	}
 	_ = fn
 }
 
-func samePointerFirstSuppressed(p *S) {
-	_ = p.X //nolint:nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+func SamePointerFirstSuppressed(p *S) {
+	_ = p.X //nolint:nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func samePointerBroadNoLint(p, q *S) {
-	_ = p.X //nolint // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = q.X //nolint:all // want "pointer \"q\" is used in this function but never nil-checked"
-	_ = q.Y // want "pointer \"q\" is used in this function but never nil-checked"
+func SamePointerBroadNoLint(p, q *S) {
+	_ = p.X //nolint // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = q.X //nolint:all // want "unguarded use of (pointer|non-stable expression) \"q\""
+	_ = q.Y // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 `
 
@@ -684,37 +681,37 @@ func TestDisableNoLintPluginPermissiveSyntax(t *testing.T) {
 
 type S struct{ X, Y int }
 
-func spaceAfterColon(p *S) {
-	_ = p.X //nolint: nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+func SpaceAfterColon(p *S) {
+	_ = p.X //nolint: nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func trailingComma(p *S) {
-	_ = p.X //nolint:nilguard, // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+func TrailingComma(p *S) {
+	_ = p.X //nolint:nilguard, // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func leadingComma(p *S) {
-	_ = p.X //nolint:,nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+func LeadingComma(p *S) {
+	_ = p.X //nolint:,nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func emptyMiddleItem(p *S) {
-	_ = p.X //nolint:errcheck, , nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+func EmptyMiddleItem(p *S) {
+	_ = p.X //nolint:errcheck, , nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func malformedSiblingItem(p *S) {
-	_ = p.X //nolint:errcheck because foo, nilguard // want "pointer \"p\" is used in this function but never nil-checked"
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+func MalformedSiblingItem(p *S) {
+	_ = p.X //nolint:errcheck because foo, nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func nonMatchingDirectivesDoNotDuplicate(p, q, r *S) {
-	_ = p.X //nolint:errcheck // nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+func NonMatchingDirectivesDoNotDuplicate(p, q, r *S) {
+	_ = p.X //nolint:errcheck // nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = p.Y
-	_ = q.X //nolint:nilguard (reason) // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X //nolint:nilguard (reason) // want "unguarded use of (pointer|non-stable expression) \"q\""
 	_ = q.Y
-	_ = r.X //NOLINT:NILGUARD // want "pointer \"r\" is used in this function but never nil-checked"
+	_ = r.X //NOLINT:NILGUARD // want "unguarded use of (pointer|non-stable expression) \"r\""
 	_ = r.Y
 }
 `
@@ -722,14 +719,14 @@ func nonMatchingDirectivesDoNotDuplicate(p, q, r *S) {
 
 type S struct{ X, Y int }
 
-func spaceAfterColonStillRejectedStandalone(p *S) {
-	_ = p.X //nolint: nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+func SpaceAfterColonStillRejectedStandalone(p *S) {
+	_ = p.X //nolint: nilguard // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = p.Y
 }
 
-func uppercaseNoLintStillHonoredStandalone(p *S) {
+func UppercaseNoLintStillHonoredStandalone(p *S) {
 	_ = p.X //NOLINT:NILGUARD
-	_ = p.Y // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Y // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 `
 	// Verify a file containing only uppercase //NOLINT:NILGUARD (strict=true,
@@ -738,7 +735,7 @@ func uppercaseNoLintStillHonoredStandalone(p *S) {
 
 type S struct{ X int }
 
-func uppercaseOnly(p *S) {
+func UppercaseOnly(p *S) {
 	_ = p.X //NOLINT:NILGUARD
 }
 `
@@ -789,112 +786,112 @@ type Resp struct {
 
 func consume(int) {}
 
-func compositeLiteral(p *User) {
+func CompositeLiteral(p *User) {
 	//nolint:nilguard // validated upstream
 	r := &Resp{
-		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+		ID: p.ID, // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 	_ = r
-	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Email // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func multiLineCall(p *User) {
+func MultiLineCall(p *User) {
 	//nolint:nilguard
 	consume(
-		p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+		p.ID, // want "unguarded use of (pointer|non-stable expression) \"p\""
 	)
-	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Email // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func ifBlock(cond bool, p *User) {
+func IfBlock(cond bool, p *User) {
 	//nolint:nilguard
 	if cond {
-		_ = p.ID    // want "pointer \"p\" is used in this function but never nil-checked"
-		_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID    // want "unguarded use of (pointer|non-stable expression) \"p\""
+		_ = p.Email // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 }
 
-func forBlock(p *User) {
+func ForBlock(p *User) {
 	//nolint:nilguard
 	for range 1 {
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
-	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Email // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
-func switchAndVar(n int, p, q *User) {
+func SwitchAndVar(n int, p, q *User) {
 	//nolint:nilguard
 	switch n {
 	case 1:
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
-	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Email // want "unguarded use of (pointer|non-stable expression) \"p\""
 
 	//nolint:nilguard
 	var (
-		_ = q.ID // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.ID // want "unguarded use of (pointer|non-stable expression) \"q\""
 	)
-	_ = q.Email // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.Email // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
-func stackedComments(p, q *User) {
+func StackedComments(p, q *User) {
 	//nolint:nilguard
 	// additional note before statement
 	r1 := &Resp{
-		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+		ID: p.ID, // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 	_ = r1
-	_ = p.Email // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.Email // want "unguarded use of (pointer|non-stable expression) \"p\""
 
 	// doc note before directive
 	//nolint:nilguard
 	r2 := &Resp{
-		ID: q.ID, // want "pointer \"q\" is used in this function but never nil-checked"
+		ID: q.ID, // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}
 	_ = r2
-	_ = q.Email // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.Email // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
-func blankLineBreaksRange(p *User) {
+func BlankLineBreaksRange(p *User) {
 	//nolint:nilguard
 
 	r := &Resp{
-		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+		ID: p.ID, // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 	_ = r
 	_ = p.Email
 }
 
-func inlineDoesNotExpandRange(cond bool, p, q, r *User) {
+func InlineDoesNotExpandRange(cond bool, p, q, r *User) {
 	if cond { //nolint:nilguard
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID // want "unguarded use of (pointer|non-stable expression) \"p\""
 		_ = p.Email
 	}
 
 	resp := &Resp{ //nolint:nilguard
-		ID: q.ID, // want "pointer \"q\" is used in this function but never nil-checked"
+		ID: q.ID, // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}
 	_ = resp
 	_ = q.Email
 
 	consume( //nolint:nilguard
-		r.ID, // want "pointer \"r\" is used in this function but never nil-checked"
+		r.ID, // want "unguarded use of (pointer|non-stable expression) \"r\""
 	)
 	_ = r.Email
 }
 
-func nonExpandingEdgeCases(cond bool, p, q, r *User) {
+func NonExpandingEdgeCases(cond bool, p, q, r *User) {
 	//nolint:nilguard
 loop:
 	for range 1 {
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID // want "unguarded use of (pointer|non-stable expression) \"p\""
 		break loop
 	}
 	_ = p.Email
 
 	//nolint:nilguard
 	_ = 1; if cond {
-		_ = q.ID // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.ID // want "unguarded use of (pointer|non-stable expression) \"q\""
 		_ = q.Email
 	}
 
@@ -902,7 +899,7 @@ loop:
 		_ = 1
 		//nolint:nilguard
 	} else {
-		_ = r.ID // want "pointer \"r\" is used in this function but never nil-checked"
+		_ = r.ID // want "unguarded use of (pointer|non-stable expression) \"r\""
 		_ = r.Email
 	}
 }
@@ -920,35 +917,35 @@ type Resp struct {
 
 func consume(int) {}
 
-func compositeLiteral(p *User) {
+func CompositeLiteral(p *User) {
 	//nolint:nilguard // validated upstream
 	r := &Resp{
-		ID: p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+		ID: p.ID, // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 	_ = r
 	_ = p.Email
 }
 
-func multiLineCall(p *User) {
+func MultiLineCall(p *User) {
 	//nolint:nilguard
 	consume(
-		p.ID, // want "pointer \"p\" is used in this function but never nil-checked"
+		p.ID, // want "unguarded use of (pointer|non-stable expression) \"p\""
 	)
 	_ = p.Email
 }
 
-func ifBlock(cond bool, p *User) {
+func IfBlock(cond bool, p *User) {
 	//nolint:nilguard
 	if cond {
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID // want "unguarded use of (pointer|non-stable expression) \"p\""
 		_ = p.Email
 	}
 }
 
-func forBlock(p *User) {
+func ForBlock(p *User) {
 	//nolint:nilguard
 	for range 1 {
-		_ = p.ID // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.ID // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 	_ = p.Email
 }
@@ -984,7 +981,7 @@ func TestNoLintLineDirectiveIsolation(t *testing.T) {
 
 type S struct{ X int }
 
-func twoLineSources(p, q, r *S) {
+func TwoLineSources(p, q, r *S) {
 //line a.y:10
 	_ = p.X //nolint:nilguard
 //line b.y:10
@@ -1054,7 +1051,7 @@ func twoLineSources(p, q, r *S) {
 type S struct{ X, Y int }
 type R struct{ A int }
 
-func pluginLineSources(p, q, r *S) {
+func PluginLineSources(p, q, r *S) {
 //line a.y:10
 	//nolint:nilguard
 	v := &R{
@@ -1138,11 +1135,11 @@ func pluginLineSources(p, q, r *S) {
 func TestIsolatedAnalyzerInstances(t *testing.T) {
 	testFileWant := map[string]string{
 		"iso/iso.go":      "package iso\ntype S struct{ X int }\n",
-		"iso/iso_test.go": "package iso\nfunc helper(p *S) { _ = p.X } // want \"pointer \\\"p\\\" is used in this function but never nil-checked\"\n",
+		"iso/iso_test.go": "package iso\nfunc Helper(p *S) { _ = p.X } // want \"unguarded use of pointer \\\"p\\\"\"\n",
 	}
 	testFileNoWant := map[string]string{
 		"iso/iso.go":      "package iso\ntype S struct{ X int }\n",
-		"iso/iso_test.go": "package iso\nfunc helper(p *S) { _ = p.X }\n",
+		"iso/iso_test.go": "package iso\nfunc Helper(p *S) { _ = p.X }\n",
 	}
 
 	for _, strict := range []bool{false, true} {
@@ -1189,7 +1186,7 @@ func TestDeterministicDiagnosticOrder(t *testing.T) {
 
 	var baseline []string
 	for i := range 20 {
-		a := NewAnalyzer(DefaultConfig())
+		a := NewAnalyzer(Config{Strict: true})
 		results := analysistest.Run(t, testdata, a, "bugs")
 		if len(results) != 1 {
 			t.Fatalf("run %d: got %d results, want 1", i, len(results))
@@ -1248,14 +1245,14 @@ func TestCrossFileDeterministicSorting(t *testing.T) {
 	fset := token.NewFileSet()
 	// Register z.go before a.go so z.go has smaller raw token.Pos values than a.go.
 	zFile, err := parser.ParseFile(fset, "z.go", `package cross
-func fZ(z *S) { _ = z.X }
+func FZ(z *S) { _ = z.X }
 `, parser.ParseComments)
 	if err != nil {
 		t.Fatalf("parse z.go: %v", err)
 	}
 	aFile, err := parser.ParseFile(fset, "a.go", `package cross
 type S struct{ X int }
-func fA(a *S) { _ = a.X }
+func FA(a *S) { _ = a.X }
 `, parser.ParseComments)
 	if err != nil {
 		t.Fatalf("parse a.go: %v", err)
@@ -1335,10 +1332,12 @@ func TestTrustedTypesFlagValue(t *testing.T) {
 		t.Errorf("cleared Value.String() = %q, want empty", got)
 	}
 
-	if got := (*trustedTypesFlag)(nil).String(); got != "" {
+	if got := nilRecv[trustedTypesFlag]().String(); got != "" {
 		t.Errorf("nil trustedTypesFlag.String() = %q, want empty", got)
 	}
 }
+
+func nilRecv[T any]() *T { return nil }
 
 func TestIsNoLintNilguardComment(t *testing.T) {
 	tests := []struct {
@@ -1514,7 +1513,7 @@ func TestHelperEdgeCases(t *testing.T) {
 	})
 
 	t.Run("nil fset and index safety", func(t *testing.T) {
-		var nilIdx *noLintIndex
+		nilIdx := nilRecv[noLintIndex]()
 		if nilIdx.hasLine(nil, token.NoPos) {
 			t.Error("expected nil noLintIndex.hasLine to be false")
 		}

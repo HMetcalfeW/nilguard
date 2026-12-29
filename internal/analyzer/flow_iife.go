@@ -733,16 +733,21 @@ func (f *funcFlow) applyIIFEDefers(
 			}
 		}
 
+		var deferCallEC evalCtx
+		if ec != nil {
+			deferCallEC = *ec
+		}
+		deferCallEC.curCall = dc
 		post := exit.clone()
 		if !isRealCall(f.info, dc) {
 			prePost := post.clone()
 			f.propagateCopyTaint(dc, &post)
-			f.applyBuiltinDeleteOrClear(dc, &post, ec)
-			f.applyBuiltinCopy(dc, &post, ec)
-			f.applyNonFreshAppendToOtherContainers(dc, prePost, &post, ec)
+			f.applyBuiltinDeleteOrClear(dc, &post, &deferCallEC)
+			f.applyBuiltinCopy(dc, &post, &deferCallEC)
+			f.applyNonFreshAppendToOtherContainers(dc, prePost, &post, &deferCallEC)
 			if isRecoverablePanicCall(f.info, dc) {
-				if ec.onIIFEUnrecoveredPanic != nil {
-					ec.onIIFEUnrecoveredPanic(prePost)
+				if deferCallEC.onIIFEUnrecoveredPanic != nil {
+					deferCallEC.onIIFEUnrecoveredPanic(prePost)
 				}
 				if !hasLaterRecover {
 					post = flowState{}
@@ -752,13 +757,13 @@ func (f *funcFlow) applyIIFEDefers(
 			post = flowState{}
 		} else {
 			prePost := post.clone()
-			f.applyCallEffects(dc, &post, ec, recorded)
+			f.applyCallEffects(dc, &post, &deferCallEC, recorded)
 			if f.mayFlowTaint.reachable {
-				f.applyInvokedTaint(f.callTaint(dc, f.mayFlowTaint), &post, ec, recorded)
+				f.applyInvokedTaint(f.callTaint(dc, f.mayFlowTaint), &post, &deferCallEC, recorded)
 			}
 			if isRecoverablePanicCall(f.info, dc) {
-				if ec.onIIFEUnrecoveredPanic != nil {
-					ec.onIIFEUnrecoveredPanic(prePost)
+				if deferCallEC.onIIFEUnrecoveredPanic != nil {
+					deferCallEC.onIIFEUnrecoveredPanic(prePost)
 				}
 				if !hasLaterRecover {
 					post = flowState{}
@@ -1406,13 +1411,19 @@ func (f *funcFlow) samePkgFuncCallsRecover(fn *types.Func) (callsRecover, known 
 	if origin == nil || origin.Pkg() == nil || origin.Pkg() != f.pass.Pkg {
 		return false, false
 	}
-	if f.typeCaches == nil {
-		f.typeCaches = newFlowTypeCaches()
+	tc := f.typeCaches
+	if tc == nil {
+		tc = &flowTypeCaches{
+			closure:     make(map[types.Type]bool),
+			addr:        make(map[types.Type]bool),
+			mutableAddr: make(map[types.Type]bool),
+		}
+		f.typeCaches = tc
 	}
-	if !f.typeCaches.pkgFuncBuilt {
-		f.typeCaches.pkgFuncBuilt = true
-		if f.typeCaches.pkgFuncRecovers == nil {
-			f.typeCaches.pkgFuncRecovers = make(map[*types.Func]bool)
+	if !tc.pkgFuncBuilt {
+		tc.pkgFuncBuilt = true
+		if tc.pkgFuncRecovers == nil {
+			tc.pkgFuncRecovers = make(map[*types.Func]bool)
 		}
 		for _, file := range f.pass.Files {
 			for _, decl := range file.Decls {
@@ -1421,12 +1432,12 @@ func (f *funcFlow) samePkgFuncCallsRecover(fn *types.Func) (callsRecover, known 
 					continue
 				}
 				if obj, ok := f.info.Defs[fd.Name].(*types.Func); ok {
-					f.typeCaches.pkgFuncRecovers[obj.Origin()] = blockCallsRecover(f.info, fd.Body)
+					tc.pkgFuncRecovers[obj.Origin()] = blockCallsRecover(f.info, fd.Body)
 				}
 			}
 		}
 	}
-	recovers, ok := f.typeCaches.pkgFuncRecovers[origin]
+	recovers, ok := tc.pkgFuncRecovers[origin]
 	return recovers, ok
 }
 
@@ -1665,12 +1676,52 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 		for _, pObj := range params {
 			bindArgToParam(pObj, call.Args[0], true)
 		}
-		if !isDefer && !hardOnly && !isVariadic {
+		if !hardOnly {
 			if fwdCall, ok := unwrapParen(call.Args[0]).(*ast.CallExpr); ok {
-				if len(params) == 2 && isErrorsAsTypeCall(f.info, fwdCall) {
-					sub.linkOkTargetObjs(params[0], params[1], subEntry)
-				} else {
-					sub.linkErrorReturnObjs(params, fwdCall, subEntry)
+				isAsType := len(params) == 2 && isErrorsAsTypeCall(f.info, fwdCall)
+				tuple, okT := f.info.TypeOf(fwdCall).(*types.Tuple)
+				isErrCall := !isAsType && okT && tuple.Len() == len(params) && implementsError(tuple.At(tuple.Len()-1).Type())
+				if !isDefer && !isVariadic {
+					if isAsType {
+						sub.linkOkTargetObjs(params[0], params[1], subEntry)
+					} else {
+						sub.linkErrorReturnObjs(params, fwdCall, subEntry)
+					}
+				}
+				for idx, pObj := range params {
+					if pObj == nil {
+						continue
+					}
+					paramPID, okP := sub.paths.lookupVar(pObj)
+					if !okP {
+						continue
+					}
+					isNN := subEntry.nonNil.has(paramPID)
+					kind := OriginCallResult
+					nilEv := false
+					var okComp types.Object
+					if isAsType && idx == 0 {
+						nilEv = !isNN
+						if !isDefer {
+							okComp = params[1]
+						}
+					} else if isErrCall && idx < len(params)-1 {
+						kind = OriginErrorReturnCall
+						nilEv = !isNN
+					}
+					subEntry.setPathPolicy(paramPID, pathPolicyState{
+						slot: makeSlotFromToken(OriginToken{
+							Kind:       kind,
+							Depth:      ExportedDepthInf,
+							LocalNilEv: nilEv,
+							AssignPos:  pObj.Pos(),
+						}, isNN),
+						hasSlot:          true,
+						exportedDepth:    ExportedDepthInf,
+						hasExportedDepth: true,
+						defPos:           pObj.Pos(),
+						okCompanion:      okComp,
+					})
 				}
 			}
 		}
@@ -1703,7 +1754,11 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 				if srcP, st := decomposePath(f.info, arg); st == pathOK {
 					if srcCID, okS := f.containers.lookup(srcP); okS {
 						subEntry.setContainerFact(dstCID, f.getContainerFact(outerState, srcCID).clone())
+					} else {
+						subEntry.setContainerFact(dstCID, f.evalContainerExprFact(arg, outerState, hardOnly))
 					}
+				} else {
+					subEntry.setContainerFact(dstCID, f.evalContainerExprFact(arg, outerState, hardOnly))
 				}
 			}
 		}
@@ -1753,6 +1808,10 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 				}
 			} else if nsID, _, okNS := f.nonStable.lookup(f.info, f.fset(), arg); okNS && outerState.nonStableLitNil.has(nsID) {
 				subEntry.knownNil.set(paramPID)
+			}
+			if !hardOnly {
+				argPS := f.evalExprPolicy(arg, pObj.Pos(), outerState, nil, subEntry.nonNil.has(paramPID))
+				subEntry.setPathPolicy(paramPID, argPS)
 			}
 		}
 		// Deferred call parameters bind registration-time values, not
@@ -1900,6 +1959,7 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		nonStableChecked:      remapNonStableSet(outer.nonStableChecked, f.nonStable, sub.nonStable, nil, true),
 		aliases:               remapAliasMap(outer.aliases, f.paths, sub.paths, nil, true),
 		containers:            remapContainerMap(outer.containers, f.containers, sub.containers, nil, true),
+		pathPolicy:            remapPathPolicyMap(outer.pathPolicy, f.paths, sub.paths, nil, true),
 		errLinks:              remapLinkMap(outer.errLinks, f.paths, sub.paths, nil, true),
 		errNotNilLinks:        remapLinkMap(outer.errNotNilLinks, f.paths, sub.paths, nil, true),
 		okLinks:               remapLinkMap(outer.okLinks, f.paths, sub.paths, nil, true),
@@ -1932,6 +1992,7 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 		nonStableChecked:      remapNonStableSet(exit.nonStableChecked, sub.nonStable, f.nonStable, localDefs, false),
 		aliases:               remapAliasMap(exit.aliases, sub.paths, f.paths, localDefs, false),
 		containers:            remapContainerMap(exit.containers, sub.containers, f.containers, localDefs, false),
+		pathPolicy:            remapPathPolicyMap(exit.pathPolicy, sub.paths, f.paths, localDefs, false),
 		errLinks:              remapLinkMap(exit.errLinks, sub.paths, f.paths, localDefs, false),
 		errNotNilLinks:        remapLinkMap(exit.errNotNilLinks, sub.paths, f.paths, localDefs, false),
 		okLinks:               remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false),

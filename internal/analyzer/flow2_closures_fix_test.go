@@ -35,7 +35,7 @@ func Open(fail bool) (c *Conn, err error) {
 	c = &Conn{}
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	if fail {
@@ -48,7 +48,7 @@ func OpenCompanionLeak(fail bool) (c *Conn, err error) {
 	c, err = dial()
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	if fail {
@@ -62,7 +62,7 @@ func OpenAliasLeak(fail bool) (c *Conn, err error) {
 	c = local
 	defer func() {
 		_ = local.fd
-		_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+		_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 	}()
 	if fail {
 		return nil, nil
@@ -74,7 +74,7 @@ func NamedSliceDeferLeak(fail bool) (xs []*Item, err error) {
 	xs = []*Item{{}}
 	defer func() {
 		for _, v := range xs {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	if fail {
@@ -87,7 +87,7 @@ func NamedSliceGoPostReturnWrite(fail bool) (xs []*Item) {
 	xs = []*Item{{}}
 	go func() {
 		for _, v := range xs {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	if fail {
@@ -181,7 +181,7 @@ func mutateImportedSentinels() {
 func ErrMutatedByAddrCall() (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	e := errors.New("boom")
@@ -192,7 +192,7 @@ func ErrMutatedByAddrCall() (c *Conn, err error) {
 func ErrMutatedByErrorsAs() (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	var e error = io.EOF
@@ -203,7 +203,7 @@ func ErrMutatedByErrorsAs() (c *Conn, err error) {
 func ErrMutatedByRange(errs []error) (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	e := io.EOF
@@ -215,7 +215,7 @@ func ErrMutatedByRange(errs []error) (c *Conn, err error) {
 func ErrMutatedBySelect(ch <-chan error) (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	e := io.EOF
@@ -229,7 +229,7 @@ func ErrMutatedBySelect(ch <-chan error) (c *Conn, err error) {
 func ErrMutatedByConditionalIIFE(cond bool) (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	e := io.EOF
@@ -261,7 +261,7 @@ func ErrSetByUnconditionalIIFEBranches(cond bool) (c *Conn, err error) {
 func MultiErrNilSliceResult() (c *Conn, err MultiErr) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	return nil, MultiErr(nil)
@@ -270,7 +270,7 @@ func MultiErrNilSliceResult() (c *Conn, err MultiErr) {
 func MultiErrNilInInterfaceResult() (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	return nil, MultiErr(nil)
@@ -279,7 +279,7 @@ func MultiErrNilInInterfaceResult() (c *Conn, err error) {
 func MapErrNilResult() (c *Conn, err MapErr) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	return nil, MapErr(nil)
@@ -310,7 +310,7 @@ func ValidConvertedErrors(mode int) (c *Conn, err error) {
 func DisqualifiedImportedSentinels(mode int) (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	switch mode {
@@ -348,7 +348,7 @@ func CompanionLinkedPairSameNamedErr() (c *Conn, err error) {
 func CompanionLinkedWrongBranch() (c *Conn, err error) {
 	defer func() {
 		if err != nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	conn, dErr := dial()
@@ -372,7 +372,7 @@ func SyncStoredClosureExempt() (c *Conn, err error) {
 func NestedEscapingGoInIIFEDisqualifiesErr() (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	func() {
@@ -386,7 +386,7 @@ func NestedEscapingGoInIIFEDisqualifiesErr() (c *Conn, err error) {
 func NestedEscapingGoInSyncStoredDisqualifiesConn() (c *Conn, err error) {
 	defer func() {
 		if err == nil {
-			_ = c.fd // want "pointer \"c\" is used in this function but never nil-checked"
+			_ = c.fd // want "unguarded use of (pointer|non-stable expression) \"c\""
 		}
 	}()
 	helper := func() {
@@ -609,7 +609,7 @@ func exerciseCalls(h Helper) {
 	}
 
 	// Nil-receiver / nil-call defensive checks.
-	var nilFF *funcFlow
+	nilFF := nilRecv[funcFlow]()
 	if nilFF.callTargetsPkgPaths(calls[0]) != nil || nilFF.callTargetsPkgObj(calls[0], gObj) {
 		t.Fatal("nil *funcFlow should return nil/false")
 	}
@@ -645,7 +645,7 @@ func ElemAddrTakenDisqualifiesContainer() {
 	ptr := &xs[0]
 	go func() {
 		for _, v := range xs {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	*ptr = nil
@@ -656,7 +656,7 @@ func ElementAliasedArraySliceDisqualifiesContainer() {
 	sl := arr[:]
 	go func() {
 		for _, v := range arr {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	sl[0] = nil
@@ -666,7 +666,7 @@ func PostCreationSyncIIFEMutatesContainer() {
 	xs := []*Item{{}}
 	go func() {
 		for _, v := range xs {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	func() {
@@ -678,7 +678,7 @@ func PostCreationSharedBackingAppendMutatesContainer() {
 	xs1 := []*Item{{}}
 	go func() {
 		for _, v := range xs1 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	_ = append(xs1[:0], nil)
@@ -687,7 +687,7 @@ func PostCreationSharedBackingAppendMutatesContainer() {
 	sub := xs2[:0]
 	go func() {
 		for _, v := range xs2 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	_ = append(sub, nil)
@@ -697,7 +697,7 @@ func MethodReceiverAndCrossClosureCallMutatesContainer() {
 	xs1 := Items{{}}
 	go func() {
 		for _, v := range xs1 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	xs1.Reset()
@@ -705,7 +705,7 @@ func MethodReceiverAndCrossClosureCallMutatesContainer() {
 	xs2 := Items{{}}
 	go func() {
 		for _, v := range xs2 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	go func() {
@@ -715,7 +715,7 @@ func MethodReceiverAndCrossClosureCallMutatesContainer() {
 	xs3 := []*Item{{}}
 	go func() {
 		for _, v := range xs3 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	go func() {
@@ -728,7 +728,7 @@ func GoFillBeforeAndAfterClosureCreation() {
 	go fill(xs1)
 	fn := func() {
 		for _, v := range xs1 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}
 	fn()
@@ -736,7 +736,7 @@ func GoFillBeforeAndAfterClosureCreation() {
 	xs2 := []*Item{{}}
 	go func() {
 		for _, v := range xs2 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	go fill(xs2)
@@ -745,7 +745,7 @@ func GoFillBeforeAndAfterClosureCreation() {
 func GoStmtAndDeferStmtSynchronousArgMutations() {
 	p1 := &Item{}
 	go run(func() {
-		_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+		_ = p1.X // want "unguarded use of (pointer|non-stable expression) \"p1\""
 	}, func() int {
 		p1 = nil
 		return 0
@@ -753,7 +753,7 @@ func GoStmtAndDeferStmtSynchronousArgMutations() {
 
 	p2 := &Item{}
 	go func(_ int) {
-		_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+		_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 	}(func() int {
 		p2 = nil
 		return 0
@@ -761,7 +761,7 @@ func GoStmtAndDeferStmtSynchronousArgMutations() {
 
 	p3 := &Item{}
 	defer func(_ int) {
-		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+		_ = p3.X // want "unguarded use of (pointer|non-stable expression) \"p3\""
 	}(func() int {
 		p3 = nil
 		return 0
@@ -836,7 +836,7 @@ func DeferClearSliceInIIFE(cond bool) {
 	func() {
 		defer clear(xs1)
 	}()
-	_ = xs1[0].X // want "path \"xs1\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs1[0].X // want "unguarded use of (path|non-stable map lookup) \"xs1\\[0\\]\""
 
 	xs2 := []*Item{{}}
 	func() {
@@ -844,7 +844,7 @@ func DeferClearSliceInIIFE(cond bool) {
 			defer clear(xs2)
 		}
 	}()
-	_ = xs2[0].X // want "path \"xs2\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs2[0].X // want "unguarded use of (path|non-stable map lookup) \"xs2\\[0\\]\""
 }
 
 func ConditionalAndLoopDeferFuncLitInIIFE(cond bool, n int) {
@@ -856,7 +856,7 @@ func ConditionalAndLoopDeferFuncLitInIIFE(cond bool, n int) {
 			}()
 		}
 	}()
-	_ = xs1[0].X // want "path \"xs1\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs1[0].X // want "unguarded use of (path|non-stable map lookup) \"xs1\\[0\\]\""
 
 	xs2 := []*Item{{}}
 	func() {
@@ -866,7 +866,7 @@ func ConditionalAndLoopDeferFuncLitInIIFE(cond bool, n int) {
 			}()
 		}
 	}()
-	_ = xs2[0].X // want "path \"xs2\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs2[0].X // want "unguarded use of (path|non-stable map lookup) \"xs2\\[0\\]\""
 
 	// Multi-execution loop defer dependency: 1st execution keeps q non-nil, 2nd sets q = nil.
 	p := &Item{}
@@ -879,7 +879,7 @@ func ConditionalAndLoopDeferFuncLitInIIFE(cond bool, n int) {
 			}()
 		}
 	}()
-	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
 func DeferDeleteCopyAppendAndRealCallsInIIFE(nilSrc []*Item, cond bool) {
@@ -887,7 +887,7 @@ func DeferDeleteCopyAppendAndRealCallsInIIFE(nilSrc []*Item, cond bool) {
 	func() {
 		defer delete(m1, "a")
 	}()
-	_ = m1["a"].X // want "path \"m1\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = m1["a"].X // want "unguarded use of (path|non-stable map lookup) \"m1\\[\\\\\"a\\\\\"\\]\""
 
 	m2 := map[string]*Item{"a": {}}
 	func() {
@@ -895,13 +895,13 @@ func DeferDeleteCopyAppendAndRealCallsInIIFE(nilSrc []*Item, cond bool) {
 			defer delete(m2, "a")
 		}
 	}()
-	_ = m2["a"].X // want "path \"m2\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = m2["a"].X // want "unguarded use of (path|non-stable map lookup) \"m2\\[\\\\\"a\\\\\"\\]\""
 
 	xsCopy := []*Item{{}}
 	func() {
 		defer copy(xsCopy, nilSrc)
 	}()
-	_ = xsCopy[0].X // want "path \"xsCopy\\[0\\]\" is used in this function but never nil-checked"
+	_ = xsCopy[0].X // want "unguarded use of (path|non-stable map lookup) \"xsCopy\\[0\\]\""
 
 	xsAppend := []*Item{{}}
 	func() {
@@ -909,7 +909,7 @@ func DeferDeleteCopyAppendAndRealCallsInIIFE(nilSrc []*Item, cond bool) {
 			_ = append(xsAppend[:0], nil)
 		}()
 	}()
-	_ = xsAppend[0].X // want "path \"xsAppend\\[0\\]\" is used in this function but never nil-checked"
+	_ = xsAppend[0].X // want "unguarded use of (path|non-stable map lookup) \"xsAppend\\[0\\]\""
 
 	s1 := &Srv{conn: &Item{}}
 	func() {
@@ -922,7 +922,7 @@ func DeferDeleteCopyAppendAndRealCallsInIIFE(nilSrc []*Item, cond bool) {
 	func() {
 		defer mutate(&s2.conn)
 	}()
-	_ = s2.conn.X // want "path \"s2\\.conn\" is used in this function but never nil-checked"
+	_ = s2.conn.X // want "unguarded use of (path|non-stable map lookup) \"s2\\.conn\""
 
 	// Conditional clear(map) must NOT falsely establish allElemsHard on the !cond path,
 	// whereas unconditional clear(map) DOES reset map elements to empty-init.
@@ -933,7 +933,7 @@ func DeferDeleteCopyAppendAndRealCallsInIIFE(nilSrc []*Item, cond bool) {
 		}
 	}()
 	for _, v := range mCondClear {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 
 	mUncondClear := map[string]*Item{"a": nil}
@@ -1003,16 +1003,16 @@ func DirectArgContainerElementProofs(i, n int, unguarded *Item) {
 	}(partial[0])
 
 	go func(q *Item) {
-		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}(partial[1])
 	go func(q *Item) {
-		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}(partial[i])
 
 	// Zero-initialized slice propagates knownNil (prunes != nil branch and flags direct use).
 	zeros := make([]*Item, n)
 	go func(q *Item) {
-		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}(zeros[i])
 	func(q *Item) {
 		if q != nil {
@@ -1052,13 +1052,13 @@ func SoftVsHardElemArg(i int, unguarded1, unguarded2, unguarded3 *Item) {
 	go func(q *Item) {
 		_ = q.X
 		if q == nil {
-			_ = unguarded2.X // want "pointer \"unguarded2\" is used in this function but never nil-checked"
+			_ = unguarded2.X // want "unguarded use of (pointer|non-stable expression) \"unguarded2\""
 		}
 	}(xs[i])
 	func(q *Item) {
 		_ = q.X
 		if q == nil {
-			_ = unguarded3.X // want "pointer \"unguarded3\" is used in this function but never nil-checked"
+			_ = unguarded3.X // want "unguarded use of (pointer|non-stable expression) \"unguarded3\""
 		}
 	}(xs[i+1])
 }
@@ -1088,7 +1088,7 @@ func GenericSliceAliasInRecoverIIFE[T ~[]int](s T) {
 		_ = x[0]
 		p = &Item{}
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 func GenericMapAliasWriteInRecoverIIFE[T ~map[any]int](m T, key any) {
@@ -1103,7 +1103,7 @@ func GenericMapAliasWriteInRecoverIIFE[T ~map[any]int](m T, key any) {
 		x[key] = 1
 		p = &Item{}
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 func GenericSliceToArrayConvAliasInRecoverIIFE[TS ~[]int, TA ~[2]int](s TS) {
@@ -1116,7 +1116,7 @@ func GenericSliceToArrayConvAliasInRecoverIIFE[TS ~[]int, TA ~[2]int](s TS) {
 		_ = A(x)
 		p = &Item{}
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 `,
 	}
@@ -1195,7 +1195,7 @@ func EdgeClosureAndIIFEBranches(cond bool, ch <-chan int, i int, key any) {
 	func() {
 		defer clear(ys)
 	}()
-	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	_ = xs[0].X // want "unguarded use of (path|non-stable map lookup) \"xs\\[0\\]\""
 
 	// Parameterized conditional defer and multi-site select defer in IIFE.
 	p1 := &Item{}
@@ -1217,7 +1217,7 @@ func EdgeClosureAndIIFEBranches(cond bool, ch <-chan int, i int, key any) {
 			}(nil)
 		}
 	}()
-	_ = out1Nil.X // want "pointer \"out1Nil\" is used in this function but never nil-checked"
+	_ = out1Nil.X // want "unguarded use of (pointer|non-stable expression) \"out1Nil\""
 
 	var out2 *Item
 	func() {
@@ -1228,7 +1228,7 @@ func EdgeClosureAndIIFEBranches(cond bool, ch <-chan int, i int, key any) {
 			defer func(q *Item) { out2 = q }(&Item{})
 		}
 	}()
-	_ = out2.X // want "pointer \"out2\" is used in this function but never nil-checked"
+	_ = out2.X // want "unguarded use of (pointer|non-stable expression) \"out2\""
 
 	// IIFE defer panic recovered by earlier-registered recover defer (hasLaterRecover).
 	pRec := &Item{}
@@ -1239,13 +1239,13 @@ func EdgeClosureAndIIFEBranches(cond bool, ch <-chan int, i int, key any) {
 			panic("inner defer panic")
 		}()
 	}()
-	_ = pRec.X // want "pointer \"pRec\" is used in this function but never nil-checked"
+	_ = pRec.X // want "unguarded use of (pointer|non-stable expression) \"pRec\""
 
 	// Variadic shared-backing append with nil literal element & &xs / &xs[0] calls.
 	vxs1 := []*Item{{}}
 	go func() {
 		for _, v := range vxs1 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	_ = append(vxs1[:0], []*Item{nil}...)
@@ -1253,7 +1253,7 @@ func EdgeClosureAndIIFEBranches(cond bool, ch <-chan int, i int, key any) {
 	vxs2 := []*Item{{}}
 	go func() {
 		for _, v := range vxs2 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 	mutateSlicePtr(&vxs2)
@@ -1262,13 +1262,13 @@ func EdgeClosureAndIIFEBranches(cond bool, ch <-chan int, i int, key any) {
 	defer clear(vxs3)
 	go func() {
 		for _, v := range vxs3 {
-			_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+			_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 		}
 	}()
 
 	// Non-stable inline partial array composite literal argument.
 	go func(q *Item) {
-		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 	}(([2]*Item{{}})[i+1])
 
 	_ = key
@@ -1282,7 +1282,7 @@ func GenericMapLitAndPtrArrayConvRecover[TM ~map[any]int, TS ~[]int, TPA ~*[2]in
 		_ = M{key: 1}
 		p1 = &Item{}
 	}()
-	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.X // want "unguarded use of (pointer|non-stable expression) \"p1\""
 
 	var p2 *Item
 	func() {
@@ -1293,7 +1293,7 @@ func GenericMapLitAndPtrArrayConvRecover[TM ~map[any]int, TS ~[]int, TPA ~*[2]in
 		_ = PA(x)
 		p2 = &Item{}
 	}()
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 }
 
 type MultiErr []error
@@ -1406,13 +1406,13 @@ func useInt(_ int) bool { return true }
 func DirectResetGClearsContainerAllElems() {
 	g = []*Item{{}, {}}
 	resetG()
-	_ = g[0].X // want "path \"g\\[0\\]\" is used in this function but never nil-checked"
+	_ = g[0].X // want "unguarded use of (path|non-stable map lookup) \"g\\[0\\]\""
 }
 
 func CallbackOnceDoResetGClearsContainerAllElems() {
 	g = []*Item{{}, {}}
 	once.Do(resetG)
-	_ = g[0].X // want "path \"g\\[0\\]\" is used in this function but never nil-checked"
+	_ = g[0].X // want "unguarded use of (path|non-stable map lookup) \"g\\[0\\]\""
 }
 
 func UntouchedGlobalContainerAcrossUnrelatedCallNegativeControl() {
@@ -1422,7 +1422,7 @@ func UntouchedGlobalContainerAcrossUnrelatedCallNegativeControl() {
 }
 
 func InterveningInitGBreaksForwardCheckEmitsNG001() {
-	_ = gPtr.X // want "pointer \"gPtr\" is used in this function but never nil-checked"
+	_ = gPtr.X // want "unguarded use of (pointer|non-stable expression) \"gPtr\""
 	initG()
 	if gPtr == nil {
 		return
@@ -1430,7 +1430,7 @@ func InterveningInitGBreaksForwardCheckEmitsNG001() {
 }
 
 func InterveningOnceDoInitGBreaksForwardCheckEmitsNG001() {
-	_ = gPtr.X // want "pointer \"gPtr\" is used in this function but never nil-checked"
+	_ = gPtr.X // want "unguarded use of (pointer|non-stable expression) \"gPtr\""
 	once.Do(initG)
 	if gPtr == nil {
 		return
@@ -1438,17 +1438,17 @@ func InterveningOnceDoInitGBreaksForwardCheckEmitsNG001() {
 }
 
 func InterveningInitGBoolBreaksSameExprCheckEmitsNG001() {
-	if useInt(gPtr2.X) && initGBool() && gPtr2 != nil { // want "pointer \"gPtr2\" is used in this function but never nil-checked"
+	if useInt(gPtr2.X) && initGBool() && gPtr2 != nil { // want "unguarded use of (pointer|non-stable expression) \"gPtr2\""
 		unrelatedCall()
 	}
 }
 
 func PostReportNonNilClearedOnTargetedPkgCallVsPreservedOnUnrelated() {
-	_ = gPtr3.X // want "pointer \"gPtr3\" is used in this function but never nil-checked"
+	_ = gPtr3.X // want "unguarded use of (pointer|non-stable expression) \"gPtr3\""
 	initG3()
-	_ = gPtr3.X // want "pointer \"gPtr3\" is used in this function but never nil-checked"
+	_ = gPtr3.X // want "unguarded use of (pointer|non-stable expression) \"gPtr3\""
 
-	_ = gPtr4.X // want "pointer \"gPtr4\" is used in this function but never nil-checked"
+	_ = gPtr4.X // want "unguarded use of (pointer|non-stable expression) \"gPtr4\""
 	unrelatedCall()
 	_ = gPtr4.X
 }
@@ -1459,13 +1459,13 @@ func AliasDemotedWithLinkTOnTargetedPkgCall(other *Item) {
 	initG5()
 	_ = alias.X
 	if gPtr5 == nil {
-		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+		_ = other.X // want "unguarded use of (pointer|non-stable expression) \"other\""
 	}
 }
 
 func GuaranteedNonNilRootPreservedWhileCompoundFieldAndReinitSubpathsTargeted(other *Item) {
 	_ = gAlloc.tag
-	_ = gAlloc.conn.X // want "path \"gAlloc\\.conn\" is used in this function but never nil-checked"
+	_ = gAlloc.conn.X // want "unguarded use of (path|non-stable map lookup) \"gAlloc\\.conn\""
 	resetConnField()
 	if gAlloc.conn == nil {
 		return
@@ -1484,10 +1484,10 @@ func CompoundSliceElemAndMapGlobalTargeting(i int, k string) {
 	gSlice = []*Item{{}, {}}
 	sub := gSlice[:]
 	resetSliceElem()
-	_ = gSlice[0].X // want "path \"gSlice\\[0\\]\" is used in this function but never nil-checked"
-	_ = sub[0].X    // want "path \"sub\\[0\\]\" is used in this function but never nil-checked"
+	_ = gSlice[0].X // want "unguarded use of (path|non-stable map lookup) \"gSlice\\[0\\]\""
+	_ = sub[0].X    // want "unguarded use of (path|non-stable map lookup) \"sub\\[0\\]\""
 
-	_ = gSlice[i].X // want "path \"gSlice\\[i\\]\" is used in this function but never nil-checked"
+	_ = gSlice[i].X // want "unguarded use of (path|non-stable map lookup) \"gSlice\\[i\\]\""
 	resetSliceElem()
 	if gSlice[i] == nil {
 		return
@@ -1497,16 +1497,16 @@ func CompoundSliceElemAndMapGlobalTargeting(i int, k string) {
 	mAlias := gMap
 	clearGlobalMap()
 	for _, v := range mAlias {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 
 	gMap = map[string]*Item{"k": {}}
 	mAlias2 := gMap
 	deleteGlobalMapKey()
-	_ = gMap["k"].X    // want "path \"gMap\\[\\\\\"k\\\\\"\\]\" is used in this function but never nil-checked"
-	_ = mAlias2["k"].X // want "path \"mAlias2\\[\\\\\"k\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = gMap["k"].X    // want "unguarded use of (path|non-stable map lookup) \"gMap\\[\\\\\"k\\\\\"\\]\""
+	_ = mAlias2["k"].X // want "unguarded use of (path|non-stable map lookup) \"mAlias2\\[\\\\\"k\\\\\"\\]\""
 
-	_ = gMap[k].X // want "path \"gMap\\[k\\]\" is used in this function but never nil-checked"
+	_ = gMap[k].X // want "unguarded use of (path|non-stable map lookup) \"gMap\\[k\\]\""
 	deleteGlobalMapKey()
 	if gMap[k] == nil {
 		return

@@ -26,6 +26,13 @@ type closureCreationSite struct {
 	nodeIdx int
 }
 
+type closurePostWriteInfo struct {
+	pos            token.Pos
+	line           int
+	isLitNil       bool
+	isClosureWrite bool
+}
+
 // namedDeferResultPlan captures the 3-step [R-DEFER] (valState, errState)
 // evaluation for one named pointer/map result variable of an enclosing function.
 type namedDeferResultPlan struct {
@@ -34,6 +41,9 @@ type namedDeferResultPlan struct {
 	uncondKnownNil    bool
 	unlockOnErrNil    bool
 	unlockOnErrNotNil bool
+	exitSlot          SlotState
+	unstableErrLine   int
+	unstableErrName   string
 }
 
 // namedDeferSeed carries evaluated named-result plans for a deferred closure.
@@ -59,6 +69,7 @@ type closureEntrySeed struct {
 	postMutatedContainers map[types.Object]bool
 	postLitNilContainers  map[types.Object]bool
 	carriedCheckPaths     bitSet
+	postWrites            map[types.Object]closurePostWriteInfo
 	namedDefer            *namedDeferSeed
 }
 
@@ -438,6 +449,7 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 
 		// Determine inheritable bare locals (invariants 1-3) and carried checks.
 		inheritableObjs := make(map[types.Object]bool)
+		postWrites := make(map[types.Object]closurePostWriteInfo)
 		var carriedChecks bitSet
 		candObjs := make(map[types.Object]bool)
 		for i := range f.paths.len() {
@@ -462,6 +474,15 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 				continue
 			}
 			if f.addrTakenSet[obj] || disqualClosureWrite[obj] {
+				if disqualClosureWrite[obj] {
+					pos, isNilW := f.findFirstWriteInfoInNode(body, obj)
+					postWrites[obj] = closurePostWriteInfo{
+						pos:            pos,
+						line:           f.lineOf(pos),
+						isLitNil:       isNilW,
+						isClosureWrite: !isNilW,
+					}
+				}
 				continue
 			}
 			if (f.isFuncLit || f.iifeDepth > 0) && !f.localDefs[obj] && !f.funcSigDefs[obj] &&
@@ -469,6 +490,12 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 				continue
 			}
 			if f.hasReachablePostCreationWrite(rs.sites, obj, loopDeclVars[obj], forInitLoops[obj], namedResults[obj] && !litIsDefer[lit], isDirectGoOrDefer, feas) {
+				pos, isNilW := f.findFirstWriteInfoInNode(body, obj)
+				postWrites[obj] = closurePostWriteInfo{
+					pos:      pos,
+					line:     f.lineOf(pos),
+					isLitNil: isNilW,
+				}
 				continue
 			}
 			inheritableObjs[obj] = true
@@ -553,6 +580,7 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 			postMutatedContainers: postMutatedContainers,
 			postLitNilContainers:  postLitNilContainers,
 			carriedCheckPaths:     carriedChecks,
+			postWrites:            postWrites,
 			namedDefer:            ndSeed,
 		}
 	}
@@ -1792,10 +1820,29 @@ func (f *funcFlow) buildNamedDeferSeed(
 				allKN = false
 			}
 		}
+		var joinedExitSlot SlotState
+		for _, ex := range exits {
+			if exPS, okPS := ex.state1b.getPathPolicy(pid); okPS && exPS.hasSlot {
+				if ex.state1b.nonNil.has(pid) {
+					joinedExitSlot.Retained = JoinOriginSets(joinedExitSlot.Retained, exPS.slot.Retained)
+				} else {
+					joinedExitSlot = joinedExitSlot.Join(exPS.slot)
+				}
+			}
+		}
+		if !allHard && !allSoft {
+			reseedSlotIfNeeded(&joinedExitSlot)
+		}
 		plan := namedDeferResultPlan{
 			uncondHardNonNil: allHard,
 			uncondSoftNonNil: !allHard && allSoft,
 			uncondKnownNil:   allKN && !allHard && !allSoft,
+			exitSlot:         joinedExitSlot,
+		}
+		if errObj != nil && !errStable {
+			errWritePos, _ := f.findFirstWriteInfoInNode(body, errObj)
+			plan.unstableErrLine = f.lineOf(errWritePos)
+			plan.unstableErrName = errObj.Name()
 		}
 
 		// Step 1 + Step 2 under reliable dominating err == nil and err != nil.
@@ -2433,6 +2480,44 @@ func (f *funcFlow) applyClosureEntrySeed(seed *closureEntrySeed, entryState *flo
 			}
 		}
 	}
+	f.applyClosureEntryPolicy(seed, entryState)
+}
+
+func (f *funcFlow) findFirstWriteInfoInNode(root ast.Node, target types.Object) (token.Pos, bool) {
+	if root == nil || target == nil {
+		return token.NoPos, false
+	}
+	bestPos := token.NoPos
+	hasNil := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, l := range s.Lhs {
+				if id := baseIdentOf(l); id != nil && f.info.ObjectOf(id) == target {
+					if s.Tok == token.DEFINE && f.info.Defs[id] == target {
+						continue
+					}
+					bestPos = minPos(bestPos, s.Pos())
+					if len(s.Lhs) == len(s.Rhs) && isNilExpr(f.info, s.Rhs[i]) {
+						hasNil = true
+					}
+				}
+			}
+		case *ast.CallExpr:
+			for _, arg := range s.Args {
+				if u, ok := unwrapParen(arg).(*ast.UnaryExpr); ok && u.Op == token.AND {
+					if id := baseIdentOf(u.X); id != nil && f.info.ObjectOf(id) == target {
+						bestPos = minPos(bestPos, s.Pos())
+					}
+				}
+			}
+		}
+		return true
+	})
+	return bestPos, hasNil
 }
 
 func (f *funcFlow) bindDirectNonIIFEArgs(seed *closureEntrySeed, entryState *flowState) {
