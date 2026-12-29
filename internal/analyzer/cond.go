@@ -78,8 +78,108 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, ec *evalCtx, reco
 		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, &base, ec, recorded)
 		return f.condEq(e.X, e.Y, e.Op, base, ec)
 
+	case token.LSS, token.LEQ, token.GTR, token.GEQ:
+		base := in.clone()
+		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, &base, ec, recorded)
+		whenTrue, whenFalse := base.clone(), base.clone()
+		f.applyLenCompare(e.X, e.Y, e.Op, &whenTrue, &whenFalse)
+		return whenTrue, whenFalse
+
 	default:
 		return f.condFallback(e, in, ec, recorded)
+	}
+}
+
+// extractLenArg returns the single argument to an unshadowed builtin len(...)
+// call, or (nil, false) otherwise.
+func extractLenArg(info *types.Info, expr ast.Expr) (ast.Expr, bool) {
+	call, ok := unwrapParen(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || !isBuiltinCall(info, call, "len") {
+		return nil, false
+	}
+	return call.Args[0], true
+}
+
+// applyLenCompare refines tracked map non-nil facts from length comparisons
+// against compile-time integer constants (e.g. len(m) > 0, len(m) != 0,
+// len(m) >= 1, len(m) == 0, len(m) <= 0, len(m) < 1, both operand orders).
+func (f *funcFlow) applyLenCompare(lhs, rhs ast.Expr, op token.Token, whenTrue, whenFalse *flowState) {
+	var mExpr ast.Expr
+	var cVal constant.Value
+	var normOp token.Token
+	if arg, ok := extractLenArg(f.info, lhs); ok {
+		if val, okC := intConstVal(f.info, rhs); okC {
+			mExpr, cVal, normOp = arg, val, op
+		}
+	} else if arg, ok := extractLenArg(f.info, rhs); ok {
+		if val, okC := intConstVal(f.info, lhs); okC {
+			mExpr, cVal = arg, val
+			switch op {
+			case token.LSS:
+				normOp = token.GTR
+			case token.LEQ:
+				normOp = token.GEQ
+			case token.GTR:
+				normOp = token.LSS
+			case token.GEQ:
+				normOp = token.LEQ
+			default:
+				normOp = op
+			}
+		}
+	}
+	if mExpr == nil || cVal == nil {
+		return
+	}
+	p, st := resolveTrackedPath(f.info, mExpr)
+	if st != pathOK || !p.isMap {
+		return
+	}
+	pid, ok := f.paths.lookupPath(p)
+	if !ok {
+		return
+	}
+	c, exact := constant.Int64Val(cVal)
+	if !exact {
+		return
+	}
+	proveNonNil := func(branch *flowState) {
+		if !branch.reachable {
+			return
+		}
+		if branch.knownNil.has(pid) {
+			*branch = flowState{}
+			return
+		}
+		branch.setProvenNonNil(pid)
+	}
+	switch normOp {
+	case token.GTR:
+		if c >= 0 {
+			proveNonNil(whenTrue)
+		}
+	case token.GEQ:
+		if c >= 1 {
+			proveNonNil(whenTrue)
+		}
+	case token.NEQ:
+		if c == 0 {
+			proveNonNil(whenTrue)
+		}
+	case token.EQL:
+		if c == 0 {
+			proveNonNil(whenFalse)
+		} else if c >= 1 {
+			proveNonNil(whenTrue)
+		}
+	case token.LEQ:
+		if c >= 0 {
+			proveNonNil(whenFalse)
+		}
+	case token.LSS:
+		if c >= 1 {
+			proveNonNil(whenFalse)
+		}
 	}
 }
 
@@ -115,12 +215,19 @@ func (f *funcFlow) condBoolConst(expr ast.Expr, op token.Token, val bool, in flo
 func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState, ec *evalCtx) (flowState, flowState) {
 	whenTrue, whenFalse := in.clone(), in.clone()
 
-	if id := nilCompareIdent(f.info, lhs); id != nil && isNilForCompare(f.info, id, rhs) {
-		f.applyNilCompare(id, op, &whenTrue, &whenFalse, ec)
+	if f.tryNilCompareExpr(lhs, rhs, op, &whenTrue, &whenFalse, ec) {
 		return whenTrue, whenFalse
 	}
-	if id := nilCompareIdent(f.info, rhs); id != nil && isNilForCompare(f.info, id, lhs) {
-		f.applyNilCompare(id, op, &whenTrue, &whenFalse, ec)
+	if f.tryNilCompareExpr(rhs, lhs, op, &whenTrue, &whenFalse, ec) {
+		return whenTrue, whenFalse
+	}
+
+	if _, ok := extractLenArg(f.info, lhs); ok {
+		f.applyLenCompare(lhs, rhs, op, &whenTrue, &whenFalse)
+		return whenTrue, whenFalse
+	}
+	if _, ok := extractLenArg(f.info, rhs); ok {
+		f.applyLenCompare(lhs, rhs, op, &whenTrue, &whenFalse)
 		return whenTrue, whenFalse
 	}
 
@@ -153,10 +260,9 @@ func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState, ec *e
 	return whenTrue, whenFalse
 }
 
-func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, whenFalse *flowState, ec *evalCtx) {
-	obj, ok := f.info.ObjectOf(id).(*types.Var)
-	if !ok {
-		return
+func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, whenTrue, whenFalse *flowState, ec *evalCtx) bool {
+	if target == nil || nilCand == nil {
+		return false
 	}
 	hardOnly := ec != nil && ec.hardOnly
 	suppressPrior := ec != nil && ec.suppressPriorNilCheck
@@ -164,41 +270,114 @@ func (f *funcFlow) applyNilCompare(id *ast.Ident, op token.Token, whenTrue, when
 	if op == token.NEQ {
 		eqBranch, neqBranch = whenFalse, whenTrue
 	}
-	if isPointerIdent(f.info, id) {
-		if pid, found := f.paths.lookupVar(obj); found {
-			wasHard := eqBranch.isHardProvenNonNil(pid)
-			wasKN := eqBranch.knownNil.has(pid)
-			if wasHard {
-				*eqBranch = flowState{}
-			} else {
-				if !hardOnly && !suppressPrior {
-					eqBranch.priorNilCheck.set(pid)
-				}
-				eqBranch.revokeAndMarkKnownNil(pid)
+
+	// 1. Tracked pointer or map path (bare variable or depth 1..3 compound path).
+	if p, st := resolveNilComparePath(f.info, target); st == pathOK && isNilForCompareType(f.info, p.typ, nilCand) {
+		if pid, found := f.paths.lookupPath(p); found {
+			f.applyNilComparePID(pid, eqBranch, neqBranch, hardOnly, suppressPrior)
+		}
+		if p.isBare() && !hardOnly {
+			if eqBranch.reachable {
+				eqBranch.promoteErrLink(p.root)
 			}
-			if wasKN {
-				*neqBranch = flowState{}
-			} else {
-				if !hardOnly && !suppressPrior {
-					neqBranch.priorNilCheck.set(pid)
-				}
-				neqBranch.setProvenNonNil(pid)
+			if neqBranch.reachable {
+				neqBranch.promoteErrNotNilLink(p.root)
 			}
 		}
+		f.proveMapBaseFromElemNotNil(target, neqBranch)
+		return true
 	}
-	// Promote linked pointers on the branch where err == nil.
-	if !hardOnly && eqBranch.reachable {
-		eqBranch.promoteErrLink(obj)
+
+	// 2. Non-pointer/non-map bare identifier (e.g. error variable `err == nil`).
+	if id := nilCompareIdent(f.info, target); id != nil && isNilForCompare(f.info, id, nilCand) {
+		if obj, ok := f.info.ObjectOf(id).(*types.Var); ok {
+			if !hardOnly {
+				if eqBranch.reachable {
+					eqBranch.promoteErrLink(obj)
+				}
+				if neqBranch.reachable {
+					neqBranch.promoteErrNotNilLink(obj)
+				}
+			}
+		}
+		return true
+	}
+
+	// 3. Non-stable or depth->3 pointer/map nil comparison (e.g. m[fn()] != nil,
+	// items[i+1] != nil) and map-element non-nil proving map base m != nil.
+	t := f.info.TypeOf(target)
+	if isNillableType(t) && isNilForCompareType(f.info, t, nilCand) {
+		f.proveMapBaseFromElemNotNil(target, neqBranch)
+		if isPtrOrMapType(t) {
+			if nsID, _, ok := f.nonStable.lookup(f.info, f.fset(), target); ok {
+				if !hardOnly {
+					if !suppressPrior {
+						eqBranch.nonStableChecked.set(nsID)
+						neqBranch.nonStableChecked.set(nsID)
+					}
+					neqBranch.nonStableCovered.set(nsID)
+					eqBranch.nonStableCovered.clear(nsID)
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (f *funcFlow) applyNilComparePID(pid pathID, eqBranch, neqBranch *flowState, hardOnly, suppressPrior bool) {
+	p := f.paths.pathOf(pid)
+	elemHard, elemSoft := f.containerProvesElemNonNil(p, *eqBranch, hardOnly)
+	wasKN := eqBranch.knownNil.has(pid)
+	if elemHard {
+		*eqBranch = flowState{}
+	} else {
+		eqBranch.propagateKnownNil(pid, hardOnly, suppressPrior)
+		if elemSoft {
+			f.revokeContainerSoftElemOnNilCheck(p, eqBranch)
+		}
+	}
+	if wasKN {
+		*neqBranch = flowState{}
+	} else {
+		if !hardOnly && !suppressPrior {
+			neqBranch.propagatePriorCheck(pid)
+		}
+		neqBranch.propagateProvenNonNil(pid, hardOnly)
+	}
+}
+
+// proveMapBaseFromElemNotNil implements [R-JOIN] map-base proof #3:
+// `m[k] != nil` (for any nillable element type and any key k) proves `m != nil`.
+func (f *funcFlow) proveMapBaseFromElemNotNil(target ast.Expr, neqBranch *flowState) {
+	if neqBranch == nil || !neqBranch.reachable {
+		return
+	}
+	idx, ok := unwrapParen(target).(*ast.IndexExpr)
+	if !ok || !isMapType(f.info.TypeOf(idx.X)) {
+		return
+	}
+	p, st := resolveTrackedPath(f.info, idx.X)
+	if st != pathOK || !p.isMap {
+		return
+	}
+	if mPID, ok := f.paths.lookupPath(p); ok {
+		if neqBranch.knownNil.has(mPID) {
+			*neqBranch = flowState{}
+			return
+		}
+		neqBranch.setProvenNonNil(mPID)
 	}
 }
 
 func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenEq, whenNeq *flowState, ec *evalCtx) {
-	lhsID, rhsID := unwrapPtrIdent(f.info, lhs), unwrapPtrIdent(f.info, rhs)
-	if lhsID == nil || rhsID == nil {
+	lhsPath, stL := resolveNilComparePath(f.info, lhs)
+	rhsPath, stR := resolveNilComparePath(f.info, rhs)
+	if stL != pathOK || stR != pathOK || !lhsPath.isPtr || !rhsPath.isPtr {
 		return
 	}
-	lhsPID, okL := f.paths.lookupVar(f.info.ObjectOf(lhsID))
-	rhsPID, okR := f.paths.lookupVar(f.info.ObjectOf(rhsID))
+	lhsPID, okL := f.paths.lookupPath(lhsPath)
+	rhsPID, okR := f.paths.lookupPath(rhsPath)
 	if !okL || !okR || lhsPID == rhsPID {
 		return
 	}
@@ -218,50 +397,32 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenEq, whenNeq *
 	//   and proves the other operand non-nil on the unequal edge.
 	if lhsKN && rhsKN {
 		*whenNeq = flowState{}
-		whenEq.revokeAndMarkKnownNil(lhsPID)
-		whenEq.revokeAndMarkKnownNil(rhsPID)
-		if !hardOnly && !suppressPrior {
-			whenEq.priorNilCheck.set(lhsPID)
-			whenEq.priorNilCheck.set(rhsPID)
-		}
+		whenEq.propagateKnownNil(lhsPID, hardOnly, suppressPrior)
+		whenEq.propagateKnownNil(rhsPID, hardOnly, suppressPrior)
 		return
 	}
 	if rhsKN {
-		if lhsHard {
-			*whenEq = flowState{}
-			return
-		}
-		whenEq.revokeAndMarkKnownNil(lhsPID)
-		if !hardOnly && !suppressPrior {
-			whenEq.priorNilCheck.set(lhsPID)
-		}
-		whenNeq.setProvenNonNil(lhsPID)
+		whenEq.propagateKnownNil(lhsPID, hardOnly, suppressPrior)
+		whenNeq.propagateProvenNonNil(lhsPID, hardOnly)
 		return
 	}
 	if lhsKN {
-		if rhsHard {
-			*whenEq = flowState{}
-			return
-		}
-		whenEq.revokeAndMarkKnownNil(rhsPID)
-		if !hardOnly && !suppressPrior {
-			whenEq.priorNilCheck.set(rhsPID)
-		}
-		whenNeq.setProvenNonNil(rhsPID)
+		whenEq.propagateKnownNil(rhsPID, hardOnly, suppressPrior)
+		whenNeq.propagateProvenNonNil(rhsPID, hardOnly)
 		return
 	}
 
 	// Neither operand is knownNil: transfer nonNil across the equal edge,
 	// preserving hardProvenNonNil vs policyTrusted (and never transferring postReportNonNil).
 	if rhsHard {
-		whenEq.setProvenNonNil(lhsPID)
+		whenEq.propagateProvenNonNil(lhsPID, hardOnly)
 	} else if !hardOnly && in.nonNil.has(rhsPID) {
-		whenEq.setPolicyTrustedNonNil(lhsPID)
+		whenEq.propagatePolicyTrusted(lhsPID)
 	}
 	if lhsHard {
-		whenEq.setProvenNonNil(rhsPID)
+		whenEq.propagateProvenNonNil(rhsPID, hardOnly)
 	} else if !hardOnly && in.nonNil.has(lhsPID) {
-		whenEq.setPolicyTrustedNonNil(rhsPID)
+		whenEq.propagatePolicyTrusted(rhsPID)
 	}
 }
 
@@ -354,6 +515,40 @@ func (f *funcFlow) captureErrorsAsRestore(state flowState, pid pathID, hardOnly 
 		r.postReportNonNil = state.postReportNonNil.has(pid)
 		r.priorNilCheck = state.priorNilCheck.has(pid)
 	}
+	// Save target.* strict sub-paths per [R-COND] so the !ok branch restores them intact.
+	p := f.paths.pathOf(pid)
+	if p.root != nil {
+		subs := f.paths.strictSubPaths(p)
+		subs.forEach(func(spid pathID) {
+			sr := errorsAsSubRestore{
+				hardProvenNonNil: state.isHardProvenNonNil(spid),
+				knownNil:         state.knownNil.has(spid),
+			}
+			if !hardOnly {
+				sr.policyTrusted = state.policyTrusted.has(spid)
+				sr.postReportNonNil = state.postReportNonNil.has(spid)
+				sr.priorNilCheck = state.priorNilCheck.has(spid)
+				sr.transferredPriorCheck = state.transferredPriorCheck.has(spid)
+			}
+			if !sr.isEmpty() {
+				if r.subPaths == nil {
+					r.subPaths = make(map[pathID]errorsAsSubRestore)
+				}
+				r.subPaths[spid] = sr
+			}
+		})
+	}
+	// Save live alias pairs touching target (or its strict sub-paths) for !ok restore.
+	if len(state.aliases) > 0 {
+		for pair, mask := range state.aliases {
+			if pair.a == pid || pair.b == pid {
+				if r.savedAliases == nil {
+					r.savedAliases = make(aliasMap)
+				}
+				r.savedAliases[pair] = mask
+			}
+		}
+	}
 	return r
 }
 
@@ -411,24 +606,36 @@ func (f *funcFlow) condCall(call *ast.CallExpr, in flowState, ec *evalCtx, recor
 // sibling calls before being checked. Each call/IIFE side effect is committed
 // once directly on state.
 func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
+	f.evalExprChain(expr, state, ec, recorded, false)
+}
+
+// evalExprChain evaluates expr and returns true if no uncovered dereference
+// stopped the current dereference chain (for left-to-right chain deduplication
+// per [R-EMIT]). When remainingOnly is true, sequenced operations already run
+// in Phase 1 are skipped.
+func (f *funcFlow) evalExprChain(expr ast.Expr, state *flowState, ec *evalCtx, recorded map[types.Object]bool, remainingOnly bool) bool {
 	if expr == nil || !state.reachable {
-		return
+		return true
 	}
 	if tv, ok := f.info.Types[expr]; ok && tv.IsType() {
-		return
+		return true
 	}
 
 	switch e := expr.(type) {
 	case *ast.FuncLit:
-		if f.inCgoFile && isCgoSynthesizedFuncLit(e) {
+		if !remainingOnly && f.inCgoFile && isCgoSynthesizedFuncLit(e) {
 			f.evalCgoFuncLit(e, state, ec, recorded)
-			return
 		}
-		// Nested function literals are analyzed independently by run().
-		return
+		return true
+
+	case *ast.ParenExpr:
+		return f.evalExprChain(e.X, state, ec, recorded, remainingOnly)
 
 	case *ast.BinaryExpr:
 		if e.Op == token.LAND || e.Op == token.LOR {
+			if remainingOnly {
+				return true
+			}
 			pre := state.clone()
 			rec := recorded
 			var localMut map[types.Object]bool
@@ -447,48 +654,251 @@ func (f *funcFlow) evalExpr(expr ast.Expr, state *flowState, ec *evalCtx, record
 				f.restoreUnmutatedPolicyTrusted(pre, state, localMut)
 				f.restoreUnmutatedPostReportNonNil(pre, state, localMut)
 			}
-			return
+			return true
 		}
-		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, state, ec, recorded)
+		if remainingOnly {
+			f.evalRemainingOps(e.X, state, ec, recorded)
+			f.evalRemainingOps(e.Y, state, ec, recorded)
+		} else {
+			f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, state, ec, recorded)
+		}
 		if state.reachable && (e.Op == token.EQL || e.Op == token.NEQ) {
 			f.recordPriorNilCompare(e.X, e.Y, state, ec)
 		}
+		return true
 
 	case *ast.StarExpr:
-		f.evalDeref(e.X, e.Pos(), state, ec, true, recorded)
+		return f.evalDerefChain(e.X, e.Pos(), state, ec, true, recorded, remainingOnly)
 
 	case *ast.SelectorExpr:
-		// Direct pointer-receiver method values (e.g. f := p.Method or
-		// mux.HandleFunc("/", s.Handle)) capture the pointer without
-		// dereferencing it at creation; evaluate e.X only for inner derefs.
-		if isDirectPtrMethodVal(f.info, e) {
-			f.evalExpr(e.X, state, ec, recorded)
-			return
+		return f.evalSelectorChain(e, false, state, ec, recorded, remainingOnly)
+
+	case *ast.IndexExpr:
+		var chainOK bool
+		if remainingOnly {
+			chainOK = f.evalExprChain(e.X, state, ec, recorded, true)
+			f.evalRemainingOps(e.Index, state, ec, recorded)
+		} else if f.anyExprHasCallOrRecv([]ast.Expr{e.X, e.Index}) {
+			f.evalPhasedExprs([]ast.Expr{e.X, e.Index}, nil, state, ec, recorded)
+			chainOK = true
+		} else {
+			chainOK = f.evalExprChain(e.X, state, ec, recorded, false)
+			if state.reachable {
+				f.evalExpr(e.Index, state, ec, recorded)
+			}
 		}
-		f.evalDeref(e.X, e.Pos(), state, ec, true, recorded)
+		if chainOK && state.reachable {
+			if _, isArrPtr := isArrayPtrType(f.info.TypeOf(e.X)); isArrPtr {
+				return f.checkDerefTarget(e.X, e.Pos(), state, ec, true)
+			}
+		}
+		return chainOK
+
+	case *ast.SliceExpr:
+		var chainOK bool
+		if remainingOnly {
+			chainOK = f.evalExprChain(e.X, state, ec, recorded, true)
+			f.evalRemainingOps(e.Low, state, ec, recorded)
+			f.evalRemainingOps(e.High, state, ec, recorded)
+			f.evalRemainingOps(e.Max, state, ec, recorded)
+		} else if f.anyExprHasCallOrRecv([]ast.Expr{e.X, e.Low, e.High, e.Max}) {
+			f.evalPhasedExprs([]ast.Expr{e.X, e.Low, e.High, e.Max}, nil, state, ec, recorded)
+			chainOK = true
+		} else {
+			chainOK = f.evalExprChain(e.X, state, ec, recorded, false)
+			for _, bnd := range []ast.Expr{e.Low, e.High, e.Max} {
+				if state.reachable {
+					f.evalExpr(bnd, state, ec, recorded)
+				}
+			}
+		}
+		if chainOK && state.reachable {
+			if _, isArrPtr := isArrayPtrType(f.info.TypeOf(e.X)); isArrPtr {
+				return f.checkDerefTarget(e.X, e.Pos(), state, ec, true)
+			}
+		}
+		return chainOK
 
 	case *ast.CallExpr:
+		if isUnsafeNoEvalCall(f.info, e) || isUnevaluatedLenCapCall(f.info, e) {
+			return true
+		}
+		if remainingOnly {
+			if isRealCall(f.info, e) {
+				return true
+			}
+			// Non-real call (type conversion or builtin): propagate chainOK for
+			// single-argument pointer conversions like (*S)(p).
+			if len(e.Args) == 1 {
+				if tv, ok := f.info.Types[e.Fun]; ok && tv.IsType() && isPointerOrUnsafePointer(tv.Type) {
+					return f.evalExprChain(e.Args[0], state, ec, recorded, true)
+				}
+			}
+			for _, arg := range e.Args {
+				if !state.reachable {
+					return true
+				}
+				f.evalRemainingOps(arg, state, ec, recorded)
+			}
+			return true
+		}
+		// Single-argument pointer conversion: preserve chainOK.
+		if len(e.Args) == 1 {
+			if tv, ok := f.info.Types[e.Fun]; ok && tv.IsType() && isPointerOrUnsafePointer(tv.Type) {
+				okChain := f.evalExprChain(e.Args[0], state, ec, recorded, false)
+				if state.reachable {
+					f.propagateCopyTaint(e, state)
+				}
+				return okChain
+			}
+		}
 		f.evalCallExpr(e, state, ec, recorded, true)
+		return true
 
 	default:
+		if remainingOnly {
+			if u, ok := expr.(*ast.UnaryExpr); ok {
+				if u.Op == token.ARROW {
+					return true
+				}
+				f.evalRemainingOps(u.X, state, ec, recorded)
+				return true
+			}
+			evalExprChildren(expr, state, func(child ast.Expr) {
+				f.evalRemainingOps(child, state, ec, recorded)
+			})
+			return true
+		}
 		f.evalSubExprs(expr, state, ec, recorded)
+		return true
+	}
+}
+
+func (f *funcFlow) evalSelectorChain(sel *ast.SelectorExpr, isCalled bool, state *flowState, ec *evalCtx, recorded map[types.Object]bool, remainingOnly bool) bool {
+	if sel == nil || !state.reachable {
+		return true
+	}
+	if xID, ok := unwrapParen(sel.X).(*ast.Ident); ok {
+		if _, isPkg := f.info.Uses[xID].(*types.PkgName); isPkg {
+			return true
+		}
+	}
+	chainOK := f.evalExprChain(sel.X, state, ec, recorded, remainingOnly)
+	if !chainOK || !state.reachable {
+		return false
+	}
+	if steps, ok := selectorDerefSteps(f.info, sel, isCalled); ok {
+		for _, step := range steps {
+			pid, found := f.paths.lookupPath(step.path)
+			if !found {
+				continue
+			}
+			if !f.checkPathUse(pid, step.display, sel.Pos(), state, ec, step.panicking, false) {
+				return false
+			}
+		}
+		return true
+	}
+	selection := f.info.Selections[sel]
+	if selection == nil {
+		if f.info.Selections == nil {
+			if tv, ok := f.info.Types[sel.X]; ok && tv.IsType() {
+				return true
+			}
+			return f.checkDerefTarget(sel.X, sel.Pos(), state, ec, true)
+		}
+		return true
+	}
+	if selection.Kind() == types.MethodExpr {
+		return true
+	}
+	propagate := true
+	if selection.Kind() == types.MethodVal && len(selection.Index()) == 1 && isFinalPtrMethodVal(f.info, sel) {
+		if !isCalled {
+			return true
+		}
+		propagate = false
+	}
+	if isPointerType(selection.Recv()) {
+		return f.checkNonStableUse(sel.X, sel.Pos(), state, ec, propagate, false)
+	}
+	return true
+}
+
+func (f *funcFlow) evalDerefChain(base ast.Expr, pos token.Pos, state *flowState, ec *evalCtx, propagate bool, recorded map[types.Object]bool, remainingOnly bool) bool {
+	chainOK := f.evalExprChain(base, state, ec, recorded, remainingOnly)
+	if !chainOK || !state.reachable {
+		return false
+	}
+	return f.checkDerefTarget(base, pos, state, ec, propagate)
+}
+
+func (f *funcFlow) checkDerefTarget(base ast.Expr, pos token.Pos, state *flowState, ec *evalCtx, propagate bool) bool {
+	if base == nil || !state.reachable {
+		return true
+	}
+	p, status := resolveTrackedPath(f.info, base)
+	switch status {
+	case pathOK:
+		if !p.isPtr {
+			return true
+		}
+		if pid, ok := f.paths.lookupPath(p); ok {
+			return f.checkPathUse(pid, p.display, pos, state, ec, propagate, false)
+		}
+		return true
+	case pathTooDeep:
+		return true
+	case pathNonStable:
+		if isPointerType(f.info.TypeOf(base)) {
+			return f.checkNonStableUse(base, pos, state, ec, propagate, false)
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func (f *funcFlow) checkMapWrite(mapExpr ast.Expr, pos token.Pos, state *flowState, ec *evalCtx) bool {
+	if mapExpr == nil || !state.reachable {
+		return true
+	}
+	if isGuaranteedNonNilMapExpr(f.info, mapExpr) {
+		return true
+	}
+	p, status := resolveTrackedPath(f.info, mapExpr)
+	switch status {
+	case pathOK:
+		if !p.isMap {
+			return true
+		}
+		if pid, ok := f.paths.lookupPath(p); ok {
+			return f.checkPathUse(pid, p.display, pos, state, ec, true, true)
+		}
+		return true
+	case pathTooDeep:
+		return true
+	case pathNonStable:
+		if isMapType(f.info.TypeOf(mapExpr)) {
+			return f.checkNonStableUse(mapExpr, pos, state, ec, true, true)
+		}
+		return true
+	default:
+		return true
 	}
 }
 
 func (f *funcFlow) evalCallCallee(e *ast.CallExpr, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
-	if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
-		// Direct pointer-receiver method calls do not panic at the call
-		// site on a nil receiver, so check the receiver without
-		// propagating post-report nonNil to subsequent dereferences.
-		f.evalDeref(selExpr.X, selExpr.Pos(), state, ec, false, recorded)
+	if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok {
+		f.evalSelectorChain(selExpr, true, state, ec, recorded, false)
 		return
 	}
 	f.evalExpr(e.Fun, state, ec, recorded)
 }
 
 func (f *funcFlow) evalCallCalleeRemaining(e *ast.CallExpr, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
-	if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok && isDirectPtrMethodVal(f.info, selExpr) {
-		f.evalDerefRemaining(selExpr.X, selExpr.Pos(), state, ec, false, recorded)
+	if selExpr, ok := unwrapParen(e.Fun).(*ast.SelectorExpr); ok {
+		f.evalSelectorChain(selExpr, true, state, ec, recorded, true)
 		return
 	}
 	f.evalRemainingOps(e.Fun, state, ec, recorded)
@@ -515,7 +925,7 @@ func (f *funcFlow) evalCallCalleeAndArgs(e *ast.CallExpr, args []ast.Expr, state
 }
 
 func (f *funcFlow) evalCallExpr(e *ast.CallExpr, state *flowState, ec *evalCtx, recorded map[types.Object]bool, runCall bool) {
-	if e == nil || !state.reachable || isUnsafeNoEvalCall(f.info, e) {
+	if e == nil || !state.reachable || isUnsafeNoEvalCall(f.info, e) || isUnevaluatedLenCapCall(f.info, e) {
 		return
 	}
 	argMask := f.evalCallCalleeAndArgs(e, e.Args, state, ec, recorded)
@@ -524,60 +934,31 @@ func (f *funcFlow) evalCallExpr(e *ast.CallExpr, state *flowState, ec *evalCtx, 
 	}
 }
 
-func (f *funcFlow) evalDeref(base ast.Expr, pos token.Pos, state *flowState, ec *evalCtx, propagate bool, recorded map[types.Object]bool) {
-	if id := unwrapPtrIdent(f.info, base); id != nil {
-		f.checkUse(id, pos, state, ec, propagate)
-		return
-	}
-	f.evalExpr(base, state, ec, recorded)
-}
-
-func (f *funcFlow) evalDerefRemaining(base ast.Expr, pos token.Pos, state *flowState, ec *evalCtx, propagate bool, recorded map[types.Object]bool) {
-	if id := unwrapPtrIdent(f.info, base); id != nil {
-		f.checkUse(id, pos, state, ec, propagate)
-		return
-	}
-	f.evalRemainingOps(base, state, ec, recorded)
-}
-
-// isDirectPtrMethodVal reports whether selExpr selects a direct (non-promoted)
-// pointer-receiver method value on a receiver expression. In Go, creating such
-// a method value does not dereference the receiver, and calling it passes nil
-// without panicking at the call site itself.
-func isDirectPtrMethodVal(info *types.Info, selExpr *ast.SelectorExpr) bool {
-	if info == nil || selExpr == nil {
-		return false
-	}
-	sel := info.Selections[selExpr]
-	if sel == nil || sel.Kind() != types.MethodVal || len(sel.Index()) != 1 {
-		return false
-	}
-	fn, ok := sel.Obj().(*types.Func)
-	if !ok {
-		return false
-	}
-	sig, ok := fn.Type().(*types.Signature)
-	if !ok || sig.Recv() == nil {
-		return false
-	}
-	return isPointerType(sig.Recv().Type())
-}
-
 func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState, ec *evalCtx) {
 	if ec != nil && (ec.hardOnly || ec.suppressPriorNilCheck) {
 		return
 	}
-	var id *ast.Ident
-	if isNilExpr(f.info, rhs) {
-		id = unwrapPtrIdent(f.info, lhs)
-	} else if isNilExpr(f.info, lhs) {
-		id = unwrapPtrIdent(f.info, rhs)
+	recordOne := func(target, nilCand ast.Expr) bool {
+		if target == nil || nilCand == nil {
+			return false
+		}
+		if p, st := resolveNilComparePath(f.info, target); st == pathOK && isNilForCompareType(f.info, p.typ, nilCand) {
+			if pid, ok := f.paths.lookupPath(p); ok {
+				state.propagatePriorCheck(pid)
+			}
+			return true
+		}
+		t := f.info.TypeOf(target)
+		if isPtrOrMapType(t) && isNilForCompareType(f.info, t, nilCand) {
+			if nsID, _, ok := f.nonStable.lookup(f.info, f.fset(), target); ok {
+				state.nonStableChecked.set(nsID)
+			}
+			return true
+		}
+		return false
 	}
-	if id == nil {
-		return
-	}
-	if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
-		state.priorNilCheck.set(pid)
+	if !recordOne(lhs, rhs) {
+		recordOne(rhs, lhs)
 	}
 }
 
@@ -662,28 +1043,10 @@ func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 	argState.knownNil.andNot(mask.knownNil)
 	argState.priorNilCheck.andNot(mask.priorNilCheck)
 	for obj := range mask.mutated {
-		if pid, ok := f.paths.lookupVar(obj); ok {
-			clearBitInLinkMap(argState.errLinks, pid)
-			clearBitInLinkMap(argState.okLinks, pid)
-			clearBitInLinkMap(argState.falseOkLinks, pid)
-			clearBitInLinkMap(argState.provenOkLinks, pid)
-			clearBitInLinkMap(argState.provenFalseOkLinks, pid)
-			clearBitInLinkMap(argState.trueNilLinks, pid)
-			clearBitInLinkMap(argState.falseNilLinks, pid)
-			clearBitInLinkMap(argState.trueNilCheckLinks, pid)
-			clearBitInLinkMap(argState.falseNilCheckLinks, pid)
+		if deps := f.paths.pathsDependingOnVar(obj); !deps.isEmpty() {
+			argState.clearPathsLinks(deps)
 		}
-		delete(argState.errLinks, obj)
-		delete(argState.okLinks, obj)
-		delete(argState.falseOkLinks, obj)
-		delete(argState.provenOkLinks, obj)
-		delete(argState.provenFalseOkLinks, obj)
-		delete(argState.trueNilLinks, obj)
-		delete(argState.falseNilLinks, obj)
-		delete(argState.trueNilCheckLinks, obj)
-		delete(argState.falseNilCheckLinks, obj)
-		delete(argState.infeasibleTrueBools, obj)
-		delete(argState.infeasibleFalseBools, obj)
+		argState.clearKeyLinks(obj)
 	}
 }
 
@@ -938,7 +1301,7 @@ func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, ec *evalCtx
 			f.evalCgoFuncLit(e, state, ec, recorded)
 		}
 	case *ast.CallExpr:
-		if isUnsafeNoEvalCall(f.info, e) {
+		if isUnsafeNoEvalCall(f.info, e) || isUnevaluatedLenCapCall(f.info, e) {
 			return
 		}
 		if isRealCall(f.info, e) {
@@ -982,52 +1345,7 @@ func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, ec *evalCtx
 // dereferences and prior nil comparisons while skipping operations already
 // evaluated completely by evalSequencedOps (including all &&/||).
 func (f *funcFlow) evalRemainingOps(expr ast.Expr, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
-	if expr == nil || !state.reachable {
-		return
-	}
-	if tv, ok := f.info.Types[expr]; ok && tv.IsType() {
-		return
-	}
-	switch e := expr.(type) {
-	case *ast.FuncLit:
-		return
-	case *ast.CallExpr:
-		if isUnsafeNoEvalCall(f.info, e) || isRealCall(f.info, e) {
-			return
-		}
-		for _, arg := range e.Args {
-			if !state.reachable {
-				return
-			}
-			f.evalRemainingOps(arg, state, ec, recorded)
-		}
-	case *ast.BinaryExpr:
-		if e.Op == token.LAND || e.Op == token.LOR {
-			return
-		}
-		f.evalRemainingOps(e.X, state, ec, recorded)
-		f.evalRemainingOps(e.Y, state, ec, recorded)
-		if state.reachable && (e.Op == token.EQL || e.Op == token.NEQ) {
-			f.recordPriorNilCompare(e.X, e.Y, state, ec)
-		}
-	case *ast.UnaryExpr:
-		if e.Op == token.ARROW {
-			return
-		}
-		f.evalRemainingOps(e.X, state, ec, recorded)
-	case *ast.StarExpr:
-		f.evalDerefRemaining(e.X, e.Pos(), state, ec, true, recorded)
-	case *ast.SelectorExpr:
-		if isDirectPtrMethodVal(f.info, e) {
-			f.evalRemainingOps(e.X, state, ec, recorded)
-			return
-		}
-		f.evalDerefRemaining(e.X, e.Pos(), state, ec, true, recorded)
-	default:
-		evalExprChildren(expr, state, func(child ast.Expr) {
-			f.evalRemainingOps(child, state, ec, recorded)
-		})
-	}
+	f.evalExprChain(expr, state, ec, recorded, true)
 }
 
 func (f *funcFlow) exprHasSequencedOp(expr ast.Expr) bool {
@@ -1046,7 +1364,7 @@ func (f *funcFlow) exprHasSequencedOp(expr ast.Expr) bool {
 			}
 			return false
 		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(f.info, x) {
+			if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
 				return false
 			}
 			if isRealCall(f.info, x) {
@@ -1134,7 +1452,7 @@ func (f *funcFlow) exprHasCallOrRecv(expr ast.Expr) bool {
 		case *ast.FuncLit:
 			return f.inCgoFile && isCgoSynthesizedFuncLit(x)
 		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(f.info, x) {
+			if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
 				return false
 			}
 			if isRealCall(f.info, x) {

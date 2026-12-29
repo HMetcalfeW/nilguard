@@ -2769,7 +2769,7 @@ func deferParamOkReassignedAfterDefer() {
 		}(res)
 		ok = true
 	}()
-	_ = out.X // want "pointer \"out\" is used in this function but never nil-checked"
+	_ = out.X // want "pointer \"out\" has a nil check that may not cover this use"
 }
 
 func deferParamErrReassignedAfterDefer() {
@@ -3491,7 +3491,7 @@ func item3IIFECompanionForwarding(other *S) {
 		}(resD3, okD3)
 		okD3 = true
 	}()
-	_ = outD3.X // want "pointer \"outD3\" is used in this function but never nil-checked"
+	_ = outD3.X // want "pointer \"outD3\" has a nil check that may not cover this use"
 
 	var outD4 *S
 	func() {
@@ -3714,7 +3714,7 @@ func item2BoolCopyNegationAndIIFEForwarding(p, other *S, cond func() bool, c boo
 		}
 	}(alwaysFalse, !alwaysFalse, alwaysTrue, !alwaysTrue)
 
-	// Deferred IIFE strictly strips infeasible bool forwarding on parameters -> NG001.
+	// Deferred IIFE strictly strips infeasible bool forwarding on parameters -> NG004 (transferred prior check from p).
 	var outD *S
 	deferFlag := false
 	func() {
@@ -3725,7 +3725,7 @@ func item2BoolCopyNegationAndIIFEForwarding(p, other *S, cond func() bool, c boo
 		}(deferFlag)
 		outD = &S{}
 	}()
-	_ = outD.X // want "pointer \"outD\" is used in this function but never nil-checked"
+	_ = outD.X // want "pointer \"outD\" has a nil check that may not cover this use"
 }
 
 func item2EscapedBoolNegativeControls(t *testing.T, p1, p2, p3, p4, p5, p6, p7 *S, cond bool) {

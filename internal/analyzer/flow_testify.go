@@ -331,45 +331,33 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 			}
 			return
 		}
-		wasHard := cur.isHardProvenNonNil(pid)
 		wasKN := cur.knownNil.has(pid)
-		if wasHard {
-			*eqBranch = flowState{}
-		} else {
-			if !hardOnly && !suppressPrior {
-				eqBranch.priorNilCheck.set(pid)
-			}
-			eqBranch.revokeAndMarkKnownNil(pid)
-		}
+		eqBranch.propagateKnownNil(pid, hardOnly, suppressPrior)
 		if wasKN {
 			*neqBranch = flowState{}
 		} else {
 			if !hardOnly && !suppressPrior {
-				neqBranch.priorNilCheck.set(pid)
+				neqBranch.propagatePriorCheck(pid)
 			}
-			neqBranch.setProvenNonNil(pid)
+			neqBranch.propagateProvenNonNil(pid, hardOnly)
 		}
 	}
 	switch kind {
 	case testifyRequireNotNil, testifyAssertNotNil:
-		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
-			if obj := f.info.ObjectOf(id); obj != nil {
-				if pid, ok := f.paths.lookupVar(obj); ok {
-					applyPtrTestify(pid, argMut[obj], &whenTrue, &whenFalse)
-				}
+		if p, st := resolveNilComparePath(f.info, targetArg); st == pathOK {
+			if pid, ok := f.paths.lookupPath(p); ok {
+				applyPtrTestify(pid, p.usesAnyObj(argMut), &whenTrue, &whenFalse)
 			}
 		}
 	case testifyRequireNil, testifyAssertNil:
+		if p, st := resolveNilComparePath(f.info, targetArg); st == pathOK {
+			if pid, ok := f.paths.lookupPath(p); ok {
+				applyPtrTestify(pid, p.usesAnyObj(argMut), &whenFalse, &whenTrue)
+			}
+		}
 		if id := baseIdentOf(targetArg); id != nil {
-			if obj := f.info.ObjectOf(id); obj != nil {
-				if isPointerIdent(f.info, id) {
-					if pid, ok := f.paths.lookupVar(obj); ok {
-						applyPtrTestify(pid, argMut[obj], &whenFalse, &whenTrue)
-					}
-				}
-				if !hardOnly && !argMut[obj] && whenTrue.reachable {
-					whenTrue.promoteErrLink(obj)
-				}
+			if obj := f.info.ObjectOf(id); obj != nil && !argMut[obj] && !hardOnly && whenTrue.reachable {
+				whenTrue.promoteErrLink(obj)
 			}
 		}
 	case testifyRequireNoError, testifyAssertNoError:

@@ -1,6 +1,9 @@
 package analyzer
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNestedClosurePrecisionEnclosingKillsChannelsAndBoolConsts(t *testing.T) {
 	files := map[string]string{
@@ -270,7 +273,8 @@ func enclosingKillsOrderIndependenceShadowingAndNoNonNilInheritance(p, q *S) {
 	shadowAndUnrelated(p)
 
 	// Direct synchronous IIFE inherits call-site guards (F1-19 / [R-CLOSURE]),
-	// while non-IIFE closures (stored / go) do NOT inherit outer guards in flow-1.
+	// while non-IIFE closures (stored / go) do not inherit guards on closure-mutated
+	// captures (lateReset writes p), carrying outer check history into NG004 (F2-22).
 	if p == nil {
 		return
 	}
@@ -278,14 +282,14 @@ func enclosingKillsOrderIndependenceShadowingAndNoNonNilInheritance(p, q *S) {
 		_ = p.X
 	}()
 	nonIIFE := func() {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 	_ = nonIIFE
 }
 
 func enclosingKillsExactUnguardedPPAndValueSpecRangeSelect(p, q, r *S) {
-	// Direct IIFE inherits pp := &p (non-nil) so only p.X reports NG004;
-	// non-IIFE closure does not inherit pp non-nil, reporting NG001 on pp AND NG004 on p.
+	// Both direct IIFE and non-IIFE closure inherit read-only local pp := &p (F2-20),
+	// so only p.X reports NG004 after *pp = nil.
 	pp := &p
 	func() {
 		if p == nil {
@@ -298,8 +302,8 @@ func enclosingKillsExactUnguardedPPAndValueSpecRangeSelect(p, q, r *S) {
 		if p == nil {
 			return
 		}
-		*pp = nil // want "pointer \"pp\" is used in this function but never nil-checked"
-		_ = p.X   // want "pointer \"p\" has a nil check that may not cover this use"
+		*pp = nil
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 	}
 	_ = nonIIFEPP
 
@@ -1649,7 +1653,75 @@ func nonHoldingReturnsAndTestingExemptionsSafe(t *testing.T, p *S) {
 }
 `,
 	}
-	runFlowPackageBothModes(t, files, "foreignclosure")
+	runFlowPackage(t, files, "foreignclosure", Config{Strict: false})
+	// In -strict mode, non-stable builder method call returns also emit NG001 (F2-14d).
+	strictSrc := files["foreignclosure/foreignclosure.go"]
+	for _, repl := range [][2]string{
+		{
+			`srv1 := b.OnReset(func() { p1 = nil }).Build()`,
+			`srv1 := b.OnReset(func() { p1 = nil }).Build() // want "pointer \"b\\.OnReset\\(func\\(\\) \\{ p1 = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`srv2 := NewLocalBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build()`,
+			`srv2 := NewLocalBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build() // want "pointer \"NewLocalBuilder\\(\\)\" is used in this function but never nil-checked" "pointer \"NewLocalBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\" is used in this function but never nil-checked" "pointer \"NewLocalBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\\.WithTimeout\\(5\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`srv := b.OnReset(func() { p = nil }).Build()`,
+			`srv := b.OnReset(func() { p = nil }).Build() // want "pointer \"b\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`srv1 := b1.OnReset(func() { p1 = nil }).Build()`,
+			`srv1 := b1.OnReset(func() { p1 = nil }).Build() // want "pointer \"b1\\.OnReset\\(func\\(\\) \\{ p1 = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`srv2 := extbuilder.NewBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build()`,
+			`srv2 := extbuilder.NewBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build() // want "pointer \"extbuilder\\.NewBuilder\\(\\)\" is used in this function but never nil-checked" "pointer \"extbuilder\\.NewBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\" is used in this function but never nil-checked" "pointer \"extbuilder\\.NewBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\\.WithTimeout\\(5\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`srv4, err4 := extbuilder.NewBuilder().OnReset(func() { p4 = nil }).BuildErr()`,
+			`srv4, err4 := extbuilder.NewBuilder().OnReset(func() { p4 = nil }).BuildErr() // want "pointer \"extbuilder\\.NewBuilder\\(\\)\" is used in this function but never nil-checked" "pointer \"extbuilder\\.NewBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p4 = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`r5 := extbuilder.NewBuilder().OnReset(func() { p5 = nil }).BuildIface()`,
+			`r5 := extbuilder.NewBuilder().OnReset(func() { p5 = nil }).BuildIface() // want "pointer \"extbuilder\\.NewBuilder\\(\\)\" is used in this function but never nil-checked" "pointer \"extbuilder\\.NewBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p5 = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`srv6 := extbuilder.NewBuilder().OnReset(func() { p6 = nil }).BuildRemote()`,
+			`srv6 := extbuilder.NewBuilder().OnReset(func() { p6 = nil }).BuildRemote() // want "pointer \"extbuilder\\.NewBuilder\\(\\)\" is used in this function but never nil-checked" "pointer \"extbuilder\\.NewBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p6 = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`n := b.OnReset(func() { p = nil }).Count()`,
+			`n := b.OnReset(func() { p = nil }).Count() // want "pointer \"b\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`err := b.OnReset(func() { p = nil }).Err()`,
+			`err := b.OnReset(func() { p = nil }).Err() // want "pointer \"b\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`cfg := b.OnReset(func() { p = nil }).Config()`,
+			`cfg := b.OnReset(func() { p = nil }).Config() // want "pointer \"b\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`ln := lb.OnReset(func() { p = nil }).Count()`,
+			`ln := lb.OnReset(func() { p = nil }).Count() // want "pointer \"lb\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`lerr := lb.OnReset(func() { p = nil }).Err()`,
+			`lerr := lb.OnReset(func() { p = nil }).Err() // want "pointer \"lb\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+		{
+			`lcfg := lb.OnReset(func() { p = nil }).Config()`,
+			`lcfg := lb.OnReset(func() { p = nil }).Config() // want "pointer \"lb\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		},
+	} {
+		strictSrc = strings.Replace(strictSrc, repl[0], repl[1], 1)
+	}
+	strictFiles := make(map[string]string, len(files))
+	for k, v := range files {
+		strictFiles[k] = v
+	}
+	strictFiles["foreignclosure/foreignclosure.go"] = strictSrc
+	runFlowPackage(t, strictFiles, "foreignclosure", Config{Strict: true})
 }
 
 func TestImplicitPtrRecvCompanionMutationInClosures(t *testing.T) {

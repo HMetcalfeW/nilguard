@@ -701,7 +701,6 @@ func (f *funcFlow) walkExprDirectAddrs(expr ast.Expr, fn func(types.Object)) {
 
 func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, ec *evalCtx, recorded map[types.Object]bool) {
 	curPkg := f.curPkg()
-	hardOnly := ec != nil && ec.hardOnly
 	killObj := func(obj types.Object) bool {
 		f.killVar(state, obj, ec)
 		if recorded != nil {
@@ -724,7 +723,7 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, ec 
 				recorded[obj] = true
 			}
 			if pid, ok := f.paths.lookupVar(obj); ok {
-				state.demoteOnErrorsAs(pid, hardOnly)
+				f.demoteErrorsAsTarget(state, pid, ec)
 			}
 			return true
 		},
@@ -941,7 +940,6 @@ func (f *funcFlow) demoteErrorsAsSet(bs bitSet, state *flowState, ec *evalCtx, r
 	if bs.isEmpty() {
 		return
 	}
-	hardOnly := ec != nil && ec.hardOnly
 	bs.forEach(func(id pathID) {
 		obj := f.mutVars.objOf(id)
 		if obj == nil {
@@ -954,7 +952,7 @@ func (f *funcFlow) demoteErrorsAsSet(bs bitSet, state *flowState, ec *evalCtx, r
 			recorded[obj] = true
 		}
 		if pid, ok := f.paths.lookupVar(obj); ok {
-			state.demoteOnErrorsAs(pid, hardOnly)
+			f.demoteErrorsAsTarget(state, pid, ec)
 		}
 		delete(state.errLinks, obj)
 	})
@@ -977,6 +975,13 @@ func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, ec *evalCtx, re
 		}
 		if pid, ok := f.paths.lookupVar(obj); ok {
 			state.clearKnownNilOnPossibleNonNilWrite(pid)
+			state.removeAliases(singleBit(pid))
+			p := f.paths.pathOf(pid)
+			if p.root != nil {
+				if subs := f.paths.strictSubPaths(p); !subs.isEmpty() {
+					f.killPaths(state, subs, ec)
+				}
+			}
 		}
 		delete(state.errLinks, obj)
 	})

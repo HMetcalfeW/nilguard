@@ -1321,7 +1321,7 @@ func explicitRecoverMapLitAndArrayPtrRange[AP ArrPtrConstraint](
 	var p5 *S
 	func() {
 		defer func() { _ = recover() }()
-		for _, v := range arrPtr {
+		for _, v := range arrPtr { // want "pointer \"arrPtr\" is used in this function but never nil-checked"
 			_ = v
 		}
 		p5 = &S{}
@@ -1331,7 +1331,7 @@ func explicitRecoverMapLitAndArrayPtrRange[AP ArrPtrConstraint](
 	var p6 *S
 	func() {
 		defer func() { _ = recover() }()
-		for i, v := range arrPtr {
+		for i, v := range arrPtr { // want "pointer \"arrPtr\" is used in this function but never nil-checked"
 			_, _ = i, v
 		}
 		p6 = &S{}

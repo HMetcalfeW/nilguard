@@ -16,16 +16,19 @@ import (
 // all per-transfer mutable evaluation state lives in explicit evalCtx values.
 type funcFlow struct {
 	// Pass context, configuration, and per-function interning tables.
-	pass      *analysis.Pass
-	info      *types.Info
-	cfg       Config
-	noLint    *noLintIndex
-	fileIndex map[string]bool
-	inCgoFile bool
-	paths     *pathTable
-	mutVars   *pathTable
-	refKeys   *holderKeyTable
-	starKeys  *starWriteTable
+	pass       *analysis.Pass
+	info       *types.Info
+	cfg        Config
+	noLint     *noLintIndex
+	fileIndex  map[string]bool
+	inCgoFile  bool
+	paths      *pathTable
+	containers *containerTable
+	cMeta      *containerMeta
+	nonStable  *nonStableTable
+	mutVars    *pathTable
+	refKeys    *holderKeyTable
+	starKeys   *starWriteTable
 
 	// Prescan AST indexes and control-flow parent metadata.
 	funcType                       *ast.FuncType
@@ -34,7 +37,7 @@ type funcFlow struct {
 	isFuncLit                      bool
 	suppressAllNoLint              bool
 	funcSigDefs                    map[types.Object]bool
-	hasNilCheck                    map[types.Object]bool
+	hasNilCheck                    bitSet
 	errorsAsAddrExprs              map[*ast.UnaryExpr]bool
 	addrTakenObjs                  []types.Object
 	addrTakenSet                   map[types.Object]bool
@@ -54,6 +57,8 @@ type funcFlow struct {
 	switchTagEscapedTargets        map[ast.Expr]bitSet
 	selectComms                    map[ast.Stmt]bool
 	rangeKeyVal                    map[ast.Expr]bool
+	nonPanickingRangeX             map[ast.Expr]bool
+	panickingArrayPtrRangeX        map[ast.Expr]bool
 	rangeOverFuncStmts             []*ast.RangeStmt
 	guaranteedForStmts             map[*ast.ForStmt]bool
 	guaranteedRangeStmts           map[*ast.RangeStmt]bool
@@ -107,6 +112,7 @@ type diagEmitter struct {
 	diags             []pendingDiagnostic
 	handledIIFEs      map[*ast.FuncLit]bool
 	childKillsByLit   map[*ast.FuncLit]*enclosingKillSummary
+	childEntryByLit   map[*ast.FuncLit]*closureEntrySeed
 }
 
 func newDiagEmitter() *diagEmitter {
@@ -137,6 +143,18 @@ func (e *diagEmitter) recordChildKills(lits []*ast.FuncLit, kills *enclosingKill
 	}
 	for _, child := range lits {
 		e.childKillsByLit[child] = kills
+	}
+}
+
+func (e *diagEmitter) recordChildEntries(entries map[*ast.FuncLit]*closureEntrySeed) {
+	if len(entries) == 0 {
+		return
+	}
+	if e.childEntryByLit == nil {
+		e.childEntryByLit = make(map[*ast.FuncLit]*closureEntrySeed, len(entries))
+	}
+	for lit, seed := range entries {
+		e.childEntryByLit[lit] = seed
 	}
 }
 
@@ -250,6 +268,7 @@ type funcFlowResult struct {
 	childKills      *enclosingKillSummary
 	handledIIFEs    map[*ast.FuncLit]bool
 	childKillsByLit map[*ast.FuncLit]*enclosingKillSummary
+	childEntryByLit map[*ast.FuncLit]*closureEntrySeed
 }
 
 func newFuncFlow(
@@ -272,10 +291,11 @@ func newFuncFlow(
 		fileIndex:               fileIndex,
 		inCgoFile:               inCgoFile,
 		paths:                   newPathTable(),
+		containers:              newContainerTable(),
+		nonStable:               newNonStableTable(),
 		mutVars:                 newPathTable(),
 		refKeys:                 newHolderKeyTable(),
 		starKeys:                newStarWriteTable(),
-		hasNilCheck:             make(map[types.Object]bool),
 		errorsAsAddrExprs:       make(map[*ast.UnaryExpr]bool),
 		addrTakenSet:            make(map[types.Object]bool),
 		caseToSwitch:            make(map[*ast.CaseClause]*ast.SwitchStmt),
@@ -285,6 +305,8 @@ func newFuncFlow(
 		switchTagEscapedTargets: make(map[ast.Expr]bitSet),
 		selectComms:             make(map[ast.Stmt]bool),
 		rangeKeyVal:             make(map[ast.Expr]bool),
+		nonPanickingRangeX:      make(map[ast.Expr]bool),
+		panickingArrayPtrRangeX: make(map[ast.Expr]bool),
 		guaranteedForStmts:      make(map[*ast.ForStmt]bool),
 		guaranteedRangeStmts:    make(map[*ast.RangeStmt]bool),
 		localDefs:               make(map[types.Object]bool),
@@ -325,7 +347,7 @@ func (f *funcFlow) newChildFuncFlow() *funcFlow {
 func (f *funcFlow) needsFlowInsensitiveSummary() bool {
 	return len(f.directFuncLits) > 0 ||
 		len(f.taggedSwitches) > 0 ||
-		len(f.hasNilCheck) > 0 ||
+		!f.hasNilCheck.isEmpty() ||
 		(f.iifeDepth > 0 && len(f.deferStmts) > 0)
 }
 
@@ -344,9 +366,16 @@ func checkFuncWithCache(
 	typeCaches *flowTypeCaches,
 	enclosing *enclosingKillSummary,
 	funcLit *ast.FuncLit,
+	entrySeed *closureEntrySeed,
 ) funcFlowResult {
 	if body == nil || pass == nil || pass.TypesInfo == nil {
 		return funcFlowResult{}
+	}
+	if typeCaches == nil {
+		typeCaches = newFlowTypeCaches()
+	}
+	if typeCaches.pkgVars == nil {
+		typeCaches.pkgVars = buildPkgVarIndex(pass)
 	}
 
 	f := newFuncFlow(pass, pass.TypesInfo, cfgOpts, noLint, fileIndex, inCgoFile, typeCaches)
@@ -388,7 +417,9 @@ func checkFuncWithCache(
 		f.seedEnclosingKills(enclosing, &entryState, true)
 	}
 	f.seedExternalAddrHolders(enclosing, &entryState)
+	f.seedPkgVars(&entryState)
 	f.seedNamedResultKnownNil(ft, &entryState)
+	f.applyClosureEntrySeed(entrySeed, &entryState)
 
 	var childKills *enclosingKillSummary
 	if f.needsFlowInsensitiveSummary() {
@@ -400,19 +431,6 @@ func checkFuncWithCache(
 	}
 	for _, sw := range f.taggedSwitches {
 		f.prescanSwitchTagMutations(sw)
-	}
-	hasDirectSyncIIFE := false
-	for _, child := range f.directFuncLits {
-		if f.syncIIFELits[child] {
-			hasDirectSyncIIFE = true
-			break
-		}
-	}
-	if !f.hasTrackedUse && !hasDirectSyncIIFE {
-		return funcFlowResult{
-			childLits:  f.directFuncLits,
-			childKills: childKills,
-		}
 	}
 
 	g := cfg.New(body, func(call *ast.CallExpr) bool {
@@ -427,11 +445,11 @@ func checkFuncWithCache(
 
 	rpo := f.computeRPO(g)
 	f.buildRangeOverFuncBlocks(g)
-	if len(f.hasNilCheck) > 0 || f.hasPtrCompare || len(f.directFuncLits) > 0 {
+	if !f.hasNilCheck.isEmpty() || f.hasPtrCompare || len(f.directFuncLits) > 0 {
 		f.preds = f.buildPredecessors(g, rpo)
 		f.buildLoopReassigned(g, rpo)
 	}
-	inStates, phase1a := f.solveFixpoint(g, rpo, entryState)
+	inStates1a, inStates, phase1a := f.solveFixpoint(g, rpo, entryState)
 
 	// Phase 2: emit diagnostics deterministically over converged states.
 	emitter := newDiagEmitter()
@@ -452,12 +470,18 @@ func checkFuncWithCache(
 			}
 		}
 	}
+	if len(f.directFuncLits) > 0 {
+		if ownEntries := f.collectNonIIFEClosureSeeds(body, g, rpo, inStates1a, inStates, phase1a); len(ownEntries) > 0 {
+			emitter.recordChildEntries(ownEntries)
+		}
+	}
 	return funcFlowResult{
 		diags:           emitter.diags,
 		childLits:       f.directFuncLits,
 		childKills:      childKills,
 		handledIIFEs:    emitter.handledIIFEs,
 		childKillsByLit: emitter.childKillsByLit,
+		childEntryByLit: emitter.childEntryByLit,
 	}
 }
 
@@ -639,7 +663,7 @@ func (f *funcFlow) buildLoopReassigned(g *cfg.CFG, rpo []*cfg.Block) {
 // stored/go/defer closure writes per [R-JOIN].
 func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 	var out bitSet
-	if blk == nil || len(f.paths.objs) == 0 {
+	if blk == nil || f.paths.len() == 0 {
 		return out
 	}
 
@@ -647,13 +671,18 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 		if obj == nil {
 			return
 		}
-		if pid, ok := f.paths.lookupVar(obj); ok {
-			out.set(pid)
-		}
+		out.union(f.paths.pathsDependingOnVar(obj))
 	}
 	addTarget := func(target ast.Expr) {
+		if target == nil {
+			return
+		}
 		if id := baseIdentOf(target); id != nil && id.Name != "_" {
 			addObj(f.info.ObjectOf(id))
+			return
+		}
+		if p, st := decomposePath(f.info, target); st == pathOK {
+			out.union(f.paths.pathsDependingOnPrefix(p))
 		}
 	}
 
@@ -688,10 +717,14 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 				// are entered exclusively via their enclosing CallExpr below.
 				return f.inCgoFile && isCgoSynthesizedFuncLit(x)
 			case *ast.AssignStmt:
-				if inIIFE && (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) {
+				if inIIFE {
 					for _, l := range x.Lhs {
 						addTarget(l)
 					}
+				}
+			case *ast.IncDecStmt:
+				if inIIFE {
+					addTarget(x.X)
 				}
 			case *ast.RangeStmt:
 				if inIIFE {
@@ -699,7 +732,7 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 					addTarget(x.Value)
 				}
 			case *ast.CallExpr:
-				if isUnsafeNoEvalCall(f.info, x) {
+				if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
 					return false
 				}
 				if lit, ok := unwrapParen(x.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) {
@@ -720,6 +753,10 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 		f.visitNodeEffects(n, nodeEffectsVisitor{
 			onWriteIdent: func(id *ast.Ident) bool {
 				addObj(f.info.ObjectOf(id))
+				return true
+			},
+			onWriteExpr: func(l ast.Expr) bool {
+				addTarget(l)
 				return true
 			},
 			onExpr: func(expr ast.Expr) bool {
@@ -793,9 +830,9 @@ func (f *funcFlow) solvePhase1a(g *cfg.CFG, rpo []*cfg.Block, entry flowState) (
 // knownNil, hard bool links, holderState), then Phase 1b solves policyTrusted,
 // soft companion links, priorNilCheck (with loop-header masking), and
 // postReportNonNil over the frozen Phase 1a states.
-func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block, entry flowState) ([]flowState, *phase1aFeasibility) {
+func (f *funcFlow) solveFixpoint(g *cfg.CFG, rpo []*cfg.Block, entry flowState) ([]flowState, []flowState, *phase1aFeasibility) {
 	p1a, feas := f.solvePhase1a(g, rpo, entry)
-	return f.solvePhase1b(g, rpo, entry, p1a), feas
+	return p1a, f.solvePhase1b(g, rpo, entry, p1a), feas
 }
 
 func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p1a []flowState) []flowState {
@@ -861,6 +898,7 @@ func (f *funcFlow) solvePhase1b(g *cfg.CFG, rpo []*cfg.Block, entry flowState, p
 						if !f.loopReassigned[target.Index].isEmpty() {
 							cleared := f.loopReassigned[target.Index].clone()
 							cleared.andNot(preHeaderPriorCheck[target.Index])
+							edgeState.transferredPriorCheck.andNot(cleared)
 							masked := edgeState.priorNilCheck.clone()
 							masked.intersect(cleared)
 							if !masked.isEmpty() {
@@ -1164,6 +1202,9 @@ func (f *funcFlow) applyBlockEntry(blk *cfg.Block, state *flowState, ec *evalCtx
 		}
 		f.evalAndKillTarget(rs.Key, state, ec)
 		f.evalAndKillTarget(rs.Value, state, ec)
+		f.applyRangeMapBodyProofs(rs, state, ec)
+		f.applyRangeContainerProofs(rs, state, ec)
+		f.applyRangeCopyAlias(rs, state, ec)
 		if !srcTaint.isEmpty() {
 			f.propagateHolderTaint(rs.Key, srcTaint, state)
 			f.propagateHolderTaint(rs.Value, srcTaint, state)
@@ -1214,11 +1255,41 @@ func (f *funcFlow) applyBlockEntry(blk *cfg.Block, state *flowState, ec *evalCtx
 	return 0
 }
 
+func (f *funcFlow) evalLHSTarget(target ast.Expr, state *flowState, ec *evalCtx, recorded map[types.Object]bool, remainingOnly bool) {
+	if target == nil || !state.reachable {
+		return
+	}
+	if idx, ok := unwrapParen(target).(*ast.IndexExpr); ok && isMapType(f.info.TypeOf(idx.X)) {
+		var chainOK bool
+		if remainingOnly {
+			chainOK = f.evalExprChain(idx.X, state, ec, recorded, true)
+			f.evalRemainingOps(idx.Index, state, ec, recorded)
+		} else if f.anyExprHasCallOrRecv([]ast.Expr{idx.X, idx.Index}) {
+			f.evalPhasedExprs([]ast.Expr{idx.X, idx.Index}, nil, state, ec, recorded)
+			chainOK = true
+		} else {
+			chainOK = f.evalExprChain(idx.X, state, ec, recorded, false)
+			if state.reachable {
+				f.evalExpr(idx.Index, state, ec, recorded)
+			}
+		}
+		if chainOK && state.reachable {
+			f.checkMapWrite(idx.X, idx.Pos(), state, ec)
+		}
+		return
+	}
+	if remainingOnly {
+		f.evalRemainingOps(target, state, ec, recorded)
+	} else {
+		f.evalExpr(target, state, ec, recorded)
+	}
+}
+
 func (f *funcFlow) evalAndKillTarget(target ast.Expr, state *flowState, ec *evalCtx) {
 	if target == nil {
 		return
 	}
-	f.evalExpr(target, state, ec, nil)
+	f.evalLHSTarget(target, state, ec, nil, false)
 	if !state.reachable {
 		return
 	}
@@ -1229,12 +1300,119 @@ func (f *funcFlow) evalAndKillTarget(target ast.Expr, state *flowState, ec *eval
 		}
 		return
 	}
+	if tp, st := decomposePath(f.info, target); st == pathOK {
+		f.killPathPrefix(state, tp, ec)
+	}
 	if key, exact, _, ok := f.holderPathOf(target); ok && exact {
 		f.clearHolderSubtree(state, key)
 	}
 	if _, isStar := unwrapParen(target).(*ast.StarExpr); isStar {
 		f.killIndirectWrite(target, nil, state, ec, nil)
 	}
+}
+
+// applyRangeMapBodyProofs establishes map-base non-nil proof #4 (`m != nil`)
+// and default-mode key presence (`m[k]`) on entry to `for ... := range m`,
+// respecting self-rebind and loop-body prefix reassignment suppression.
+func (f *funcFlow) applyRangeMapBodyProofs(rs *ast.RangeStmt, state *flowState, ec *evalCtx) {
+	if rs == nil || rs.X == nil || !state.reachable || !isMapType(f.info.TypeOf(rs.X)) {
+		return
+	}
+	mp, st := resolveTrackedPath(f.info, rs.X)
+	if st != pathOK || !mp.isMap {
+		return
+	}
+	if f.targetWritesPath(rs.Key, mp) || f.targetWritesPath(rs.Value, mp) {
+		return
+	}
+	if f.stmtReassignsPrefix(rs.Body, mp) {
+		return
+	}
+	mPID, ok := f.paths.lookupPath(mp)
+	if !ok {
+		return
+	}
+	if state.knownNil.has(mPID) {
+		*state = flowState{}
+		return
+	}
+	state.setProvenNonNil(mPID)
+	if ec != nil && ec.hardOnly {
+		return
+	}
+	if f.cfg.Strict || rs.Key == nil || isBlankIdent(rs.Key) {
+		return
+	}
+	kID := baseIdentOf(rs.Key)
+	if kID == nil {
+		return
+	}
+	kv, ok := f.info.ObjectOf(kID).(*types.Var)
+	if !ok || isPackageGlobalVar(kv) {
+		return
+	}
+	mapT := underlyingMapType(mp.typ)
+	if mapT == nil || isFloatOrComplexType(mapT.Key()) || !isPtrOrMapType(mapT.Elem()) || mp.depth+1 > maxTrackedPathDepth {
+		return
+	}
+	seg := pathSeg{kind: pathSegVarIdx, indexVar: kv, isMapIndex: true}
+	mkp := mp.appendSeg(seg, "["+kID.Name+"]", "["+kID.Name+"]", mapT.Elem())
+	if mkPID, ok := f.paths.lookupPath(mkp); ok {
+		state.setPolicyTrustedNonNil(mkPID)
+	}
+}
+
+func (f *funcFlow) stmtReassignsPrefix(body *ast.BlockStmt, target canonPath) bool {
+	if body == nil || target.root == nil {
+		return false
+	}
+	reassigned := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || reassigned {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range x.Lhs {
+				if id := baseIdentOf(l); id != nil && id.Name != "_" {
+					obj := f.info.ObjectOf(id)
+					if obj == target.root || target.usesIndexVar(obj) {
+						reassigned = true
+						return false
+					}
+					continue
+				}
+				if lp, st := decomposePath(f.info, l); st == pathOK {
+					if target.hasPrefix(lp) || target.usesIndexKeyPrefix(lp) {
+						reassigned = true
+						return false
+					}
+					// Field-aliasing write (e.g. `b.Headers = nil` inside `for k := range a.Headers`).
+					if fld := lp.lastField(); fld != nil {
+						lpNonAliasingVal := !lp.hasPointerHopBeforeLastSeg() && !f.addrTakenSet[lp.root] && !isPackageGlobalVar(lp.root)
+						targetNonAliasingVal := !target.hasPointerOrMapHop() && !f.addrTakenSet[target.root] && !isPackageGlobalVar(target.root)
+						if !lpNonAliasingVal && !targetNonAliasingVal {
+							for _, seg := range target.segs {
+								if seg.kind == pathSegField && seg.field == fld {
+									reassigned = true
+									return false
+								}
+							}
+						}
+					}
+				}
+			}
+		case *ast.IncDecStmt:
+			if lp, st := decomposePath(f.info, x.X); st == pathOK {
+				if target.hasPrefix(lp) || target.usesIndexKeyPrefix(lp) {
+					reassigned = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return reassigned
 }
 
 func (f *funcFlow) dispatchEdges(blk *cfg.Block, kind blockBranchKind, state flowState, ec *evalCtx) [2]flowState {
@@ -1329,10 +1507,18 @@ func (f *funcFlow) transferNode(n ast.Node, in flowState, ec *evalCtx) flowState
 	if n == nil || !in.reachable {
 		return in
 	}
-	if expr, ok := n.(ast.Expr); ok && f.rangeKeyVal[expr] {
-		// RangeStmt Key/Value targets emitted before KindRangeLoop are applied
-		// on entry to KindRangeBody instead.
-		return in
+	if expr, ok := n.(ast.Expr); ok {
+		if f.rangeKeyVal[expr] || f.nonPanickingRangeX[expr] {
+			// RangeStmt Key/Value targets emitted before KindRangeLoop are applied
+			// on entry to KindRangeBody instead; non-panicking array range operands
+			// are unevaluated per [R-DEREF].
+			return in
+		}
+		if f.panickingArrayPtrRangeX[expr] {
+			out := in.clone()
+			f.evalDerefChain(expr, expr.Pos(), &out, ec, true, nil, false)
+			return out
+		}
 	}
 	if stmt, ok := n.(ast.Stmt); ok && f.selectComms[stmt] {
 		return f.transferPreSelectComm(stmt, in, ec)
@@ -1375,7 +1561,16 @@ func (f *funcFlow) transferNode(n ast.Node, in flowState, ec *evalCtx) flowState
 		return out
 	case *ast.IncDecStmt:
 		out := in.clone()
-		f.evalExpr(s.X, &out, ec, nil)
+		f.evalLHSTarget(s.X, &out, ec, nil, false)
+		if out.reachable {
+			if id := baseIdentOf(s.X); id != nil && id.Name != "_" {
+				if obj := f.info.ObjectOf(id); obj != nil {
+					f.killVar(&out, obj, ec)
+				}
+			} else if tp, st := decomposePath(f.info, s.X); st == pathOK {
+				f.killPathPrefix(&out, tp, ec)
+			}
+		}
 		return out
 	case *ast.GoStmt:
 		out := in.clone()
@@ -1502,10 +1697,41 @@ func (f *funcFlow) seedTypeSwitchBindings(sw *ast.TypeSwitchStmt, state *flowSta
 func (f *funcFlow) transferAssign(s *ast.AssignStmt, in flowState, ec *evalCtx) flowState {
 	out := in.clone()
 	if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
-		exprs := make([]ast.Expr, 0, len(s.Lhs)+len(s.Rhs))
-		exprs = append(exprs, s.Lhs...)
-		exprs = append(exprs, s.Rhs...)
-		f.evalUnsequencedExprs(exprs, &out, ec, nil)
+		if !f.anyExprHasCallOrRecv(s.Lhs) && !f.anyExprHasCallOrRecv(s.Rhs) {
+			for _, r := range s.Rhs {
+				if !out.reachable {
+					return out
+				}
+				f.evalExpr(r, &out, ec, nil)
+			}
+			for _, l := range s.Lhs {
+				if !out.reachable {
+					return out
+				}
+				f.evalLHSTarget(l, &out, ec, nil, false)
+			}
+		} else {
+			exprs := make([]ast.Expr, 0, len(s.Lhs)+len(s.Rhs))
+			exprs = append(exprs, s.Lhs...)
+			exprs = append(exprs, s.Rhs...)
+			f.evalPhasedExprs(exprs, nil, &out, ec, nil)
+			for _, l := range s.Lhs {
+				if idx, ok := unwrapParen(l).(*ast.IndexExpr); ok && isMapType(f.info.TypeOf(idx.X)) && out.reachable {
+					f.checkMapWrite(idx.X, idx.Pos(), &out, ec)
+				}
+			}
+		}
+		if out.reachable {
+			for _, l := range s.Lhs {
+				if id := baseIdentOf(l); id != nil && id.Name != "_" {
+					if obj := f.info.ObjectOf(id); obj != nil {
+						f.killVar(&out, obj, ec)
+					}
+				} else if tp, st := decomposePath(f.info, l); st == pathOK {
+					f.killPathPrefix(&out, tp, ec)
+				}
+			}
+		}
 		return out
 	}
 
@@ -1588,7 +1814,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 			if !out.reachable {
 				return
 			}
-			f.evalExpr(l, out, ec, lhsEffects)
+			f.evalLHSTarget(l, out, ec, lhsEffects, false)
 		}
 	}
 	evalRHS := func() {
@@ -1664,6 +1890,20 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 
 	lhsKilled := make(map[types.Object]bool, len(lhs))
 	for i, l := range lhs {
+		// Direct self-append (`items = append(items, ...)`) preserves existing
+		// [0, len(items)) per-index facts, check history, postReportNonNil, and
+		// element links per [R-COPY]; do NOT kill items.* here!
+		if len(lhs) == len(rhs) && f.isDirectSelfAppend(l, rhs[i]) {
+			if id := baseIdentOf(l); id != nil && id.Name != "_" {
+				if obj := f.info.ObjectOf(id); obj != nil {
+					out.deleteHolderSubtree(holderKey{root: obj})
+					out.deleteAddrSubtree(holderKey{root: obj})
+					out.deleteHolderAliasSubtree(holderKey{root: obj})
+					lhsKilled[obj] = true
+				}
+			}
+			continue
+		}
 		if id := baseIdentOf(l); id != nil && id.Name != "_" {
 			if obj := f.info.ObjectOf(id); obj != nil {
 				f.killVar(out, obj, ec)
@@ -1678,6 +1918,9 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 			out.deleteHolderSubtree(key)
 			out.deleteAddrSubtree(key)
 			out.deleteHolderAliasSubtree(key)
+		}
+		if tp, st := decomposePath(f.info, l); st == pathOK {
+			f.killPathPrefix(out, tp, ec)
 		}
 		if _, isStar := unwrapParen(l).(*ast.StarExpr); isStar {
 			var rhsExpr ast.Expr
@@ -1697,6 +1940,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 				} else if v, ok := obj.(*types.Var); ok && isBoolType(v.Type()) && !f.escapedBoolObjs[v] {
 					out.setInfeasibleTrueBool(v)
 				}
+				f.seedZeroValueDecl(l, out)
 			}
 		}
 		return
@@ -1792,14 +2036,20 @@ func (f *funcFlow) evalBoolAssignRHS(
 		// Preserve errorsAsRestore semantics on bool copy/negation without
 		// leaking silent knownNil into trueNilLinks/falseNilLinks (or check
 		// links) or fabricating postReportNonNil on the unchecked out state.
-		facts.trueNil.clear(copiedRestore.target)
-		facts.falseNil.clear(copiedRestore.target)
-		facts.trueNilCheck.clear(copiedRestore.target)
-		facts.falseNilCheck.clear(copiedRestore.target)
-		facts.okProven.clear(copiedRestore.target)
-		facts.falseProven.clear(copiedRestore.target)
-		if !preSlot.postReportNonNil.has(copiedRestore.target) {
-			out.postReportNonNil.clear(copiedRestore.target)
+		clearCopiedTarget := func(pid pathID) {
+			facts.trueNil.clear(pid)
+			facts.falseNil.clear(pid)
+			facts.trueNilCheck.clear(pid)
+			facts.falseNilCheck.clear(pid)
+			facts.okProven.clear(pid)
+			facts.falseProven.clear(pid)
+			if !preSlot.postReportNonNil.has(pid) {
+				out.postReportNonNil.clear(pid)
+			}
+		}
+		clearCopiedTarget(copiedRestore.target)
+		for spid := range copiedRestore.subPaths {
+			clearCopiedTarget(spid)
 		}
 	}
 	return facts, preSlot, copiedRestore, hasCopied
@@ -1883,7 +2133,7 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			if !out.reachable {
 				return
 			}
-			f.evalRemainingOps(l, out, ec, lhsEffects)
+			f.evalLHSTarget(l, out, ec, lhsEffects, true)
 		}
 	})
 }
@@ -1903,16 +2153,121 @@ type singleAssignInput struct {
 }
 
 func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *evalCtx) {
+	// Direct self-append (`items = append(items, ...)`): preserve existing
+	// [0, len(items)) per-index facts, update container state, and apply
+	// non-fresh append effects only to other backing-sharing containers.
+	if f.isDirectSelfAppend(in.lhs, in.rhs) {
+		f.applyHolderSubtree(in.lhs, in.rhsSnap, out)
+		f.linkRefHolderAlias(in.lhs, in.rhs, in.clearedPrefixes, out)
+		if lhsPath, st := decomposePath(f.info, in.lhs); st == pathOK {
+			f.applyRHSCompositeAndContainerInit(lhsPath, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+			if call, ok := unwrapParen(in.rhs).(*ast.CallExpr); ok {
+				f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
+			}
+		}
+		return
+	}
 	id := baseIdentOf(in.lhs)
 	if id == nil {
-		if _, isStar := unwrapParen(in.lhs).(*ast.StarExpr); isStar {
+		if star, isStar := unwrapParen(in.lhs).(*ast.StarExpr); isStar {
 			f.killIndirectWriteWithAddrState(in.lhs, in.rhs, in.preAssign, in.allEffects, out, ec, nil)
+			// Direct whole-struct assignment through a pointer `*x = S{...}` or `*x = other`.
+			if baseP, st := resolveTrackedPath(f.info, star.X); st == pathOK && baseP.isPtr {
+				if stType, isStruct := derefType(baseP.typ).Underlying().(*types.Struct); isStruct {
+					f.killPaths(out, f.paths.strictSubPaths(baseP), ec)
+					for cidIdx, cp := range f.containers.paths {
+						if cp.hasStrictPrefix(baseP) {
+							f.clearContainerAllElems(out, pathID(cidIdx))
+						}
+					}
+					for fi := range stType.NumFields() {
+						fld := stType.Field(fi)
+						if isPtrOrMapType(fld.Type()) {
+							fp := baseP.appendField(fld)
+							f.applyFieldAliasingInvalidation(fp, nil, out, ec)
+						}
+					}
+					f.applyRHSCompositeAndContainerInit(baseP, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+					f.copySubPathsForAssign(baseP, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+					return
+				}
+			}
 		}
 		f.applyHolderSubtree(in.lhs, in.rhsSnap, out)
 		f.linkRefHolderAlias(in.lhs, in.rhs, in.clearedPrefixes, out)
+		if lhsPath, st := resolveTrackedPath(f.info, in.lhs); st == pathOK {
+			if lhsPID, ok := f.paths.lookupPath(lhsPath); ok {
+				f.killPathPrefix(out, lhsPath, ec)
+				f.applyPointerAssign(lhsPID, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+				f.applyRHSCompositeAndContainerInit(lhsPath, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+				f.copySubPathsForAssign(lhsPath, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+				f.propagateSharedStorageWrite(lhsPath, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+				f.applyContainerElementWrite(lhsPath, in.rhs, in.preAssign, out, ec)
+				f.applyFieldAliasingInvalidation(lhsPath, in.rhs, out, ec)
+				if call, isCall := unwrapParen(in.rhs).(*ast.CallExpr); isCall && isBuiltinCall(f.info, call, "append") {
+					f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
+				}
+				return
+			}
+		}
+		if lhsDecomp, st := decomposePath(f.info, in.lhs); st == pathOK {
+			f.killPathPrefix(out, lhsDecomp, ec)
+			f.applyRHSCompositeAndContainerInit(lhsDecomp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+			f.copySubPathsForAssign(lhsDecomp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+			f.propagateSharedStorageWrite(lhsDecomp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+			f.applyContainerElementWrite(lhsDecomp, in.rhs, in.preAssign, out, ec)
+			f.applyFieldAliasingInvalidation(lhsDecomp, in.rhs, out, ec)
+			if call, isCall := unwrapParen(in.rhs).(*ast.CallExpr); isCall && isBuiltinCall(f.info, call, "append") {
+				f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
+			}
+			return
+		}
+		// Shared-storage container conversion element write: `MySlice(items)[0] = nil`,
+		// `(*[2]*T)(items)[0] = nil`, `MyMap(m)[k] = nil`.
+		if idx, isIdx := unwrapParen(in.lhs).(*ast.IndexExpr); isIdx {
+			if convCall, isCall := unwrapParen(idx.X).(*ast.CallExpr); isCall && len(convCall.Args) == 1 {
+				if tv, ok := f.info.Types[convCall.Fun]; ok && tv.IsType() {
+					if _, isValArr := isArrayType(tv.Type); !isValArr && isContainerType(tv.Type) {
+						if baseP, st := decomposePath(f.info, convCall.Args[0]); st == pathOK && isContainerType(baseP.typ) {
+							if seg, srcK, canonK, okIdx := resolveStableIndex(f.info, idx.Index, baseP.isMap); okIdx {
+								elemT := containerElemType(baseP.typ)
+								ep := baseP.appendSeg(seg, "["+srcK+"]", "["+canonK+"]", elemT)
+								f.killPathPrefix(out, ep, ec)
+								f.applyContainerElementWrite(ep, in.rhs, in.preAssign, out, ec)
+								return
+							}
+							if !isGuaranteedNonNilExpr(f.info, in.rhs) {
+								f.mayAliasInvalidatePaths(out, f.paths.pathsInContainer(baseP), in.rhs, ec)
+							}
+						}
+					}
+				}
+			}
+		}
+		// Non-stable or depth->3 LHS write (e.g. *pp = nil, items[i+1].Ptr = nil,
+		// a.B.C.D.E = nil, m[fn()] = &T{}).
+		if nsID, _, ok := f.nonStable.lookup(f.info, f.fset(), in.lhs); ok {
+			if isNilExpr(f.info, in.rhs) {
+				out.nonStableLitNil.set(nsID)
+				out.nonStableCovered.clear(nsID)
+			} else {
+				out.nonStableLitNil.clear(nsID)
+				if ec == nil || !ec.hardOnly {
+					if isGuaranteedNonNilExpr(f.info, in.rhs) {
+						out.nonStableCovered.set(nsID)
+						out.nonStableChecked.clear(nsID)
+					} else {
+						out.nonStableCovered.clear(nsID)
+					}
+				}
+			}
+		}
 		return
 	}
 	if id.Name == "_" {
+		if call, isCall := unwrapParen(in.rhs).(*ast.CallExpr); isCall && isBuiltinCall(f.info, call, "append") {
+			f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
+		}
 		return
 	}
 	lhsObj := f.info.ObjectOf(id)
@@ -1927,7 +2282,23 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 
 	if lhsPID, ok := f.paths.lookupVar(lhsObj); ok {
 		f.applyPointerAssign(lhsPID, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+		if v, okV := lhsObj.(*types.Var); okV {
+			bp := bareVarPath(v)
+			f.applyRHSCompositeAndContainerInit(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+			f.copySubPathsForAssign(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+		}
+		if call, isCall := unwrapParen(in.rhs).(*ast.CallExpr); isCall && isBuiltinCall(f.info, call, "append") {
+			f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
+		}
 		return
+	}
+	if v, okV := lhsObj.(*types.Var); okV {
+		bp := bareVarPath(v)
+		f.applyRHSCompositeAndContainerInit(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+		f.copySubPathsForAssign(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, out, ec)
+		if call, isCall := unwrapParen(in.rhs).(*ast.CallExpr); isCall && isBuiltinCall(f.info, call, "append") {
+			f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
+		}
 	}
 
 	curSlot := &in.rhsSlots[in.slot]
@@ -2277,7 +2648,31 @@ func (f *funcFlow) clearObjectsFromBitSet(bs *bitSet, objs map[types.Object]bool
 // records (distinct from direct priorNilCheck so a subsequent reassignment
 // drops transferred history without erasing direct checks), which are owned
 // by downstream stacked PR flow-2.
+func (f *funcFlow) copySubPathsForAssign(dstPath canonPath, rhs ast.Expr, in flowState, lhsKilled, allEffects map[types.Object]bool, out *flowState, ec *evalCtx) {
+	if rhs == nil || dstPath.root == nil {
+		return
+	}
+	unwrapped := unwrapParen(rhs)
+	if star, isStar := unwrapped.(*ast.StarExpr); isStar {
+		if srcPath, st := decomposePath(f.info, star.X); st == pathOK {
+			f.copySubPathFactsAndAliases(dstPath, srcPath, in, lhsKilled, allEffects, out, ec)
+		}
+		return
+	}
+	if srcPath, st := decomposePath(f.info, unwrapped); st == pathOK {
+		f.copySubPathFactsAndAliases(dstPath, srcPath, in, lhsKilled, allEffects, out, ec)
+	}
+}
+
 func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState, lhsKilled, allEffects map[types.Object]bool, out *flowState, ec *evalCtx) {
+	f.applyPointerAssignCore(lhsPID, rhs, in, lhsKilled, allEffects, out, ec, true)
+}
+
+func (f *funcFlow) applyPointerAssignNoAliasWrite(lhsPID pathID, rhs ast.Expr, in flowState, lhsKilled, allEffects map[types.Object]bool, out *flowState, ec *evalCtx) {
+	f.applyPointerAssignCore(lhsPID, rhs, in, lhsKilled, allEffects, out, ec, false)
+}
+
+func (f *funcFlow) applyPointerAssignCore(lhsPID pathID, rhs ast.Expr, in flowState, lhsKilled, allEffects map[types.Object]bool, out *flowState, ec *evalCtx, recordAlias bool) {
 	if isGuaranteedNonNilExpr(f.info, rhs) {
 		out.setProvenNonNil(lhsPID)
 		return
@@ -2286,40 +2681,49 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 		out.knownNil.set(lhsPID)
 		return
 	}
-	srcID := unwrapPtrIdentForCopy(f.info, rhs)
-	if srcID == nil {
+	if srcPath, st := resolveTrackedPath(f.info, rhs); st == pathOK {
+		if srcPath.usesAnyObj(allEffects) {
+			return
+		}
+		srcPID, ok := f.paths.lookupPath(srcPath)
+		if !ok {
+			return
+		}
+		hardOnly := ec != nil && ec.hardOnly
+		if in.isHardProvenNonNil(srcPID) {
+			out.setProvenNonNil(lhsPID)
+		} else if !hardOnly && in.nonNil.has(srcPID) {
+			out.setPolicyTrustedNonNil(lhsPID)
+		} else if in.knownNil.has(srcPID) {
+			out.knownNil.set(lhsPID)
+		}
+		if !hardOnly {
+			if in.postReportNonNil.has(srcPID) {
+				out.postReportNonNil.set(lhsPID)
+			}
+			if in.priorNilCheck.has(srcPID) || in.transferredPriorCheck.has(srcPID) {
+				out.transferredPriorCheck.set(lhsPID)
+			}
+		}
+		out.copyPathLinks(in, srcPID, lhsPID, hardOnly, lhsKilled, allEffects)
+		// Producer (1): establish must-equal alias dst == src when src was not
+		// itself killed by any LHS target (handles self-keyed `node = nodes[node.ID]`
+		// and `n = n.next` cleanly).
+		if recordAlias && lhsPID != srcPID && !srcPath.usesAnyObj(lhsKilled) {
+			lhsPath := f.paths.pathOf(lhsPID)
+			if lhsPath.root == nil || (!srcPath.hasPrefix(lhsPath) && !srcPath.usesIndexKeyPrefix(lhsPath)) {
+				out.addAlias(lhsPID, srcPID, linkU)
+			}
+		}
 		return
 	}
-	srcObj := f.info.ObjectOf(srcID)
-	if srcObj == nil || allEffects[srcObj] {
-		return
+	// Copy from non-stable or depth->3 expression with a reaching identical
+	// literal-nil write (e.g. a.B.C.D.E = nil; v := a.B.C.D.E; _ = v.X).
+	if nsID, entry, ok := f.nonStable.lookup(f.info, f.fset(), rhs); ok {
+		if !entry.usesAnyVar(allEffects) && in.nonStableLitNil.has(nsID) {
+			out.knownNil.set(lhsPID)
+		}
 	}
-	srcPID, ok := f.paths.lookupVar(srcObj)
-	if !ok {
-		return
-	}
-	hardOnly := ec != nil && ec.hardOnly
-	if in.isHardProvenNonNil(srcPID) {
-		out.setProvenNonNil(lhsPID)
-	} else if !hardOnly && in.nonNil.has(srcPID) {
-		out.setPolicyTrustedNonNil(lhsPID)
-	} else if in.knownNil.has(srcPID) {
-		out.knownNil.set(lhsPID)
-	}
-	if !hardOnly && in.postReportNonNil.has(srcPID) {
-		out.postReportNonNil.set(lhsPID)
-	}
-	if !hardOnly {
-		copyLinksForVar(in.errLinks, &out.errLinks, srcPID, lhsPID, lhsKilled, allEffects)
-		copyLinksForVar(in.okLinks, &out.okLinks, srcPID, lhsPID, lhsKilled, allEffects)
-		copyLinksForVar(in.falseOkLinks, &out.falseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
-		copyLinksForVar(in.trueNilCheckLinks, &out.trueNilCheckLinks, srcPID, lhsPID, lhsKilled, allEffects)
-		copyLinksForVar(in.falseNilCheckLinks, &out.falseNilCheckLinks, srcPID, lhsPID, lhsKilled, allEffects)
-	}
-	copyLinksForVar(in.provenOkLinks, &out.provenOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
-	copyLinksForVar(in.provenFalseOkLinks, &out.provenFalseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
-	copyLinksForVar(in.trueNilLinks, &out.trueNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
-	copyLinksForVar(in.falseNilLinks, &out.falseNilLinks, srcPID, lhsPID, lhsKilled, allEffects)
 }
 
 func copyLinksForVar(src map[types.Object]bitSet, dst *map[types.Object]bitSet, srcPID, dstPID pathID, lhsKilled, allEffects map[types.Object]bool) {
@@ -2358,33 +2762,91 @@ func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsSnap holder
 			f.propagateAddrHolders(l, rhsAddrs, out)
 		}
 	}
+
+	// Map comma-ok proof #2 (`v, ok := m[k]` / `_, ok := m[k]`): `ok == true`
+	// proves map base `m != nil` in BOTH Phase 1a (hard) and Phase 1b (both
+	// modes), unless `m` or a prefix of `m` is an LHS target. Also records
+	// [R-COPY] producer (2) `v == m[k]` when stable & non-self-keyed/self-base.
+	if idx, isIdx := unwrapped.(*ast.IndexExpr); isIdx && len(lhs) == 2 && isMapType(f.info.TypeOf(idx.X)) {
+		mkp, mkSt := resolveTrackedPath(f.info, idx)
+		mkSelfBlocked := mkSt != pathOK || f.targetWritesPath(lhs[0], mkp) || f.targetWritesPath(lhs[1], mkp)
+		if !mkSelfBlocked {
+			if mkPID, okMK := f.paths.lookupPath(mkp); okMK {
+				if !isBlankIdent(lhs[0]) {
+					if vp, vSt := resolveTrackedPath(f.info, lhs[0]); vSt == pathOK {
+						if vPID, okV := f.paths.lookupPath(vp); okV && vPID != mkPID {
+							out.addAlias(vPID, mkPID, linkU)
+						}
+					}
+				}
+			}
+		}
+		if okID := baseIdentOf(lhs[1]); okID != nil && okID.Name != "_" {
+			if okObj := f.info.ObjectOf(okID); okObj != nil {
+				if mp, st := resolveTrackedPath(f.info, idx.X); st == pathOK && mp.isMap &&
+					!f.targetWritesPath(lhs[0], mp) && !f.targetWritesPath(lhs[1], mp) {
+					if mPID, ok := f.paths.lookupPath(mp); ok {
+						out.addProvenOkLink(okObj, mPID)
+					}
+				}
+				if !ec.hardOnly && !f.cfg.Strict {
+					f.linkOkTarget(lhs[0], lhs[1], out)
+					if !mkSelfBlocked {
+						if mkPID, ok := f.paths.lookupPath(mkp); ok {
+							out.addOkLink(okObj, mkPID)
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+
 	if ec.hardOnly {
 		return
 	}
 
-	switch r := unwrapped.(type) {
-	case *ast.CallExpr:
+	if r, ok := unwrapped.(*ast.CallExpr); ok {
 		if len(lhs) == 2 && isErrorsAsTypeCall(f.info, r) {
 			f.linkOkTarget(lhs[0], lhs[1], out)
 			return
 		}
 		f.linkErrorReturn(lhs, r, out)
-
-	case *ast.IndexExpr:
-		if len(lhs) == 2 && !f.cfg.Strict {
-			f.linkOkTarget(lhs[0], lhs[1], out)
-		}
 	}
 }
 
 func (f *funcFlow) linkErrorReturn(lhs []ast.Expr, call *ast.CallExpr, out *flowState) {
-	objs := make([]types.Object, len(lhs))
-	for i, l := range lhs {
-		if id := baseIdentOf(l); id != nil && id.Name != "_" {
-			objs[i] = f.info.ObjectOf(id)
+	if len(lhs) < 2 {
+		return
+	}
+	errID := baseIdentOf(lhs[len(lhs)-1])
+	if errID == nil || errID.Name == "_" {
+		return
+	}
+	errObj := f.info.ObjectOf(errID)
+	if errObj == nil {
+		return
+	}
+	tuple, ok := f.info.TypeOf(call).(*types.Tuple)
+	if !ok || tuple.Len() != len(lhs) {
+		return
+	}
+	if !implementsError(tuple.At(tuple.Len() - 1).Type()) {
+		return
+	}
+	for i := range len(lhs) - 1 {
+		if isBlankIdent(lhs[i]) {
+			continue
+		}
+		if p, st := resolveTrackedPath(f.info, lhs[i]); st == pathOK {
+			if p.isBare() && p.root == errObj {
+				continue
+			}
+			if pid, found := f.paths.lookupPath(p); found {
+				out.addErrLink(errObj, pid)
+			}
 		}
 	}
-	f.linkErrorReturnObjs(objs, call, out)
 }
 
 func (f *funcFlow) linkErrorReturnObjs(objs []types.Object, call *ast.CallExpr, out *flowState) {
@@ -2418,11 +2880,18 @@ func (f *funcFlow) linkOkTarget(valExpr, okExpr ast.Expr, out *flowState) {
 	if okID == nil || okID.Name == "_" {
 		return
 	}
-	valID := baseIdentOf(valExpr)
-	if valID == nil || valID.Name == "_" {
+	okObj := f.info.ObjectOf(okID)
+	if okObj == nil || isBlankIdent(valExpr) {
 		return
 	}
-	f.linkOkTargetObjs(f.info.ObjectOf(valID), f.info.ObjectOf(okID), out)
+	if p, st := resolveTrackedPath(f.info, valExpr); st == pathOK {
+		if p.isBare() && p.root == okObj {
+			return
+		}
+		if pid, found := f.paths.lookupPath(p); found {
+			out.addOkLink(okObj, pid)
+		}
+	}
 }
 
 func (f *funcFlow) linkOkTargetObjs(valObj, okObj types.Object, out *flowState) {
@@ -2434,41 +2903,43 @@ func (f *funcFlow) linkOkTargetObjs(valObj, okObj types.Object, out *flowState) 
 	}
 }
 
+func (f *funcFlow) killPaths(state *flowState, pids bitSet, ec *evalCtx) {
+	if pids.isEmpty() {
+		return
+	}
+	if ec != nil && ec.phase1Killed != nil {
+		ec.phase1Killed.union(pids)
+	}
+	state.nonNil.andNot(pids)
+	state.policyTrusted.andNot(pids)
+	state.postReportNonNil.andNot(pids)
+	state.knownNil.andNot(pids)
+	state.transferredPriorCheck.andNot(pids)
+	state.clearPathsLinks(pids)
+	state.removeAliases(pids)
+}
+
+func (f *funcFlow) killPathPrefix(state *flowState, prefix canonPath, ec *evalCtx) {
+	if prefix.root == nil {
+		return
+	}
+	f.killPaths(state, f.paths.pathsDependingOnPrefix(prefix), ec)
+	if nsIDs := f.nonStable.idsUsingVar(prefix.root); !nsIDs.isEmpty() {
+		state.nonStableLitNil.andNot(nsIDs)
+		state.nonStableCovered.andNot(nsIDs)
+	}
+}
+
 func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 	if ec != nil && ec.recordedMut != nil {
 		ec.recordedMut[obj] = true
 	}
-	if pid, ok := f.paths.lookupVar(obj); ok {
-		if ec != nil && ec.phase1Killed != nil {
-			ec.phase1Killed.set(pid)
-		}
-		state.nonNil.clear(pid)
-		state.policyTrusted.clear(pid)
-		state.postReportNonNil.clear(pid)
-		state.knownNil.clear(pid)
-		clearBitInLinkMap(state.errLinks, pid)
-		clearBitInLinkMap(state.okLinks, pid)
-		clearBitInLinkMap(state.falseOkLinks, pid)
-		clearBitInLinkMap(state.provenOkLinks, pid)
-		clearBitInLinkMap(state.provenFalseOkLinks, pid)
-		clearBitInLinkMap(state.trueNilLinks, pid)
-		clearBitInLinkMap(state.falseNilLinks, pid)
-		clearBitInLinkMap(state.trueNilCheckLinks, pid)
-		clearBitInLinkMap(state.falseNilCheckLinks, pid)
-		clearTargetInErrorsAsRestores(state.errorsAsRestores, pid)
+	f.killPaths(state, f.paths.pathsDependingOnVar(obj), ec)
+	state.clearKeyLinks(obj)
+	if nsIDs := f.nonStable.idsUsingVar(obj); !nsIDs.isEmpty() {
+		state.nonStableLitNil.andNot(nsIDs)
+		state.nonStableCovered.andNot(nsIDs)
 	}
-	delete(state.errLinks, obj)
-	delete(state.okLinks, obj)
-	delete(state.falseOkLinks, obj)
-	delete(state.provenOkLinks, obj)
-	delete(state.provenFalseOkLinks, obj)
-	delete(state.trueNilLinks, obj)
-	delete(state.falseNilLinks, obj)
-	delete(state.trueNilCheckLinks, obj)
-	delete(state.falseNilCheckLinks, obj)
-	delete(state.infeasibleTrueBools, obj)
-	delete(state.infeasibleFalseBools, obj)
-	delete(state.errorsAsRestores, obj)
 }
 
 // collectRealCallsInOrder collects real calls within expr in Go's post-order
@@ -2517,6 +2988,8 @@ func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowSta
 	}
 	if !isRealCall(f.info, call) {
 		f.propagateCopyTaint(call, state)
+		f.applyBuiltinDeleteOrClear(call, state, ec)
+		f.applyBuiltinCopy(call, state, ec)
 		return
 	}
 	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) && f.canInlineIIFE() {
@@ -2539,6 +3012,7 @@ func (f *funcFlow) applyCallEffects(call *ast.CallExpr, state *flowState, ec *ev
 	f.taintMethodReceiver(call, state)
 	f.killCallAddrEffects(call, state, ec, recorded)
 	f.applyInvokedTaint(f.callTaint(call, *state), state, ec, recorded)
+	f.applyCallTargetingAndContainerEffects(call, state, ec)
 	f.clearEscapedKnownNil(state, ec)
 }
 
@@ -2568,6 +3042,10 @@ func (f *funcFlow) clearEscapedKnownNil(state *flowState, ec *evalCtx) {
 	if len(f.escapedBoolObjs) > 0 {
 		state.demoteEscapedBoolLinkKeys(f.escapedBoolObjs, hardOnly)
 	}
+	f.demoteEscapedContainersOnNonTargeting(state, hardOnly)
+	// Any opaque call or channel sync invalidates reaching literal-nil writes on
+	// non-stable expressions (*pp, items[i+1].Ptr, a.B.C.D.E).
+	state.nonStableLitNil = bitSet{}
 }
 
 // isRealCall reports whether call invokes a runtime function, method, or
@@ -2609,10 +3087,12 @@ func (f *funcFlow) evalCgoFuncLit(fl *ast.FuncLit, state *flowState, ec *evalCtx
 		ec.phase1Killed.union(dropped)
 	}
 	if recorded != nil {
-		for id, obj := range f.paths.objs {
-			pid := pathID(id)
+		for i := range f.paths.len() {
+			pid := pathID(i)
 			if state.nonNil.has(pid) != cur.nonNil.has(pid) || state.knownNil.has(pid) != cur.knownNil.has(pid) {
-				recorded[obj] = true
+				if root := f.paths.rootOf(pid); root != nil {
+					recorded[root] = true
+				}
 			}
 		}
 	}

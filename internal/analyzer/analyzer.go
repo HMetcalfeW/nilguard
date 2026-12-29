@@ -147,6 +147,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	}
 
 	enclosingKills := make(map[*ast.FuncLit]*enclosingKillSummary)
+	enclosingEntries := make(map[*ast.FuncLit]*closureEntrySeed)
 	handledIIFEs := make(map[*ast.FuncLit]bool)
 	var pending []pendingDiagnostic
 	ins.Nodes(nodeFilter, func(n ast.Node, push bool) bool {
@@ -183,12 +184,14 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 			return false
 		}
 		var parentKills *enclosingKillSummary
+		var parentEntry *closureEntrySeed
 		var funcLit *ast.FuncLit
 		if fl, ok := n.(*ast.FuncLit); ok {
 			funcLit = fl
 			parentKills = enclosingKills[fl]
+			parentEntry = enclosingEntries[fl]
 		}
-		res := checkFuncWithCache(pass, body, funcType(n), cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills, funcLit)
+		res := checkFuncWithCache(pass, body, funcType(n), cfg, noLint, fileIndex, inCgoFile, typeCaches, parentKills, funcLit, parentEntry)
 		pending = append(pending, res.diags...)
 		if res.childKills != nil {
 			for _, child := range res.childLits {
@@ -197,6 +200,9 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		}
 		for child, kills := range res.childKillsByLit {
 			enclosingKills[child] = kills
+		}
+		for child, entry := range res.childEntryByLit {
+			enclosingEntries[child] = entry
 		}
 		for lit, descend := range res.handledIIFEs {
 			handledIIFEs[lit] = descend

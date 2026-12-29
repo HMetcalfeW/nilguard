@@ -33,8 +33,13 @@ func TestNilguard(t *testing.T) {
 			for _, res := range results {
 				for _, d := range res.Diagnostics {
 					wantCat := CategoryUnguardedPointer
-					if strings.Contains(d.Message, "may not cover") {
+					switch {
+					case strings.Contains(d.Message, "may not cover"):
 						wantCat = CategoryIncompleteGuard
+					case strings.Contains(d.Message, "map ") && strings.Contains(d.Message, "is written to"):
+						wantCat = CategoryNilMapWrite
+					case strings.Contains(d.Message, "path ") && strings.Contains(d.Message, "never nil-checked"):
+						wantCat = CategoryUnguardedPath
 					}
 					if d.Category != wantCat {
 						t.Errorf("diagnostic %q category = %q, want %q", d.Message, d.Category, wantCat)
@@ -457,15 +462,13 @@ func unguardedDefer(h *Handle) {
 
 //line real.go:95
 func singleCallUserClosureStillFlagged(h *Handle) {
-	if h != nil {
-		go func() {
-			func() {
-				_cgo0 := h.ptr
-				_cgoCheckPointer(_cgo0, nil)
-				_Cfunc_free(_cgo0)
-			}()
+	go func() {
+		func() {
+			_cgo0 := h.ptr
+			_cgoCheckPointer(_cgo0, nil)
+			_Cfunc_free(_cgo0)
 		}()
-	}
+	}()
 }
 
 //line real.go:110
@@ -521,7 +524,7 @@ func singleCallUserClosureNoLint(h *Handle) {
 			if len(got) != 3 {
 				t.Fatalf("strict=%v: got %d diagnostics, want 3: %+v", strict, len(got), got)
 			}
-			wantLines := []int{72, 82, 99}
+			wantLines := []int{72, 82, 98}
 			for i, wantLine := range wantLines {
 				posn := fset.Position(got[i].Pos)
 				if posn.Filename != "real.go" || posn.Line != wantLine {

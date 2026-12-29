@@ -378,8 +378,8 @@ func (f *funcFlow) rangeArrayPtrMayPanic(rs *ast.RangeStmt, state flowState) boo
 	if isGuaranteedNonNilExpr(f.info, rs.X) {
 		return false
 	}
-	if id := unwrapPtrIdent(f.info, rs.X); id != nil {
-		if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok && state.isHardProvenNonNil(pid) {
+	if p, st := resolveNilComparePath(f.info, rs.X); st == pathOK {
+		if pid, ok := f.paths.lookupPath(p); ok && state.isHardProvenNonNil(pid) {
 			return false
 		}
 	}
