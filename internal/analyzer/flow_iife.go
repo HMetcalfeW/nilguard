@@ -32,7 +32,6 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	}
 
 	localDefs := make(map[types.Object]bool)
-	var deferStmts []*ast.DeferStmt
 	var mayRecoverDefers map[*ast.DeferStmt]bool
 	var explicitRecoverDefers map[*ast.DeferStmt]bool
 	ast.Inspect(lit, func(n ast.Node) bool {
@@ -47,14 +46,9 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		if implObj := f.info.Implicits[n]; implObj != nil {
 			localDefs[implObj] = true
 		}
-		switch x := n.(type) {
-		case *ast.Ident:
-			if defObj := f.info.Defs[x]; defObj != nil {
+		if id, ok := n.(*ast.Ident); ok {
+			if defObj := f.info.Defs[id]; defObj != nil {
 				localDefs[defObj] = true
-			}
-		case *ast.DeferStmt:
-			if x.Call != nil {
-				deferStmts = append(deferStmts, x)
 			}
 		}
 		return true
@@ -103,7 +97,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		sub.markUnsafeFuncVar(obj)
 	}
 	sub.prescan(lit.Body)
-	for _, ds := range deferStmts {
+	for _, ds := range sub.deferStmts {
 		if sub.deferCallMayRecover(ds.Call) {
 			if mayRecoverDefers == nil {
 				mayRecoverDefers = make(map[*ast.DeferStmt]bool)
@@ -128,7 +122,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		sub.escapedBoolObjs[obj] = true
 	}
 	var childKills *enclosingKillSummary
-	if len(sub.taggedSwitches) > 0 || len(sub.directFuncLits) > 0 || len(deferStmts) > 0 {
+	if sub.needsFlowInsensitiveSummary() {
 		parentKills := f.enclosingForChildren
 		if parentKills == nil && (len(f.addrTakenObjs) > 0 || !f.mayFlowTaint.isEmpty()) {
 			parentKills = &enclosingKillSummary{
@@ -165,7 +159,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 		g:                     g,
 		rpo:                   rpo,
 		localDefs:             localDefs,
-		deferStmts:            deferStmts,
+		deferStmts:            sub.deferStmts,
 		mayRecoverDefers:      mayRecoverDefers,
 		explicitRecoverDefers: explicitRecoverDefers,
 		childKills:            childKills,
@@ -643,10 +637,7 @@ func (f *funcFlow) applyIIFEDefers(
 					regState := f.transferBlockPrefix(blk, inStates[blk.Index], plan.deferNodeIdx[a], regEC)
 					argMask := f.evalCallCalleeAndArgs(dc, dc.Args, &regState, regEC, nil)
 					argState = regState.clone()
-					argState.nonNil.andNot(argMask.nonNil)
-					argState.policyTrusted.andNot(argMask.nonNil)
-					argState.postReportNonNil.andNot(argMask.postReportNonNil)
-					argState.knownNil.andNot(argMask.knownNil)
+					f.applyPhasedArgMask(&argState, argMask)
 					argState.holderState = regState.union(exit.holderState)
 				}
 				// Deferred FuncLits inside an IIFE are non-IIFE defer closures
@@ -1507,8 +1498,24 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 		for _, pObj := range params {
 			bindArgToParam(pObj, call.Args[0], true)
 		}
+		if !isDefer && !hardOnly && !isVariadic {
+			if fwdCall, ok := unwrapParen(call.Args[0]).(*ast.CallExpr); ok {
+				if len(params) == 2 && isErrorsAsTypeCall(f.info, fwdCall) {
+					sub.linkOkTargetObjs(params[0], params[1], subEntry)
+				} else {
+					sub.linkErrorReturnObjs(params, fwdCall, subEntry)
+				}
+			}
+		}
 		return
 	}
+	type boolCompanionTarget struct {
+		paramObj types.Object
+		negated  bool
+	}
+	var ptrArgParams map[pathID][]pathID
+	var errCompanionParams map[types.Object][]types.Object
+	var boolCompanionParams map[types.Object][]boolCompanionTarget
 	for i, pObj := range params {
 		if isVariadic && i == len(params)-1 {
 			for j := i; j < len(call.Args); j++ {
@@ -1521,56 +1528,128 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 		}
 		arg := call.Args[i]
 		bindArgToParam(pObj, arg, false)
-		if pObj != nil {
-			if paramPID, ok := sub.paths.lookupVar(pObj); ok {
-				if isGuaranteedNonNilExpr(f.info, arg) {
-					subEntry.setProvenNonNil(paramPID)
-				} else if isNilExpr(f.info, arg) {
-					subEntry.knownNil.set(paramPID)
-				} else if srcID := unwrapPtrIdentForCopy(f.info, arg); srcID != nil {
-					if srcPID, found := f.paths.lookupVar(f.info.ObjectOf(srcID)); found {
-						if outerState.isHardProvenNonNil(srcPID) {
-							subEntry.setProvenNonNil(paramPID)
-						} else if !hardOnly && outerState.nonNil.has(srcPID) {
-							subEntry.setPolicyTrustedNonNil(paramPID)
-						} else if outerState.knownNil.has(srcPID) {
-							subEntry.knownNil.set(paramPID)
+		if pObj == nil {
+			continue
+		}
+		if paramPID, ok := sub.paths.lookupVar(pObj); ok {
+			if isGuaranteedNonNilExpr(f.info, arg) {
+				subEntry.setProvenNonNil(paramPID)
+			} else if isNilExpr(f.info, arg) {
+				subEntry.knownNil.set(paramPID)
+			} else if srcID := unwrapPtrIdentForCopy(f.info, arg); srcID != nil {
+				if srcPID, found := f.paths.lookupVar(f.info.ObjectOf(srcID)); found {
+					if outerState.isHardProvenNonNil(srcPID) {
+						subEntry.setProvenNonNil(paramPID)
+					} else if !hardOnly && outerState.nonNil.has(srcPID) {
+						subEntry.setPolicyTrustedNonNil(paramPID)
+					} else if outerState.knownNil.has(srcPID) {
+						subEntry.knownNil.set(paramPID)
+					}
+					if !hardOnly {
+						if outerState.postReportNonNil.has(srcPID) {
+							subEntry.postReportNonNil.set(paramPID)
 						}
-						if !hardOnly {
-							if outerState.postReportNonNil.has(srcPID) {
-								subEntry.postReportNonNil.set(paramPID)
-							}
-							if outerState.priorNilCheck.has(srcPID) {
-								subEntry.priorNilCheck.set(paramPID)
-							}
-						}
-						// Deferred call parameters bind registration-time values, not
-						// registration-time companion links, because companion variables
-						// (ok, err, etc.) may be reassigned before the defer executes.
-						if !isDefer {
-							copyLinkFromOuter := func(src map[types.Object]bitSet, dst *map[types.Object]bitSet) {
-								for keyObj, bs := range src {
-									if !paramSet[keyObj] && bs.has(srcPID) {
-										if *dst == nil {
-											*dst = make(map[types.Object]bitSet)
-										}
-										cur := (*dst)[keyObj]
-										cur.set(paramPID)
-										(*dst)[keyObj] = cur
-									}
-								}
-							}
-							copyLinkFromOuter(outerState.provenOkLinks, &subEntry.provenOkLinks)
-							copyLinkFromOuter(outerState.provenFalseOkLinks, &subEntry.provenFalseOkLinks)
-							copyLinkFromOuter(outerState.trueNilLinks, &subEntry.trueNilLinks)
-							copyLinkFromOuter(outerState.falseNilLinks, &subEntry.falseNilLinks)
-							if !hardOnly {
-								copyLinkFromOuter(outerState.errLinks, &subEntry.errLinks)
-								copyLinkFromOuter(outerState.okLinks, &subEntry.okLinks)
-								copyLinkFromOuter(outerState.falseOkLinks, &subEntry.falseOkLinks)
-							}
+						if outerState.priorNilCheck.has(srcPID) {
+							subEntry.priorNilCheck.set(paramPID)
 						}
 					}
+					if !isDefer {
+						if ptrArgParams == nil {
+							ptrArgParams = make(map[pathID][]pathID)
+						}
+						ptrArgParams[srcPID] = append(ptrArgParams[srcPID], paramPID)
+					}
+				}
+			}
+		}
+		// Deferred call parameters bind registration-time values, not
+		// registration-time companion links, because companion variables
+		// (ok, err, etc.) may be reassigned before the defer executes.
+		if isDefer {
+			continue
+		}
+		if !hardOnly {
+			if id := baseIdentOf(arg); id != nil && id.Name != "_" {
+				if argObj := f.info.ObjectOf(id); argObj != nil && !paramSet[argObj] && !outerState.errLinks[argObj].isEmpty() {
+					if errCompanionParams == nil {
+						errCompanionParams = make(map[types.Object][]types.Object)
+					}
+					errCompanionParams[argObj] = append(errCompanionParams[argObj], pObj)
+				}
+			}
+		}
+		if isBoolType(pObj.Type()) {
+			inner, negated := peelBoolNegation(f.info, arg)
+			if id := baseIdentOf(inner); id != nil && id.Name != "_" {
+				if argObj := f.info.ObjectOf(id); argObj != nil && !paramSet[argObj] && isBoolType(argObj.Type()) {
+					if boolCompanionParams == nil {
+						boolCompanionParams = make(map[types.Object][]boolCompanionTarget)
+					}
+					boolCompanionParams[argObj] = append(boolCompanionParams[argObj], boolCompanionTarget{
+						paramObj: pObj,
+						negated:  negated,
+					})
+				}
+			}
+		}
+	}
+	if isDefer || (len(ptrArgParams) == 0 && len(errCompanionParams) == 0 && len(boolCompanionParams) == 0) {
+		return
+	}
+	collectTargets := func(bs bitSet) (paramTargets, allTargets bitSet) {
+		bs.forEach(func(srcPID pathID) {
+			if mapped, ok := ptrArgParams[srcPID]; ok {
+				for _, paramPID := range mapped {
+					paramTargets.set(paramPID)
+					allTargets.set(paramPID)
+				}
+			}
+			if obj := f.paths.objOf(srcPID); obj != nil {
+				if subPID, ok := sub.paths.lookupVar(obj); ok {
+					allTargets.set(subPID)
+				}
+			}
+		})
+		return paramTargets, allTargets
+	}
+	forwardBoolLinks := func(src map[types.Object]bitSet, dst, invDst *map[types.Object]bitSet) {
+		for keyObj, bs := range src {
+			if paramSet[keyObj] {
+				continue
+			}
+			paramTargets, allTargets := collectTargets(bs)
+			if !paramTargets.isEmpty() {
+				addBitSetToMap(dst, keyObj, paramTargets)
+			}
+			if !allTargets.isEmpty() {
+				for _, bt := range boolCompanionParams[keyObj] {
+					if bt.negated {
+						addBitSetToMap(invDst, bt.paramObj, allTargets)
+					} else {
+						addBitSetToMap(dst, bt.paramObj, allTargets)
+					}
+				}
+			}
+		}
+	}
+	forwardBoolLinks(outerState.provenOkLinks, &subEntry.provenOkLinks, &subEntry.provenFalseOkLinks)
+	forwardBoolLinks(outerState.provenFalseOkLinks, &subEntry.provenFalseOkLinks, &subEntry.provenOkLinks)
+	forwardBoolLinks(outerState.trueNilLinks, &subEntry.trueNilLinks, &subEntry.falseNilLinks)
+	forwardBoolLinks(outerState.falseNilLinks, &subEntry.falseNilLinks, &subEntry.trueNilLinks)
+	if !hardOnly {
+		forwardBoolLinks(outerState.okLinks, &subEntry.okLinks, &subEntry.falseOkLinks)
+		forwardBoolLinks(outerState.falseOkLinks, &subEntry.falseOkLinks, &subEntry.okLinks)
+		for keyObj, bs := range outerState.errLinks {
+			if paramSet[keyObj] {
+				continue
+			}
+			paramTargets, allTargets := collectTargets(bs)
+			if !paramTargets.isEmpty() {
+				addBitSetToMap(&subEntry.errLinks, keyObj, paramTargets)
+			}
+			if !allTargets.isEmpty() {
+				for _, errParam := range errCompanionParams[keyObj] {
+					addBitSetToMap(&subEntry.errLinks, errParam, allTargets)
 				}
 			}
 		}

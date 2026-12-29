@@ -52,6 +52,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 		case *ast.DeferStmt:
 			if x.Call != nil {
 				nonSyncCalls[x.Call] = true
+				f.deferStmts = append(f.deferStmts, x)
 			}
 		case *ast.CallExpr:
 			if isUnsafeNoEvalCall(f.info, x) {

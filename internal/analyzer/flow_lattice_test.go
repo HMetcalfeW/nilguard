@@ -675,7 +675,8 @@ func TestFlowStateLattice(t *testing.T) {
 				}
 			}
 			// Check non-nil / policy-trust monotonicity of promoteErrLink,
-			// promoteOkLink, and promoteFalseOkLink when a <= b with identical knownNil.
+			// promoteOkLink, and promoteFalseOkLink, plus Phase-1b monotonicity of
+			// clearKnownNilOnPossibleNonNilWrite when a <= b with identical frozen knownNil.
 			if ab.equal(b) && a.knownNil.equal(b.knownNil) {
 				nonNilRank := func(s flowState) int {
 					if !s.reachable {
@@ -706,6 +707,13 @@ func TestFlowStateLattice(t *testing.T) {
 				fb.promoteFalseOkLink(vOk, false)
 				if nonNilRank(fa) > nonNilRank(fb) {
 					t.Fatalf("promoteFalseOkLink nonNil rank not monotone on (%d<=%d): fa=%+v fb=%+v", i, j, fa, fb)
+				}
+				ca, cb := a.clone(), b.clone()
+				ca.clearKnownNilOnPossibleNonNilWrite(0)
+				cb.clearKnownNilOnPossibleNonNilWrite(0)
+				if got := meetFlowState(ca, cb); !got.equal(cb) {
+					t.Fatalf("clearKnownNilOnPossibleNonNilWrite (Phase 1b) not monotone on (%d<=%d): ca=%+v cb=%+v meet=%+v",
+						i, j, ca, cb, got)
 				}
 			}
 			// Check Phase-1b soft bool-link differential monotonicity when a <= b
@@ -779,12 +787,109 @@ func TestFlowStateLattice(t *testing.T) {
 			if !ab.equal(meetFlowState(b, a)) {
 				t.Fatalf("nil-link meet not commutative on (%d,%d)", i, j)
 			}
+			if ab.equal(b) {
+				ca, cb := a.clone(), b.clone()
+				ca.clearKnownNilOnPossibleNonNilWrite(0)
+				cb.clearKnownNilOnPossibleNonNilWrite(0)
+				if got := meetFlowState(ca, cb); !got.equal(cb) {
+					t.Fatalf("clearKnownNilOnPossibleNonNilWrite not monotone on nilLinkStates (%d<=%d): ca=%+v cb=%+v meet=%+v",
+						i, j, ca, cb, got)
+				}
+			}
 			for k, c := range nilLinkStates {
 				if !meetFlowState(ab, c).equal(meetFlowState(a, meetFlowState(b, c))) {
 					t.Fatalf("nil-link meet not associative on (%d,%d,%d)", i, j, k)
 				}
 			}
 		}
+	}
+
+	// Exhaustive Phase-1a monotonicity check for clearKnownNilOnPossibleNonNilWrite:
+	// across EVERY ordered pair s1 <= s2 over all valid 1-bit Phase-1a states
+	// (bottom + Unknown/HardProven/KnownNil x provenOk x provenFalseOk x trueNil x
+	// falseNil x hard errorsAsRestore), s1 <= s2 => T(s1) <= T(s2) unconditionally.
+	phase1aStates := []flowState{{}}
+	for valKind := range 3 { // 0=Unknown, 1=HardProven, 2=KnownNil
+		for pOk := range 2 {
+			for pFalseOk := range 2 {
+				for tNil := range 2 {
+					for fNil := range 2 {
+						for eaKind := range 3 { // 0=none, 1=hardProven, 2=knownNil
+							s := flowState{reachable: true}
+							switch valKind {
+							case 1:
+								s.setProvenNonNil(0)
+							case 2:
+								s.knownNil.set(0)
+							}
+							if pOk == 1 {
+								s.addProvenOkLink(vOk, 0)
+							}
+							if pFalseOk == 1 {
+								s.addProvenFalseOkLink(vOk, 0)
+							}
+							if tNil == 1 {
+								s.setTrueNilLinkSet(vOk, bit0)
+							}
+							if fNil == 1 {
+								s.setFalseNilLinkSet(vOk, bit0)
+							}
+							switch eaKind {
+							case 1:
+								s.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true})
+							case 2:
+								s.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, knownNil: true})
+							}
+							phase1aStates = append(phase1aStates, s)
+						}
+					}
+				}
+			}
+		}
+	}
+	for i, s1 := range phase1aStates {
+		for j, s2 := range phase1aStates {
+			if !meetFlowState(s1, s2).equal(s2) {
+				continue
+			}
+			c1, c2 := s1.clone(), s2.clone()
+			c1.clearKnownNilOnPossibleNonNilWrite(0)
+			c2.clearKnownNilOnPossibleNonNilWrite(0)
+			if got := meetFlowState(c1, c2); !got.equal(c2) {
+				t.Fatalf("clearKnownNilOnPossibleNonNilWrite not monotone on Phase-1a (%d<=%d): s1=%+v s2=%+v => c1=%+v c2=%+v meet=%+v",
+					i, j, s1, s2, c1, c2, got)
+			}
+		}
+	}
+
+	// Verify clearPolicyTrustedInErrorsAsRestores clears soft policyTrusted on knownNil
+	// while preserving hardProvenNonNil and other restore flags.
+	eaClear := flowState{reachable: true}
+	eaClear.knownNil.set(0)
+	eaClear.addProvenOkLink(vOk, 0)
+	eaClear.addProvenFalseOkLink(vOk, 0)
+	eaClear.addErrLink(vErr, 0)
+	eaClear.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, policyTrusted: true})
+	eaClear.setErrorsAsRestore(vErr, errorsAsRestore{target: 0, policyTrusted: true, postReportNonNil: true})
+	eaClear.clearKnownNilOnPossibleNonNilWrite(0)
+	if eaClear.knownNil.has(0) || len(eaClear.errLinks) != 0 {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite failed to clear knownNil/errLinks: %+v", eaClear)
+	}
+	if !eaClear.provenOkLinks[vOk].has(0) || !eaClear.provenFalseOkLinks[vOk].has(0) {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite must preserve provenOkLinks/provenFalseOkLinks: %+v", eaClear)
+	}
+	if _, exists := eaClear.errorsAsRestores[vOk]; exists {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite did not delete policyTrusted-only restore: %+v", eaClear.errorsAsRestores)
+	}
+	if r := eaClear.errorsAsRestores[vErr]; r.policyTrusted || !r.postReportNonNil {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite did not preserve non-policyTrusted restore bits: %+v", r)
+	}
+	eaNilMap := flowState{reachable: true}
+	eaNilMap.knownNil.set(0)
+	eaNilMap.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, policyTrusted: true})
+	eaNilMap.clearKnownNilOnPossibleNonNilWrite(0)
+	if eaNilMap.errorsAsRestores != nil {
+		t.Fatalf("clearKnownNilOnPossibleNonNilWrite did not nil out empty errorsAsRestores: %+v", eaNilMap.errorsAsRestores)
 	}
 
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.

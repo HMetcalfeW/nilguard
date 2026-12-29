@@ -57,6 +57,7 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 	}
 	var addrVars []types.Object
 	var syncIIFEPtrUses []types.Object
+	var nestedUsedVars []*types.Var
 	var walk func(lit *ast.FuncLit, inSyncIIFE bool)
 	walk = func(lit *ast.FuncLit, inSyncIIFE bool) {
 		subDefs := make(map[types.Object]bool)
@@ -122,7 +123,7 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 					subDefs[defObj] = true
 				}
 				if useVar, ok := f.info.Uses[x].(*types.Var); ok && !useVar.IsField() {
-					f.usedVars[useVar] = true
+					nestedUsedVars = append(nestedUsedVars, useVar)
 				}
 				if inSyncIIFE && isPointerIdent(f.info, x) && !f.isCgoSynthetic(x) {
 					if obj := f.info.ObjectOf(x); obj != nil {
@@ -155,6 +156,11 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 	for _, obj := range syncIIFEPtrUses {
 		if !tree.rootLocalDef[obj] {
 			f.paths.internVar(obj)
+		}
+	}
+	for _, useVar := range nestedUsedVars {
+		if !tree.rootLocalDef[useVar] {
+			f.usedVars[useVar] = true
 		}
 	}
 	return tree

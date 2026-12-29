@@ -631,13 +631,46 @@ func (f *funcFlow) evalUnsequencedExprs(exprs []ast.Expr, state *flowState, ec *
 	f.evalPhasedExprs(exprs, nil, state, ec, recorded)
 }
 
-// phasedArgMask records pointer proofs introduced or transiently killed during
-// Phase 1 of an unsequenced operand list so direct-IIFE parameter binding does
-// not copy sibling-argument proofs onto unsequenced identifier arguments.
+// phasedArgMask records pointer proofs and mutated variables introduced or
+// transiently killed during Phase 1 of an unsequenced operand list so
+// direct-IIFE parameter binding does not copy sibling-argument proofs or
+// companion links onto unsequenced identifier arguments.
 type phasedArgMask struct {
 	nonNil           bitSet
 	postReportNonNil bitSet
 	knownNil         bitSet
+	priorNilCheck    bitSet
+	mutated          map[types.Object]bool
+}
+
+func (m phasedArgMask) isEmpty() bool {
+	return m.nonNil.isEmpty() && m.postReportNonNil.isEmpty() && m.knownNil.isEmpty() && m.priorNilCheck.isEmpty() && len(m.mutated) == 0
+}
+
+func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
+	argState.nonNil.andNot(mask.nonNil)
+	argState.policyTrusted.andNot(mask.nonNil)
+	argState.postReportNonNil.andNot(mask.postReportNonNil)
+	argState.knownNil.andNot(mask.knownNil)
+	argState.priorNilCheck.andNot(mask.priorNilCheck)
+	for obj := range mask.mutated {
+		if pid, ok := f.paths.lookupVar(obj); ok {
+			clearBitInLinkMap(argState.errLinks, pid)
+			clearBitInLinkMap(argState.okLinks, pid)
+			clearBitInLinkMap(argState.falseOkLinks, pid)
+			clearBitInLinkMap(argState.provenOkLinks, pid)
+			clearBitInLinkMap(argState.provenFalseOkLinks, pid)
+			clearBitInLinkMap(argState.trueNilLinks, pid)
+			clearBitInLinkMap(argState.falseNilLinks, pid)
+		}
+		delete(argState.errLinks, obj)
+		delete(argState.okLinks, obj)
+		delete(argState.falseOkLinks, obj)
+		delete(argState.provenOkLinks, obj)
+		delete(argState.provenFalseOkLinks, obj)
+		delete(argState.trueNilLinks, obj)
+		delete(argState.falseNilLinks, obj)
+	}
 }
 
 // phasedEval coordinates Go-spec two-phase evaluation for an unsequenced
@@ -658,6 +691,7 @@ type phasedEval struct {
 	preNonNil     bitSet
 	prePostReport bitSet
 	preKnownNil   bitSet
+	prePriorCheck bitSet
 	killed        bitSet
 	derefed       bitSet
 	prevKilled    *bitSet
@@ -677,19 +711,29 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 		preNonNil:     state.nonNil.clone(),
 		prePostReport: state.postReportNonNil.clone(),
 		preKnownNil:   state.knownNil.clone(),
+		prePriorCheck: state.priorNilCheck.clone(),
 		prevKilled:    ec.phase1Killed,
 		prevDerefed:   ec.phase1Derefed,
 	}
+	prevRec := ec.recordedMut
+	p1Mut := make(map[types.Object]bool)
 	ec.phase1Killed = &pe.killed
 	ec.phase1Derefed = &pe.derefed
+	ec.recordedMut = p1Mut
 	defer func() {
 		ec.phase1Killed = pe.prevKilled
 		ec.phase1Derefed = pe.prevDerefed
+		ec.recordedMut = prevRec
 	}()
 
 	phase1()
 	if pe.prevKilled != nil {
 		pe.prevKilled.union(pe.killed)
+	}
+	if prevRec != nil {
+		for obj := range p1Mut {
+			prevRec[obj] = true
+		}
 	}
 	if !state.reachable {
 		return phasedArgMask{}
@@ -737,6 +781,7 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 	// unhidden proofs are propagated back after Phase 2 finishes.
 	ec.phase1Killed = nil
 	ec.phase1Derefed = nil
+	ec.recordedMut = prevRec
 	phase2()
 	if !state.reachable {
 		return phasedArgMask{}
@@ -782,14 +827,20 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 		}
 	})
 
+	hiddenPrior := state.priorNilCheck.clone()
+	hiddenPrior.andNot(pe.prePriorCheck)
 	mask := phasedArgMask{
 		nonNil:           pe.hiddenNN.clone(),
 		postReportNonNil: pe.hiddenPR.clone(),
 		knownNil:         pe.hiddenKN.clone(),
+		priorNilCheck:    hiddenPrior,
 	}
 	mask.nonNil.union(pe.killed)
 	mask.postReportNonNil.union(pe.killed)
 	mask.knownNil.union(pe.killed)
+	if len(p1Mut) > 0 {
+		mask.mutated = p1Mut
+	}
 	return mask
 }
 

@@ -91,6 +91,21 @@ func badShortCircuitNotOk(err error) bool {
 	}
 	return false
 }
+
+func okIIFEForward(err error) {
+	func(e *MyErr, ok bool) {
+		if ok {
+			_ = e.Msg
+		}
+	}(errors.AsType[*MyErr](err))
+}
+
+func badIIFEForwardUnchecked(err error) {
+	func(e *MyErr, ok bool) {
+		_ = e.Msg
+		_ = ok
+	}(errors.AsType[*MyErr](err))
+}
 `
 	userFile, err := parser.ParseFile(fset, "use.go", userSrc, parser.ParseComments)
 	if err != nil {
@@ -133,8 +148,8 @@ func badShortCircuitNotOk(err error) bool {
 			if _, err := a.Run(pass); err != nil {
 				t.Fatalf("Run: %v", err)
 			}
-			if len(diags) != 4 {
-				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 4", strict, len(diags), diags)
+			if len(diags) != 5 {
+				t.Fatalf("strict=%v: got %d diagnostics (%+v), want 5", strict, len(diags), diags)
 			}
 			for _, d := range diags {
 				if d.Category != CategoryUnguardedPointer {

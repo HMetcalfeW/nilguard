@@ -1053,9 +1053,14 @@ func (s *flowState) demoteOnErrorsAs(pid pathID, hardOnly bool) {
 	s.demoteEscapedProven(target, hardOnly)
 }
 
-// clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links and any
-// knownNil bit (plus prior contradicted links) on pid when a may-write can
-// assign a guaranteed non-nil pointer without guaranteeing non-nil.
+// clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links, knownNil,
+// and knownNil restore bits on pid when a may-write can assign a guaranteed
+// non-nil pointer without guaranteeing non-nil. Hard provenOkLinks,
+// provenFalseOkLinks, and hard errorsAsRestores are preserved unconditionally
+// because a guaranteed non-nil write can never falsify "non-nil if ok", keeping
+// Phase 1a strictly monotone across joins, while Phase 1b clears soft
+// err/ok/falseOk links and policyTrusted restores contradicted by frozen
+// knownNil.
 func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 	clearBitInLinkMap(s.trueNilLinks, pid)
 	clearBitInLinkMap(s.falseNilLinks, pid)
@@ -1067,9 +1072,7 @@ func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 	clearBitInLinkMap(s.errLinks, pid)
 	clearBitInLinkMap(s.okLinks, pid)
 	clearBitInLinkMap(s.falseOkLinks, pid)
-	clearBitInLinkMap(s.provenOkLinks, pid)
-	clearBitInLinkMap(s.provenFalseOkLinks, pid)
-	clearTargetInErrorsAsRestores(s.errorsAsRestores, pid)
+	clearPolicyTrustedInErrorsAsRestores(&s.errorsAsRestores, pid)
 }
 
 // promoteErrLink, promoteOkLink, and promoteFalseOkLink resolve companion
@@ -1885,6 +1888,23 @@ func clearKnownNilInErrorsAsRestores(m *map[types.Object]errorsAsRestore, pid pa
 			continue
 		}
 		r.knownNil = false
+		if r.isEmpty() {
+			delete(*m, k)
+		} else {
+			(*m)[k] = r
+		}
+	}
+	if len(*m) == 0 {
+		*m = nil
+	}
+}
+
+func clearPolicyTrustedInErrorsAsRestores(m *map[types.Object]errorsAsRestore, pid pathID) {
+	for k, r := range *m {
+		if r.target != pid || !r.policyTrusted {
+			continue
+		}
+		r.policyTrusted = false
 		if r.isEmpty() {
 			delete(*m, k)
 		} else {

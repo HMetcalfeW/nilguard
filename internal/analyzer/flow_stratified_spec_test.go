@@ -3128,3 +3128,301 @@ func cgoReturnExprDerefGuarded(p *Handle) (h *Handle, err error) {
 		}
 	}
 }
+
+func TestPR12Review11Fixes(t *testing.T) {
+	files := map[string]string{
+		"review11/review11.go": `package review11
+
+type S struct{ X int }
+
+func getPtr() *S           { return &S{} }
+func lookup() *S           { return &S{} }
+func lookupBool() (*S, bool) { return &S{}, true }
+func open() (*S, error)    { return &S{}, nil }
+func keep(_ **S)           {}
+func computeN() int        { return 1 }
+
+// Item 1: getIIFEEntry shares needsFlowInsensitiveSummary() with checkFuncWithCache
+// (including len(hasNilCheck) > 0) for full inline vs IIFE NG001/NG004 parity.
+
+func item1InlineParityTwins(p1, p2, p3, p4, p5 *S) {
+	// Twin 1a (IIFE): closure mutating p between use and nil-check -> NG001.
+	reset1 := func() { p1 = getPtr() }
+	func() {
+		_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+		reset1()
+		if p1 == nil {
+			return
+		}
+	}()
+
+	// Twin 1b (inline parity): same pattern outside IIFE -> NG001.
+	reset2 := func() { p2 = getPtr() }
+	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	reset2()
+	if p2 == nil {
+		return
+	}
+
+	// Twin 2a (IIFE, local qq := &q): exact non-aliasing *qq = nil between use and
+	// nil-check on address-taken p3 -> NG004 (matching inline parity).
+	keep(&p3)
+	func() {
+		var q *S
+		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+		qq := &q
+		*qq = nil
+		if p3 == nil {
+			return
+		}
+	}()
+
+	// Twin 2b (IIFE, outer qq := &q): exact non-aliasing outer *qq = nil inside IIFE -> NG004.
+	keep(&p4)
+	var q4 *S
+	qq4 := &q4
+	func() {
+		_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+		*qq4 = nil
+		if p4 == nil {
+			return
+		}
+	}()
+
+	// Twin 2c (inline parity): same pattern outside IIFE -> NG004.
+	keep(&p5)
+	var q5 *S
+	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	qq5 := &q5
+	*qq5 = nil
+	if p5 == nil {
+		return
+	}
+}
+
+// Item 2: clearKnownNilOnPossibleNonNilWrite preserves provenOkLinks /
+// provenFalseOkLinks so Phase 1a stays monotone across loop back-edges.
+
+func item2MonotoneLoopProvenOk(xs []int, other *S) {
+	var p *S
+	set := func() { p = &S{} }
+	for range xs {
+		ok := p != nil
+		set()
+		if ok {
+			if p == nil {
+				_ = other.X
+			}
+		}
+		p = lookup()
+	}
+
+	// Inline control starting from Unknown: identical 0 diagnostics.
+	p2 := lookup()
+	set2 := func() { p2 = &S{} }
+	for range xs {
+		ok2 := p2 != nil
+		set2()
+		if ok2 {
+			if p2 == nil {
+				_ = other.X
+			}
+		}
+		p2 = lookup()
+	}
+
+	// Dual provenFalseOkLinks variant: ok := p == nil -> !ok proves p != nil across set().
+	var p3 *S
+	set3 := func() { p3 = &S{} }
+	for range xs {
+		isNil := p3 == nil
+		set3()
+		if !isNil {
+			if p3 == nil {
+				_ = other.X
+			}
+		}
+		p3 = lookup()
+	}
+}
+
+// Item 3: bindIIFEParams links multi-return forwarded calls and 1-to-1
+// error/bool companion parameters on direct synchronous (non-deferred) IIFEs.
+
+func item3IIFECompanionForwarding(other *S) {
+	// 3a. Multi-return forwarded (res *S, err error) call -> 0 diagnostics.
+	func(res *S, err error) {
+		if err != nil {
+			return
+		}
+		_ = res.X
+	}(open())
+
+	// 3a negative controls: unchecked forwarded error return, blank error param,
+	// and non-AsType (*S, bool) forwarded call must still report NG001.
+	func(res *S, err error) {
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+		_ = err
+	}(open())
+
+	func(res *S, _ error) {
+		_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	}(open())
+
+	func(res *S, ok bool) {
+		if ok {
+			_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+		}
+	}(lookupBool())
+
+	// 3b. 1-to-1 (res, err) arguments -> 0 diagnostics.
+	res1, err1 := open()
+	func(r *S, e error) {
+		if e != nil {
+			return
+		}
+		_ = r.X
+	}(res1, err1)
+
+	// 3b shadowed parameter names (res, err) -> 0 diagnostics.
+	res2, err2 := open()
+	func(res2 *S, err2 error) {
+		if err2 != nil {
+			return
+		}
+		_ = res2.X
+	}(res2, err2)
+
+	// 3b captured pointer with passed error parameter -> 0 diagnostics.
+	res3, err3 := open()
+	func(e error) {
+		if e != nil {
+			return
+		}
+		_ = res3.X
+	}(err3)
+
+	// 3b pointer parameter with captured outer error (preserved existing behavior) -> 0 diagnostics.
+	res4, err4 := open()
+	func(r *S) {
+		if err4 != nil {
+			return
+		}
+		_ = r.X
+	}(res4)
+
+	// 3b unmutated sibling call arg preserves link -> 0 diagnostics.
+	res5, err5 := open()
+	func(r *S, e error, n int) {
+		if e != nil {
+			return
+		}
+		_ = r.X + n
+	}(res5, err5, computeN())
+
+	// 3b mutated sibling arg strips link -> NG001.
+	var res6 *S
+	var err6 error
+	func(r *S, e error, _ int) {
+		if e != nil {
+			return
+		}
+		_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+	}(res6, err6, func() int { res6, err6 = open(); return 0 }())
+
+	// 3c. 1-to-1 (res, ok) bool arguments -> 0 diagnostics + dead branch pruning + !k NG004.
+	res7 := lookup()
+	ok7 := res7 != nil
+	func(r *S, k bool) {
+		if k {
+			_ = r.X
+			if r == nil {
+				_ = other.X
+			}
+		} else {
+			_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+		}
+	}(res7, ok7)
+
+	// 3c negated bool arg (!missing) -> 0 diagnostics.
+	res8 := lookup()
+	missing8 := res8 == nil
+	func(r *S, k bool) {
+		if k {
+			_ = r.X
+		}
+	}(res8, !missing8)
+
+	// 3c captured pointer with passed bool param -> 0 diagnostics.
+	res9 := lookup()
+	ok9 := res9 != nil
+	func(k bool) {
+		if k {
+			_ = res9.X
+		}
+	}(ok9)
+
+	// 3c mutated bool sibling arg strips link -> NG001.
+	var res10 *S
+	var ok10 bool
+	func(r *S, k bool, _ int) {
+		if k {
+			_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+		}
+	}(res10, ok10, func() int { res10 = lookup(); ok10 = res10 != nil; return 0 }())
+
+	// 3d. Negative controls: deferred IIFE strictly strips companion links!
+	resD1, errD1 := open()
+	var outD1 *S
+	func() {
+		defer func(r *S, e error) {
+			if e == nil {
+				outD1 = r
+			}
+		}(resD1, errD1)
+		errD1 = nil
+	}()
+	_ = outD1.X // want "pointer \"outD1\" is used in this function but never nil-checked"
+
+	resD2, errD2 := open()
+	var outD2 *S
+	if outD2 != nil {
+		_ = outD2.X
+	}
+	func() {
+		defer func(r *S, e error) {
+			if e == nil {
+				outD2 = r
+			}
+		}(resD2, errD2)
+		errD2 = nil
+	}()
+	_ = outD2.X // want "pointer \"outD2\" has a nil check that may not cover this use"
+
+	resD3 := lookup()
+	okD3 := resD3 != nil
+	var outD3 *S
+	func() {
+		defer func(r *S, k bool) {
+			if k {
+				outD3 = r
+			}
+		}(resD3, okD3)
+		okD3 = true
+	}()
+	_ = outD3.X // want "pointer \"outD3\" is used in this function but never nil-checked"
+
+	var outD4 *S
+	func() {
+		defer func(r *S, e error) {
+			if e == nil {
+				outD4 = r
+			}
+		}(open())
+	}()
+	_ = outD4.X // want "pointer \"outD4\" is used in this function but never nil-checked"
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review11")
+}

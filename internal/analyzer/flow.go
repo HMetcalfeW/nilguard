@@ -57,6 +57,7 @@ type funcFlow struct {
 	guaranteedForStmts             map[*ast.ForStmt]bool
 	guaranteedRangeStmts           map[*ast.RangeStmt]bool
 	directFuncLits                 []*ast.FuncLit
+	deferStmts                     []*ast.DeferStmt
 	localDefs                      map[types.Object]bool
 	usedVars                       map[types.Object]bool
 
@@ -309,6 +310,17 @@ func (f *funcFlow) newChildFuncFlow() *funcFlow {
 	return sub
 }
 
+// needsFlowInsensitiveSummary reports whether f requires flow-insensitive
+// holder/mutation summaries (mayFlowTaint / enclosingForChildren) for nested
+// FuncLits, tagged switch tag-mutation analysis, forward/sibling nil-check
+// classification, or deferred calls inside an IIFE.
+func (f *funcFlow) needsFlowInsensitiveSummary() bool {
+	return len(f.directFuncLits) > 0 ||
+		len(f.taggedSwitches) > 0 ||
+		len(f.hasNilCheck) > 0 ||
+		(f.iifeDepth > 0 && len(f.deferStmts) > 0)
+}
+
 // checkFuncWithCache runs the flow-sensitive forward must-non-nil Kildall
 // fixpoint analysis on a single function body, propagating enclosing kill
 // summaries into nested FuncLits while skipping CFG construction when no
@@ -359,6 +371,9 @@ func checkFuncWithCache(
 	}
 
 	f.prescan(body)
+	if !f.hasTrackedUse && len(f.directFuncLits) == 0 {
+		return funcFlowResult{}
+	}
 
 	entryState := flowState{reachable: true}
 	if enclosing != nil {
@@ -368,8 +383,7 @@ func checkFuncWithCache(
 	f.seedNamedResultKnownNil(ft, &entryState)
 
 	var childKills *enclosingKillSummary
-	needSummary := len(f.directFuncLits) > 0 || (f.hasTrackedUse && (len(f.taggedSwitches) > 0 || len(f.hasNilCheck) > 0))
-	if needSummary {
+	if f.needsFlowInsensitiveSummary() {
 		f.mayFlowTaint, childKills = f.computeFlowInsensitiveHolders(body, enclosing)
 		if len(f.directFuncLits) == 0 {
 			childKills = nil
@@ -2098,27 +2112,32 @@ func (f *funcFlow) applyMultiAssign(lhs []ast.Expr, rhs ast.Expr, rhsSnap holder
 }
 
 func (f *funcFlow) linkErrorReturn(lhs []ast.Expr, call *ast.CallExpr, out *flowState) {
-	errID := baseIdentOf(lhs[len(lhs)-1])
-	if errID == nil || errID.Name == "_" {
+	objs := make([]types.Object, len(lhs))
+	for i, l := range lhs {
+		if id := baseIdentOf(l); id != nil && id.Name != "_" {
+			objs[i] = f.info.ObjectOf(id)
+		}
+	}
+	f.linkErrorReturnObjs(objs, call, out)
+}
+
+func (f *funcFlow) linkErrorReturnObjs(objs []types.Object, call *ast.CallExpr, out *flowState) {
+	if len(objs) < 2 {
+		return
+	}
+	errObj := objs[len(objs)-1]
+	if errObj == nil {
 		return
 	}
 	tuple, ok := f.info.TypeOf(call).(*types.Tuple)
-	if !ok || tuple.Len() != len(lhs) {
+	if !ok || tuple.Len() != len(objs) {
 		return
 	}
 	if !implementsError(tuple.At(tuple.Len() - 1).Type()) {
 		return
 	}
-	errObj := f.info.ObjectOf(errID)
-	if errObj == nil {
-		return
-	}
-	for i := range len(lhs) - 1 {
-		id := baseIdentOf(lhs[i])
-		if id == nil || id.Name == "_" {
-			continue
-		}
-		obj := f.info.ObjectOf(id)
+	for i := range len(objs) - 1 {
+		obj := objs[i]
 		if obj == nil || obj == errObj {
 			continue
 		}
@@ -2133,15 +2152,18 @@ func (f *funcFlow) linkOkTarget(valExpr, okExpr ast.Expr, out *flowState) {
 	if okID == nil || okID.Name == "_" {
 		return
 	}
-	okObj := f.info.ObjectOf(okID)
-	if okObj == nil {
-		return
-	}
 	valID := baseIdentOf(valExpr)
 	if valID == nil || valID.Name == "_" {
 		return
 	}
-	if pid, found := f.paths.lookupVar(f.info.ObjectOf(valID)); found {
+	f.linkOkTargetObjs(f.info.ObjectOf(valID), f.info.ObjectOf(okID), out)
+}
+
+func (f *funcFlow) linkOkTargetObjs(valObj, okObj types.Object, out *flowState) {
+	if valObj == nil || okObj == nil || valObj == okObj {
+		return
+	}
+	if pid, found := f.paths.lookupVar(valObj); found {
 		out.addOkLink(okObj, pid)
 	}
 }
@@ -2226,16 +2248,13 @@ func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowSta
 		return
 	}
 	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) && f.iifeDepth < 4 {
-		if argMask.nonNil.isEmpty() && argMask.postReportNonNil.isEmpty() && argMask.knownNil.isEmpty() {
+		if argMask.isEmpty() {
 			if f.applyDirectIIFE(call, lit, state, ec, recorded) {
 				return
 			}
 		} else {
 			argState := state.clone()
-			argState.nonNil.andNot(argMask.nonNil)
-			argState.policyTrusted.andNot(argMask.nonNil)
-			argState.postReportNonNil.andNot(argMask.postReportNonNil)
-			argState.knownNil.andNot(argMask.knownNil)
+			f.applyPhasedArgMask(&argState, argMask)
 			if f.applyDirectIIFEWithArgState(call, lit, state, argState, false, ec, recorded) {
 				return
 			}
