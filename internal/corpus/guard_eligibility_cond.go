@@ -59,8 +59,11 @@ func knownNilFromMap(
 		if knownNil[id] {
 			return true
 		}
-		for _, mid := range expandEqPathsWithPrefixes(paths, eqAliases, id) {
-			if knownNil[mid] {
+		for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eqAliases), id) {
+			if ep.demoted {
+				continue
+			}
+			if knownNil[ep.id] {
 				return true
 			}
 		}
@@ -97,10 +100,13 @@ func applyCondNonNilPaths(
 		}
 	}
 	for _, gp := range collectCondImpliedPathsWithKnown(info, cond, condTrue, false, paths, boolLinks, nil, knownNil, eqL) {
-		for _, mid := range expandEqPathsWithPrefixes(paths, curEq, paths.intern(gp)) {
-			delete(nonNilPaths, mid)
+		for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(paths, eqL, paths.intern(gp)) {
+			if ep.demoted {
+				continue
+			}
+			delete(nonNilPaths, ep.id)
 			if knownNilPaths != nil {
-				knownNilPaths[mid] = true
+				knownNilPaths[ep.id] = true
 			}
 		}
 	}
@@ -258,6 +264,13 @@ func killBoolNilLinksForAssignLHSWithEq(
 		}
 		if boolGuardLinkInvalidatedByAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, link) {
 			delete(links, v)
+			continue
+		}
+		for _, rid := range link.referencedPaths {
+			if indexWriteMayAliasContainerTargetWithEq(info, paths, preEq, sliceBases, lhs, paths.get(rid)) {
+				links[v] = link.withDemotion(linkTargeting)
+				break
+			}
 		}
 	}
 }
@@ -725,6 +738,32 @@ func killAllElemsNonNilForAssignLHSWithEq(
 	}
 }
 
+func postContainerAllElemsNonNilForIndexPath(
+	paths *pathTable,
+	eq eqPartition,
+	allElemsNonNil map[pathID]bool,
+	target guardPath,
+) bool {
+	if paths == nil || target.root == nil || len(target.segs) == 0 || len(allElemsNonNil) == 0 {
+		return false
+	}
+	last := target.segs[len(target.segs)-1]
+	if last.kind != segIndexConst && last.kind != segIndexVar && last.kind != segIndexPath {
+		return false
+	}
+	parent, ok := target.parentPath()
+	if !ok || parent.isMap || isMapType(parent.typ) || (!isSliceType(parent.typ) && !isArrayOrArrayPtrType(parent.typ)) {
+		return false
+	}
+	pid := paths.intern(parent)
+	for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eq), pid) {
+		if allElemsNonNil[ep.id] {
+			return true
+		}
+	}
+	return false
+}
+
 func postContainerElemsEnv(
 	info *types.Info,
 	paths *pathTable,
@@ -732,14 +771,25 @@ func postContainerElemsEnv(
 	preNonNil map[pathID]bool,
 	allElemsNonNil map[pathID]bool,
 	knownSliceLen map[pathID]int,
+	knownNilPaths map[pathID]bool,
+	pkgNonNilVars map[*types.Var]string,
 ) containerElemsEnv {
 	elemNonNil := func(elemType types.Type, valExpr ast.Expr) bool {
 		if isElidedPtrCompositeLit(elemType, valExpr) || guaranteedNonNilOrigin(info, valExpr) != "" {
 			return true
 		}
-		if preNonNil != nil && paths != nil {
-			if gp, st := resolveGuardPath(info, unwrapTransparentPtrConv(info, valExpr)); st == pathOK && preNonNil[paths.intern(gp)] {
-				return true
+		if paths != nil {
+			if gp, st := resolveGuardPath(info, unwrapTransparentPtrConv(info, valExpr)); st == pathOK {
+				id := paths.intern(gp)
+				if preNonNil != nil && preNonNil[id] {
+					return true
+				}
+				if gp.depth == 0 && pkgNonNilVars[gp.root] != "" {
+					return true
+				}
+				if !knownNilPaths[id] && postContainerAllElemsNonNilForIndexPath(paths, eq, allElemsNonNil, gp) {
+					return true
+				}
 			}
 		}
 		return false
@@ -749,8 +799,11 @@ func postContainerElemsEnv(
 		paths:            paths,
 		eq:               eq,
 		isElemHardNonNil: elemNonNil,
-		isElemLitNonNil:  elemNonNil,
-		lookupAllElems: func(id pathID) bool {
+		isElemSoftNonNil: elemNonNil,
+		lookupAllElemsHard: func(id pathID) bool {
+			return allElemsNonNil[id]
+		},
+		lookupAllElemsSoft: func(id pathID) bool {
 			return allElemsNonNil[id]
 		},
 		lookupKnownLen: func(id pathID) int {
@@ -772,6 +825,8 @@ func postAppendArgsAllNonNil(
 	preNonNil map[pathID]bool,
 	allElemsNonNil map[pathID]bool,
 	knownSliceLen map[pathID]int,
+	knownNilPaths map[pathID]bool,
+	pkgNonNilVars map[*types.Var]string,
 	call *ast.CallExpr,
 ) bool {
 	if call == nil || len(call.Args) < 1 {
@@ -785,12 +840,12 @@ func postAppendArgsAllNonNil(
 	if !isSlice || !isPtrOrMapType(sl.Elem()) {
 		return false
 	}
-	env := postContainerElemsEnv(info, paths, eq, preNonNil, allElemsNonNil, knownSliceLen)
+	env := postContainerElemsEnv(info, paths, eq, preNonNil, allElemsNonNil, knownSliceLen, knownNilPaths, pkgNonNilVars)
 	if call.Ellipsis.IsValid() {
 		if len(call.Args) != 2 {
 			return false
 		}
-		return evalContainerElemsExpr(env, call.Args[1], ct).allElemsNonNil
+		return evalContainerElemsExpr(env, call.Args[1], ct).hasAllElemsNonNil()
 	}
 	for _, arg := range call.Args[1:] {
 		if !env.isElemHardNonNil(sl.Elem(), arg) {
@@ -837,7 +892,7 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 				continue
 			}
 			id := paths.intern(wt)
-			if allElemsNonNil != nil && rhsContainer.allElemsNonNil {
+			if allElemsNonNil != nil && rhsContainer.hasAllElemsNonNil() {
 				allElemsNonNil[id] = true
 			}
 			if knownSliceLen != nil && rhsContainer.knownLenPlusOne > 0 {
@@ -1294,14 +1349,27 @@ func knownHardNonNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func
 		if gp.depth == 0 && len(gp.segs) == 0 && ctx.pkgNonNilVars[gp.root] != "" && !pf.softNonNil && !pf.knownNil {
 			return true
 		}
-		for _, mid := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, id) {
-			mpf := facts[mid]
+		if !pf.knownNil {
+			if cHard, _ := containerAllElemsStateForIndexPath(ctx, gp, facts); cHard {
+				return true
+			}
+		}
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, id) {
+			if ep.demoted {
+				continue
+			}
+			mpf := facts[ep.id]
 			if isHardProvenNonNil(mpf) {
 				return true
 			}
-			mp := ctx.paths.get(mid)
+			mp := ctx.paths.get(ep.id)
 			if mp.depth == 0 && len(mp.segs) == 0 && mp.root != nil && ctx.pkgNonNilVars[mp.root] != "" && !mpf.softNonNil && !mpf.knownNil {
 				return true
+			}
+			if !mpf.knownNil {
+				if cHard, _ := containerAllElemsStateForIndexPath(ctx, mp, facts); cHard {
+					return true
+				}
 			}
 		}
 		return false
@@ -1313,20 +1381,32 @@ func knownNonNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func(gua
 		if gp.root == nil {
 			return false
 		}
-		if gp.depth == 0 && len(gp.segs) == 0 && ctx.pkgNonNilVars[gp.root] != "" {
+		id := ctx.paths.intern(gp)
+		pf := facts[id]
+		if gp.depth == 0 && len(gp.segs) == 0 && ctx.pkgNonNilVars[gp.root] != "" && !pf.knownNil {
 			return true
 		}
-		id := ctx.paths.intern(gp)
-		if isProvenNonNil(facts[id]) {
+		if isProvenNonNil(pf) {
 			return true
+		}
+		if !pf.knownNil {
+			if cHard, cSoft := containerAllElemsStateForIndexPath(ctx, gp, facts); cHard || cSoft {
+				return true
+			}
 		}
 		for _, mid := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, id) {
-			if isProvenNonNil(facts[mid]) {
+			mpf := facts[mid]
+			if isProvenNonNil(mpf) {
 				return true
 			}
 			mp := ctx.paths.get(mid)
-			if mp.depth == 0 && len(mp.segs) == 0 && mp.root != nil && ctx.pkgNonNilVars[mp.root] != "" {
+			if mp.depth == 0 && len(mp.segs) == 0 && mp.root != nil && ctx.pkgNonNilVars[mp.root] != "" && !mpf.knownNil {
 				return true
+			}
+			if !mpf.knownNil {
+				if cHard, cSoft := containerAllElemsStateForIndexPath(ctx, mp, facts); cHard || cSoft {
+					return true
+				}
 			}
 		}
 		return false
@@ -1345,13 +1425,33 @@ func knownNilFromFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts) func(guardP
 		if facts[id].knownNil {
 			return true
 		}
-		for _, mid := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, id) {
-			if facts[mid].knownNil {
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, id) {
+			if ep.demoted {
+				continue
+			}
+			if facts[ep.id].knownNil {
 				return true
 			}
 		}
 		return false
 	}
+}
+
+func filterUndemotedBoolLinks(boolLinks map[*types.Var]*boolGuardLink) map[*types.Var]*boolGuardLink {
+	if len(boolLinks) == 0 {
+		return nil
+	}
+	var out map[*types.Var]*boolGuardLink
+	for v, link := range boolLinks {
+		if link.isEmpty() || link.effectiveDemotion().isDemoted() {
+			continue
+		}
+		if out == nil {
+			out = make(map[*types.Var]*boolGuardLink, len(boolLinks))
+		}
+		out[v] = link
+	}
+	return out
 }
 
 // applyPureCondFactsReachable applies branch refinements for cond without
@@ -1369,12 +1469,14 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 	facts := st.facts
 	info := ctx.pkg.TypesInfo
 	boolLinks := factsBoolNilLinks(ctx.paths, facts)
+	undemotedBoolLinks := filterUndemotedBoolLinks(boolLinks)
 	knownNonNil := knownNonNilFromFacts(ctx, facts)
 	hardNonNil := knownHardNonNilFromFacts(ctx, facts)
 	knownNil := knownNilFromFacts(ctx, facts)
 	eqL := eqLookupFromFacts(facts)
 	impliedNonNil := collectCondImpliedPathsWithKnown(info, cond, condTrue, true, ctx.paths, boolLinks, knownNonNil, knownNil, eqL)
-	impliedNil := collectCondImpliedPathsWithKnown(info, cond, condTrue, false, ctx.paths, boolLinks, nil, knownNil, eqL)
+	impliedHardNonNil := collectCondImpliedPathsWithKnown(info, cond, condTrue, true, ctx.paths, undemotedBoolLinks, hardNonNil, knownNil, eqL)
+	impliedNil := collectCondImpliedPathsWithKnown(info, cond, condTrue, false, ctx.paths, undemotedBoolLinks, nil, knownNil, eqL)
 	newEqPairs := collectCondEqualPointerPairs(info, cond, condTrue)
 	newUneqPairs := collectCondUnequalPointerPairs(info, cond, condTrue)
 
@@ -1387,7 +1489,7 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 		}
 	}
 	if knownNil != nil {
-		for _, gp := range impliedNonNil {
+		for _, gp := range impliedHardNonNil {
 			if knownNil(gp) {
 				st.unreachable = true
 				return
@@ -1408,19 +1510,33 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 	}
 
 	for _, gp := range impliedNonNil {
-		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
-			pf := facts[memberID]
+		gpHard := containsGuardPath(impliedHardNonNil, gp)
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+			pf := facts[ep.id]
+			if pf.knownNil && (!gpHard || ep.demoted) {
+				// Universal known-nil dominance: soft/demoted non-nil never overrides knownNil.
+				continue
+			}
+			wasHard := isHardProvenNonNil(pf)
 			pf.nilGuarded = true
-			pf.softNonNil = false
+			if gpHard && !ep.demoted {
+				pf.softNonNil = false
+			} else if !wasHard {
+				pf.softNonNil = true
+			}
 			pf.knownNil = false
 			pf.localNilEvidence = false
-			facts[memberID] = pf
+			facts[ep.id] = pf
 		}
 	}
 	for _, gp := range impliedNil {
-		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
-			pf := facts[memberID]
-			facts[memberID] = ptrFacts{
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+			if ep.demoted {
+				// Demoted links NEVER propagate knownNil (Policy [R-COND]).
+				continue
+			}
+			pf := facts[ep.id]
+			facts[ep.id] = ptrFacts{
 				boolLink:         pf.boolLink,
 				knownNil:         true,
 				localNilEvidence: true,
@@ -1430,6 +1546,7 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				sliceBases:       pf.sliceBases,
 				eqAliases:        pf.eqAliases,
 				eqDiverged:       pf.eqDiverged,
+				eqDemotion:       pf.eqDemotion,
 			}
 		}
 	}
@@ -1441,10 +1558,25 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 	}
 	for _, ptrVar := range collectCondMayMatchErrorsAsTargets(info, cond, condTrue, nil) {
 		clearPendingVarLinks(facts, ptrVar)
+		id := ctx.paths.bareVar(ptrVar)
+		if pf, ok := facts[id]; ok {
+			pf.knownNil = false
+			if isHardProvenNonNil(pf) {
+				pf.softNonNil = true
+			}
+			if pf.isEmpty() {
+				delete(facts, id)
+			} else {
+				facts[id] = pf
+			}
+		}
 	}
 	for _, ptrVar := range collectCondImpliedErrorsAsTargets(info, cond, condTrue, boolLinks) {
 		id := ctx.paths.bareVar(ptrVar)
 		pf := facts[id]
+		if pf.knownNil {
+			continue
+		}
 		pf.errorsAsGuarded = true
 		pf.knownNil = false
 		pf.localNilEvidence = false
@@ -1456,26 +1588,29 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 	for id, pf := range facts {
 		changed := false
 		if pf.fromErrVar != nil && slices.Contains(impliedErrNil, pf.fromErrVar) {
-			pf.errGuarded = true
-			pf.fromErrVar = nil
-			pf.knownNil = false
-			pf.localNilEvidence = false
-			changed = true
-			errGuardedIDs = append(errGuardedIDs, id)
+			if !pf.knownNil {
+				pf.errGuarded = true
+				pf.fromErrVar = nil
+				pf.localNilEvidence = false
+				changed = true
+				errGuardedIDs = append(errGuardedIDs, id)
+			}
 		}
 		if pf.fromAsTypeOk != nil && condImpliesBoolVar(info, cond, pf.fromAsTypeOk, condTrue) {
-			pf.errorsAsGuarded = true
-			pf.fromAsTypeOk = nil
-			pf.knownNil = false
-			pf.localNilEvidence = false
-			changed = true
-			asTypeGuardedIDs = append(asTypeGuardedIDs, id)
+			if !pf.knownNil {
+				pf.errorsAsGuarded = true
+				pf.fromAsTypeOk = nil
+				pf.localNilEvidence = false
+				changed = true
+				asTypeGuardedIDs = append(asTypeGuardedIDs, id)
+			}
 		}
 		if pf.fromCommaOk != nil && condImpliesBoolVar(info, cond, pf.fromCommaOk, condTrue) {
-			pf.fromCommaOk = nil
-			pf.knownNil = false
-			pf.localNilEvidence = false
-			changed = true
+			if !pf.knownNil {
+				pf.fromCommaOk = nil
+				pf.localNilEvidence = false
+				changed = true
+			}
 		}
 		if changed {
 			if pf.isEmpty() {
@@ -1491,8 +1626,10 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				continue
 			}
 			ppf := facts[memberID]
+			if ppf.knownNil {
+				continue
+			}
 			ppf.errGuarded = true
-			ppf.knownNil = false
 			ppf.localNilEvidence = false
 			facts[memberID] = ppf
 		}
@@ -1503,8 +1640,10 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				continue
 			}
 			ppf := facts[memberID]
+			if ppf.knownNil {
+				continue
+			}
 			ppf.errorsAsGuarded = true
-			ppf.knownNil = false
 			ppf.localNilEvidence = false
 			facts[memberID] = ppf
 		}
@@ -1527,14 +1666,23 @@ func propagateCondPairs(ctx *fileGuardCtx, st *condBranchState) {
 	hardNonNil := knownHardNonNilFromFacts(ctx, facts)
 	markNonNil := func(gp guardPath, hard bool) bool {
 		changed := false
-		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
-			pf := facts[memberID]
-			if !isProvenNonNil(pf) || (hard && !isHardProvenNonNil(pf)) {
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+			effHard := hard && !ep.demoted
+			pf := facts[ep.id]
+			if pf.knownNil && !effHard {
+				continue
+			}
+			if !isProvenNonNil(pf) || (effHard && !isHardProvenNonNil(pf)) {
+				wasHard := isHardProvenNonNil(pf)
 				pf.nilGuarded = true
-				pf.softNonNil = !hard
+				if effHard {
+					pf.softNonNil = false
+				} else if !wasHard {
+					pf.softNonNil = true
+				}
 				pf.knownNil = false
 				pf.localNilEvidence = false
-				facts[memberID] = pf
+				facts[ep.id] = pf
 				changed = true
 			}
 		}
@@ -1542,18 +1690,23 @@ func propagateCondPairs(ctx *fileGuardCtx, st *condBranchState) {
 	}
 	markKnownNil := func(gp guardPath) bool {
 		changed := false
-		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
-			pf := facts[memberID]
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+			if ep.demoted {
+				continue
+			}
+			pf := facts[ep.id]
 			if !pf.knownNil && !isHardProvenNonNil(pf) {
-				facts[memberID] = ptrFacts{
+				facts[ep.id] = ptrFacts{
 					boolLink:         pf.boolLink,
 					knownNil:         true,
 					localNilEvidence: true,
 					closureLits:      pf.closureLits,
 					addrTargets:      pf.addrTargets,
 					methodRecvPaths:  pf.methodRecvPaths,
+					sliceBases:       pf.sliceBases,
 					eqAliases:        pf.eqAliases,
 					eqDiverged:       pf.eqDiverged,
+					eqDemotion:       pf.eqDemotion,
 				}
 				changed = true
 			}
@@ -1675,6 +1828,9 @@ func collectCondImpliedPathsWithKnown(
 		}
 		link := boolLinks[v]
 		if link.isEmpty() {
+			return nil
+		}
+		if !wantNonNil && link.effectiveDemotion().isDemoted() {
 			return nil
 		}
 		bf := link.branch(condTrue)
@@ -2602,7 +2758,11 @@ func extractBoolGuardLinkWithKnown(
 		if link.isEmpty() {
 			return nil
 		}
-		return newBoolGuardLink(paths, link.whenTrue, link.whenFalse)
+		out := newBoolGuardLink(paths, link.whenTrue, link.whenFalse)
+		if out != nil {
+			out.demotion = link.effectiveDemotion()
+		}
+		return out
 
 	case *ast.UnaryExpr:
 		if e.Op == token.NOT {
@@ -2955,24 +3115,34 @@ func promoteErrVarGuardedFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, err
 	var errGuardedIDs []pathID
 	for id, pf := range facts {
 		if pf.fromErrVar == errVar {
+			if pf.knownNil {
+				pf.fromErrVar = nil
+				if pf.isEmpty() {
+					delete(facts, id)
+				} else {
+					facts[id] = pf
+				}
+				continue
+			}
 			pf.errGuarded = true
 			pf.fromErrVar = nil
-			pf.knownNil = false
 			pf.localNilEvidence = false
 			facts[id] = pf
 			errGuardedIDs = append(errGuardedIDs, id)
 		}
 	}
 	for _, id := range errGuardedIDs {
-		for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, id) {
-			if memberID == id {
+		for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, id) {
+			if ep.id == id {
 				continue
 			}
-			ppf := facts[memberID]
+			ppf := facts[ep.id]
+			if ppf.knownNil {
+				continue
+			}
 			ppf.errGuarded = true
-			ppf.knownNil = false
 			ppf.localNilEvidence = false
-			facts[memberID] = ppf
+			facts[ep.id] = ppf
 		}
 	}
 }
@@ -3012,27 +3182,40 @@ func dispatchTestifyRequire(info *types.Info, expr ast.Expr, ops testifyRequireO
 func applyTestifyRequirePostCallFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr ast.Expr) {
 	dispatchTestifyRequire(ctx.pkg.TypesInfo, expr, testifyRequireOps{
 		markNotNil: func(gp guardPath) {
-			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
-				pf := facts[memberID]
+			for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+				pf := facts[ep.id]
+				if pf.knownNil && ep.demoted {
+					continue
+				}
+				wasHard := isHardProvenNonNil(pf)
 				pf.nilGuarded = true
-				pf.softNonNil = false
+				if !ep.demoted {
+					pf.softNonNil = false
+				} else if !wasHard {
+					pf.softNonNil = true
+				}
 				pf.knownNil = false
 				pf.localNilEvidence = false
-				facts[memberID] = pf
+				facts[ep.id] = pf
 			}
 		},
 		markNil: func(gp guardPath) {
-			for _, memberID := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, ctx.paths.intern(gp)) {
-				pf := facts[memberID]
-				facts[memberID] = ptrFacts{
+			for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, ctx.paths.intern(gp)) {
+				if ep.demoted {
+					continue
+				}
+				pf := facts[ep.id]
+				facts[ep.id] = ptrFacts{
 					boolLink:         pf.boolLink,
 					knownNil:         true,
 					localNilEvidence: true,
 					closureLits:      pf.closureLits,
 					addrTargets:      pf.addrTargets,
 					methodRecvPaths:  pf.methodRecvPaths,
+					sliceBases:       pf.sliceBases,
 					eqAliases:        pf.eqAliases,
 					eqDiverged:       pf.eqDiverged,
+					eqDemotion:       pf.eqDemotion,
 				}
 			}
 		},
@@ -3070,16 +3253,22 @@ func applyTestifyRequireToMapState(
 	dispatchTestifyRequire(ctx.pkg.TypesInfo, expr, testifyRequireOps{
 		markNotNil: func(gp guardPath) {
 			implied := make(map[pathID]bool)
-			for _, mid := range expandEqPathsWithPrefixes(ctx.paths, *ref.eqAliases, ctx.paths.intern(gp)) {
-				implied[mid] = true
+			for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(ctx.paths, eqLookupFromPartition(*ref.eqAliases), ctx.paths.intern(gp)) {
+				if ep.demoted && ref.knownNilPaths[ep.id] {
+					continue
+				}
+				implied[ep.id] = true
 			}
 			markImplied(implied)
 		},
 		markNil: func(gp guardPath) {
-			for _, mid := range expandEqPathsWithPrefixes(ctx.paths, *ref.eqAliases, ctx.paths.intern(gp)) {
-				delete(ref.nonNilPaths, mid)
-				delete(ref.indepNonNil, mid)
-				ref.knownNilPaths[mid] = true
+			for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(ctx.paths, eqLookupFromPartition(*ref.eqAliases), ctx.paths.intern(gp)) {
+				if ep.demoted {
+					continue
+				}
+				delete(ref.nonNilPaths, ep.id)
+				delete(ref.indepNonNil, ep.id)
+				ref.knownNilPaths[ep.id] = true
 			}
 		},
 		unlockError: func(errVar *types.Var) {
@@ -3087,8 +3276,14 @@ func applyTestifyRequireToMapState(
 			for id, ev := range ref.errLinks {
 				if ev == errVar {
 					delete(ref.errLinks, id)
-					for _, mid := range expandEqPathsWithPrefixes(ctx.paths, *ref.eqAliases, id) {
-						implied[mid] = true
+					if ref.knownNilPaths[id] {
+						continue
+					}
+					for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(ctx.paths, eqLookupFromPartition(*ref.eqAliases), id) {
+						if ref.knownNilPaths[ep.id] {
+							continue
+						}
+						implied[ep.id] = true
 					}
 				}
 			}

@@ -872,6 +872,8 @@ func scanStmtListGuards(
 				// Scan nested guards and closures inside the guard body with branch-true facts.
 				if thenReach && ifStmt.Body != nil {
 					scanStmtListGuards(ctx, ifStmt.Body.List, thenFacts)
+				} else if !thenReach && ifStmt.Body != nil {
+					recordInfeasibleBranchGuards(ctx, ifStmt.Body)
 				}
 
 				cur = fallthroughFacts
@@ -1081,6 +1083,8 @@ func scanIfStmtGuards(
 		if !ctx.factsOnly {
 			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 		}
+	} else if !thenReach && s.Body != nil {
+		recordInfeasibleBranchGuards(ctx, s.Body)
 	}
 
 	// Never treat an `else if` as a standalone guard; only scan inside its branches.
@@ -1106,6 +1110,8 @@ func scanIfStmtGuards(
 		if !ctx.factsOnly {
 			ctx.enclosingFrames = ctx.enclosingFrames[:len(ctx.enclosingFrames)-1]
 		}
+	} else if !elseReach && s.Else != nil {
+		recordInfeasibleBranchGuards(ctx, s.Else)
 	}
 
 	switch {
@@ -1637,6 +1643,11 @@ func scanCaseClauses(
 		var caseFacts map[pathID]ptrFacts
 		switch {
 		case !entryReach && prevFallthrough == nil:
+			if !ctx.factsOnly {
+				for _, bodyStmt := range cc.Body {
+					recordInfeasibleBranchGuards(ctx, bodyStmt)
+				}
+			}
 			continue
 		case !entryReach:
 			caseFacts = prevFallthrough
@@ -1743,6 +1754,35 @@ func scanCommClauses(
 		}
 	}
 	return nonExiting
+}
+
+// recordInfeasibleBranchGuards performs an accounting-only walk over a branch
+// judged unreachable during forward guard scanning so every matched standalone
+// guard inside it is recorded under ineligibleInfeasibleBranch rather than
+// silently vanishing.
+func recordInfeasibleBranchGuards(ctx *fileGuardCtx, node ast.Node) {
+	if ctx == nil || ctx.factsOnly || node == nil {
+		return
+	}
+	info := ctx.pkg.TypesInfo
+	ast.Inspect(node, func(n ast.Node) bool {
+		ifStmt, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		if targetPath, kind, matched := matchGuardIf(info, ifStmt); matched {
+			ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
+				Site: GuardSite{
+					File:    ctx.relFile,
+					Line:    ctx.tf.Line(ifStmt.Pos()),
+					Pointer: targetPath.display,
+					Kind:    kind,
+				},
+				Reason: ineligibleInfeasibleBranch,
+			})
+		}
+		return true
+	})
 }
 
 func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, facts map[pathID]ptrFacts) bool {

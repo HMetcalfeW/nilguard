@@ -3010,6 +3010,10 @@ func TestOptInLocalCorpus(t *testing.T) {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d untracked-control-flow unsupported guard(s), want 0 (all=%v)",
 					spec.Name, n, recallRep.UnsupportedByReason)
 			}
+			if n := recallRep.IneligibleByReason[ineligibleInfeasibleBranch]; n != 0 {
+				t.Errorf("RunGuardDeletionPackages(%s) had %d infeasible-branch ineligible guard(s), want 0 (all=%v)",
+					spec.Name, n, recallRep.IneligibleByReason)
+			}
 			minTotalGuardsByRepo := map[string]int{
 				"chi":                3,
 				"pgx":                7,

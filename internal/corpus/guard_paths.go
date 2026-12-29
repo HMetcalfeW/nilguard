@@ -65,12 +65,23 @@ type guardPath struct {
 	canonDisplay string // canonical display via Selection.Index() (e.g. "req.Base.User")
 }
 
+// segmentDepthDelta returns the depth increment for a single path segment under
+// Policy [R-PATH]: value-typed field selectors add 0; pointer/map field
+// selectors and EVERY index/key segment (`[i]`/`[k]`, regardless of element
+// type) add 1.
+func segmentDepthDelta(kind pathSegKind, segType types.Type) int {
+	if kind != segField {
+		return 1
+	}
+	if isPtrOrMapType(segType) {
+		return 1
+	}
+	return 0
+}
+
 func (p guardPath) appendField(fld *types.Var) guardPath {
 	fldType := fld.Type()
-	depth := p.depth
-	if isPtrOrMapType(fldType) {
-		depth++
-	}
+	depth := p.depth + segmentDepthDelta(segField, fldType)
 	name := "." + fld.Name()
 	return guardPath{
 		root:         p.root,
@@ -86,10 +97,7 @@ func (p guardPath) appendField(fld *types.Var) guardPath {
 }
 
 func (p guardPath) appendConstIndex(key string, elemType types.Type, isMapIndex bool) guardPath {
-	depth := p.depth
-	if isPtrOrMapType(elemType) {
-		depth++
-	}
+	depth := p.depth + segmentDepthDelta(segIndexConst, elemType)
 	name := "[" + key + "]"
 	return guardPath{
 		root:         p.root,
@@ -178,9 +186,7 @@ func (p guardPath) parentPath() (guardPath, bool) {
 	depth := 0
 	disp := p.root.Name()
 	for i := range n {
-		if isPtrOrMapType(p.segTypes[i]) {
-			depth++
-		}
+		depth += segmentDepthDelta(p.segs[i].kind, p.segTypes[i])
 		disp += p.segNames[i]
 	}
 	return guardPath{
@@ -210,9 +216,7 @@ func (p guardPath) appendSuffix(src guardPath, startSeg int) (guardPath, bool) {
 	disp := p.display
 	canon := p.canonDisplay
 	for i := range tailSegs {
-		if isPtrOrMapType(tailTypes[i]) {
-			depth++
-		}
+		depth += segmentDepthDelta(tailSegs[i].kind, tailTypes[i])
 		disp += tailNames[i]
 		canon += tailNames[i]
 	}
@@ -245,9 +249,7 @@ func (p guardPath) prefixPaths() []guardPath {
 	for i := range p.segs {
 		segType := p.segTypes[i]
 		curDisp += p.segNames[i]
-		if isPtrOrMapType(segType) {
-			depth++
-		}
+		depth += segmentDepthDelta(p.segs[i].kind, segType)
 		out = append(out, guardPath{
 			root:         p.root,
 			segs:         slices.Clone(p.segs[:i+1]),
@@ -285,9 +287,7 @@ func (p guardPath) strictPointerPrefixes() []guardPath {
 	for i := 0; i < len(p.segs)-1; i++ {
 		segType := p.segTypes[i]
 		curDisp += p.segNames[i]
-		if isPtrOrMapType(segType) {
-			depth++
-		}
+		depth += segmentDepthDelta(p.segs[i].kind, segType)
 		if isPointerType(segType) {
 			prefixes = append(prefixes, guardPath{
 				root:         p.root,
@@ -467,10 +467,7 @@ func decomposePath(info *types.Info, expr ast.Expr) (guardPath, pathStatus) {
 			return guardPath{}, pathNonStable
 		}
 		seg.isMapIndex = isMapType(base.typ)
-		depth := base.depth
-		if isPtrOrMapType(elemType) {
-			depth++
-		}
+		depth := base.depth + segmentDepthDelta(seg.kind, elemType)
 		return guardPath{
 			root:         base.root,
 			segs:         append(slices.Clone(base.segs), seg),

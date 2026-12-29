@@ -26,6 +26,7 @@ const (
 	unsupportedTypeParameterGuard             = "type-parameter-guard"
 	ineligiblePassOnly                        = "pass-only"
 	ineligibleNoSubsequentUse                 = "no-subsequent-use"
+	ineligibleInfeasibleBranch                = "infeasible-branch"
 )
 
 func classifyPreGuardIneligibility(
@@ -71,6 +72,11 @@ func classifyPreGuardIneligibility(
 	}
 	if pf.dereferenced {
 		return "already dereferenced before guard"
+	}
+	if !pf.knownNil {
+		if cHard, cSoft := containerAllElemsStateForIndexPath(ctx, target, facts); cHard || cSoft {
+			return "all-non-nil container element"
+		}
 	}
 	if !ctx.disableNoLint && ctx.funcSuppressed {
 		return "suppressed by nolint"
@@ -1399,34 +1405,65 @@ func indexWriteMayInvalidatePathWithEq(
 		return false
 	}
 	baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, lhsIdx.X)
+	if isInlineSlice {
+		// Policy [R-PATH]/[R-COND]: element writes through inline slice
+		// expressions (`items[:1][0] = ...`, `xs[:][0] = ...`) are may-alias
+		// TargetingOps that demote hard -> soft rather than hard-killing.
+		return false
+	}
 	container, st := decomposePath(info, baseExpr)
 	if st != pathOK {
 		return false
 	}
 	writtenKey, hasConstKey := constantIndexKey(info, lhsIdx.Index)
 	rhsIsNonNil := rhsNonNil || (rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != "")
-	exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, container, isInlineSlice)
-	checkList := func(list []guardPath, useConstKey bool) bool {
-		for _, c := range list {
-			if !target.hasStrictPrefix(c) {
-				continue
-			}
-			nextSeg := target.segs[len(c.segs)]
-			if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
-				continue
-			}
-			if useConstKey && hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenKey {
-				continue
-			}
-			isElementLevel := len(target.segs) == len(c.segs)+1
-			if isElementLevel && rhsIsNonNil {
-				continue
-			}
-			return true
+	exact, _ := expandSliceStorageAliases(paths, preEq, sliceBases, container, false)
+	for _, c := range exact {
+		if !target.hasStrictPrefix(c) {
+			continue
 		}
+		nextSeg := target.segs[len(c.segs)]
+		if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
+			continue
+		}
+		if hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenKey {
+			continue
+		}
+		isElementLevel := len(target.segs) == len(c.segs)+1
+		if isElementLevel && rhsIsNonNil {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// indexWriteMayAliasContainerTargetWithEq reports whether lhs is an indexed
+// element write targeting a may-alias container (sub-slice, array-slice,
+// converted slice, or inline slice expression) of target. Used to kill
+// knownNilPaths and demote links without hard-killing optimistic non-nil.
+func indexWriteMayAliasContainerTargetWithEq(
+	info *types.Info,
+	paths *pathTable,
+	preEq eqPartition,
+	sliceBases map[pathID][]pathID,
+	lhs ast.Expr,
+	target guardPath,
+) bool {
+	if lhs == nil || target.root == nil || paths == nil {
 		return false
 	}
-	return checkList(exact, !isInlineSlice) || checkList(mayAlias, false)
+	lhsIdx, ok := unwrapParens(lhs).(*ast.IndexExpr)
+	if !ok {
+		return false
+	}
+	baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, lhsIdx.X)
+	container, st := decomposePath(info, baseExpr)
+	if st != pathOK {
+		return false
+	}
+	_, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, container, isInlineSlice)
+	return pathInvalidatedByIndexedContainerAliases(target, mayAlias, "", false)
 }
 
 // mapMutationCallMayInvalidateTarget reports whether a builtin `delete(m, k)`,

@@ -386,11 +386,11 @@ func hasElemsZeroNilPrefix(ctx *fileGuardCtx, target guardPath, facts map[pathID
 			continue
 		}
 		prefID := ctx.paths.intern(prefixes[segLen])
-		if facts[prefID].elemsZeroNilEvidence {
+		if facts[prefID].elemsZeroNilEvidence || facts[prefID].elemsWrittenNilEvidence {
 			return true
 		}
 		for _, mid := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, prefID) {
-			if facts[mid].elemsZeroNilEvidence {
+			if facts[mid].elemsZeroNilEvidence || facts[mid].elemsWrittenNilEvidence {
 				return true
 			}
 		}
@@ -402,6 +402,11 @@ func isPathGuaranteedSafe(ctx *fileGuardCtx, gp guardPath, facts map[pathID]ptrF
 	pf := facts[ctx.paths.intern(gp)]
 	if isProvenNonNil(pf) {
 		return true
+	}
+	if !pf.knownNil {
+		if cHard, cSoft := containerAllElemsStateForIndexPath(ctx, gp, facts); cHard || cSoft {
+			return true
+		}
 	}
 	if !pathHasLocalNilEvidence(ctx, gp, facts) && !gp.isMapLookup() && trustedTypeReason(gp.typ, ctx.trustedTypes) != "" {
 		return true
@@ -1520,24 +1525,27 @@ type varWrite struct {
 }
 
 type funcScopeInfo struct {
-	parent            *funcScopeInfo
-	lit               *ast.FuncLit // non-nil when this scope belongs to a FuncLit body
-	body              *ast.BlockStmt
-	info              *types.Info
-	cfgBuilt          bool
-	scopeCFG          *funcScopeCFG
-	namedResults      map[*types.Var]int
-	hasResultReturn   bool
-	writes            map[*types.Var][]varWrite
-	addrTaken         map[*types.Var]bool
-	loopHeaderDefVars map[*types.Var]ast.Node
-	syncIIFEs         map[*ast.FuncLit]token.Pos
-	syncStoredLits    map[*ast.FuncLit]bool
-	deferStoredLits   map[*ast.FuncLit]bool
-	deferOnlyLits     map[*ast.FuncLit]bool
-	hasGoto           bool
-	gotoTargetLabels  map[string]bool
-	go122LoopVar      bool
+	parent              *funcScopeInfo
+	lit                 *ast.FuncLit // non-nil when this scope belongs to a FuncLit body
+	body                *ast.BlockStmt
+	info                *types.Info
+	cfgBuilt            bool
+	scopeCFG            *funcScopeCFG
+	namedResults        map[*types.Var]int
+	hasResultReturn     bool
+	writes              map[*types.Var][]varWrite
+	addrTaken           map[*types.Var]bool
+	addrTakenExact      map[*types.Var]bool
+	addrTakenFieldPaths map[*types.Var][]guardPath
+	elemAliased         map[*types.Var]bool
+	loopHeaderDefVars   map[*types.Var]ast.Node
+	syncIIFEs           map[*ast.FuncLit]token.Pos
+	syncStoredLits      map[*ast.FuncLit]bool
+	deferStoredLits     map[*ast.FuncLit]bool
+	deferOnlyLits       map[*ast.FuncLit]bool
+	hasGoto             bool
+	gotoTargetLabels    map[string]bool
+	go122LoopVar        bool
 }
 
 func (s *funcScopeInfo) isGotoTargetLabel(name string) bool {
@@ -1601,19 +1609,22 @@ func collectFuncScopeInfo(
 	go122 := isGo122LoopVarSemantics(info, file)
 	namedResults, _ := collectNamedResultVars(info, fnType)
 	scope := &funcScopeInfo{
-		parent:            parent,
-		lit:               lit,
-		body:              body,
-		info:              info,
-		namedResults:      namedResults,
-		writes:            make(map[*types.Var][]varWrite),
-		addrTaken:         make(map[*types.Var]bool),
-		loopHeaderDefVars: make(map[*types.Var]ast.Node),
-		syncIIFEs:         make(map[*ast.FuncLit]token.Pos),
-		syncStoredLits:    make(map[*ast.FuncLit]bool),
-		deferStoredLits:   make(map[*ast.FuncLit]bool),
-		deferOnlyLits:     make(map[*ast.FuncLit]bool),
-		go122LoopVar:      go122,
+		parent:              parent,
+		lit:                 lit,
+		body:                body,
+		info:                info,
+		namedResults:        namedResults,
+		writes:              make(map[*types.Var][]varWrite),
+		addrTaken:           make(map[*types.Var]bool),
+		addrTakenExact:      make(map[*types.Var]bool),
+		addrTakenFieldPaths: make(map[*types.Var][]guardPath),
+		elemAliased:         make(map[*types.Var]bool),
+		loopHeaderDefVars:   make(map[*types.Var]ast.Node),
+		syncIIFEs:           make(map[*ast.FuncLit]token.Pos),
+		syncStoredLits:      make(map[*ast.FuncLit]bool),
+		deferStoredLits:     make(map[*ast.FuncLit]bool),
+		deferOnlyLits:       make(map[*ast.FuncLit]bool),
+		go122LoopVar:        go122,
 	}
 	if body == nil {
 		return scope
@@ -2115,22 +2126,43 @@ func walkFuncScopeNode(
 					recordScopeWrite(scope, nr, x, x.End(), false, nil, st.loops, nil, nil, nil, explicitNil)
 				}
 			}
+		case *ast.SliceExpr:
+			baseExpr, _ := unwrapSliceBaseExpr(info, x)
+			if gp, st := decomposePath(info, baseExpr); st == pathOK && gp.root != nil && isArrayType(gp.typ) {
+				scope.elemAliased[gp.root] = true
+			}
 		case *ast.UnaryExpr:
 			if x.Op == token.AND {
 				if id, ok := unwrapParens(x.X).(*ast.Ident); ok {
 					if v, ok := info.ObjectOf(id).(*types.Var); ok {
 						scope.addrTaken[v] = true
+						scope.addrTakenExact[v] = true
 					}
-				} else if gp, st := decomposePath(info, x.X); st == pathOK && gp.root != nil && isDirectValueStructPrefix(gp, len(gp.segs)) {
-					// Taking &cfg.Field on a value-struct local exposes cfg's stack
-					// memory to aliasing without marking pointer roots address-taken.
-					scope.addrTaken[gp.root] = true
+				} else if gp, st := decomposePath(info, x.X); st == pathOK && gp.root != nil {
+					if isDirectValueStructPrefix(gp, len(gp.segs)) {
+						// Taking &cfg.Field on a value-struct local exposes cfg's stack
+						// memory to aliasing without marking pointer roots address-taken.
+						scope.addrTaken[gp.root] = true
+						if !containsGuardPath(scope.addrTakenFieldPaths[gp.root], gp) {
+							scope.addrTakenFieldPaths[gp.root] = append(scope.addrTakenFieldPaths[gp.root], gp)
+						}
+					} else if isDirectValueArrayOrStructElemPath(gp) {
+						scope.elemAliased[gp.root] = true
+					}
 				}
 			}
 		case *ast.SelectorExpr:
 			if gp, ok := exprImplicitlyTakesAddr(info, x); ok && gp.root != nil {
-				if len(gp.segs) == 0 || isDirectValueStructPrefix(gp, len(gp.segs)) {
+				if len(gp.segs) == 0 {
 					scope.addrTaken[gp.root] = true
+					scope.addrTakenExact[gp.root] = true
+				} else if isDirectValueStructPrefix(gp, len(gp.segs)) {
+					scope.addrTaken[gp.root] = true
+					if !containsGuardPath(scope.addrTakenFieldPaths[gp.root], gp) {
+						scope.addrTakenFieldPaths[gp.root] = append(scope.addrTakenFieldPaths[gp.root], gp)
+					}
+				} else if isDirectValueArrayOrStructElemPath(gp) {
+					scope.elemAliased[gp.root] = true
 				}
 			}
 		case *ast.Ident:
@@ -2453,18 +2485,34 @@ func seedDirectFuncLitParamFacts(
 			enclEq := eqPartitionFromFacts(enclosingFacts)
 			ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, enclosingFacts, enclEq), pb.arg, paramPath.typ)
 			sb := evalSliceBasesForRHS(info, ctx.paths, enclEq, sliceBasesFromFacts(enclosingFacts), pb.arg)
-			if ci.allElemsNonNil || ci.elemsZeroNilEvidence || ci.knownLenPlusOne > 0 || len(sb) > 0 {
+			if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.elemsWrittenNilEvidence || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || ci.localFreshContainer || len(sb) > 0 {
 				pf := childFacts[paramID]
-				if ci.allElemsNonNil {
-					pf.allElemsNonNil = true
+				if ci.allElemsHardNonNil {
+					pf.allElemsHardNonNil = true
+					pf.allElemsSoftNonNil = false
+				} else if ci.allElemsSoftNonNil {
+					pf.allElemsSoftNonNil = true
 				}
 				if ci.elemsZeroNilEvidence {
 					pf.elemsZeroNilEvidence = true
-					pf.allElemsNonNil = false
+					pf.allElemsHardNonNil = false
+					pf.allElemsSoftNonNil = false
+				}
+				if ci.elemsWrittenNilEvidence {
+					pf.elemsWrittenNilEvidence = true
+				}
+				if ci.hasZeroedSpareCap {
+					pf.hasZeroedSpareCap = true
+				}
+				if ci.localFreshContainer {
+					pf.localFreshContainer = true
 				}
 				if ci.knownLenPlusOne > 0 {
 					pf.knownLenPlusOne = ci.knownLenPlusOne
 				}
+				pf.initConstIndices = ci.initConstIndices
+				pf.softInitConstIndices = ci.softInitConstIndices
+				pf.overwrittenConstIndices = ci.overwrittenConstIndices
 				if len(sb) > 0 {
 					pf.sliceBases = removePathID(sb, paramID)
 				}
@@ -2514,38 +2562,54 @@ func seedClosureFacts(
 		for id, pf := range enclosingFacts {
 			if isProvenNonNil(pf) {
 				child[id] = ptrFacts{
-					inheritedNonNil:      true,
-					softNonNil:           !isHardProvenNonNil(pf),
-					allElemsNonNil:       pf.allElemsNonNil,
-					elemsZeroNilEvidence: pf.elemsZeroNilEvidence,
-					zeroElemOverwritten:  pf.zeroElemOverwritten,
-					knownLenPlusOne:      pf.knownLenPlusOne,
-					closureLits:          slices.Clone(pf.closureLits),
-					addrTargets:          slices.Clone(pf.addrTargets),
-					methodRecvPaths:      slices.Clone(pf.methodRecvPaths),
-					sliceBases:           slices.Clone(pf.sliceBases),
-					eqAliases:            slices.Clone(pf.eqAliases),
-					eqDiverged:           clonePeerDiverged(pf.eqDiverged),
+					inheritedNonNil:         true,
+					softNonNil:              !isHardProvenNonNil(pf),
+					allElemsHardNonNil:      pf.allElemsHardNonNil,
+					allElemsSoftNonNil:      pf.allElemsSoftNonNil,
+					elemsZeroNilEvidence:    pf.elemsZeroNilEvidence,
+					elemsWrittenNilEvidence: pf.elemsWrittenNilEvidence,
+					hasZeroedSpareCap:       pf.hasZeroedSpareCap,
+					localFreshContainer:     pf.localFreshContainer,
+					zeroElemOverwritten:     pf.zeroElemOverwritten,
+					knownLenPlusOne:         pf.knownLenPlusOne,
+					initConstIndices:        pf.initConstIndices,
+					softInitConstIndices:    pf.softInitConstIndices,
+					overwrittenConstIndices: pf.overwrittenConstIndices,
+					closureLits:             slices.Clone(pf.closureLits),
+					addrTargets:             slices.Clone(pf.addrTargets),
+					methodRecvPaths:         slices.Clone(pf.methodRecvPaths),
+					sliceBases:              slices.Clone(pf.sliceBases),
+					eqAliases:               slices.Clone(pf.eqAliases),
+					eqDiverged:              clonePeerDiverged(pf.eqDiverged),
+					eqDemotion:              slices.Clone(pf.eqDemotion),
 				}
 				continue
 			}
 			childPF := ptrFacts{
-				fromErrVar:           pf.fromErrVar,
-				fromAsTypeOk:         pf.fromAsTypeOk,
-				fromCommaOk:          pf.fromCommaOk,
-				boolLink:             pf.boolLink,
-				knownNil:             pf.knownNil,
-				localNilEvidence:     pf.localNilEvidence,
-				allElemsNonNil:       pf.allElemsNonNil,
-				elemsZeroNilEvidence: pf.elemsZeroNilEvidence,
-				zeroElemOverwritten:  pf.zeroElemOverwritten,
-				knownLenPlusOne:      pf.knownLenPlusOne,
-				closureLits:          slices.Clone(pf.closureLits),
-				addrTargets:          slices.Clone(pf.addrTargets),
-				methodRecvPaths:      slices.Clone(pf.methodRecvPaths),
-				sliceBases:           slices.Clone(pf.sliceBases),
-				eqAliases:            slices.Clone(pf.eqAliases),
-				eqDiverged:           clonePeerDiverged(pf.eqDiverged),
+				fromErrVar:              pf.fromErrVar,
+				fromAsTypeOk:            pf.fromAsTypeOk,
+				fromCommaOk:             pf.fromCommaOk,
+				boolLink:                pf.boolLink,
+				knownNil:                pf.knownNil,
+				localNilEvidence:        pf.localNilEvidence,
+				allElemsHardNonNil:      pf.allElemsHardNonNil,
+				allElemsSoftNonNil:      pf.allElemsSoftNonNil,
+				elemsZeroNilEvidence:    pf.elemsZeroNilEvidence,
+				elemsWrittenNilEvidence: pf.elemsWrittenNilEvidence,
+				hasZeroedSpareCap:       pf.hasZeroedSpareCap,
+				localFreshContainer:     pf.localFreshContainer,
+				zeroElemOverwritten:     pf.zeroElemOverwritten,
+				knownLenPlusOne:         pf.knownLenPlusOne,
+				initConstIndices:        pf.initConstIndices,
+				softInitConstIndices:    pf.softInitConstIndices,
+				overwrittenConstIndices: pf.overwrittenConstIndices,
+				closureLits:             slices.Clone(pf.closureLits),
+				addrTargets:             slices.Clone(pf.addrTargets),
+				methodRecvPaths:         slices.Clone(pf.methodRecvPaths),
+				sliceBases:              slices.Clone(pf.sliceBases),
+				eqAliases:               slices.Clone(pf.eqAliases),
+				eqDiverged:              clonePeerDiverged(pf.eqDiverged),
+				eqDemotion:              slices.Clone(pf.eqDemotion),
 			}
 			if !childPF.isEmpty() {
 				child[id] = childPF
@@ -2564,9 +2628,9 @@ func seedClosureFacts(
 		gp := ctx.paths.get(id)
 		return len(gp.segs) == 0 && canInheritVar(gp.root)
 	}
-	filterInheritableEq := func(peers []pathID, diverged []eqPeerDiverged) ([]pathID, []eqPeerDiverged) {
+	filterInheritableEq := func(peers []pathID, diverged []eqPeerDiverged, demotion []eqPeerDemotion) ([]pathID, []eqPeerDiverged, []eqPeerDemotion) {
 		if len(peers) == 0 {
-			return nil, nil
+			return nil, nil, nil
 		}
 		var kept []pathID
 		for _, peer := range peers {
@@ -2575,9 +2639,9 @@ func seedClosureFacts(
 			}
 		}
 		if len(kept) == 0 {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return kept, filterPeerDiverged(diverged, kept)
+		return kept, filterPeerDiverged(diverged, kept), filterPeerDemotion(demotion, kept)
 	}
 	for id, pf := range enclosingFacts {
 		gp := ctx.paths.get(id)
@@ -2590,7 +2654,7 @@ func seedClosureFacts(
 		canInheritTarget := len(gp.segs) == 0 && canInheritVarInClosure(gp.root, lit, ctx.activeLoops, ctx.funcScope)
 		if isProvenNonNil(pf) {
 			if canInheritTarget {
-				keptEq, keptDiv := filterInheritableEq(pf.eqAliases, pf.eqDiverged)
+				keptEq, keptDiv, keptDem := filterInheritableEq(pf.eqAliases, pf.eqDiverged, pf.eqDemotion)
 				child[id] = ptrFacts{
 					inheritedNonNil: true,
 					softNonNil:      !isHardProvenNonNil(pf),
@@ -2599,6 +2663,7 @@ func seedClosureFacts(
 					methodRecvPaths: slices.Clone(pf.methodRecvPaths),
 					eqAliases:       keptEq,
 					eqDiverged:      keptDiv,
+					eqDemotion:      keptDem,
 				}
 				continue
 			}
@@ -2618,11 +2683,13 @@ func seedClosureFacts(
 			childPF.knownNil = pf.knownNil
 			childPF.localNilEvidence = pf.localNilEvidence
 			childPF.elemsZeroNilEvidence = pf.elemsZeroNilEvidence
+			childPF.elemsWrittenNilEvidence = pf.elemsWrittenNilEvidence
+			childPF.hasZeroedSpareCap = pf.hasZeroedSpareCap
 			childPF.zeroElemOverwritten = pf.zeroElemOverwritten
 			childPF.closureLits = slices.Clone(pf.closureLits)
 			childPF.addrTargets = slices.Clone(pf.addrTargets)
 			childPF.methodRecvPaths = slices.Clone(pf.methodRecvPaths)
-			childPF.eqAliases, childPF.eqDiverged = filterInheritableEq(pf.eqAliases, pf.eqDiverged)
+			childPF.eqAliases, childPF.eqDiverged, childPF.eqDemotion = filterInheritableEq(pf.eqAliases, pf.eqDiverged, pf.eqDemotion)
 			if canInheritVar(pf.fromErrVar) {
 				childPF.fromErrVar = pf.fromErrVar
 			}

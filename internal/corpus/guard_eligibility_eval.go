@@ -427,6 +427,7 @@ func updateKnownNilPathsForAssignLHSWithEq(
 		gp := paths.get(id)
 		if lhsInvalidatesPath(info, lhs, gp) ||
 			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) ||
+			indexWriteMayAliasContainerTargetWithEq(info, paths, preEq, sliceBases, lhs, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) {
 			delete(knownNilPaths, id)
 			continue
@@ -511,8 +512,9 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 					if v, ok := isPtrOrMapVar(info, name); ok {
 						pf := ptrFacts{localNilEvidence: true, knownNil: true}
 						if mp, isMap := v.Type().Underlying().(*types.Map); isMap && isPtrOrMapType(mp.Elem()) {
-							pf.allElemsNonNil = true
+							pf.allElemsHardNonNil = true
 							pf.knownLenPlusOne = 1
+							pf.localFreshContainer = true
 						}
 						facts[ctx.paths.bareVar(v)] = pf
 					} else if v, ok := info.ObjectOf(name).(*types.Var); ok && v.Type() != nil {
@@ -521,12 +523,22 @@ func updateFactsForSimpleStmt(ctx *fileGuardCtx, facts map[pathID]ptrFacts, stmt
 							markZeroStructFieldsNilEvidence(ctx, facts, bareVarPath(v), u)
 						case *types.Slice:
 							if isPtrOrMapType(u.Elem()) {
-								facts[ctx.paths.bareVar(v)] = ptrFacts{allElemsNonNil: true, knownLenPlusOne: 1}
+								facts[ctx.paths.bareVar(v)] = ptrFacts{
+									allElemsHardNonNil:  true,
+									knownLenPlusOne:     1,
+									localFreshContainer: true,
+								}
 							}
 						case *types.Array:
 							if u.Len() == 0 && isPtrOrMapType(u.Elem()) {
-								facts[ctx.paths.bareVar(v)] = ptrFacts{allElemsNonNil: true, knownLenPlusOne: 1}
+								facts[ctx.paths.bareVar(v)] = ptrFacts{allElemsHardNonNil: true, knownLenPlusOne: 1}
 							} else {
+								if isPtrOrMapType(u.Elem()) && u.Len() > 0 {
+									facts[ctx.paths.bareVar(v)] = ptrFacts{
+										elemsZeroNilEvidence: true,
+										knownLenPlusOne:      int(u.Len()) + 1,
+									}
+								}
 								markZeroArrayElemsNilEvidence(ctx, facts, bareVarPath(v), u)
 							}
 						}
@@ -678,7 +690,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			}
 		}
 		for _, l := range lhs {
-			invalidateAssignLHS(ctx, facts, l, nil, false, false)
+			invalidateAssignLHS(ctx, facts, l, nil, false, false, false)
 			if lp, st := decomposePath(info, l); st == pathOK {
 				for _, wt := range expandStorageWriteTargets(ctx.paths, preEq, lp)[1:] {
 					invalidateSubPaths(ctx, facts, wt, true)
@@ -701,7 +713,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 
 	if len(lhs) != len(rhs) {
 		for _, l := range lhs {
-			invalidateAssignLHS(ctx, facts, l, nil, false, false)
+			invalidateAssignLHS(ctx, facts, l, nil, false, false, false)
 			if lp, st := decomposePath(info, l); st == pathOK {
 				for _, wt := range expandStorageWriteTargets(ctx.paths, preEq, lp)[1:] {
 					invalidateSubPaths(ctx, facts, wt, true)
@@ -766,12 +778,40 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 		if !isDirectAssign {
 			// Compound assignments (+=, -=, etc.) mutate index variables or
 			// selector-chain key fields and invalidate paths that depend on them.
-			invalidateAssignLHS(ctx, facts, l, nil, false, false)
+			invalidateAssignLHS(ctx, facts, l, nil, false, false, false)
 			continue
 		}
+		rhsHardNonNil := isHardProvenNonNil(rhsSnapshots[i]) || guaranteedNonNilOrigin(info, rhs[i]) != ""
 		rhsNonNil := isProvenNonNil(rhsSnapshots[i])
 		rhsExplicitNil := isExplicitNilExpr(info, rhs[i])
-		invalidateAssignLHS(ctx, facts, l, rhs[i], rhsNonNil, rhsExplicitNil)
+		invalidateAssignLHS(ctx, facts, l, rhs[i], rhsHardNonNil, rhsNonNil, rhsExplicitNil)
+
+		// Direct element write of a non-literal-nil RHS carrying local nil-evidence
+		// records elemsWrittenNilEvidence on exact containers (preserved across
+		// triggers (a)/(d) clearing container-init elemsZeroNilEvidence).
+		if idxExpr, isIdx := unwrapParens(l).(*ast.IndexExpr); isIdx && !rhsNonNil && !rhsExplicitNil && rhsSnapshots[i].localNilEvidence {
+			if baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idxExpr.X); !isInlineSlice {
+				if base, bst := decomposePath(info, baseExpr); bst == pathOK && !isMapType(base.typ) {
+					exact, _ := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, base, false)
+					for _, c := range exact {
+						if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth {
+							cpf := facts[cid]
+							cpf.elemsWrittenNilEvidence = true
+							facts[cid] = cpf
+						}
+					}
+				}
+			}
+		}
+
+		// Assigning a local fresh slice/map into a non-unescaped destination
+		// (e.g., `s.items = local`) escapes its backing storage.
+		if lp, st := decomposePath(info, l); st != pathOK || !isUnescapedLocalStorage(ctx, lp) {
+			rhsBase, _ := unwrapSliceBaseExpr(info, rhs[i])
+			if rbp, rst := decomposePath(info, rhsBase); rst == pathOK && isSliceOrMapType(rbp.typ) {
+				clearContainerLocalFresh(ctx, facts, rbp)
+			}
+		}
 
 		var writeTargets []guardPath
 		if _, isStar := unwrapParens(l).(*ast.StarExpr); !isStar && !isBlankIdent(unwrapParens(l)) {
@@ -861,6 +901,10 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 					id := ctx.paths.intern(basePath)
 					pf := facts[id]
 					pf.elemsZeroNilEvidence = true
+					pf.hasZeroedSpareCap = rhsContainers[i].hasZeroedSpareCap
+					if isUnescapedLocalStorage(ctx, basePath) {
+						pf.localFreshContainer = true
+					}
 					if rhsContainers[i].knownLenPlusOne > 0 {
 						pf.knownLenPlusOne = rhsContainers[i].knownLenPlusOne
 					}
@@ -869,12 +913,20 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			}
 		} else if srcBase, hasSrc := copySourceBasePath(info, rhs[i]); hasSrc {
 			if srcBase.depth <= maxTrackedPathDepth {
-				srcZeroElems := preAssignFacts[ctx.paths.intern(srcBase)].elemsZeroNilEvidence
+				srcPF := preAssignFacts[ctx.paths.intern(srcBase)]
 				for _, dstBase := range structBaseTargets {
-					if srcZeroElems {
+					if srcPF.elemsZeroNilEvidence || srcPF.elemsWrittenNilEvidence || srcPF.hasZeroedSpareCap {
 						id := ctx.paths.intern(dstBase)
 						pf := facts[id]
-						pf.elemsZeroNilEvidence = true
+						if srcPF.elemsZeroNilEvidence {
+							pf.elemsZeroNilEvidence = true
+						}
+						if srcPF.elemsWrittenNilEvidence {
+							pf.elemsWrittenNilEvidence = true
+						}
+						if srcPF.hasZeroedSpareCap {
+							pf.hasZeroedSpareCap = true
+						}
 						facts[id] = pf
 					}
 					rebaseSubPathFacts(ctx, facts, preAssignFacts, dstBase, srcBase)
@@ -882,25 +934,48 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			}
 		}
 
-		// Apply container allElemsNonNil / elemsZeroNilEvidence / knownLenPlusOne
-		// from [R-COPY] transfers (empty containers, append, safe/unsafe slicing,
-		// direct container copies) on non-star direct writeTargets.
-		if ci := rhsContainers[i]; (ci.allElemsNonNil || ci.elemsZeroNilEvidence || ci.knownLenPlusOne > 0) && len(writeTargets) > 0 {
+		// Apply container allElemsHardNonNil / allElemsSoftNonNil /
+		// elemsZeroNilEvidence / elemsWrittenNilEvidence / hasZeroedSpareCap /
+		// localFreshContainer / knownLenPlusOne / *ConstIndices from [R-COPY]
+		// transfers on non-star direct writeTargets.
+		if ci := rhsContainers[i]; (ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.elemsWrittenNilEvidence || ci.hasZeroedSpareCap || ci.localFreshContainer || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0) && len(writeTargets) > 0 {
 			for _, wt := range writeTargets {
 				if wt.depth > maxTrackedPathDepth {
 					continue
 				}
 				id := ctx.paths.intern(wt)
 				pf := facts[id]
-				if ci.allElemsNonNil {
-					pf.allElemsNonNil = true
+				if ci.allElemsHardNonNil {
+					pf.allElemsHardNonNil = true
+					pf.allElemsSoftNonNil = false
+				} else if ci.allElemsSoftNonNil {
+					pf.allElemsSoftNonNil = true
 				}
 				if ci.elemsZeroNilEvidence {
 					pf.elemsZeroNilEvidence = true
-					pf.allElemsNonNil = false
+					pf.allElemsHardNonNil = false
+					pf.allElemsSoftNonNil = false
+				}
+				if ci.elemsWrittenNilEvidence {
+					pf.elemsWrittenNilEvidence = true
+				}
+				if ci.hasZeroedSpareCap {
+					pf.hasZeroedSpareCap = true
+				}
+				if ci.localFreshContainer && isUnescapedLocalStorage(ctx, wt) {
+					pf.localFreshContainer = true
 				}
 				if ci.knownLenPlusOne > 0 {
 					pf.knownLenPlusOne = ci.knownLenPlusOne
+				}
+				if ci.initConstIndices != 0 {
+					pf.initConstIndices = ci.initConstIndices
+				}
+				if ci.softInitConstIndices != 0 {
+					pf.softInitConstIndices = ci.softInitConstIndices
+				}
+				if ci.overwrittenConstIndices != 0 {
+					pf.overwrittenConstIndices = ci.overwrittenConstIndices
 				}
 				facts[id] = pf
 			}
@@ -1051,6 +1126,13 @@ func evalAssignRHSFact(ctx *fileGuardCtx, facts map[pathID]ptrFacts, rhs ast.Exp
 	}
 	srcPF := facts[ctx.paths.intern(srcPath)]
 	dst := copyDirectPtrFact(srcPF)
+	if !isProvenNonNil(dst) && !srcPF.knownNil {
+		if cHard, cSoft := containerAllElemsStateForIndexPath(ctx, srcPath, facts); cHard || cSoft {
+			dst.nonNilOrigin = "all-non-nil container element"
+			dst.softNonNil = !cHard
+			dst.localNilEvidence = false
+		}
+	}
 	if (srcPath.isMapLookup() || pathHasLocalNilEvidence(ctx, srcPath, facts)) && !isProvenNonNil(dst) {
 		dst.localNilEvidence = true
 	}
@@ -1121,10 +1203,16 @@ func rebaseSubPathFacts(
 			continue
 		}
 		copied := copyDirectPtrFact(srcPF)
-		copied.allElemsNonNil = srcPF.allElemsNonNil
+		copied.allElemsHardNonNil = srcPF.allElemsHardNonNil
+		copied.allElemsSoftNonNil = srcPF.allElemsSoftNonNil
 		copied.elemsZeroNilEvidence = srcPF.elemsZeroNilEvidence
+		copied.elemsWrittenNilEvidence = srcPF.elemsWrittenNilEvidence
+		copied.hasZeroedSpareCap = srcPF.hasZeroedSpareCap
 		copied.zeroElemOverwritten = srcPF.zeroElemOverwritten
 		copied.knownLenPlusOne = srcPF.knownLenPlusOne
+		copied.initConstIndices = srcPF.initConstIndices
+		copied.softInitConstIndices = srcPF.softInitConstIndices
+		copied.overwrittenConstIndices = srcPF.overwrittenConstIndices
 		copied.sliceBases = slices.Clone(srcPF.sliceBases)
 		if !copied.isEmpty() {
 			resetFact(facts, ctx.paths.intern(rebased), copied)
@@ -1362,7 +1450,7 @@ func resolveRangeElemEqPaths(
 	if !isPtrOrMapType(elemType) || valPath.isMap != isMapType(elemType) {
 		return guardPath{}, guardPath{}, guardPath{}, false, false
 	}
-	depth := containerPath.depth + 1
+	depth := containerPath.depth + segmentDepthDelta(seg.kind, elemType)
 	if depth > maxTrackedPathDepth {
 		return guardPath{}, guardPath{}, guardPath{}, false, false
 	}
@@ -1815,19 +1903,32 @@ func propagateCompositeLitElements(
 				preEq := eqPartitionFromFacts(preAssignFacts)
 				ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, preAssignFacts, preEq), valExpr, fld.Type())
 				sb := evalSliceBasesForRHS(info, ctx.paths, preEq, sliceBasesFromFacts(preAssignFacts), valExpr)
-				if ci.allElemsNonNil || ci.elemsZeroNilEvidence || ci.knownLenPlusOne > 0 || len(sb) > 0 {
+				if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.elemsWrittenNilEvidence || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || len(sb) > 0 {
 					fid := ctx.paths.intern(fieldPath)
 					fpf := facts[fid]
-					if ci.allElemsNonNil {
-						fpf.allElemsNonNil = true
+					if ci.allElemsHardNonNil {
+						fpf.allElemsHardNonNil = true
+						fpf.allElemsSoftNonNil = false
+					} else if ci.allElemsSoftNonNil {
+						fpf.allElemsSoftNonNil = true
 					}
 					if ci.elemsZeroNilEvidence {
 						fpf.elemsZeroNilEvidence = true
-						fpf.allElemsNonNil = false
+						fpf.allElemsHardNonNil = false
+						fpf.allElemsSoftNonNil = false
+					}
+					if ci.elemsWrittenNilEvidence {
+						fpf.elemsWrittenNilEvidence = true
+					}
+					if ci.hasZeroedSpareCap {
+						fpf.hasZeroedSpareCap = true
 					}
 					if ci.knownLenPlusOne > 0 {
 						fpf.knownLenPlusOne = ci.knownLenPlusOne
 					}
+					fpf.initConstIndices = ci.initConstIndices
+					fpf.softInitConstIndices = ci.softInitConstIndices
+					fpf.overwrittenConstIndices = ci.overwrittenConstIndices
 					if len(sb) > 0 {
 						fpf.sliceBases = removePathID(sb, fid)
 					}
@@ -1838,16 +1939,21 @@ func propagateCompositeLitElements(
 
 	case *types.Map:
 		elemType := u.Elem()
-		allNonNil := isPtrOrMapType(elemType)
+		allHard := isPtrOrMapType(elemType)
+		allSoft := isPtrOrMapType(elemType)
 		for _, elt := range lit.Elts {
 			kv, isKV := elt.(*ast.KeyValueExpr)
 			if !isKV {
-				allNonNil = false
+				allHard = false
+				allSoft = false
 				continue
 			}
 			elemFact := evalCompositeElemFact(ctx, preAssignFacts, elemType, kv.Value)
-			if allNonNil && !isProvenNonNil(elemFact) {
-				allNonNil = false
+			if !isHardProvenNonNil(elemFact) {
+				allHard = false
+			}
+			if !isProvenNonNil(elemFact) {
+				allSoft = false
 			}
 			constKey, hasKey := constantIndexKey(info, kv.Key)
 			if !hasKey {
@@ -1880,14 +1986,20 @@ func propagateCompositeLitElements(
 				facts[eid] = epf
 			}
 		}
-		if basePath.depth <= maxTrackedPathDepth && (allNonNil || len(lit.Elts) == 0) {
+		if basePath.depth <= maxTrackedPathDepth && (allHard || allSoft || len(lit.Elts) == 0 || isUnescapedLocalStorage(ctx, basePath)) {
 			id := ctx.paths.intern(basePath)
 			pf := facts[id]
-			if allNonNil {
-				pf.allElemsNonNil = true
+			if allHard {
+				pf.allElemsHardNonNil = true
+				pf.allElemsSoftNonNil = false
+			} else if allSoft {
+				pf.allElemsSoftNonNil = true
 			}
 			if len(lit.Elts) == 0 {
 				pf.knownLenPlusOne = 1
+			}
+			if isUnescapedLocalStorage(ctx, basePath) {
+				pf.localFreshContainer = true
 			}
 			if !pf.isEmpty() {
 				facts[id] = pf
@@ -1897,6 +2009,7 @@ func propagateCompositeLitElements(
 	case *types.Slice, *types.Array:
 		var elemType types.Type
 		fixedLen := int64(-1)
+		_, isSliceLit := u.(*types.Slice)
 		if arr, isArr := u.(*types.Array); isArr {
 			elemType = arr.Elem()
 			fixedLen = arr.Len()
@@ -1904,12 +2017,39 @@ func propagateCompositeLitElements(
 			elemType = u.(*types.Slice).Elem()
 		}
 		provided, keys, totalLen, hasOmitted, badKey := parseSeqCompositeLitElts(info, lit, fixedLen)
-		allNonNil := !hasOmitted && isPtrOrMapType(elemType)
+		allHard := !hasOmitted && isPtrOrMapType(elemType)
+		allSoft := !hasOmitted && isPtrOrMapType(elemType)
+		hasZeroOrNil := hasOmitted && isPtrOrMapType(elemType)
+		hasWrittenNil := false
+		var initMask, softMask, overMask uint64
 		for _, idx := range keys {
 			valExpr := provided[idx]
 			elemFact := evalCompositeElemFact(ctx, preAssignFacts, elemType, valExpr)
-			if allNonNil && !isProvenNonNil(elemFact) {
-				allNonNil = false
+			isHard := isHardProvenNonNil(elemFact)
+			isSoft := isProvenNonNil(elemFact)
+			isNil := isExplicitNilExpr(info, valExpr)
+			if !isHard {
+				allHard = false
+			}
+			if !isSoft {
+				allSoft = false
+			}
+			if isNil {
+				hasZeroOrNil = true
+			} else if !isSoft && elemFact.localNilEvidence {
+				hasWrittenNil = true
+			}
+			if !badKey && idx >= 0 && idx < maxZeroIndexedElems && isPtrOrMapType(elemType) {
+				bit := uint64(1) << uint(idx)
+				if isHard {
+					initMask |= bit
+				}
+				if isSoft {
+					softMask |= bit
+				}
+				if !isNil {
+					overMask |= bit
+				}
 			}
 			key := formatConstantKey(constant.MakeInt64(idx))
 			elemPath := basePath.appendConstIndex(key, elemType, false)
@@ -1961,11 +2101,26 @@ func propagateCompositeLitElements(
 		if basePath.depth <= maxTrackedPathDepth {
 			id := ctx.paths.intern(basePath)
 			pf := facts[id]
-			if allNonNil {
-				pf.allElemsNonNil = true
+			if allHard {
+				pf.allElemsHardNonNil = true
+				pf.allElemsSoftNonNil = false
+			} else if allSoft {
+				pf.allElemsSoftNonNil = true
+			}
+			if hasZeroOrNil && !allHard && !allSoft {
+				pf.elemsZeroNilEvidence = true
+			}
+			if hasWrittenNil && !allHard && !allSoft {
+				pf.elemsWrittenNilEvidence = true
 			}
 			if !badKey && totalLen >= 0 {
 				pf.knownLenPlusOne = int(totalLen) + 1
+				pf.initConstIndices = initMask
+				pf.softInitConstIndices = softMask
+				pf.overwrittenConstIndices = overMask
+			}
+			if isSliceLit && isUnescapedLocalStorage(ctx, basePath) {
+				pf.localFreshContainer = true
 			}
 			if !pf.isEmpty() {
 				facts[id] = pf
@@ -2018,11 +2173,13 @@ func applyRangeValueCompositeLitFacts(
 	if st != pathOK {
 		return
 	}
-	allNonNil, hasNilEv := classifyRangeSourceFacts(ctx, s.X, preLoopFacts, loopFacts)
+	allHard, allSoft, hasNilEv := classifyRangeSourceFacts(ctx, s.X, preLoopFacts, loopFacts)
 	valID := ctx.paths.intern(valPath)
 	switch {
-	case allNonNil:
-		resetFact(loopFacts, valID, ptrFacts{nonNilOrigin: "all-non-nil composite literal range"})
+	case allHard:
+		resetFact(loopFacts, valID, ptrFacts{nonNilOrigin: "all-non-nil composite literal range", softNonNil: false})
+	case allSoft:
+		resetFact(loopFacts, valID, ptrFacts{nonNilOrigin: "all-non-nil composite literal range", softNonNil: true})
 	case hasNilEv:
 		resetFact(loopFacts, valID, ptrFacts{
 			localNilEvidence: true,
@@ -2031,21 +2188,37 @@ func applyRangeValueCompositeLitFacts(
 }
 
 type containerElemsInfo struct {
-	allElemsNonNil       bool
-	elemsZeroNilEvidence bool
-	knownLenPlusOne      int // 0 = unknown; n+1 = exact compile-time len n >= 0
+	allElemsHardNonNil      bool
+	allElemsSoftNonNil      bool
+	elemsZeroNilEvidence    bool
+	elemsWrittenNilEvidence bool
+	hasZeroedSpareCap       bool
+	localFreshContainer     bool
+	knownLenPlusOne         int // 0 = unknown; n+1 = exact compile-time len n >= 0
+	initConstIndices        uint64
+	softInitConstIndices    uint64
+	overwrittenConstIndices uint64
+}
+
+func (ci containerElemsInfo) hasAllElemsNonNil() bool {
+	return ci.allElemsHardNonNil || ci.allElemsSoftNonNil
 }
 
 type containerElemsEnv struct {
-	info               *types.Info
-	paths              *pathTable
-	eq                 eqPartition
-	isElemHardNonNil   func(elemType types.Type, expr ast.Expr) bool
-	isElemLitNonNil    func(elemType types.Type, expr ast.Expr) bool
-	isElemNilEvidence  func(elemType types.Type, expr ast.Expr) bool
-	lookupAllElems     func(pathID) bool
-	lookupElemsZeroNil func(pathID) bool
-	lookupKnownLen     func(pathID) int // returns knownLenPlusOne (0 = unknown)
+	info                    *types.Info
+	paths                   *pathTable
+	eq                      eqPartition
+	isElemHardNonNil        func(elemType types.Type, expr ast.Expr) bool
+	isElemSoftNonNil        func(elemType types.Type, expr ast.Expr) bool
+	isElemNilEvidence       func(elemType types.Type, expr ast.Expr) bool
+	lookupAllElemsHard      func(pathID) bool
+	lookupAllElemsSoft      func(pathID) bool
+	lookupElemsZeroNil      func(pathID) bool
+	lookupElemsWrittenNil   func(pathID) bool
+	lookupHasZeroedSpareCap func(pathID) bool
+	lookupLocalFresh        func(pathID) bool
+	lookupKnownLen          func(pathID) int // returns knownLenPlusOne (0 = unknown)
+	lookupConstMasks        func(pathID) (init, soft, overwritten uint64)
 }
 
 func containerPtrOrMapElemType(t types.Type) (types.Type, bool) {
@@ -2136,6 +2309,52 @@ func isHighBoundWithinSliceLen(env containerElemsEnv, baseExpr ast.Expr, baseKno
 	return false
 }
 
+func isCapProvablyLeqLen(env containerElemsEnv, lenExpr, capExpr ast.Expr) bool {
+	if lenExpr == nil || capExpr == nil {
+		return true
+	}
+	if lenC, lenOK := nonNegIntConst(env.info, lenExpr); lenOK {
+		if capC, capOK := nonNegIntConst(env.info, capExpr); capOK {
+			return capC <= lenC
+		}
+	}
+	return exprSameContainerOrEq(env, lenExpr, capExpr)
+}
+
+func isSameLocalOrParamIdent(info *types.Info, a, b ast.Expr) bool {
+	if info == nil || a == nil || b == nil {
+		return false
+	}
+	ia, okA := unwrapParens(a).(*ast.Ident)
+	ib, okB := unwrapParens(b).(*ast.Ident)
+	if !okA || !okB {
+		return false
+	}
+	va, okVA := info.ObjectOf(ia).(*types.Var)
+	vb, okVB := info.ObjectOf(ib).(*types.Var)
+	return okVA && okVB && va != nil && va == vb && !isPackageScopeVar(va)
+}
+
+func isEmptyResliceExpr(info *types.Info, sl *ast.SliceExpr) bool {
+	if sl == nil || sl.High == nil {
+		return false
+	}
+	if hiC, hiOK := nonNegIntConst(info, sl.High); hiOK {
+		if hiC == 0 {
+			return true
+		}
+		if sl.Low != nil {
+			if loC, loOK := nonNegIntConst(info, sl.Low); loOK && loC == hiC {
+				return true
+			}
+		}
+	}
+	if sl.Low != nil && isSameLocalOrParamIdent(info, sl.Low, sl.High) {
+		return true
+	}
+	return false
+}
+
 func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType types.Type) containerElemsInfo {
 	if expr == nil || env.info == nil {
 		return containerElemsInfo{}
@@ -2145,16 +2364,24 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 	if t == nil {
 		t = expectedType
 	}
+	isSoft := func(elemType types.Type, ve ast.Expr) bool {
+		if env.isElemHardNonNil != nil && env.isElemHardNonNil(elemType, ve) {
+			return true
+		}
+		return env.isElemSoftNonNil != nil && env.isElemSoftNonNil(elemType, ve)
+	}
 	// Type conversion (e.g., `[]*T(nil)`, `map[K]*V(nil)`, `MySlice(xs)`).
 	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
 		if tv, isType := env.info.Types[call.Fun]; isType && tv.IsType() {
 			if isExplicitNilExpr(env.info, call.Args[0]) {
 				if _, isPtrElem := containerPtrOrMapElemType(t); isPtrElem {
-					return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+					return containerElemsInfo{allElemsHardNonNil: true, knownLenPlusOne: 1, localFreshContainer: true}
 				}
 				return containerElemsInfo{}
 			}
-			return evalContainerElemsExpr(env, call.Args[0], t)
+			ci := evalContainerElemsExpr(env, call.Args[0], t)
+			ci.localFreshContainer = false
+			return ci
 		}
 	}
 	// Direct `nil` assigned to slice/map container.
@@ -2164,7 +2391,7 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 			ct = t
 		}
 		if _, isPtrElem := containerPtrOrMapElemType(ct); isPtrElem {
-			return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+			return containerElemsInfo{allElemsHardNonNil: true, knownLenPlusOne: 1, localFreshContainer: true}
 		}
 		return containerElemsInfo{}
 	}
@@ -2174,10 +2401,6 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 		if contentType == nil {
 			return containerElemsInfo{}
 		}
-		litNonNil := env.isElemLitNonNil
-		if litNonNil == nil {
-			litNonNil = env.isElemHardNonNil
-		}
 		switch u := contentType.Underlying().(type) {
 		case *types.Map:
 			elemType := u.Elem()
@@ -2185,28 +2408,45 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 				return containerElemsInfo{}
 			}
 			if len(lit.Elts) == 0 {
-				return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+				return containerElemsInfo{allElemsHardNonNil: true, knownLenPlusOne: 1, localFreshContainer: true}
 			}
-			allOK := true
+			allHard := true
+			allSoft := true
 			hasNilEv := false
+			hasWrittenEv := false
 			for _, elt := range lit.Elts {
 				kv, isKV := elt.(*ast.KeyValueExpr)
 				if !isKV {
-					allOK = false
+					allHard = false
+					allSoft = false
 					continue
 				}
-				if env.isElemNilEvidence != nil && env.isElemNilEvidence(elemType, kv.Value) {
-					hasNilEv = true
+				hardOK := env.isElemHardNonNil != nil && env.isElemHardNonNil(elemType, kv.Value)
+				softOK := hardOK || isSoft(elemType, kv.Value)
+				if !hardOK {
+					allHard = false
 				}
-				if !litNonNil(elemType, kv.Value) {
-					allOK = false
+				if !softOK {
+					allSoft = false
+				}
+				if isExplicitNilExpr(env.info, kv.Value) {
+					hasNilEv = true
+				} else if !softOK && env.isElemNilEvidence != nil && env.isElemNilEvidence(elemType, kv.Value) {
+					hasWrittenEv = true
 				}
 			}
-			return containerElemsInfo{allElemsNonNil: allOK, elemsZeroNilEvidence: hasNilEv && !allOK}
+			return containerElemsInfo{
+				allElemsHardNonNil:      allHard,
+				allElemsSoftNonNil:      !allHard && allSoft,
+				elemsZeroNilEvidence:    hasNilEv && !allHard && !allSoft,
+				elemsWrittenNilEvidence: hasWrittenEv && !allHard && !allSoft,
+				localFreshContainer:     true,
+			}
 
 		case *types.Slice, *types.Array:
 			var elemType types.Type
 			fixedLen := int64(-1)
+			_, isSliceLit := u.(*types.Slice)
 			if arr, isArr := u.(*types.Array); isArr {
 				elemType = arr.Elem()
 				fixedLen = arr.Len()
@@ -2222,23 +2462,52 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 				return containerElemsInfo{knownLenPlusOne: knownLen}
 			}
 			if !hasOmitted && totalLen == 0 {
-				return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+				return containerElemsInfo{allElemsHardNonNil: true, knownLenPlusOne: 1, localFreshContainer: isSliceLit}
 			}
-			allOK := !hasOmitted
+			allHard := !hasOmitted
+			allSoft := !hasOmitted
 			hasNilEv := hasOmitted
+			hasWrittenEv := false
+			var initMask, softMask, overMask uint64
 			for _, idx := range keys {
 				valExpr := provided[idx]
-				if env.isElemNilEvidence != nil && env.isElemNilEvidence(elemType, valExpr) {
-					hasNilEv = true
+				hardOK := env.isElemHardNonNil != nil && env.isElemHardNonNil(elemType, valExpr)
+				softOK := hardOK || isSoft(elemType, valExpr)
+				isNil := isExplicitNilExpr(env.info, valExpr)
+				if !hardOK {
+					allHard = false
 				}
-				if !litNonNil(elemType, valExpr) {
-					allOK = false
+				if !softOK {
+					allSoft = false
+				}
+				if isNil {
+					hasNilEv = true
+				} else if !softOK && env.isElemNilEvidence != nil && env.isElemNilEvidence(elemType, valExpr) {
+					hasWrittenEv = true
+				}
+				if !badKey && idx >= 0 && idx < maxZeroIndexedElems {
+					bit := uint64(1) << uint(idx)
+					if hardOK {
+						initMask |= bit
+					}
+					if softOK {
+						softMask |= bit
+					}
+					if !isNil {
+						overMask |= bit
+					}
 				}
 			}
 			return containerElemsInfo{
-				allElemsNonNil:       allOK,
-				elemsZeroNilEvidence: hasNilEv && !allOK,
-				knownLenPlusOne:      knownLen,
+				allElemsHardNonNil:      allHard,
+				allElemsSoftNonNil:      !allHard && allSoft,
+				elemsZeroNilEvidence:    hasNilEv && !allHard && !allSoft,
+				elemsWrittenNilEvidence: hasWrittenEv && !allHard && !allSoft,
+				localFreshContainer:     isSliceLit,
+				knownLenPlusOne:         knownLen,
+				initConstIndices:        initMask,
+				softInitConstIndices:    softMask,
+				overwrittenConstIndices: overMask,
 			}
 		}
 		return containerElemsInfo{}
@@ -2255,23 +2524,33 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 				switch u := ct.Underlying().(type) {
 				case *types.Slice:
 					if len(call.Args) >= 2 {
+						isPtrElem := isPtrOrMapType(u.Elem())
+						hasSpareCap := len(call.Args) >= 3 && !isCapProvablyLeqLen(env, call.Args[1], call.Args[2])
 						if n, isConst := nonNegIntConst(env.info, call.Args[1]); isConst {
 							if n == 0 {
 								return containerElemsInfo{
-									allElemsNonNil:  isPtrOrMapType(u.Elem()),
-									knownLenPlusOne: 1,
+									allElemsHardNonNil:  isPtrElem,
+									hasZeroedSpareCap:   hasSpareCap && isPtrElem,
+									localFreshContainer: true,
+									knownLenPlusOne:     1,
 								}
 							}
 							return containerElemsInfo{
-								elemsZeroNilEvidence: isPtrOrMapType(u.Elem()),
+								elemsZeroNilEvidence: isPtrElem,
+								hasZeroedSpareCap:    hasSpareCap && isPtrElem,
+								localFreshContainer:  true,
 								knownLenPlusOne:      int(n) + 1,
 							}
 						}
-						return containerElemsInfo{elemsZeroNilEvidence: isPtrOrMapType(u.Elem())}
+						return containerElemsInfo{
+							elemsZeroNilEvidence: isPtrElem,
+							hasZeroedSpareCap:    hasSpareCap && isPtrElem,
+							localFreshContainer:  true,
+						}
 					}
 				case *types.Map:
 					if isPtrOrMapType(u.Elem()) {
-						return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
+						return containerElemsInfo{allElemsHardNonNil: true, knownLenPlusOne: 1, localFreshContainer: true}
 					}
 				}
 			case "append":
@@ -2285,6 +2564,9 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 						return containerElemsInfo{}
 					}
 					baseInfo := evalContainerElemsExpr(env, call.Args[0], ct)
+					if len(call.Args) == 1 {
+						return baseInfo
+					}
 					if call.Ellipsis.IsValid() {
 						if len(call.Args) != 2 {
 							return containerElemsInfo{}
@@ -2294,31 +2576,83 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 						if baseInfo.knownLenPlusOne > 0 && otherInfo.knownLenPlusOne > 0 {
 							knownLen = (baseInfo.knownLenPlusOne - 1) + (otherInfo.knownLenPlusOne - 1) + 1
 						}
-						allOK := baseInfo.allElemsNonNil && otherInfo.allElemsNonNil
+						allHard := baseInfo.allElemsHardNonNil && otherInfo.allElemsHardNonNil
+						allSoft := !allHard && baseInfo.hasAllElemsNonNil() && otherInfo.hasAllElemsNonNil()
 						return containerElemsInfo{
-							allElemsNonNil:       allOK,
-							elemsZeroNilEvidence: !allOK && (baseInfo.elemsZeroNilEvidence || otherInfo.elemsZeroNilEvidence),
-							knownLenPlusOne:      knownLen,
+							allElemsHardNonNil:      allHard,
+							allElemsSoftNonNil:      allSoft,
+							elemsZeroNilEvidence:    !allHard && !allSoft && (baseInfo.elemsZeroNilEvidence || otherInfo.elemsZeroNilEvidence),
+							elemsWrittenNilEvidence: !allHard && !allSoft && (baseInfo.elemsWrittenNilEvidence || otherInfo.elemsWrittenNilEvidence),
+							hasZeroedSpareCap:       baseInfo.hasZeroedSpareCap,
+							localFreshContainer:     baseInfo.localFreshContainer,
+							knownLenPlusOne:         knownLen,
 						}
 					}
-					allOK := baseInfo.allElemsNonNil
+					allHard := baseInfo.allElemsHardNonNil
+					allSoftBase := baseInfo.hasAllElemsNonNil()
 					zeroEv := baseInfo.elemsZeroNilEvidence
-					for _, arg := range call.Args[1:] {
-						if env.isElemHardNonNil == nil || !env.isElemHardNonNil(sl.Elem(), arg) {
-							allOK = false
+					writtenEv := baseInfo.elemsWrittenNilEvidence
+					initMask := baseInfo.initConstIndices
+					softMask := baseInfo.softInitConstIndices
+					overMask := baseInfo.overwrittenConstIndices
+					baseLen := -1
+					if baseInfo.knownLenPlusOne > 0 {
+						baseLen = baseInfo.knownLenPlusOne - 1
+						if mask, ok := fullConstIndexMask(baseLen); ok {
+							if baseInfo.allElemsHardNonNil {
+								initMask |= mask
+								softMask |= mask
+								overMask |= mask
+							} else if baseInfo.allElemsSoftNonNil {
+								softMask |= mask
+								overMask |= mask
+							}
 						}
-						if isExplicitNilExpr(env.info, arg) || (env.isElemNilEvidence != nil && env.isElemNilEvidence(sl.Elem(), arg)) {
+					}
+					for j, arg := range call.Args[1:] {
+						hardOK := env.isElemHardNonNil != nil && env.isElemHardNonNil(sl.Elem(), arg)
+						softOK := hardOK || isSoft(sl.Elem(), arg)
+						isNil := isExplicitNilExpr(env.info, arg)
+						if !hardOK {
+							allHard = false
+						}
+						if !softOK {
+							allSoftBase = false
+						}
+						if isNil {
 							zeroEv = true
+						} else if !softOK && env.isElemNilEvidence != nil && env.isElemNilEvidence(sl.Elem(), arg) {
+							writtenEv = true
+						}
+						if baseLen >= 0 && baseLen+j < maxZeroIndexedElems {
+							bit := uint64(1) << uint(baseLen+j)
+							if hardOK {
+								initMask |= bit
+							}
+							if softOK {
+								softMask |= bit
+							}
+							if !isNil {
+								overMask |= bit
+							}
 						}
 					}
 					knownLen := 0
-					if baseInfo.knownLenPlusOne > 0 {
-						knownLen = (baseInfo.knownLenPlusOne - 1) + (len(call.Args) - 1) + 1
+					if baseLen >= 0 {
+						knownLen = baseLen + (len(call.Args) - 1) + 1
 					}
+					allSoft := !allHard && allSoftBase
 					return containerElemsInfo{
-						allElemsNonNil:       allOK,
-						elemsZeroNilEvidence: !allOK && zeroEv,
-						knownLenPlusOne:      knownLen,
+						allElemsHardNonNil:      allHard,
+						allElemsSoftNonNil:      allSoft,
+						elemsZeroNilEvidence:    !allHard && !allSoft && zeroEv,
+						elemsWrittenNilEvidence: !allHard && !allSoft && writtenEv,
+						hasZeroedSpareCap:       baseInfo.hasZeroedSpareCap,
+						localFreshContainer:     baseInfo.localFreshContainer,
+						knownLenPlusOne:         knownLen,
+						initConstIndices:        initMask,
+						softInitConstIndices:    softMask,
+						overwrittenConstIndices: overMask,
 					}
 				}
 			}
@@ -2330,12 +2664,22 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 		if _, isPtrElem := containerPtrOrMapElemType(t); !isPtrElem {
 			return containerElemsInfo{}
 		}
-		if hiConst, ok := nonNegIntConst(env.info, sl.High); ok && hiConst == 0 {
-			return containerElemsInfo{allElemsNonNil: true, knownLenPlusOne: 1}
-		}
 		baseExpr := unwrapParens(sl.X)
 		baseType := env.info.TypeOf(baseExpr)
 		baseInfo := evalContainerElemsExpr(env, baseExpr, nil)
+		isArrBase := isArrayOrArrayPtrType(baseType)
+		outSpareCap := baseInfo.hasZeroedSpareCap && !isArrBase && !isFullCapSliceExpr(env.info, sl)
+		outFresh := baseInfo.localFreshContainer && !isArrBase
+		// Empty reslice (`s[:0]`, `s[0:0]`, `s[k:k]`): knownConstLen == 0 sets
+		// allElemsHardNonNil = true and clears elemsZeroNilEvidence (Policy [R-COPY]).
+		if isEmptyResliceExpr(env.info, sl) {
+			return containerElemsInfo{
+				allElemsHardNonNil:  true,
+				hasZeroedSpareCap:   outSpareCap,
+				localFreshContainer: outFresh,
+				knownLenPlusOne:     1,
+			}
+		}
 		baseKnownLen := baseInfo.knownLenPlusOne
 		if baseKnownLen == 0 && baseType != nil {
 			bt := baseType
@@ -2346,11 +2690,17 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 				baseKnownLen = int(arr.Len()) + 1
 			}
 		}
-		safe := isArrayOrArrayPtrType(baseType) || isHighBoundWithinSliceLen(env, baseExpr, baseKnownLen, sl.High)
+		safe := isArrBase || isHighBoundWithinSliceLen(env, baseExpr, baseKnownLen, sl.High)
 		if !safe {
-			// Reslicing past provable len(s) (e.g., xs[:n]) may expose zero-valued
-			// nil capacity slots: clear allElemsNonNil and seed elemsZeroNilEvidence.
-			return containerElemsInfo{allElemsNonNil: false, elemsZeroNilEvidence: true}
+			// Reslicing past provable len(s) (e.g., xs[:n]) clears allElems* and
+			// injects elemsZeroNilEvidence ONLY when hasZeroedSpareCap(s) is true
+			// (Policy [R-COPY] — never for parameters like `reqs[:n]`).
+			return containerElemsInfo{
+				elemsZeroNilEvidence:    baseInfo.elemsZeroNilEvidence || baseInfo.hasZeroedSpareCap,
+				elemsWrittenNilEvidence: baseInfo.elemsWrittenNilEvidence,
+				hasZeroedSpareCap:       outSpareCap,
+				localFreshContainer:     outFresh,
+			}
 		}
 		outLen := 0
 		loConst, hasLoConst := int64(0), sl.Low == nil
@@ -2364,10 +2714,34 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 		} else if hiConst, hasHiConst := nonNegIntConst(env.info, sl.High); hasHiConst && hasLoConst && hiConst >= loConst {
 			outLen = int(hiConst-loConst) + 1
 		}
+		var initMask, softMask, overMask uint64
+		if outLen > 1 {
+			if mask, ok := fullConstIndexMask(outLen - 1); ok {
+				if baseInfo.allElemsHardNonNil {
+					initMask = mask
+					softMask = mask
+					overMask = mask
+				} else if baseInfo.allElemsSoftNonNil {
+					softMask = mask
+					overMask = mask
+				} else if baseKnownLen > 1 {
+					if baseMask, bok := fullConstIndexMask(baseKnownLen - 1); bok && baseInfo.overwrittenConstIndices&baseMask == baseMask {
+						overMask = mask
+					}
+				}
+			}
+		}
 		return containerElemsInfo{
-			allElemsNonNil:       baseInfo.allElemsNonNil,
-			elemsZeroNilEvidence: !baseInfo.allElemsNonNil && baseInfo.elemsZeroNilEvidence,
-			knownLenPlusOne:      outLen,
+			allElemsHardNonNil:      baseInfo.allElemsHardNonNil,
+			allElemsSoftNonNil:      baseInfo.allElemsSoftNonNil,
+			elemsZeroNilEvidence:    !baseInfo.hasAllElemsNonNil() && baseInfo.elemsZeroNilEvidence,
+			elemsWrittenNilEvidence: !baseInfo.hasAllElemsNonNil() && baseInfo.elemsWrittenNilEvidence,
+			hasZeroedSpareCap:       outSpareCap,
+			localFreshContainer:     outFresh,
+			knownLenPlusOne:         outLen,
+			initConstIndices:        initMask,
+			softInitConstIndices:    softMask,
+			overwrittenConstIndices: overMask,
 		}
 	}
 	// Tracked container path (direct copy `ys := xs`, `&arr`, `m2 := m`, etc.).
@@ -2377,24 +2751,51 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 	}
 	if gp, st := decomposePath(env.info, targetExpr); st == pathOK && env.paths != nil {
 		id := env.paths.intern(gp)
-		allOK := env.lookupAllElems != nil && env.lookupAllElems(id)
+		allHard := env.lookupAllElemsHard != nil && env.lookupAllElemsHard(id)
+		allSoft := !allHard && env.lookupAllElemsSoft != nil && env.lookupAllElemsSoft(id)
 		zeroEv := env.lookupElemsZeroNil != nil && env.lookupElemsZeroNil(id)
+		writtenEv := env.lookupElemsWrittenNil != nil && env.lookupElemsWrittenNil(id)
+		spareCap := env.lookupHasZeroedSpareCap != nil && env.lookupHasZeroedSpareCap(id)
+		localFresh := env.lookupLocalFresh != nil && env.lookupLocalFresh(id)
 		knownLen := 0
 		if env.lookupKnownLen != nil {
 			knownLen = env.lookupKnownLen(id)
 		}
-		if (!allOK || knownLen == 0) && !env.eq.isEmpty() {
-			for _, alias := range expandContainerAliases(env.paths, env.eq, gp) {
-				aid := env.paths.intern(alias)
+		var initMask, softMask, overMask uint64
+		if env.lookupConstMasks != nil {
+			initMask, softMask, overMask = env.lookupConstMasks(id)
+		}
+		if !env.eq.isEmpty() {
+			for _, ep := range expandEqPathsWithPrefixesTrackingDemotion(env.paths, eqLookupFromPartition(env.eq), id) {
+				aid := ep.id
 				if aid == id {
 					continue
 				}
-				if !allOK && env.lookupAllElems != nil && env.lookupAllElems(aid) {
-					allOK = true
+				if !allHard && env.lookupAllElemsHard != nil && env.lookupAllElemsHard(aid) {
+					if !ep.demoted {
+						allHard = true
+						allSoft = false
+					} else {
+						allSoft = true
+					}
 				}
-				if knownLen == 0 && env.lookupKnownLen != nil {
-					if kl := env.lookupKnownLen(aid); kl > 0 {
-						knownLen = kl
+				if !allHard && !allSoft && env.lookupAllElemsSoft != nil && env.lookupAllElemsSoft(aid) {
+					allSoft = true
+				}
+				if !ep.demoted {
+					if !zeroEv && env.lookupElemsZeroNil != nil && env.lookupElemsZeroNil(aid) {
+						zeroEv = true
+					}
+					if !writtenEv && env.lookupElemsWrittenNil != nil && env.lookupElemsWrittenNil(aid) {
+						writtenEv = true
+					}
+					if !spareCap && env.lookupHasZeroedSpareCap != nil && env.lookupHasZeroedSpareCap(aid) {
+						spareCap = true
+					}
+					if knownLen == 0 && env.lookupKnownLen != nil {
+						if kl := env.lookupKnownLen(aid); kl > 0 {
+							knownLen = kl
+						}
 					}
 				}
 			}
@@ -2409,9 +2810,16 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 			}
 		}
 		return containerElemsInfo{
-			allElemsNonNil:       allOK,
-			elemsZeroNilEvidence: !allOK && zeroEv,
-			knownLenPlusOne:      knownLen,
+			allElemsHardNonNil:      allHard,
+			allElemsSoftNonNil:      allSoft,
+			elemsZeroNilEvidence:    !allHard && !allSoft && zeroEv,
+			elemsWrittenNilEvidence: !allHard && !allSoft && writtenEv,
+			hasZeroedSpareCap:       spareCap,
+			localFreshContainer:     localFresh,
+			knownLenPlusOne:         knownLen,
+			initConstIndices:        initMask,
+			softInitConstIndices:    softMask,
+			overwrittenConstIndices: overMask,
 		}
 	}
 	return containerElemsInfo{}
@@ -2430,7 +2838,7 @@ func factsContainerElemsEnv(ctx *fileGuardCtx, facts map[pathID]ptrFacts, eq eqP
 			ef := evalAssignRHSFact(ctx, facts, expr)
 			return isHardProvenNonNil(ef)
 		},
-		isElemLitNonNil: func(elemType types.Type, expr ast.Expr) bool {
+		isElemSoftNonNil: func(elemType types.Type, expr ast.Expr) bool {
 			ef := evalCompositeElemFact(ctx, facts, elemType, expr)
 			return isProvenNonNil(ef)
 		},
@@ -2438,44 +2846,72 @@ func factsContainerElemsEnv(ctx *fileGuardCtx, facts map[pathID]ptrFacts, eq eqP
 			ef := evalCompositeElemFact(ctx, facts, elemType, expr)
 			return ef.localNilEvidence
 		},
-		lookupAllElems: func(id pathID) bool {
-			return facts[id].allElemsNonNil
+		lookupAllElemsHard: func(id pathID) bool {
+			return facts[id].allElemsHardNonNil
+		},
+		lookupAllElemsSoft: func(id pathID) bool {
+			return facts[id].allElemsSoftNonNil
 		},
 		lookupElemsZeroNil: func(id pathID) bool {
 			return facts[id].elemsZeroNilEvidence
 		},
+		lookupElemsWrittenNil: func(id pathID) bool {
+			return facts[id].elemsWrittenNilEvidence
+		},
+		lookupHasZeroedSpareCap: func(id pathID) bool {
+			return facts[id].hasZeroedSpareCap
+		},
+		lookupLocalFresh: func(id pathID) bool {
+			return facts[id].localFreshContainer
+		},
 		lookupKnownLen: func(id pathID) int {
 			return facts[id].knownLenPlusOne
+		},
+		lookupConstMasks: func(id pathID) (uint64, uint64, uint64) {
+			pf := facts[id]
+			return pf.initConstIndices, pf.softInitConstIndices, pf.overwrittenConstIndices
 		},
 	}
 }
 
-func appendArgsAllHardNonNilInFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, call *ast.CallExpr) bool {
-	if call == nil || len(call.Args) < 1 {
-		return false
+func classifyAppendArgsInFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, call *ast.CallExpr) (allHard, allSoft, hasExplicitNil bool) {
+	if call == nil || len(call.Args) < 2 {
+		return true, true, false
 	}
 	info := ctx.pkg.TypesInfo
 	ct := info.TypeOf(call)
 	if ct == nil {
-		return false
+		return false, false, false
 	}
 	sl, isSlice := ct.Underlying().(*types.Slice)
 	if !isSlice || !isPtrOrMapType(sl.Elem()) {
-		return false
+		return false, false, false
 	}
 	env := factsContainerElemsEnv(ctx, facts, eqPartitionFromFacts(facts))
 	if call.Ellipsis.IsValid() {
 		if len(call.Args) != 2 {
-			return false
+			return false, false, false
 		}
-		return evalContainerElemsExpr(env, call.Args[1], ct).allElemsNonNil
+		oi := evalContainerElemsExpr(env, call.Args[1], ct)
+		return oi.allElemsHardNonNil, oi.hasAllElemsNonNil(), false
 	}
+	allHard = true
+	allSoft = true
 	for _, arg := range call.Args[1:] {
+		if isExplicitNilExpr(info, arg) {
+			hasExplicitNil = true
+			allHard = false
+			allSoft = false
+			continue
+		}
 		if !env.isElemHardNonNil(sl.Elem(), arg) {
-			return false
+			allHard = false
+		}
+		if !env.isElemSoftNonNil(sl.Elem(), arg) {
+			allSoft = false
 		}
 	}
-	return true
+	return allHard, allSoft, hasExplicitNil
 }
 
 func classifyRangeSourceFacts(
@@ -2483,9 +2919,9 @@ func classifyRangeSourceFacts(
 	rangeX ast.Expr,
 	preLoopFacts map[pathID]ptrFacts,
 	loopFacts map[pathID]ptrFacts,
-) (allNonNil, hasNilEv bool) {
+) (allHard, allSoft, hasNilEv bool) {
 	if rangeX == nil {
-		return false, false
+		return false, false, false
 	}
 	info := ctx.pkg.TypesInfo
 	env := containerElemsEnv{
@@ -2499,7 +2935,7 @@ func classifyRangeSourceFacts(
 			ef := evalAssignRHSFact(ctx, preLoopFacts, expr)
 			return isHardProvenNonNil(ef)
 		},
-		isElemLitNonNil: func(elemType types.Type, expr ast.Expr) bool {
+		isElemSoftNonNil: func(elemType types.Type, expr ast.Expr) bool {
 			ef := evalCompositeElemFact(ctx, preLoopFacts, elemType, expr)
 			return isProvenNonNil(ef)
 		},
@@ -2507,18 +2943,34 @@ func classifyRangeSourceFacts(
 			ef := evalCompositeElemFact(ctx, preLoopFacts, elemType, expr)
 			return ef.localNilEvidence
 		},
-		lookupAllElems: func(id pathID) bool {
-			return loopFacts[id].allElemsNonNil
+		lookupAllElemsHard: func(id pathID) bool {
+			return loopFacts[id].allElemsHardNonNil
+		},
+		lookupAllElemsSoft: func(id pathID) bool {
+			return loopFacts[id].allElemsSoftNonNil
 		},
 		lookupElemsZeroNil: func(id pathID) bool {
 			return loopFacts[id].elemsZeroNilEvidence
 		},
+		lookupElemsWrittenNil: func(id pathID) bool {
+			return loopFacts[id].elemsWrittenNilEvidence
+		},
+		lookupHasZeroedSpareCap: func(id pathID) bool {
+			return loopFacts[id].hasZeroedSpareCap
+		},
+		lookupLocalFresh: func(id pathID) bool {
+			return loopFacts[id].localFreshContainer
+		},
 		lookupKnownLen: func(id pathID) int {
 			return loopFacts[id].knownLenPlusOne
 		},
+		lookupConstMasks: func(id pathID) (uint64, uint64, uint64) {
+			pf := loopFacts[id]
+			return pf.initConstIndices, pf.softInitConstIndices, pf.overwrittenConstIndices
+		},
 	}
 	res := evalContainerElemsExpr(env, rangeX, nil)
-	return res.allElemsNonNil, res.elemsZeroNilEvidence
+	return res.allElemsHardNonNil, res.allElemsSoftNonNil, res.elemsZeroNilEvidence || res.elemsWrittenNilEvidence
 }
 
 func markZeroStructFieldsNilEvidence(

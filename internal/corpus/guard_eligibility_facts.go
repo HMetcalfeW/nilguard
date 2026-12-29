@@ -8,6 +8,35 @@ import (
 	"slices"
 )
 
+// linkDemotion tracks Policy [R-COND]/[R-JOIN] 3-bit link demotion state
+// ({U, T, NT}) on must-equal and bool-stored links, joined by bitwise OR.
+type linkDemotion uint8
+
+const (
+	linkUndemoted    linkDemotion = 1 << 0 // U: undemoted since creation
+	linkTargeting    linkDemotion = 1 << 1 // T: demoted by a TargetingOp
+	linkNonTargeting linkDemotion = 1 << 2 // NT: demoted by a NonTargetingOp
+)
+
+func (d linkDemotion) normalized() linkDemotion {
+	if d == 0 {
+		return linkUndemoted
+	}
+	return d
+}
+
+func (d linkDemotion) isDemoted() bool {
+	return d&(linkTargeting|linkNonTargeting) != 0
+}
+
+func (d linkDemotion) mapNonTargeting() linkDemotion {
+	d = d.normalized()
+	if d&linkUndemoted != 0 {
+		d = (d &^ linkUndemoted) | linkNonTargeting
+	}
+	return d
+}
+
 // boolBranchFacts records the pointer/map/error/errors.As facts implied when a
 // tracked boolean variable evaluates to a particular truth value.
 type boolBranchFacts struct {
@@ -32,10 +61,31 @@ type boolGuardLink struct {
 	whenFalse       boolBranchFacts
 	referencedPaths []pathID
 	referencedVars  []*types.Var
+	demotion        linkDemotion
 }
 
 func (l *boolGuardLink) isEmpty() bool {
 	return l == nil || (l.whenTrue.isEmpty() && l.whenFalse.isEmpty())
+}
+
+func (l *boolGuardLink) effectiveDemotion() linkDemotion {
+	if l == nil {
+		return linkUndemoted
+	}
+	return l.demotion.normalized()
+}
+
+func (l *boolGuardLink) withDemotion(d linkDemotion) *boolGuardLink {
+	if l.isEmpty() {
+		return nil
+	}
+	d = d.normalized()
+	if l.effectiveDemotion() == d {
+		return l
+	}
+	cp := *l
+	cp.demotion = d
+	return &cp
 }
 
 func (l *boolGuardLink) branch(condTrue bool) boolBranchFacts {
@@ -57,6 +107,7 @@ func (l *boolGuardLink) swapped() *boolGuardLink {
 		whenFalse:       l.whenTrue,
 		referencedPaths: l.referencedPaths,
 		referencedVars:  l.referencedVars,
+		demotion:        l.effectiveDemotion(),
 	}
 }
 
@@ -195,6 +246,7 @@ func newBoolGuardLink(paths *pathTable, whenTrue, whenFalse boolBranchFacts) *bo
 		whenFalse:       whenFalse,
 		referencedPaths: refPaths,
 		referencedVars:  refVars,
+		demotion:        linkUndemoted,
 	}
 }
 
@@ -202,11 +254,15 @@ func intersectTwoBoolGuardLinks(paths *pathTable, a, b *boolGuardLink) *boolGuar
 	if a.isEmpty() || b.isEmpty() {
 		return nil
 	}
-	return newBoolGuardLink(
+	out := newBoolGuardLink(
 		paths,
 		intersectBoolBranchFacts(a.whenTrue, b.whenTrue),
 		intersectBoolBranchFacts(a.whenFalse, b.whenFalse),
 	)
+	if out != nil {
+		out.demotion = a.effectiveDemotion() | b.effectiveDemotion()
+	}
+	return out
 }
 
 func joinTwoBoolGuardLinks(
@@ -242,7 +298,18 @@ func joinTwoBoolGuardLinks(
 	if bLink != nil {
 		bT, bF = bLink.whenTrue, bLink.whenFalse
 	}
-	return newBoolGuardLink(paths, joinSide(aT, bT), joinSide(aF, bF))
+	out := newBoolGuardLink(paths, joinSide(aT, bT), joinSide(aF, bF))
+	if out != nil {
+		switch {
+		case !aLink.isEmpty() && !bLink.isEmpty():
+			out.demotion = aLink.effectiveDemotion() | bLink.effectiveDemotion()
+		case !aLink.isEmpty():
+			out.demotion = aLink.effectiveDemotion()
+		case !bLink.isEmpty():
+			out.demotion = bLink.effectiveDemotion()
+		}
+	}
+	return out
 }
 
 func filterBoolGuardLink(
@@ -278,36 +345,52 @@ func filterBoolGuardLink(
 		}
 		return out
 	}
-	return newBoolGuardLink(paths, filterSide(link.whenTrue), filterSide(link.whenFalse))
+	out := newBoolGuardLink(paths, filterSide(link.whenTrue), filterSide(link.whenFalse))
+	if out != nil {
+		out.demotion = link.effectiveDemotion()
+	}
+	return out
 }
 
 // ptrFacts records dominating safety facts (must-facts), local nil-evidence
 // (may-fact), stored bool-guard links, and must-equal copy-alias
 // equivalence-class peers tracked for a path within a function.
 type ptrFacts struct {
-	nonNilOrigin         string
-	fromErrVar           *types.Var
-	fromAsTypeOk         *types.Var
-	fromCommaOk          *types.Var
-	boolLink             *boolGuardLink
-	errGuarded           bool
-	errorsAsGuarded      bool
-	nilGuarded           bool
-	inheritedNonNil      bool
-	softNonNil           bool // true when non-nil is optimistic/policy-trusted (must not prune explicit nil checks)
-	dereferenced         bool
-	knownNil             bool
-	localNilEvidence     bool
-	allElemsNonNil       bool
-	elemsZeroNilEvidence bool
-	zeroElemOverwritten  bool
-	knownLenPlusOne      int // 0 = unknown; n+1 = exact compile-time container len n >= 0
-	closureLits          []*ast.FuncLit
-	addrTargets          []pathID
-	methodRecvPaths      []pathID
-	sliceBases           []pathID         // may-alias underlying slice/array storage bases (unioned on join)
-	eqAliases            []pathID         // sorted, deduplicated peers (excluding self) in the same must-equal class
-	eqDiverged           []eqPeerDiverged // per-peer diverged field suffixes (subset of eqAliases, sorted by peer)
+	nonNilOrigin            string
+	fromErrVar              *types.Var
+	fromAsTypeOk            *types.Var
+	fromCommaOk             *types.Var
+	boolLink                *boolGuardLink
+	errGuarded              bool
+	errorsAsGuarded         bool
+	nilGuarded              bool
+	inheritedNonNil         bool
+	softNonNil              bool // true when non-nil is optimistic/policy-trusted (must not prune explicit nil checks)
+	dereferenced            bool
+	knownNil                bool
+	localNilEvidence        bool
+	allElemsHardNonNil      bool // Phase 1a: every container element hard flow-proven non-nil (prunes == nil)
+	allElemsSoftNonNil      bool // Phase 1b: every container element optimistically/policy non-nil (non-pruning)
+	elemsZeroNilEvidence    bool // Phase 2 container-init zero/nil evidence (cleared by [R-COPY] triggers (a)-(d))
+	elemsWrittenNilEvidence bool // Phase 2 written-element nil evidence (preserved across triggers (a)/(d))
+	hasZeroedSpareCap       bool // Phase 1a: true ONLY for tracked local make([]*T, len, cap) with spare zeroed cap
+	localFreshContainer     bool // true for unescaped local slice/map with unescaped fresh backing storage
+	zeroElemOverwritten     bool
+	knownLenPlusOne         int    // 0 = unknown; n+1 = exact compile-time container len n >= 0
+	initConstIndices        uint64 // Phase 1a: bitmask of constant indices 0..N-1 written with hard non-nil RHS
+	softInitConstIndices    uint64 // Phase 1b: bitmask of constant indices 0..N-1 written with hard or soft non-nil RHS
+	overwrittenConstIndices uint64 // Phase 1a: bitmask of constant indices 0..N-1 written with any non-literal-nil RHS
+	closureLits             []*ast.FuncLit
+	addrTargets             []pathID
+	methodRecvPaths         []pathID
+	sliceBases              []pathID         // may-alias underlying slice/array storage bases (unioned on join)
+	eqAliases               []pathID         // sorted, deduplicated peers (excluding self) in the same must-equal class
+	eqDiverged              []eqPeerDiverged // per-peer diverged field suffixes (subset of eqAliases, sorted by peer)
+	eqDemotion              []eqPeerDemotion // per-peer demotion bits when != linkUndemoted (sorted by peer)
+}
+
+func (pf ptrFacts) hasAllElemsNonNil() bool {
+	return pf.allElemsHardNonNil || pf.allElemsSoftNonNil
 }
 
 func (pf ptrFacts) isEmpty() bool {
@@ -324,16 +407,24 @@ func (pf ptrFacts) isEmpty() bool {
 		!pf.dereferenced &&
 		!pf.knownNil &&
 		!pf.localNilEvidence &&
-		!pf.allElemsNonNil &&
+		!pf.allElemsHardNonNil &&
+		!pf.allElemsSoftNonNil &&
 		!pf.elemsZeroNilEvidence &&
+		!pf.elemsWrittenNilEvidence &&
+		!pf.hasZeroedSpareCap &&
+		!pf.localFreshContainer &&
 		!pf.zeroElemOverwritten &&
 		pf.knownLenPlusOne == 0 &&
+		pf.initConstIndices == 0 &&
+		pf.softInitConstIndices == 0 &&
+		pf.overwrittenConstIndices == 0 &&
 		len(pf.closureLits) == 0 &&
 		len(pf.addrTargets) == 0 &&
 		len(pf.methodRecvPaths) == 0 &&
 		len(pf.sliceBases) == 0 &&
 		len(pf.eqAliases) == 0 &&
-		len(pf.eqDiverged) == 0
+		len(pf.eqDiverged) == 0 &&
+		len(pf.eqDemotion) == 0
 }
 
 func factsBoolNilLinks(paths *pathTable, facts map[pathID]ptrFacts) map[*types.Var]*boolGuardLink {
@@ -671,11 +762,19 @@ type eqPeerDiverged struct {
 	suffixes [][]pathSeg
 }
 
+// eqPeerDemotion records non-undemoted {U, T, NT} demotion bits for a live
+// must-equal peer (absent peers are linkUndemoted).
+type eqPeerDemotion struct {
+	peer     pathID
+	demotion linkDemotion
+}
+
 // eqPartition stores a must-equal alias equivalence partition alongside
-// per-pair diverged field suffixes for value-struct copies.
+// per-pair diverged field suffixes and link demotion bits.
 type eqPartition struct {
 	peers    map[pathID][]pathID
 	diverged map[eqPair][][]pathSeg
+	demotion map[eqPair]linkDemotion
 }
 
 func (p eqPartition) isEmpty() bool {
@@ -689,6 +788,7 @@ func (p eqPartition) clone() eqPartition {
 	return eqPartition{
 		peers:    maps.Clone(p.peers),
 		diverged: maps.Clone(p.diverged),
+		demotion: maps.Clone(p.demotion),
 	}
 }
 
@@ -697,6 +797,31 @@ func (p eqPartition) divergedSuffixes(a, b pathID) [][]pathSeg {
 		return nil
 	}
 	return p.diverged[makeEqPair(a, b)]
+}
+
+func (p eqPartition) pairDemotion(a, b pathID) linkDemotion {
+	if a == 0 || b == 0 || a == b || len(p.demotion) == 0 {
+		return linkUndemoted
+	}
+	return p.demotion[makeEqPair(a, b)].normalized()
+}
+
+func (p *eqPartition) setDemotion(a, b pathID, d linkDemotion) {
+	if a == 0 || b == 0 || a == b {
+		return
+	}
+	pair := makeEqPair(a, b)
+	d = d.normalized()
+	if d == linkUndemoted {
+		if p.demotion != nil {
+			delete(p.demotion, pair)
+		}
+		return
+	}
+	if p.demotion == nil {
+		p.demotion = make(map[eqPair]linkDemotion)
+	}
+	p.demotion[pair] = d
 }
 
 func (p *eqPartition) setDiverged(a, b pathID, suffixes [][]pathSeg) {
@@ -729,6 +854,7 @@ func (p *eqPartition) divergeSuffix(id pathID, suffix []pathSeg) {
 type eqLookup struct {
 	peers    func(pathID) []pathID
 	diverged func(pathID, pathID) [][]pathSeg
+	demotion func(pathID, pathID) linkDemotion
 }
 
 func eqLookupFromFacts(facts map[pathID]ptrFacts) eqLookup {
@@ -740,6 +866,9 @@ func eqLookupFromFacts(facts map[pathID]ptrFacts) eqLookup {
 		diverged: func(a, b pathID) [][]pathSeg {
 			return lookupPeerDiverged(facts[a].eqDiverged, b)
 		},
+		demotion: func(a, b pathID) linkDemotion {
+			return lookupPeerDemotion(facts[a].eqDemotion, b)
+		},
 	}
 }
 
@@ -750,6 +879,7 @@ func eqLookupFromPartition(eq eqPartition) eqLookup {
 	return eqLookup{
 		peers:    func(id pathID) []pathID { return eq.peers[id] },
 		diverged: eq.divergedSuffixes,
+		demotion: eq.pairDemotion,
 	}
 }
 
@@ -911,45 +1041,158 @@ func joinPeerDiverged(survivingPeers []pathID, a, b []eqPeerDiverged) []eqPeerDi
 	return out
 }
 
-func expandEqPathsWithPrefixesByLookup(
+func lookupPeerDemotion(list []eqPeerDemotion, peer pathID) linkDemotion {
+	for _, item := range list {
+		if item.peer == peer {
+			return item.demotion.normalized()
+		}
+	}
+	return linkUndemoted
+}
+
+func setPeerDemotion(list []eqPeerDemotion, peer pathID, d linkDemotion) []eqPeerDemotion {
+	d = d.normalized()
+	if d == linkUndemoted {
+		return removePeerDemotion(list, peer)
+	}
+	out := make([]eqPeerDemotion, 0, len(list)+1)
+	inserted := false
+	for _, item := range list {
+		if item.peer == peer {
+			out = append(out, eqPeerDemotion{peer: peer, demotion: d})
+			inserted = true
+			continue
+		}
+		if !inserted && item.peer > peer {
+			out = append(out, eqPeerDemotion{peer: peer, demotion: d})
+			inserted = true
+		}
+		out = append(out, item)
+	}
+	if !inserted {
+		out = append(out, eqPeerDemotion{peer: peer, demotion: d})
+	}
+	return out
+}
+
+func removePeerDemotion(list []eqPeerDemotion, peer pathID) []eqPeerDemotion {
+	if len(list) == 0 {
+		return nil
+	}
+	idx := -1
+	for i, item := range list {
+		if item.peer == peer {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return list
+	}
+	if len(list) == 1 {
+		return nil
+	}
+	out := make([]eqPeerDemotion, 0, len(list)-1)
+	out = append(out, list[:idx]...)
+	out = append(out, list[idx+1:]...)
+	return out
+}
+
+func filterPeerDemotion(list []eqPeerDemotion, keepPeers []pathID) []eqPeerDemotion {
+	if len(list) == 0 || len(keepPeers) == 0 {
+		return nil
+	}
+	var out []eqPeerDemotion
+	for _, item := range list {
+		if item.demotion.isDemoted() && slices.Contains(keepPeers, item.peer) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func joinPeerDemotion(survivingPeers []pathID, a, b []eqPeerDemotion) []eqPeerDemotion {
+	if len(survivingPeers) == 0 || (len(a) == 0 && len(b) == 0) {
+		return nil
+	}
+	var out []eqPeerDemotion
+	for _, peer := range survivingPeers {
+		joined := lookupPeerDemotion(a, peer) | lookupPeerDemotion(b, peer)
+		if joined != linkUndemoted {
+			out = append(out, eqPeerDemotion{peer: peer, demotion: joined})
+		}
+	}
+	return out
+}
+
+type eqExpandedPath struct {
+	id      pathID
+	demoted bool
+}
+
+func expandEqPathsWithPrefixesTrackingDemotion(
 	paths *pathTable,
 	lookup eqLookup,
 	target pathID,
-) []pathID {
+) []eqExpandedPath {
 	if target == 0 {
 		return nil
 	}
 	if lookup.peers == nil {
-		return []pathID{target}
+		return []eqExpandedPath{{id: target, demoted: false}}
+	}
+	edgeDemoted := func(a, b pathID) bool {
+		return lookup.demotion != nil && lookup.demotion(a, b).isDemoted()
 	}
 	if paths == nil {
 		peers := lookup.peers(target)
 		if len(peers) == 0 {
-			return []pathID{target}
+			return []eqExpandedPath{{id: target, demoted: false}}
 		}
-		out := make([]pathID, 0, len(peers)+1)
-		out = append(out, target)
+		out := make([]eqExpandedPath, 0, len(peers)+1)
+		out = append(out, eqExpandedPath{id: target, demoted: false})
 		for _, peer := range peers {
 			if lookup.diverged != nil && len(lookup.diverged(target, peer)) > 0 {
 				continue
 			}
-			out = append(out, peer)
+			out = append(out, eqExpandedPath{id: peer, demoted: edgeDemoted(target, peer)})
 		}
 		return out
 	}
-	out := []pathID{target}
-	seen := map[pathID]bool{target: true}
-	for head := 0; head < len(out); head++ {
-		curID := out[head]
+	// best[id]: 0=unseen, 1=reached demoted, 2=reached undemoted.
+	best := map[pathID]uint8{target: 2}
+	queue := []eqExpandedPath{{id: target, demoted: false}}
+	order := []pathID{target}
+	enqueue := func(rid pathID, dem bool) {
+		if rid == 0 {
+			return
+		}
+		rank := uint8(2)
+		if dem {
+			rank = 1
+		}
+		prev := best[rid]
+		if prev >= rank {
+			return
+		}
+		if prev == 0 {
+			order = append(order, rid)
+		}
+		best[rid] = rank
+		queue = append(queue, eqExpandedPath{id: rid, demoted: dem})
+	}
+	for head := 0; head < len(queue); head++ {
+		curItem := queue[head]
+		curID := curItem.id
+		curDem := curItem.demoted
 		for _, peer := range lookup.peers(curID) {
-			if peer == 0 || seen[peer] {
+			if peer == 0 {
 				continue
 			}
 			if lookup.diverged != nil && len(lookup.diverged(curID, peer)) > 0 {
 				continue
 			}
-			seen[peer] = true
-			out = append(out, peer)
+			enqueue(peer, curDem || edgeDemoted(curID, peer))
 		}
 		cur := paths.get(curID)
 		if cur.root == nil || len(cur.segs) == 0 {
@@ -979,13 +1222,39 @@ func expandEqPathsWithPrefixesByLookup(
 				if !ok {
 					continue
 				}
-				rid := paths.intern(rebased)
-				if rid != 0 && !seen[rid] {
-					seen[rid] = true
-					out = append(out, rid)
-				}
+				enqueue(paths.intern(rebased), curDem || edgeDemoted(prefID, qID))
 			}
 		}
+	}
+	out := make([]eqExpandedPath, len(order))
+	for i, id := range order {
+		out[i] = eqExpandedPath{id: id, demoted: best[id] < 2}
+	}
+	return out
+}
+
+func expandFactsEqPathsWithPrefixesTrackingDemotion(paths *pathTable, facts map[pathID]ptrFacts, target pathID) []eqExpandedPath {
+	if target == 0 {
+		return nil
+	}
+	if len(facts) == 0 {
+		return []eqExpandedPath{{id: target, demoted: false}}
+	}
+	return expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromFacts(facts), target)
+}
+
+func expandEqPathsWithPrefixesByLookup(
+	paths *pathTable,
+	lookup eqLookup,
+	target pathID,
+) []pathID {
+	expanded := expandEqPathsWithPrefixesTrackingDemotion(paths, lookup, target)
+	if len(expanded) == 0 {
+		return nil
+	}
+	out := make([]pathID, len(expanded))
+	for i, item := range expanded {
+		out[i] = item.id
 	}
 	return out
 }
@@ -1054,6 +1323,9 @@ func expandStorageWriteTargets(
 			}
 			suffix := cur.segs[segLen:]
 			for _, qID := range peers {
+				if eq.pairDemotion(prefID, qID).isDemoted() {
+					continue
+				}
 				if suffixOverlapsDiverged(eq.divergedSuffixes(prefID, qID), suffix) {
 					continue
 				}
@@ -1087,10 +1359,13 @@ func expandContainerAliases(paths *pathTable, eq eqPartition, container guardPat
 		return []guardPath{container}
 	}
 	if isSliceOrMapType(container.typ) {
-		ids := expandEqPathsWithPrefixes(paths, eq, paths.intern(container))
-		out := make([]guardPath, 0, len(ids))
-		for _, id := range ids {
-			if gp := paths.get(id); gp.root != nil && !containsGuardPath(out, gp) {
+		expanded := expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eq), paths.intern(container))
+		out := make([]guardPath, 0, len(expanded))
+		for _, item := range expanded {
+			if item.demoted {
+				continue
+			}
+			if gp := paths.get(item.id); gp.root != nil && !containsGuardPath(out, gp) {
 				out = append(out, gp)
 			}
 		}
@@ -1100,6 +1375,25 @@ func expandContainerAliases(paths *pathTable, eq eqPartition, container guardPat
 		return out
 	}
 	return expandStorageWriteTargets(paths, eq, container)
+}
+
+// expandContainerAllAliases returns container plus all live aliases including
+// demoted peers (demoted peers are classified as mayAlias for slice writes).
+func expandDemotedContainerPeers(paths *pathTable, eq eqPartition, container guardPath) []guardPath {
+	if container.root == nil || paths == nil || eq.isEmpty() || !isSliceOrMapType(container.typ) {
+		return nil
+	}
+	expanded := expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eq), paths.intern(container))
+	var out []guardPath
+	for _, item := range expanded {
+		if !item.demoted {
+			continue
+		}
+		if gp := paths.get(item.id); gp.root != nil && !containsGuardPath(out, gp) {
+			out = append(out, gp)
+		}
+	}
+	return out
 }
 
 func isArrayType(t types.Type) bool {
@@ -1232,10 +1526,16 @@ func expandSliceStorageAliases(
 		return nil, nil
 	}
 	aliases := expandContainerAliases(paths, eq, container)
+	demotedPeers := expandDemotedContainerPeers(paths, eq, container)
 	if isInlineSliceExpr {
 		mayAlias = aliases
 	} else {
 		exact = aliases
+	}
+	for _, dp := range demotedPeers {
+		if !containsGuardPath(exact, dp) && !containsGuardPath(mayAlias, dp) {
+			mayAlias = append(mayAlias, dp)
+		}
 	}
 	if paths == nil || len(sliceBases) == 0 {
 		return exact, mayAlias
@@ -1301,7 +1601,8 @@ func expandSliceStorageAliases(
 }
 
 // evalSliceBasesForRHS computes the sorted set of underlying slice/array
-// storage base pathIDs that a slice-typed rhs expression may alias.
+// storage base pathIDs that a slice-typed or Go 1.17+ slice-to-array-pointer
+// rhs expression may alias.
 func evalSliceBasesForRHS(
 	info *types.Info,
 	paths *pathTable,
@@ -1309,7 +1610,11 @@ func evalSliceBasesForRHS(
 	preSliceBases map[pathID][]pathID,
 	rhs ast.Expr,
 ) []pathID {
-	if rhs == nil || paths == nil || !isSliceType(info.TypeOf(rhs)) {
+	if rhs == nil || paths == nil {
+		return nil
+	}
+	rhsType := info.TypeOf(rhs)
+	if !isSliceType(rhsType) && !isArrayPointer(rhsType) {
 		return nil
 	}
 	var out []pathID
@@ -1325,9 +1630,18 @@ func evalSliceBasesForRHS(
 		}
 	}
 	cur := unwrapParens(rhs)
+	sawSliceConv := false
 	for cur != nil {
 		if call, ok := cur.(*ast.CallExpr); ok && len(call.Args) == 1 {
+			if isNonEmptySliceToArrayPtrConv(info, call) {
+				baseExpr, _ := unwrapSliceBaseExpr(info, call.Args[0])
+				if bp, st := decomposePath(info, baseExpr); st == pathOK {
+					addWithEqAndTransitive(bp)
+				}
+				return out
+			}
 			if tv, isT := info.Types[call.Fun]; isT && tv.IsType() && isSliceType(info.TypeOf(call)) && isSliceType(info.TypeOf(call.Args[0])) {
+				sawSliceConv = true
 				cur = unwrapParens(call.Args[0])
 				continue
 			}
@@ -1351,10 +1665,14 @@ func evalSliceBasesForRHS(
 			}
 		}
 	default:
-		if sp, st := decomposePath(info, e); st == pathOK && isSliceType(sp.typ) {
-			for _, c := range expandContainerAliases(paths, preEq, sp) {
-				if cid := paths.intern(c); cid != 0 && len(preSliceBases[cid]) > 0 {
-					out = unionSortedPathIDs(out, preSliceBases[cid])
+		if sp, st := decomposePath(info, e); st == pathOK && (isSliceType(sp.typ) || isArrayPointer(sp.typ)) {
+			if sawSliceConv {
+				addWithEqAndTransitive(sp)
+			} else {
+				for _, c := range expandContainerAliases(paths, preEq, sp) {
+					if cid := paths.intern(c); cid != 0 && len(preSliceBases[cid]) > 0 {
+						out = unionSortedPathIDs(out, preSliceBases[cid])
+					}
 				}
 			}
 		}
@@ -1453,12 +1771,13 @@ func unlinkEqAlias(facts map[pathID]ptrFacts, id pathID) {
 		return
 	}
 	pf, ok := facts[id]
-	if !ok || (len(pf.eqAliases) == 0 && len(pf.eqDiverged) == 0) {
+	if !ok || (len(pf.eqAliases) == 0 && len(pf.eqDiverged) == 0 && len(pf.eqDemotion) == 0) {
 		return
 	}
 	peers := pf.eqAliases
 	pf.eqAliases = nil
 	pf.eqDiverged = nil
+	pf.eqDemotion = nil
 	if pf.isEmpty() {
 		delete(facts, id)
 	} else {
@@ -1466,11 +1785,12 @@ func unlinkEqAlias(facts map[pathID]ptrFacts, id pathID) {
 	}
 	for _, peer := range peers {
 		ppf, pok := facts[peer]
-		if !pok || (len(ppf.eqAliases) == 0 && len(ppf.eqDiverged) == 0) {
+		if !pok || (len(ppf.eqAliases) == 0 && len(ppf.eqDiverged) == 0 && len(ppf.eqDemotion) == 0) {
 			continue
 		}
 		ppf.eqAliases = removePathID(ppf.eqAliases, id)
 		ppf.eqDiverged = removePeerDiverged(ppf.eqDiverged, id)
+		ppf.eqDemotion = removePeerDemotion(ppf.eqDemotion, id)
 		if ppf.isEmpty() {
 			delete(facts, peer)
 		} else {
@@ -1561,6 +1881,97 @@ func computeMergedEqPairDiverged(
 	return out
 }
 
+func computeMergedEqPairDemotion(
+	all []pathID,
+	group []pathID,
+	origins map[pathID]pathID,
+	preEq eqPartition,
+	existingPeers func(pathID) []pathID,
+	existingDem func(pathID, pathID) linkDemotion,
+) map[eqPair]linkDemotion {
+	inGroup := make(map[pathID]bool, len(group))
+	for _, id := range group {
+		if id != 0 {
+			inGroup[id] = true
+		}
+	}
+	groupPairDem := func(x, y pathID) linkDemotion {
+		if origins != nil {
+			ox, okX := origins[x]
+			oy, okY := origins[y]
+			if okX && okY {
+				if ox == oy {
+					return linkUndemoted
+				}
+				return preEq.pairDemotion(ox, oy)
+			}
+		}
+		return linkUndemoted
+	}
+	combine := func(a, b linkDemotion) linkDemotion {
+		a = a.normalized()
+		b = b.normalized()
+		if a == linkUndemoted {
+			return b
+		}
+		if b == linkUndemoted {
+			return a
+		}
+		return a | b
+	}
+	var out map[eqPair]linkDemotion
+	setPair := func(x, y pathID, d linkDemotion) {
+		d = d.normalized()
+		if d == linkUndemoted {
+			return
+		}
+		if out == nil {
+			out = make(map[eqPair]linkDemotion)
+		}
+		out[makeEqPair(x, y)] = d
+	}
+	for i := 0; i < len(all); i++ {
+		x := all[i]
+		xPeers := existingPeers(x)
+		for j := i + 1; j < len(all); j++ {
+			y := all[j]
+			if inGroup[x] && inGroup[y] {
+				setPair(x, y, groupPairDem(x, y))
+				continue
+			}
+			if slices.Contains(xPeers, y) {
+				setPair(x, y, existingDem(x, y))
+				continue
+			}
+			var bridged linkDemotion
+			for _, m := range group {
+				if m == 0 || m == x || m == y {
+					continue
+				}
+				if !inGroup[x] && inGroup[y] && slices.Contains(xPeers, m) {
+					d := combine(existingDem(x, m), groupPairDem(m, y))
+					if bridged == 0 || d == linkUndemoted {
+						bridged = d
+					} else if bridged != linkUndemoted {
+						bridged |= d
+					}
+				} else if inGroup[x] && !inGroup[y] && slices.Contains(existingPeers(y), m) {
+					d := combine(groupPairDem(x, m), existingDem(m, y))
+					if bridged == 0 || d == linkUndemoted {
+						bridged = d
+					} else if bridged != linkUndemoted {
+						bridged |= d
+					}
+				}
+			}
+			if bridged != 0 {
+				setPair(x, y, bridged)
+			}
+		}
+	}
+	return out
+}
+
 // linkEqGroup merges the equivalence classes of all non-zero pathIDs in group.
 func linkEqGroup(facts map[pathID]ptrFacts, group []pathID) {
 	linkEqGroupWithOrigins(facts, group, nil, eqPartition{})
@@ -1593,9 +2004,15 @@ func linkEqGroupWithOrigins(facts map[pathID]ptrFacts, group []pathID, origins m
 		func(id pathID) []pathID { return facts[id].eqAliases },
 		func(a, b pathID) [][]pathSeg { return lookupPeerDiverged(facts[a].eqDiverged, b) },
 	)
+	pairDem := computeMergedEqPairDemotion(
+		all, group, origins, preEq,
+		func(id pathID) []pathID { return facts[id].eqAliases },
+		func(a, b pathID) linkDemotion { return lookupPeerDemotion(facts[a].eqDemotion, b) },
+	)
 	for _, id := range all {
 		peers := make([]pathID, 0, len(all)-1)
 		var divList []eqPeerDiverged
+		var demList []eqPeerDemotion
 		for _, other := range all {
 			if other == id {
 				continue
@@ -1604,10 +2021,14 @@ func linkEqGroupWithOrigins(facts map[pathID]ptrFacts, group []pathID, origins m
 			if s := pairDiv[makeEqPair(id, other)]; len(s) > 0 {
 				divList = append(divList, eqPeerDiverged{peer: other, suffixes: s})
 			}
+			if d := pairDem[makeEqPair(id, other)]; d != 0 && d != linkUndemoted {
+				demList = append(demList, eqPeerDemotion{peer: other, demotion: d})
+			}
 		}
 		pf := facts[id]
 		pf.eqAliases = peers
 		pf.eqDiverged = divList
+		pf.eqDemotion = demList
 		facts[id] = pf
 	}
 }
@@ -1632,12 +2053,15 @@ func mergeEqPartitionIntoFacts(facts map[pathID]ptrFacts, saved eqPartition) {
 			seen[mid] = true
 			origins[mid] = mid
 		}
-		// Union saved diverged suffixes with any diverged suffixes already in facts.
+		// Union saved diverged suffixes & demotion bits with any already in facts.
 		pre := saved.clone()
 		for i := 0; i < len(group); i++ {
 			for j := i + 1; j < len(group); j++ {
 				if fd := lookupPeerDiverged(facts[group[i]].eqDiverged, group[j]); len(fd) > 0 {
 					pre.setDiverged(group[i], group[j], unionDivergedSuffixes(pre.divergedSuffixes(group[i], group[j]), fd))
+				}
+				if slices.Contains(facts[group[i]].eqAliases, group[j]) {
+					pre.setDemotion(group[i], group[j], pre.pairDemotion(group[i], group[j])|lookupPeerDemotion(facts[group[i]].eqDemotion, group[j]))
 				}
 			}
 		}
@@ -1686,6 +2110,9 @@ func filterEqPartition(eq eqPartition, keep func(pathID) bool) eqPartition {
 				if div := eq.divergedSuffixes(id, peer); len(div) > 0 {
 					out.setDiverged(id, peer, div)
 				}
+				if d := eq.pairDemotion(id, peer); d != linkUndemoted {
+					out.setDemotion(id, peer, d)
+				}
 			}
 		}
 	}
@@ -1707,6 +2134,11 @@ func eqPartitionFromFacts(facts map[pathID]ptrFacts) eqPartition {
 				out.setDiverged(id, div.peer, div.suffixes)
 			}
 		}
+		for _, dem := range pf.eqDemotion {
+			if id < dem.peer && dem.demotion.isDemoted() {
+				out.setDemotion(id, dem.peer, dem.demotion)
+			}
+		}
 	}
 	return out
 }
@@ -1726,6 +2158,9 @@ func intersectEqPartitions(a, b eqPartition) eqPartition {
 				if id < peer {
 					if u := unionDivergedSuffixes(a.divergedSuffixes(id, peer), b.divergedSuffixes(id, peer)); len(u) > 0 {
 						out.setDiverged(id, peer, u)
+					}
+					if d := a.pairDemotion(id, peer) | b.pairDemotion(id, peer); d != linkUndemoted {
+						out.setDemotion(id, peer, d)
 					}
 				}
 			}
@@ -1767,6 +2202,9 @@ func unlinkEqPartition(eq *eqPartition, id pathID) {
 		if eq.diverged != nil {
 			delete(eq.diverged, makeEqPair(id, peer))
 		}
+		if eq.demotion != nil {
+			delete(eq.demotion, makeEqPair(id, peer))
+		}
 		updated := removePathID(eq.peers[peer], id)
 		if len(updated) == 0 {
 			delete(eq.peers, peer)
@@ -1807,6 +2245,11 @@ func linkEqPartitionGroupWithOrigins(eq *eqPartition, group []pathID, origins ma
 		func(id pathID) []pathID { return eq.peers[id] },
 		eq.divergedSuffixes,
 	)
+	pairDem := computeMergedEqPairDemotion(
+		all, group, origins, preEq,
+		func(id pathID) []pathID { return eq.peers[id] },
+		eq.pairDemotion,
+	)
 	if eq.peers == nil {
 		eq.peers = make(map[pathID][]pathID, len(all))
 	}
@@ -1822,6 +2265,7 @@ func linkEqPartitionGroupWithOrigins(eq *eqPartition, group []pathID, origins ma
 	for i := 0; i < len(all); i++ {
 		for j := i + 1; j < len(all); j++ {
 			eq.setDiverged(all[i], all[j], pairDiv[makeEqPair(all[i], all[j])])
+			eq.setDemotion(all[i], all[j], pairDem[makeEqPair(all[i], all[j])])
 		}
 	}
 }
@@ -1860,6 +2304,7 @@ func killEqPartitionForAssignLHS(
 	}
 	var exactContainers []guardPath
 	var mayAliasContainers []guardPath
+	var wholeArrayMayAlias []guardPath
 	var writtenConstKey string
 	hasConstKey := false
 	if idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr); isIdx {
@@ -1871,7 +2316,7 @@ func killEqPartitionForAssignLHS(
 			}
 		}
 	} else if lp, st := decomposePath(info, lhs); st == pathOK && isArrayType(lp.typ) && len(sliceBases) > 0 {
-		_, mayAliasContainers = expandSliceStorageAliases(paths, preEq, sliceBases, lp, false)
+		_, wholeArrayMayAlias = expandSliceStorageAliases(paths, preEq, sliceBases, lp, false)
 	}
 	var toUnlink []pathID
 	for id := range eq.peers {
@@ -1884,12 +2329,38 @@ func killEqPartitionForAssignLHS(
 			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) ||
 			pathInvalidatedByIndexedContainerAliases(gp, exactContainers, writtenConstKey, hasConstKey) ||
-			pathInvalidatedByIndexedContainerAliases(gp, mayAliasContainers, "", false) {
+			pathInvalidatedByIndexedContainerAliases(gp, wholeArrayMayAlias, "", false) {
 			toUnlink = append(toUnlink, id)
 		}
 	}
 	for _, id := range toUnlink {
 		unlinkEqPartition(eq, id)
+	}
+	if len(mayAliasContainers) > 0 {
+		eq.demotePairsMatching(paths, linkTargeting, func(gp guardPath) bool {
+			return pathInvalidatedByIndexedContainerAliases(gp, mayAliasContainers, "", false)
+		})
+	}
+}
+
+func (p *eqPartition) demotePairsMatching(paths *pathTable, d linkDemotion, pred func(guardPath) bool) {
+	if p == nil || len(p.peers) == 0 || pred == nil {
+		return
+	}
+	for a, peers := range p.peers {
+		aMatch := pred(paths.get(a))
+		for _, b := range peers {
+			if a < b && (aMatch || pred(paths.get(b))) {
+				cur := p.pairDemotion(a, b)
+				next := cur | d
+				if d == linkNonTargeting {
+					next = cur.mapNonTargeting()
+				}
+				if next != cur {
+					p.setDemotion(a, b, next)
+				}
+			}
+		}
 	}
 }
 
@@ -2182,36 +2653,83 @@ func joinFacts(paths *pathTable, a, b map[pathID]ptrFacts) map[pathID]ptrFacts {
 	return out
 }
 
+// containerAllElemsStateForIndexPath reports whether slice/array element path
+// target (`xs[i]` — NEVER map indexing `m[k]`) inherits container-level hard
+// (`allElemsHardNonNil`) or soft (`allElemsSoftNonNil`) non-nil from its parent
+// container or a live alias (Policy [R-COPY] / [R-COND]).
+func containerAllElemsStateForIndexPath(ctx *fileGuardCtx, target guardPath, facts map[pathID]ptrFacts) (hard, soft bool) {
+	if ctx == nil || len(facts) == 0 || target.root == nil || len(target.segs) == 0 {
+		return false, false
+	}
+	last := target.segs[len(target.segs)-1]
+	if last.isMapIndex || (last.kind != segIndexConst && last.kind != segIndexVar && last.kind != segIndexPath) {
+		return false, false
+	}
+	parent, ok := target.parentPath()
+	if !ok || (!isSliceType(parent.typ) && !isArrayOrArrayPtrType(parent.typ)) {
+		return false, false
+	}
+	parentID := ctx.paths.intern(parent)
+	for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, parentID) {
+		ppf := facts[ep.id]
+		if ppf.allElemsHardNonNil {
+			if !ep.demoted {
+				return true, false
+			}
+			soft = true
+		} else if ppf.allElemsSoftNonNil {
+			soft = true
+		}
+	}
+	return false, soft
+}
+
 func joinPtrFacts(a, b ptrFacts) ptrFacts {
-	joinedAllElemsNonNil := a.allElemsNonNil && b.allElemsNonNil
+	joinedAllElemsHard := a.allElemsHardNonNil && b.allElemsHardNonNil
+	joinedAllElemsSoft := !joinedAllElemsHard && a.hasAllElemsNonNil() && b.hasAllElemsNonNil()
 	joinedElemsZeroNil := a.elemsZeroNilEvidence || b.elemsZeroNilEvidence
+	joinedElemsWrittenNil := a.elemsWrittenNilEvidence || b.elemsWrittenNilEvidence
+	joinedHasZeroedSpareCap := a.hasZeroedSpareCap || b.hasZeroedSpareCap
+	joinedLocalFresh := a.localFreshContainer && b.localFreshContainer
 	joinedZeroElemOverwritten := a.zeroElemOverwritten && b.zeroElemOverwritten
 	joinedKnownLen := 0
 	if a.knownLenPlusOne > 0 && a.knownLenPlusOne == b.knownLenPlusOne {
 		joinedKnownLen = a.knownLenPlusOne
 	}
+	joinedInitConst := a.initConstIndices & b.initConstIndices
+	joinedSoftInitConst := (a.softInitConstIndices | a.initConstIndices) & (b.softInitConstIndices | b.initConstIndices)
+	joinedOverwrittenConst := a.overwrittenConstIndices & b.overwrittenConstIndices
 	joinedClosures := unionFuncLits(a.closureLits, b.closureLits)
 	joinedAddrs := unionPathIDs(a.addrTargets, b.addrTargets)
 	joinedMethodRecvs := unionPathIDs(a.methodRecvPaths, b.methodRecvPaths)
 	joinedSliceBases := unionSortedPathIDs(a.sliceBases, b.sliceBases)
 	joinedEqAliases := intersectPathIDs(a.eqAliases, b.eqAliases)
 	joinedEqDiverged := joinPeerDiverged(joinedEqAliases, a.eqDiverged, b.eqDiverged)
+	joinedEqDemotion := joinPeerDemotion(joinedEqAliases, a.eqDemotion, b.eqDemotion)
 	aNonNil := isProvenNonNil(a)
 	bNonNil := isProvenNonNil(b)
 	if aNonNil && bNonNil {
 		out := ptrFacts{
-			dereferenced:         a.dereferenced && b.dereferenced,
-			softNonNil:           !(isHardProvenNonNil(a) && isHardProvenNonNil(b)),
-			allElemsNonNil:       joinedAllElemsNonNil,
-			elemsZeroNilEvidence: joinedElemsZeroNil,
-			zeroElemOverwritten:  joinedZeroElemOverwritten,
-			knownLenPlusOne:      joinedKnownLen,
-			closureLits:          joinedClosures,
-			addrTargets:          joinedAddrs,
-			methodRecvPaths:      joinedMethodRecvs,
-			sliceBases:           joinedSliceBases,
-			eqAliases:            joinedEqAliases,
-			eqDiverged:           joinedEqDiverged,
+			dereferenced:            a.dereferenced && b.dereferenced,
+			softNonNil:              !(isHardProvenNonNil(a) && isHardProvenNonNil(b)),
+			allElemsHardNonNil:      joinedAllElemsHard,
+			allElemsSoftNonNil:      joinedAllElemsSoft,
+			elemsZeroNilEvidence:    joinedElemsZeroNil,
+			elemsWrittenNilEvidence: joinedElemsWrittenNil,
+			hasZeroedSpareCap:       joinedHasZeroedSpareCap,
+			localFreshContainer:     joinedLocalFresh,
+			zeroElemOverwritten:     joinedZeroElemOverwritten,
+			knownLenPlusOne:         joinedKnownLen,
+			initConstIndices:        joinedInitConst,
+			softInitConstIndices:    joinedSoftInitConst,
+			overwrittenConstIndices: joinedOverwrittenConst,
+			closureLits:             joinedClosures,
+			addrTargets:             joinedAddrs,
+			methodRecvPaths:         joinedMethodRecvs,
+			sliceBases:              joinedSliceBases,
+			eqAliases:               joinedEqAliases,
+			eqDiverged:              joinedEqDiverged,
+			eqDemotion:              joinedEqDemotion,
 		}
 		switch {
 		case a.nonNilOrigin != "" && b.nonNilOrigin != "":
@@ -2235,16 +2753,24 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 	}
 
 	out := ptrFacts{
-		allElemsNonNil:       joinedAllElemsNonNil,
-		elemsZeroNilEvidence: joinedElemsZeroNil,
-		zeroElemOverwritten:  joinedZeroElemOverwritten,
-		knownLenPlusOne:      joinedKnownLen,
-		closureLits:          joinedClosures,
-		addrTargets:          joinedAddrs,
-		methodRecvPaths:      joinedMethodRecvs,
-		sliceBases:           joinedSliceBases,
-		eqAliases:            joinedEqAliases,
-		eqDiverged:           joinedEqDiverged,
+		allElemsHardNonNil:      joinedAllElemsHard,
+		allElemsSoftNonNil:      joinedAllElemsSoft,
+		elemsZeroNilEvidence:    joinedElemsZeroNil,
+		elemsWrittenNilEvidence: joinedElemsWrittenNil,
+		hasZeroedSpareCap:       joinedHasZeroedSpareCap,
+		localFreshContainer:     joinedLocalFresh,
+		zeroElemOverwritten:     joinedZeroElemOverwritten,
+		knownLenPlusOne:         joinedKnownLen,
+		initConstIndices:        joinedInitConst,
+		softInitConstIndices:    joinedSoftInitConst,
+		overwrittenConstIndices: joinedOverwrittenConst,
+		closureLits:             joinedClosures,
+		addrTargets:             joinedAddrs,
+		methodRecvPaths:         joinedMethodRecvs,
+		sliceBases:              joinedSliceBases,
+		eqAliases:               joinedEqAliases,
+		eqDiverged:              joinedEqDiverged,
+		eqDemotion:              joinedEqDemotion,
 	}
 	if a.fromErrVar != nil && (b.fromErrVar == a.fromErrVar || bNonNil) {
 		out.fromErrVar = a.fromErrVar
@@ -2297,7 +2823,8 @@ func boolGuardLinksEqual(a, b *boolGuardLink) bool {
 	if a.isEmpty() || b.isEmpty() {
 		return false
 	}
-	return boolBranchFactsEqual(a.whenTrue, b.whenTrue) &&
+	return a.effectiveDemotion() == b.effectiveDemotion() &&
+		boolBranchFactsEqual(a.whenTrue, b.whenTrue) &&
 		boolBranchFactsEqual(a.whenFalse, b.whenFalse)
 }
 
@@ -2350,17 +2877,25 @@ func ptrFactsEqual(a, b ptrFacts) bool {
 		a.dereferenced == b.dereferenced &&
 		a.knownNil == b.knownNil &&
 		a.localNilEvidence == b.localNilEvidence &&
-		a.allElemsNonNil == b.allElemsNonNil &&
+		a.allElemsHardNonNil == b.allElemsHardNonNil &&
+		a.allElemsSoftNonNil == b.allElemsSoftNonNil &&
 		a.elemsZeroNilEvidence == b.elemsZeroNilEvidence &&
+		a.elemsWrittenNilEvidence == b.elemsWrittenNilEvidence &&
+		a.hasZeroedSpareCap == b.hasZeroedSpareCap &&
+		a.localFreshContainer == b.localFreshContainer &&
 		a.zeroElemOverwritten == b.zeroElemOverwritten &&
 		a.knownLenPlusOne == b.knownLenPlusOne &&
+		a.initConstIndices == b.initConstIndices &&
+		a.softInitConstIndices == b.softInitConstIndices &&
+		a.overwrittenConstIndices == b.overwrittenConstIndices &&
 		boolGuardLinksEqual(a.boolLink, b.boolLink) &&
 		slicesEqualAsSet(a.closureLits, b.closureLits) &&
 		slicesEqualAsSet(a.addrTargets, b.addrTargets) &&
 		slicesEqualAsSet(a.methodRecvPaths, b.methodRecvPaths) &&
 		slicesEqualAsSet(a.sliceBases, b.sliceBases) &&
 		slices.Equal(a.eqAliases, b.eqAliases) &&
-		eqPeerDivergedEqual(a.eqDiverged, b.eqDiverged)
+		eqPeerDivergedEqual(a.eqDiverged, b.eqDiverged) &&
+		slices.Equal(a.eqDemotion, b.eqDemotion)
 }
 
 func factsEqual(a, b map[pathID]ptrFacts) bool {
