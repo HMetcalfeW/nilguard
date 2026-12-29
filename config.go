@@ -15,9 +15,8 @@ type Config struct {
 	// when true. By default, generated files are skipped while handwritten code
 	// mapped via //line directives in cmd/cgo *.cgo1.go files is still analyzed.
 	IncludeGenerated bool `mapstructure:"include-generated" yaml:"include-generated" json:"include-generated"`
-	// Strict is a reserved configuration knob parsed and validated in this
-	// package for enforcement by the upcoming v0.2.0 flow/policy passes. It
-	// currently has no effect on analysis behavior.
+	// Strict enforces explicit nil checks after comma-ok map lookups, type
+	// assertions, and single-type switches (guarding against typed-nil values).
 	Strict bool `mapstructure:"strict" yaml:"strict" json:"strict"`
 	// DisableNoLint disables built-in //nolint:nilguard suppression so host
 	// drivers such as golangci-lint can manage suppression directives.

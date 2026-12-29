@@ -1,6 +1,8 @@
 package nilguard_test
 
 import (
+	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -194,8 +196,8 @@ func TestNewAnalyzerValidationAndMetadata(t *testing.T) {
 		if strictFlag == nil {
 			t.Fatal("strict flag not registered")
 		}
-		if !strings.Contains(strictFlag.Usage, "reserved") || !strings.Contains(strictFlag.Usage, "v0.2.0") {
-			t.Errorf("strict Usage = %q, want clear v0.2.0 reservation notice", strictFlag.Usage)
+		if strings.Contains(strictFlag.Usage, "reserved") || strings.Contains(strictFlag.Usage, "no effect") {
+			t.Errorf("strict Usage = %q, should describe active strict nil-check policy", strictFlag.Usage)
 		}
 	})
 }
@@ -294,27 +296,53 @@ func shadowedNilFlagged(a, b, c *S) {
 `,
 	})
 
-	var baseline []string
-	for i := range 10 {
-		results := analysistest.Run(t, dir, nilguard.Analyzer, "p")
-		diags := results[0].Diagnostics
-		if len(diags) != 3 {
-			t.Fatalf("run %d: got %d diagnostics, want 3", i, len(diags))
+	type diagSnap struct {
+		pos      string
+		category string
+		message  string
+	}
+	for _, strict := range []bool{false, true} {
+		mode := "default"
+		if strict {
+			mode = "strict"
 		}
-		got := make([]string, len(diags))
-		for j, d := range diags {
-			if d.Category != nilguard.CategoryUnguardedPointer {
-				t.Errorf("run %d diag %d: category = %q, want %q", i, j, d.Category, nilguard.CategoryUnguardedPointer)
+		t.Run(mode, func(t *testing.T) {
+			var baseline []diagSnap
+			for i := range 5 {
+				a := nilguard.Analyzer
+				if strict {
+					var err error
+					a, err = nilguard.NewAnalyzer(nilguard.Config{Strict: true})
+					if err != nil {
+						t.Fatalf("NewAnalyzer(Strict: true): %v", err)
+					}
+				}
+				results := analysistest.Run(t, dir, a, "p")
+				diags := results[0].Diagnostics
+				if len(diags) != 3 {
+					t.Fatalf("run %d: got %d diagnostics, want 3", i, len(diags))
+				}
+				got := make([]diagSnap, len(diags))
+				for j, d := range diags {
+					if d.Category != nilguard.CategoryUnguardedPointer {
+						t.Errorf("run %d diag %d: category = %q, want %q", i, j, d.Category, nilguard.CategoryUnguardedPointer)
+					}
+					pos := results[0].Pass.Fset.Position(d.Pos)
+					got[j] = diagSnap{
+						pos:      fmt.Sprintf("%s:%d:%d", filepath.Base(pos.Filename), pos.Line, pos.Column),
+						category: d.Category,
+						message:  d.Message,
+					}
+				}
+				if i == 0 {
+					baseline = got
+					continue
+				}
+				if !slices.Equal(got, baseline) {
+					t.Fatalf("run %d: non-deterministic diagnostics: got %+v, want %+v", i, got, baseline)
+				}
 			}
-			got[j] = d.Message
-		}
-		if i == 0 {
-			baseline = got
-			continue
-		}
-		if !slices.Equal(got, baseline) {
-			t.Fatalf("run %d: non-deterministic order: got %v, want %v", i, got, baseline)
-		}
+		})
 	}
 }
 
