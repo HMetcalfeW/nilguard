@@ -3165,7 +3165,8 @@ func (f *funcFlow) applyRow3AddrTarget(tp canonPath, state *flowState, ec *evalC
 }
 
 // applyCallTargetingAndContainerEffects handles Row 4a (`fill(xs)`, `fill(arr[:])`),
-// Row 4b (`s.Reset()`, `load(s)`, `populate(m)`), and Row 3 (`&s.conn`, `&xs`, `&xs[0]`,
+// Row 4b (`s.Reset()`, `load(s)`, `populate(m)`, same-package callees/callbacks
+// targeting package globals), and Row 3 (`&s.conn`, `&xs`, `&xs[0]`,
 // implicit `s.m.Reset()`, `s.cfg.Reset()`, promoted `c.Lock()`) targeting effects.
 func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, state *flowState, ec *evalCtx) {
 	if call == nil || !state.reachable || f.info == nil {
@@ -3354,6 +3355,118 @@ func (f *funcFlow) applyCallTargetingAndContainerEffects(call *ast.CallExpr, sta
 			applyRow4bOnMap(argP)
 		}
 	}
+
+	// 3. Same-package callees and callback arguments targeting package globals (Row 4b / [R-EMIT] Kill (c)).
+	for _, tp := range f.callTargetsPkgPaths(call) {
+		f.applyPkgTargetedPath(tp, state, ec)
+	}
+}
+
+// applyPkgTargetedPath applies Row 4b / [R-EMIT] Kill (c) targeting effects on
+// a canonical package-global path tp visibly mutated by a same-package callee
+// or callback argument.
+func (f *funcFlow) applyPkgTargetedPath(tp canonPath, state *flowState, ec *evalCtx) {
+	if tp.root == nil || state == nil || !state.reachable {
+		return
+	}
+	killTargets := func(pids bitSet) {
+		if pids.isEmpty() {
+			return
+		}
+		state.demoteAliases(pids, linkT)
+		state.nonNil.andNot(pids)
+		state.policyTrusted.andNot(pids)
+		state.postReportNonNil.andNot(pids)
+		state.knownNil.andNot(pids)
+		state.inBounds.andNot(pids)
+		state.clearPathsLinks(pids)
+		if ec != nil && ec.phase1Killed != nil {
+			ec.phase1Killed.union(pids)
+		}
+		if ec != nil && ec.killedPaths != nil {
+			ec.killedPaths.union(pids)
+		}
+	}
+
+	targets := f.paths.strictSubPaths(tp)
+	if selfPID, okSelf := f.paths.lookupPath(tp); okSelf {
+		if tp.isBare() && f.isGuaranteedNonNilPkgVar(tp.root) {
+			state.demoteAliases(singleBit(selfPID), linkT)
+		} else {
+			targets.set(selfPID)
+		}
+	}
+	killTargets(targets)
+
+	keyDeps := f.paths.pathsDependingOnPrefix(tp)
+	keyDeps.andNot(targets)
+	if selfPID, okSelf := f.paths.lookupPath(tp); okSelf {
+		keyDeps.clear(selfPID)
+	}
+	if !keyDeps.isEmpty() {
+		f.killPaths(state, keyDeps, ec)
+	}
+
+	for cidIdx, cp := range f.containers.paths {
+		if !cp.hasPrefix(tp) {
+			continue
+		}
+		cid := pathID(cidIdx)
+		f.clearContainerAllElems(state, cid)
+		state.inBounds.andNot(f.paths.pathsInContainer(cp))
+		if !cp.isMap {
+			continue
+		}
+		for otherIdx := range len(f.containers.paths) {
+			otherCID := pathID(otherIdx)
+			if otherCID != cid && f.derivedBacking(cid, otherCID) {
+				f.clearContainerAllElems(state, otherCID)
+				killTargets(f.paths.pathsInContainer(f.containers.pathOf(otherCID)))
+			}
+		}
+	}
+
+	if tp.isSliceOrArrayIndex() || tp.isMapLookup() {
+		f.applyPkgTargetedContainerElem(tp, state, killTargets)
+	}
+}
+
+func (f *funcFlow) applyPkgTargetedContainerElem(tp canonPath, state *flowState, killTargets func(bitSet)) {
+	parent, okP := tp.parentPath()
+	if !okP || !isContainerType(parent.typ) {
+		return
+	}
+	constKey := ""
+	if last := tp.segs[len(tp.segs)-1]; last.kind == pathSegConstIdx {
+		constKey = last.indexKey
+	}
+	killTargets(f.paths.pathsInContainerExcludingConstKey(parent, constKey, parent.isMap))
+
+	cid, okC := f.containers.lookup(parent)
+	if !okC {
+		return
+	}
+	var shared bitSet
+	if len(state.sliceAliases) > 0 {
+		forEachAliasInMap(state.sliceAliases, cid, func(otherCID pathID, _ linkDemoteMask) {
+			shared.set(otherCID)
+		})
+	}
+	for otherIdx := range len(f.containers.paths) {
+		if otherCID := pathID(otherIdx); otherCID != cid && f.derivedBacking(cid, otherCID) {
+			shared.set(otherCID)
+		}
+	}
+	f.clearContainerAllElems(state, cid)
+	shared.forEach(func(otherCID pathID) {
+		f.clearContainerAllElems(state, otherCID)
+		otherP := f.containers.pathOf(otherCID)
+		if otherP.isMap {
+			killTargets(f.paths.pathsInContainerExcludingConstKey(otherP, constKey, true))
+		} else {
+			killTargets(f.paths.pathsInContainer(otherP))
+		}
+	})
 }
 
 // demoteEscapedContainersOnNonTargeting applies NonTargetingOps demotion to

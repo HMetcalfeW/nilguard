@@ -571,7 +571,7 @@ func exerciseCalls(h Helper) {
 		{
 			name:        "builtin_delete_gMap_key",
 			call:        calls[4],
-			wantPaths:   []string{`gMap["k"]`},
+			wantPaths:   []string{`gMap[string:"k"]`},
 			wantTargets: map[types.Object]bool{gMapObj: false},
 		},
 		{
@@ -1324,4 +1324,196 @@ func (s StrErrLocal) Error() string { return string(s) }
 `,
 	}
 	runFlowPackageBothModes(t, files, "edges")
+}
+
+// TestPkgVarTargetingCallsInFlowAndCheckInvalidation verifies end-to-end Row 4b
+// container/path/alias/postReportNonNil invalidation and [R-CHECK] kinds (b)/(c)
+// check-breaking for direct same-package callees and callback arguments
+// (e.g. once.Do(resetG), once.Do(initG)) targeting package-level variables.
+func TestPkgVarTargetingCallsInFlowAndCheckInvalidation(t *testing.T) {
+	t.Run("container_reset_and_check_invalidation", func(t *testing.T) {
+		files := map[string]string{
+			"pkgflow/pkgflow.go": `package pkgflow
+
+import "sync"
+
+type Item struct{ X int }
+
+type Server struct {
+	tag  int
+	conn *Item
+}
+
+var (
+	g          []*Item
+	gUntouched []*Item
+	gSlice     []*Item
+	gMap       map[string]*Item
+	gPtr       *Item
+	gPtr2      *Item
+	gPtr3      *Item
+	gPtr4      *Item
+	gPtr5      *Item
+	gAlloc     = &Server{tag: 1, conn: &Item{}}
+	gReinit    = &Server{tag: 1, conn: &Item{}}
+	once       sync.Once
+)
+
+func resetG() {
+	g = make([]*Item, 2)
+}
+
+func initG() {
+	gPtr = &Item{}
+}
+
+func initGBool() bool {
+	gPtr2 = &Item{}
+	return true
+}
+
+func initG3() {
+	gPtr3 = &Item{}
+}
+
+func initG5() {
+	gPtr5 = &Item{}
+}
+
+func resetConnField() {
+	gAlloc.conn = nil
+}
+
+func reinitAlloc() {
+	gReinit = &Server{tag: 2}
+}
+
+func resetSliceElem() {
+	gSlice[0] = nil
+}
+
+func clearGlobalMap() {
+	clear(gMap)
+}
+
+func deleteGlobalMapKey() {
+	delete(gMap, "k")
+}
+
+func unrelatedCall() {}
+func useInt(_ int) bool { return true }
+
+func DirectResetGClearsContainerAllElems() {
+	g = []*Item{{}, {}}
+	resetG()
+	_ = g[0].X // want "path \"g\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func CallbackOnceDoResetGClearsContainerAllElems() {
+	g = []*Item{{}, {}}
+	once.Do(resetG)
+	_ = g[0].X // want "path \"g\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func UntouchedGlobalContainerAcrossUnrelatedCallNegativeControl() {
+	gUntouched = []*Item{{}, {}}
+	unrelatedCall()
+	_ = gUntouched[0].X
+}
+
+func InterveningInitGBreaksForwardCheckEmitsNG001() {
+	_ = gPtr.X // want "pointer \"gPtr\" is used in this function but never nil-checked"
+	initG()
+	if gPtr == nil {
+		return
+	}
+}
+
+func InterveningOnceDoInitGBreaksForwardCheckEmitsNG001() {
+	_ = gPtr.X // want "pointer \"gPtr\" is used in this function but never nil-checked"
+	once.Do(initG)
+	if gPtr == nil {
+		return
+	}
+}
+
+func InterveningInitGBoolBreaksSameExprCheckEmitsNG001() {
+	if useInt(gPtr2.X) && initGBool() && gPtr2 != nil { // want "pointer \"gPtr2\" is used in this function but never nil-checked"
+		unrelatedCall()
+	}
+}
+
+func PostReportNonNilClearedOnTargetedPkgCallVsPreservedOnUnrelated() {
+	_ = gPtr3.X // want "pointer \"gPtr3\" is used in this function but never nil-checked"
+	initG3()
+	_ = gPtr3.X // want "pointer \"gPtr3\" is used in this function but never nil-checked"
+
+	_ = gPtr4.X // want "pointer \"gPtr4\" is used in this function but never nil-checked"
+	unrelatedCall()
+	_ = gPtr4.X
+}
+
+func AliasDemotedWithLinkTOnTargetedPkgCall(other *Item) {
+	gPtr5 = &Item{}
+	alias := gPtr5
+	initG5()
+	_ = alias.X
+	if gPtr5 == nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+}
+
+func GuaranteedNonNilRootPreservedWhileCompoundFieldAndReinitSubpathsTargeted(other *Item) {
+	_ = gAlloc.tag
+	_ = gAlloc.conn.X // want "path \"gAlloc\\.conn\" is used in this function but never nil-checked"
+	resetConnField()
+	if gAlloc.conn == nil {
+		return
+	}
+
+	aliasReinit := gReinit
+	reinitAlloc()
+	_ = gReinit.tag
+	_ = aliasReinit.tag
+	if gReinit == nil {
+		_ = other.X
+	}
+}
+
+func CompoundSliceElemAndMapGlobalTargeting(i int, k string) {
+	gSlice = []*Item{{}, {}}
+	sub := gSlice[:]
+	resetSliceElem()
+	_ = gSlice[0].X // want "path \"gSlice\\[0\\]\" is used in this function but never nil-checked"
+	_ = sub[0].X    // want "path \"sub\\[0\\]\" is used in this function but never nil-checked"
+
+	_ = gSlice[i].X // want "path \"gSlice\\[i\\]\" is used in this function but never nil-checked"
+	resetSliceElem()
+	if gSlice[i] == nil {
+		return
+	}
+
+	gMap = map[string]*Item{"k": {}}
+	mAlias := gMap
+	clearGlobalMap()
+	for _, v := range mAlias {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+
+	gMap = map[string]*Item{"k": {}}
+	mAlias2 := gMap
+	deleteGlobalMapKey()
+	_ = gMap["k"].X    // want "path \"gMap\\[\\\\\"k\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = mAlias2["k"].X // want "path \"mAlias2\\[\\\\\"k\\\\\"\\]\" is used in this function but never nil-checked"
+
+	_ = gMap[k].X // want "path \"gMap\\[k\\]\" is used in this function but never nil-checked"
+	deleteGlobalMapKey()
+	if gMap[k] == nil {
+		return
+	}
+}
+`,
+		}
+		runFlowPackageBothModes(t, files, "pkgflow")
+	})
 }

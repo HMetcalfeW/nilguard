@@ -1913,7 +1913,8 @@ func (f *funcFlow) exprCanMutatePath(expr ast.Expr, p canonPath) bool {
 // operation for tracked path p under [R-CHECK] kinds (b) and (c) — including
 // pointer/map/slice receiver TargetingOps, implicit pointer-receiver address
 // takes, pointer/map/slice arguments, explicit &sub arguments, errors.As(&sub),
-// mutating builtins (delete, clear, copy, non-fresh append), and closure compound writes.
+// mutating builtins (delete, clear, copy, non-fresh append), same-package
+// callees/callbacks targeting package globals, and closure compound writes.
 func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool {
 	if call == nil || p.root == nil {
 		return false
@@ -1985,6 +1986,10 @@ func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool
 		return false
 	}
 
+	if f.callTargetsPkgPath(call, p) {
+		return true
+	}
+
 	// Real call: check method receiver.
 	if sel, isSel := unwrapParen(call.Fun).(*ast.SelectorExpr); isSel {
 		if selection := f.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodVal {
@@ -2053,6 +2058,49 @@ func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool
 	}
 
 	return f.callCanMutatePathViaTaint(call, p)
+}
+
+func (f *funcFlow) callTargetsPkgPath(call *ast.CallExpr, p canonPath) bool {
+	if f.callTargetsPkgObj(call, p.root) {
+		return true
+	}
+	for _, tp := range f.callTargetsPkgPaths(call) {
+		if p.hasPrefix(tp) {
+			return true
+		}
+		if tp.isMap && f.mapElementMutationAffects(tp, "", p) {
+			return true
+		}
+		if containerFamily(tp.typ) == 1 && f.sliceElementMutationAffects(tp, "", p) {
+			return true
+		}
+		if tp.isSliceOrArrayIndex() {
+			if parent, ok := tp.parentPath(); ok {
+				constKey := ""
+				if last := tp.segs[len(tp.segs)-1]; last.kind == pathSegConstIdx {
+					constKey = last.indexKey
+				}
+				if f.sliceElementMutationAffects(parent, constKey, p) {
+					return true
+				}
+			}
+		}
+		if tp.isMapLookup() {
+			if mapP, ok := tp.parentPath(); ok {
+				constKey := ""
+				if last := tp.segs[len(tp.segs)-1]; last.kind == pathSegConstIdx {
+					constKey = last.indexKey
+				}
+				if f.mapElementMutationAffects(mapP, constKey, p) {
+					return true
+				}
+			}
+		}
+		if fld := tp.lastField(); fld != nil && f.fieldWriteMayAliasTarget(tp, fld, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *funcFlow) blockEntryWritesPath(blk *cfg.Block, p canonPath) bool {
