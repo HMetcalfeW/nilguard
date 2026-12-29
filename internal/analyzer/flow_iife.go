@@ -149,6 +149,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	var rpo []*cfg.Block
 	if g != nil && len(g.Blocks) > 0 {
 		rpo = sub.computeRPO(g)
+		sub.buildRangeOverFuncBlocks(g)
 		if len(sub.hasNilCheck) > 0 || sub.hasPtrCompare || len(sub.directFuncLits) > 0 {
 			sub.preds = sub.buildPredecessors(g, rpo)
 			sub.buildLoopReassigned(g, rpo)
@@ -344,7 +345,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 				_ = sub.transferBlock(blk, in, subEmitEC)
 			}
 			ec.emitter.markHandledIIFE(lit, true)
-			if sub.iifeDepth < 4 {
+			if sub.canInlineIIFE() {
 				for _, child := range sub.directFuncLits {
 					if sub.syncIIFELits[child] {
 						if _, seen := ec.emitter.handledIIFEs[child]; !seen {
@@ -448,6 +449,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 					exit = meetFlowState(exit, endState)
 					recordExitMust(curMust)
 				} else if sub.isRecoverablePanicBlock(blk) {
+					sub.applyBlockRangeOverFuncExits(blk, &endState, subEC)
 					onPanic(endState, mayActive, curMust)
 				}
 			}
@@ -471,6 +473,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 			if mayActive || hasOuterPanicHook {
 				endState := sub.transferBlockEnd(blk, inStates[blk.Index], subEC)
 				if endState.reachable {
+					sub.applyBlockRangeOverFuncExits(blk, &endState, subEC)
 					var must bitSet
 					if deferPlan != nil {
 						must = deferPlan.mustOut[blk.Index]
@@ -618,7 +621,7 @@ func (f *funcFlow) applyIIFEDefers(
 		dc := ds.Call
 		if lit, ok := unwrapParen(dc.Fun).(*ast.FuncLit); ok &&
 			(!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) &&
-			f.iifeDepth < 4 &&
+			f.canInlineIIFE() &&
 			uncondDefers.has(pathID(a)) &&
 			!plan.multiLoc[a] &&
 			!canReach[a].has(pathID(a)) {
@@ -737,9 +740,20 @@ func (f *funcFlow) collectIIFEBlockExits(
 	ec.curNodeIdx = -1
 	cur := in.clone()
 	curMust := mustIn.clone()
+	mergePanicExit := func(ps flowState) {
+		if !ps.reachable {
+			return
+		}
+		f.applyBlockRangeOverFuncExits(blk, &ps, ec)
+		if ps.reachable {
+			*exit = meetFlowState(*exit, ps)
+			recordExitMust(curMust)
+		}
+	}
 	if onPanic != nil {
 		prevHook := ec.onIIFEUnrecoveredPanic
 		ec.onIIFEUnrecoveredPanic = func(ps flowState) {
+			f.applyBlockRangeOverFuncExits(blk, &ps, ec)
 			onPanic(ps, mayActive, curMust)
 		}
 		defer func() {
@@ -757,11 +771,9 @@ func (f *funcFlow) collectIIFEBlockExits(
 		rangeFuncCanPanic := (blk.Kind == cfg.KindRangeLoop || blk.Kind == cfg.KindRangeDone) &&
 			f.blockEntryIsRangeOverFunc(blk)
 		if ec.sawUnguardedDeref || rangeFuncCanPanic || f.blockEntryMayPanic(blk, preEntry) {
-			*exit = meetFlowState(*exit, preEntry)
-			recordExitMust(curMust)
+			mergePanicExit(preEntry)
 			if rangeFuncCanPanic && cur.reachable {
-				*exit = meetFlowState(*exit, cur)
-				recordExitMust(curMust)
+				mergePanicExit(cur)
 			}
 		}
 	}
@@ -791,14 +803,12 @@ func (f *funcFlow) collectIIFEBlockExits(
 			hasCall := f.nodeHasPanickingCall(n)
 			switchComparePanic := branchKind == branchSwitch && i == endIdx && f.switchCaseCompareMayPanic(blk, n)
 			if ec.sawUnguardedDeref || hasCall || switchComparePanic || f.nodeMayPanic(n) {
-				*exit = meetFlowState(*exit, pre)
-				recordExitMust(curMust)
+				mergePanicExit(pre)
 				if hasCall {
 					panicKill := pre.clone()
 					f.applyNodePanicCallKills(n, &panicKill, ec)
 					if panicKill.reachable {
-						*exit = meetFlowState(*exit, panicKill)
-						recordExitMust(curMust)
+						mergePanicExit(panicKill)
 					}
 				}
 			}
@@ -1639,6 +1649,8 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 	if !hardOnly {
 		forwardBoolLinks(outerState.okLinks, &subEntry.okLinks, &subEntry.falseOkLinks)
 		forwardBoolLinks(outerState.falseOkLinks, &subEntry.falseOkLinks, &subEntry.okLinks)
+		forwardBoolLinks(outerState.trueNilCheckLinks, &subEntry.trueNilCheckLinks, &subEntry.falseNilCheckLinks)
+		forwardBoolLinks(outerState.falseNilCheckLinks, &subEntry.falseNilCheckLinks, &subEntry.trueNilCheckLinks)
 		for keyObj, bs := range outerState.errLinks {
 			if paramSet[keyObj] {
 				continue
@@ -1702,6 +1714,8 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		provenFalseOkLinks:   remapLinkMap(outer.provenFalseOkLinks, f.paths, sub.paths, nil, true),
 		trueNilLinks:         remapLinkMap(outer.trueNilLinks, f.paths, sub.paths, nil, true),
 		falseNilLinks:        remapLinkMap(outer.falseNilLinks, f.paths, sub.paths, nil, true),
+		trueNilCheckLinks:    remapLinkMap(outer.trueNilCheckLinks, f.paths, sub.paths, nil, true),
+		falseNilCheckLinks:   remapLinkMap(outer.falseNilCheckLinks, f.paths, sub.paths, nil, true),
 		infeasibleTrueBools:  remapObjSet(outer.infeasibleTrueBools, nil),
 		infeasibleFalseBools: remapObjSet(outer.infeasibleFalseBools, nil),
 		errorsAsRestores:     remapErrorsAsRestores(outer.errorsAsRestores, f.paths, sub.paths, nil, true),
@@ -1725,6 +1739,8 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 		provenFalseOkLinks:   remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false),
 		trueNilLinks:         remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false),
 		falseNilLinks:        remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false),
+		trueNilCheckLinks:    remapLinkMap(exit.trueNilCheckLinks, sub.paths, f.paths, localDefs, false),
+		falseNilCheckLinks:   remapLinkMap(exit.falseNilCheckLinks, sub.paths, f.paths, localDefs, false),
 		infeasibleTrueBools:  remapObjSet(exit.infeasibleTrueBools, localDefs),
 		infeasibleFalseBools: remapObjSet(exit.infeasibleFalseBools, localDefs),
 		errorsAsRestores:     remapErrorsAsRestores(exit.errorsAsRestores, sub.paths, f.paths, localDefs, false),

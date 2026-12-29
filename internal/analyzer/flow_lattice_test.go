@@ -515,15 +515,37 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatal("cloned state with nil links should equal original")
 	}
 	nlMeet.setPolicyTrustedNonNil(0)
-	nlMeet.applyNilLinks(nlMeet.trueNilLinks, vOk, false, false)
+	nlNoCheck := nlMeet.clone()
+	nlNoCheck.applyNilLinks(nlNoCheck.trueNilLinks, nlNoCheck.trueNilCheckLinks, vOk, false, false)
+	if nlNoCheck.nonNil.has(0) || !nlNoCheck.knownNil.has(0) || nlNoCheck.priorNilCheck.has(0) {
+		t.Fatalf("applyNilLinks without checkLinks must revoke policy-trusted and set knownNil WITHOUT setting priorNilCheck: %+v", nlNoCheck)
+	}
+	nlMeet.setTrueNilCheckLinkSet(vOk, bit0)
+	nlMeet.applyNilLinks(nlMeet.trueNilLinks, nlMeet.trueNilCheckLinks, vOk, false, false)
 	if nlMeet.nonNil.has(0) || !nlMeet.knownNil.has(0) || !nlMeet.priorNilCheck.has(0) {
-		t.Fatalf("applyNilLinks failed to revoke policy-trusted and set knownNil/priorNilCheck: %+v", nlMeet)
+		t.Fatalf("applyNilLinks with checkLinks failed to revoke policy-trusted and set knownNil/priorNilCheck: %+v", nlMeet)
 	}
 	nlContra := nlMeet.clone()
 	nlContra.setProvenNonNil(0)
-	nlContra.applyNilLinks(nlContra.trueNilLinks, vOk, false, false)
+	nlContra.applyNilLinks(nlContra.trueNilLinks, nlContra.trueNilCheckLinks, vOk, false, false)
 	if nlContra.reachable {
 		t.Fatalf("applyNilLinks contradicting hardProvenNonNil must prune to unreachable: %+v", nlContra)
+	}
+	// TOP-synthesized knownNil links must NOT synthesize trueNilCheckLinks/falseNilCheckLinks.
+	nlTop := flowState{reachable: true}
+	nlTop.setInfeasibleTrueBool(vOk)
+	nlKnown := flowState{reachable: true}
+	nlKnown.knownNil.set(0)
+	nlTopKnown := meetFlowState(nlTop, nlKnown)
+	if !nlTopKnown.trueNilLinks[vOk].has(0) || len(nlTopKnown.trueNilCheckLinks) != 0 {
+		t.Fatalf("TOP + knownNil meet must synthesize trueNilLinks without trueNilCheckLinks: %+v", nlTopKnown)
+	}
+	nlRealCheck := flowState{reachable: true}
+	nlRealCheck.setTrueNilLinkSet(vOk, bit0)
+	nlRealCheck.setTrueNilCheckLinkSet(vOk, bit0)
+	nlTopReal := meetFlowState(nlTop, nlRealCheck)
+	if !nlTopReal.trueNilLinks[vOk].has(0) || !nlTopReal.trueNilCheckLinks[vOk].has(0) {
+		t.Fatalf("TOP + real comparison meet must preserve trueNilCheckLinks: %+v", nlTopReal)
 	}
 
 	// Verify revokeAndMarkKnownNil handles err/ok links monotonically whether
@@ -1023,15 +1045,17 @@ func TestFlowStateLattice(t *testing.T) {
 	infS.addOkLink(vOk, 0)
 	infS.addProvenOkLink(vOk, 0)
 	infS.setTrueNilLinkSet(vOk, bit0)
+	infS.setTrueNilCheckLinkSet(vOk, bit0)
 	infS.setInfeasibleTrueBool(vOk)
-	if len(infS.okLinks) != 0 || len(infS.provenOkLinks) != 0 || len(infS.trueNilLinks) != 0 {
+	if len(infS.okLinks) != 0 || len(infS.provenOkLinks) != 0 || len(infS.trueNilLinks) != 0 || len(infS.trueNilCheckLinks) != 0 {
 		t.Fatalf("setInfeasibleTrueBool must clear redundant true-outcome links: %+v", infS)
 	}
 	infS.addFalseOkLink(vOk2, 1)
 	infS.addProvenFalseOkLink(vOk2, 1)
 	infS.setFalseNilLinkSet(vOk2, bit1)
+	infS.setFalseNilCheckLinkSet(vOk2, bit1)
 	infS.setInfeasibleFalseBool(vOk2)
-	if len(infS.falseOkLinks) != 0 || len(infS.provenFalseOkLinks) != 0 || len(infS.falseNilLinks) != 0 {
+	if len(infS.falseOkLinks) != 0 || len(infS.provenFalseOkLinks) != 0 || len(infS.falseNilLinks) != 0 || len(infS.falseNilCheckLinks) != 0 {
 		t.Fatalf("setInfeasibleFalseBool must clear redundant false-outcome links: %+v", infS)
 	}
 	if objSetsEqual(map[types.Object]struct{}{vOk: {}}, map[types.Object]struct{}{vOk2: {}}) {
@@ -1171,13 +1195,13 @@ func TestFlowStateLattice(t *testing.T) {
 		if _, inf := in.infeasibleTrueBools[obj]; inf {
 			tS = flowState{}
 		} else {
-			tS.applyNilLinks(tS.trueNilLinks, obj, true, false)
+			tS.applyNilLinks(tS.trueNilLinks, tS.trueNilCheckLinks, obj, true, false)
 			tS.promoteOkLink(obj, true)
 		}
 		if _, inf := in.infeasibleFalseBools[obj]; inf {
 			fS = flowState{}
 		} else {
-			fS.applyNilLinks(fS.falseNilLinks, obj, true, false)
+			fS.applyNilLinks(fS.falseNilLinks, fS.falseNilCheckLinks, obj, true, false)
 			fS.promoteFalseOkLink(obj, true)
 		}
 		return tS, fS
@@ -1379,6 +1403,8 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"provenFalseOkLinks":   "enclosingKillSummary never carries provenFalseOkLinks into nested FuncLits",
 		"trueNilLinks":         "enclosingKillSummary never carries trueNilLinks into nested FuncLits",
 		"falseNilLinks":        "enclosingKillSummary never carries falseNilLinks into nested FuncLits",
+		"trueNilCheckLinks":    "enclosingKillSummary never carries trueNilCheckLinks into nested FuncLits",
+		"falseNilCheckLinks":   "enclosingKillSummary never carries falseNilCheckLinks into nested FuncLits",
 		"infeasibleTrueBools":  "enclosingKillSummary never carries infeasibleTrueBools into nested FuncLits",
 		"infeasibleFalseBools": "enclosingKillSummary never carries infeasibleFalseBools into nested FuncLits",
 		"errorsAsRestores":     "enclosingKillSummary never carries errors.As restore links into nested FuncLits",
@@ -1793,6 +1819,62 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseNilLinks[vOk].has(id) || got.falseNilLinks[vOk].has(0) {
 					t.Fatalf("adoptIIFEExitState falseNilLinks = %+v, want bit %d only", got.falseNilLinks, id)
+				}
+			},
+		},
+		"trueNilCheckLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.trueNilCheckLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.trueNilCheckLinks[vOk]
+				bs.set(hiBitB)
+				s.trueNilCheckLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, trueNilCheckLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				b := flowState{reachable: true, trueNilCheckLinks: map[types.Object]bitSet{vOk: makeHiSet(1)}}
+				m := meetFlowState(a, b)
+				if !m.trueNilCheckLinks[vOk].has(0) || !m.trueNilCheckLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState trueNilCheckLinks = %+v, want {0,1}", m.trueNilCheckLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.trueNilCheckLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.trueNilCheckLinks[vOk].has(id) {
+					t.Fatalf("remapStateToSub trueNilCheckLinks = %+v, want bit %d", got.trueNilCheckLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.trueNilCheckLinks[vOk].has(id) || got.trueNilCheckLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState trueNilCheckLinks = %+v, want bit %d only", got.trueNilCheckLinks, id)
+				}
+			},
+		},
+		"falseNilCheckLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.falseNilCheckLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.falseNilCheckLinks[vOk]
+				bs.set(hiBitB)
+				s.falseNilCheckLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, falseNilCheckLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				b := flowState{reachable: true, falseNilCheckLinks: map[types.Object]bitSet{vOk: makeHiSet(1)}}
+				m := meetFlowState(a, b)
+				if !m.falseNilCheckLinks[vOk].has(0) || !m.falseNilCheckLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState falseNilCheckLinks = %+v, want {0,1}", m.falseNilCheckLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.falseNilCheckLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseNilCheckLinks[vOk].has(id) {
+					t.Fatalf("remapStateToSub falseNilCheckLinks = %+v, want bit %d", got.falseNilCheckLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseNilCheckLinks[vOk].has(id) || got.falseNilCheckLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState falseNilCheckLinks = %+v, want bit %d only", got.falseNilCheckLinks, id)
 				}
 			},
 		},

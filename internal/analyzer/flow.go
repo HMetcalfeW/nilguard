@@ -54,6 +54,7 @@ type funcFlow struct {
 	switchTagEscapedTargets        map[ast.Expr]bitSet
 	selectComms                    map[ast.Stmt]bool
 	rangeKeyVal                    map[ast.Expr]bool
+	rangeOverFuncStmts             []*ast.RangeStmt
 	guaranteedForStmts             map[*ast.ForStmt]bool
 	guaranteedRangeStmts           map[*ast.RangeStmt]bool
 	directFuncLits                 []*ast.FuncLit
@@ -80,13 +81,14 @@ type funcFlow struct {
 	enclosingForChildren  *enclosingKillSummary
 
 	// CFG loop metadata and nesting depth.
-	iifeDepth      int
-	preds          [][]*cfg.Block
-	rpoPos         []int
-	dom            []bitSet
-	loopHeaders    []int32
-	loopReassigned []bitSet
-	loopBodyBlocks []bitSet
+	iifeDepth       int
+	preds           [][]*cfg.Block
+	rpoPos          []int
+	dom             []bitSet
+	loopHeaders     []int32
+	loopReassigned  []bitSet
+	loopBodyBlocks  []bitSet
+	blockRangeFuncs [][]*ast.RangeStmt
 
 	// Lazy read-through memo caches (safe across repeated evalCtx passes).
 	closureTypeCache     map[types.Type]bool
@@ -304,6 +306,12 @@ func newFuncFlow(
 	}
 }
 
+const maxInlineIIFEDepth = 4
+
+func (f *funcFlow) canInlineIIFE() bool {
+	return f.iifeDepth < maxInlineIIFEDepth
+}
+
 func (f *funcFlow) newChildFuncFlow() *funcFlow {
 	sub := newFuncFlow(f.pass, f.info, f.cfg, f.noLint, f.fileIndex, f.inCgoFile, f.typeCaches)
 	sub.iifeDepth = f.iifeDepth + 1
@@ -418,6 +426,7 @@ func checkFuncWithCache(
 	}
 
 	rpo := f.computeRPO(g)
+	f.buildRangeOverFuncBlocks(g)
 	if len(f.hasNilCheck) > 0 || f.hasPtrCompare || len(f.directFuncLits) > 0 {
 		f.preds = f.buildPredecessors(g, rpo)
 		f.buildLoopReassigned(g, rpo)
@@ -434,7 +443,7 @@ func checkFuncWithCache(
 		}
 		_ = f.transferBlock(blk, in, emitEC)
 	}
-	if f.iifeDepth < 4 {
+	if f.canInlineIIFE() {
 		for _, child := range f.directFuncLits {
 			if f.syncIIFELits[child] {
 				if _, seen := emitter.handledIIFEs[child]; !seen {
@@ -697,7 +706,7 @@ func (f *funcFlow) collectBlockWrittenVars(blk *cfg.Block) bitSet {
 					for _, arg := range x.Args {
 						walkSyncIIFE(arg, depth, false)
 					}
-					if f.syncIIFELits[lit] && lit.Body != nil && depth < 4 {
+					if f.syncIIFELits[lit] && lit.Body != nil && depth < maxInlineIIFEDepth {
 						walkSyncIIFE(lit.Body, depth+1, true)
 					}
 					return false
@@ -1030,6 +1039,99 @@ func (f *funcFlow) classifyBranch(blk *cfg.Block) blockBranchKind {
 	return branchNone
 }
 
+// buildRangeOverFuncBlocks precomputes, for every CFG block inside one or more
+// range-over-func loop bodies, the enclosing *ast.RangeStmt stack ordered
+// innermost-to-outermost so non-local exits (labeled break/continue, goto,
+// return, and panic) apply iterator post-yield exit effects in exact Go order.
+func (f *funcFlow) buildRangeOverFuncBlocks(g *cfg.CFG) {
+	if len(f.rangeOverFuncStmts) == 0 || g == nil || len(g.Blocks) == 0 {
+		return
+	}
+	stmtEnclosing := make(map[ast.Stmt][]*ast.RangeStmt)
+	for i := len(f.rangeOverFuncStmts) - 1; i >= 0; i-- {
+		rs := f.rangeOverFuncStmts[i]
+		if rs.Body == nil {
+			continue
+		}
+		ast.Inspect(rs.Body, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if lit, ok := n.(*ast.FuncLit); ok {
+				return f.inCgoFile && isCgoSynthesizedFuncLit(lit)
+			}
+			if st, ok := n.(ast.Stmt); ok {
+				stmtEnclosing[st] = append(stmtEnclosing[st], rs)
+			}
+			return true
+		})
+	}
+	blockFuncs := make([][]*ast.RangeStmt, len(g.Blocks))
+	for _, blk := range g.Blocks {
+		if blk.Stmt == nil {
+			continue
+		}
+		if blk.Kind == cfg.KindRangeBody {
+			if rs, ok := blk.Stmt.(*ast.RangeStmt); ok && f.isRangeOverFunc(rs) {
+				outer := stmtEnclosing[rs]
+				stack := make([]*ast.RangeStmt, 0, 1+len(outer))
+				stack = append(stack, rs)
+				stack = append(stack, outer...)
+				blockFuncs[blk.Index] = stack
+				continue
+			}
+		}
+		if stack := stmtEnclosing[blk.Stmt]; len(stack) > 0 {
+			blockFuncs[blk.Index] = stack
+		}
+	}
+	f.blockRangeFuncs = blockFuncs
+}
+
+func (f *funcFlow) applyRangeOverFuncEffect(rs *ast.RangeStmt, state *flowState, ec *evalCtx) {
+	if rs == nil || !state.reachable {
+		return
+	}
+	f.applyInvokedTaint(f.exprTaint(rs.X, *state), state, ec, nil)
+	f.clearEscapedKnownNil(state, ec)
+}
+
+func (f *funcFlow) exitedRangeOverFuncs(src, dst *cfg.Block) []*ast.RangeStmt {
+	if src == nil || int(src.Index) >= len(f.blockRangeFuncs) {
+		return nil
+	}
+	srcFuncs := f.blockRangeFuncs[src.Index]
+	if len(srcFuncs) == 0 {
+		return nil
+	}
+	var dstFuncs []*ast.RangeStmt
+	if dst != nil && int(dst.Index) < len(f.blockRangeFuncs) {
+		dstFuncs = f.blockRangeFuncs[dst.Index]
+	}
+	var exited []*ast.RangeStmt
+	for _, rs := range srcFuncs {
+		if slices.Contains(dstFuncs, rs) {
+			continue
+		}
+		// Normal continuation (KindRangeLoop) and local break (KindRangeDone)
+		// already apply rs's iterator effects in applyBlockEntry.
+		if dst != nil && dst.Stmt == rs && (dst.Kind == cfg.KindRangeLoop || dst.Kind == cfg.KindRangeDone) {
+			continue
+		}
+		exited = append(exited, rs)
+	}
+	return exited
+}
+
+func (f *funcFlow) applyBlockRangeOverFuncExits(blk *cfg.Block, state *flowState, ec *evalCtx) {
+	if blk == nil || !state.reachable || int(blk.Index) >= len(f.blockRangeFuncs) {
+		return
+	}
+	for _, rs := range f.blockRangeFuncs[blk.Index] {
+		f.applyRangeOverFuncEffect(rs, state, ec)
+	}
+}
+
 // applyBlockEntry handles CFG entry semantics that go/cfg does not represent
 // as normal statements: killing range loop variables on KindRangeBody entry
 // (preventing back-edge leakage) and binding select receive LHS on
@@ -1039,8 +1141,7 @@ func (f *funcFlow) applyBlockEntry(blk *cfg.Block, state *flowState, ec *evalCtx
 	case cfg.KindRangeLoop, cfg.KindRangeDone:
 		if rs, ok := blk.Stmt.(*ast.RangeStmt); ok {
 			if f.isRangeOverFunc(rs) {
-				f.applyInvokedTaint(f.exprTaint(rs.X, *state), state, ec, nil)
-				f.clearEscapedKnownNil(state, ec)
+				f.applyRangeOverFuncEffect(rs, state, ec)
 			} else if f.isRangeOverChan(rs) {
 				f.clearEscapedKnownNil(state, ec)
 			}
@@ -1210,6 +1311,17 @@ func (f *funcFlow) dispatchEdges(blk *cfg.Block, kind blockBranchKind, state flo
 			out[i] = state.clone()
 		}
 	}
+	if len(f.blockRangeFuncs) > 0 {
+		for i, succ := range blk.Succs {
+			if !out[i].reachable {
+				continue
+			}
+			target := f.resolveEdgeTarget(blk, succ)
+			for _, rs := range f.exitedRangeOverFuncs(blk, target) {
+				f.applyRangeOverFuncEffect(rs, &out[i], ec)
+			}
+		}
+	}
 	return out
 }
 
@@ -1242,10 +1354,16 @@ func (f *funcFlow) transferNode(n ast.Node, in flowState, ec *evalCtx) flowState
 		if len(s.Results) > 0 {
 			if lhs := namedResultExprs(f.funcType); len(lhs) > 0 {
 				f.transferAssignValues(lhs, s.Results, &out, ec)
+				if ec != nil {
+					f.applyBlockRangeOverFuncExits(ec.curBlock, &out, ec)
+				}
 				return out
 			}
 		}
 		f.evalUnsequencedExprs(s.Results, &out, ec, nil)
+		if ec != nil {
+			f.applyBlockRangeOverFuncExits(ec.curBlock, &out, ec)
+		}
 		return out
 	case *ast.SendStmt:
 		out := in.clone()
@@ -1441,22 +1559,29 @@ func (f *funcFlow) isRefinableBoolAssignSlot(lhs, rhs ast.Expr) bool {
 	return ok
 }
 
+type rhsSlot struct {
+	effects            map[types.Object]bool
+	boolFacts          boolOutcomeFacts
+	boolPreSlot        flowState
+	hasBoolOutcome     bool
+	errorsAsRestore    errorsAsRestore
+	hasErrorsAsRestore bool
+	boolInPhase1       bool
+	boolLHSEscaped     bool
+}
+
+func (f *funcFlow) evalBoolAssignRHSSlot(r ast.Expr, out *flowState, ec *evalCtx, slot *rhsSlot, lhsEscaped bool) {
+	facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot.effects, lhsEscaped)
+	slot.boolFacts = facts
+	slot.boolPreSlot = preSlot
+	slot.hasBoolOutcome = true
+	slot.errorsAsRestore = eaRestore
+	slot.hasErrorsAsRestore = hasRestore
+}
+
 func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec *evalCtx) {
 	lhsEffects := make(map[types.Object]bool)
-	rhsEffects := make([]map[types.Object]bool, len(rhs))
-
-	var boolOutcomes []boolOutcomeFacts
-	var boolPreSlots []flowState
-	var hasBoolOutcome []bool
-	var eaRestores []errorsAsRestore
-	var hasEARestore []bool
-	if len(lhs) == len(rhs) {
-		boolOutcomes = make([]boolOutcomeFacts, len(rhs))
-		boolPreSlots = make([]flowState, len(rhs))
-		hasBoolOutcome = make([]bool, len(rhs))
-		eaRestores = make([]errorsAsRestore, len(rhs))
-		hasEARestore = make([]bool, len(rhs))
-	}
+	slots := make([]rhsSlot, len(rhs))
 
 	evalLHS := func() {
 		for _, l := range lhs {
@@ -1471,20 +1596,15 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 			if !out.reachable {
 				return
 			}
-			slot := make(map[types.Object]bool)
-			rhsEffects[i] = slot
+			slot := &slots[i]
+			slot.effects = make(map[types.Object]bool)
 			if len(lhs) == len(rhs) {
 				if lhsObj, ok := f.refinableBoolAssignObj(lhs[i], r); ok {
-					facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot, f.escapedBoolObjs[lhsObj])
-					boolOutcomes[i] = facts
-					boolPreSlots[i] = preSlot
-					hasBoolOutcome[i] = true
-					eaRestores[i] = eaRestore
-					hasEARestore[i] = hasRestore
+					f.evalBoolAssignRHSSlot(r, out, ec, slot, f.escapedBoolObjs[lhsObj])
 					continue
 				}
 			}
-			f.evalExpr(r, out, ec, slot)
+			f.evalExpr(r, out, ec, slot.effects)
 		}
 	}
 
@@ -1503,7 +1623,7 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 		evalRHS()
 		evalLHS()
 	} else {
-		f.evalAssignOperandsPhased(lhs, rhs, out, ec, lhsEffects, rhsEffects, boolOutcomes, boolPreSlots, hasBoolOutcome, eaRestores, hasEARestore)
+		f.evalAssignOperandsPhased(lhs, rhs, out, ec, lhsEffects, slots)
 	}
 	if !out.reachable {
 		return
@@ -1513,8 +1633,8 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 	for obj := range lhsEffects {
 		allEffects[obj] = true
 	}
-	for _, slot := range rhsEffects {
-		for obj := range slot {
+	for i := range slots {
+		for obj := range slots[i].effects {
 			allEffects[obj] = true
 		}
 	}
@@ -1571,8 +1691,11 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 	if len(rhs) == 0 {
 		for _, l := range lhs {
 			if id := baseIdentOf(l); id != nil && id.Name != "_" {
-				if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok {
+				obj := f.info.ObjectOf(id)
+				if pid, ok := f.paths.lookupVar(obj); ok {
 					out.knownNil.set(pid)
+				} else if v, ok := obj.(*types.Var); ok && isBoolType(v.Type()) && !f.escapedBoolObjs[v] {
+					out.setInfeasibleTrueBool(v)
 				}
 			}
 		}
@@ -1587,16 +1710,11 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 				preAssign:            preAssign,
 				lhsKilled:            lhsKilled,
 				lhsEffects:           lhsEffects,
-				rhsEffects:           rhsEffects,
+				rhsSlots:             slots,
 				allEffects:           allEffects,
 				clearedPrefixes:      clearedPrefixes,
 				slot:                 i,
 				rhsSnap:              rhsSnaps[i],
-				hasBoolOutcome:       hasBoolOutcome[i],
-				boolFacts:            boolOutcomes[i],
-				boolPreSlot:          boolPreSlots[i],
-				hasErrorsAsRestore:   hasEARestore[i],
-				errorsAsRestore:      eaRestores[i],
 				siblingHasCallOrRecv: siblingHasCallOrRecv,
 			}, out, ec)
 		}
@@ -1661,6 +1779,9 @@ func (f *funcFlow) evalBoolAssignRHS(
 
 	tState, fState := f.cond(r, *out, ec, slot)
 	facts := diffBoolOutcomeFacts(preSlot, tState, fState, lhsEscaped)
+	refineNilCheckOutcomeFacts(preSlot, &facts, ec, func(base flowState, pureEC *evalCtx) (flowState, flowState) {
+		return f.cond(r, base, pureEC, nil)
+	})
 	mergePolicyStrippedSoftFacts(preSlot, &facts, ec, lhsEscaped, func(base flowState, pureEC *evalCtx) (flowState, flowState) {
 		return f.cond(r, base, pureEC, nil)
 	})
@@ -1669,10 +1790,12 @@ func (f *funcFlow) evalBoolAssignRHS(
 	f.restoreUnmutatedPostReportNonNil(preSlot, out, slot)
 	if hasCopied {
 		// Preserve errorsAsRestore semantics on bool copy/negation without
-		// leaking silent knownNil into trueNilLinks/falseNilLinks (which set
-		// priorNilCheck) or fabricating postReportNonNil on the unchecked out state.
+		// leaking silent knownNil into trueNilLinks/falseNilLinks (or check
+		// links) or fabricating postReportNonNil on the unchecked out state.
 		facts.trueNil.clear(copiedRestore.target)
 		facts.falseNil.clear(copiedRestore.target)
+		facts.trueNilCheck.clear(copiedRestore.target)
+		facts.falseNilCheck.clear(copiedRestore.target)
 		facts.okProven.clear(copiedRestore.target)
 		facts.falseProven.clear(copiedRestore.target)
 		if !preSlot.postReportNonNil.has(copiedRestore.target) {
@@ -1687,22 +1810,14 @@ func (f *funcFlow) evalAssignOperandsPhased(
 	out *flowState,
 	ec *evalCtx,
 	lhsEffects map[types.Object]bool,
-	rhsEffects []map[types.Object]bool,
-	boolOutcomes []boolOutcomeFacts,
-	boolPreSlots []flowState,
-	hasBoolOutcome []bool,
-	eaRestores []errorsAsRestore,
-	hasEARestore []bool,
+	slots []rhsSlot,
 ) {
-	boolInPhase1 := make([]bool, len(rhs))
-	var boolLHSEscaped []bool
 	if len(lhs) == len(rhs) {
-		boolLHSEscaped = make([]bool, len(rhs))
 		for i, r := range rhs {
 			if lhsObj, ok := f.refinableBoolAssignObj(lhs[i], r); ok {
-				boolLHSEscaped[i] = f.escapedBoolObjs[lhsObj]
+				slots[i].boolLHSEscaped = f.escapedBoolObjs[lhsObj]
 				if f.isSequencedCondExpr(r) {
-					boolInPhase1[i] = true
+					slots[i].boolInPhase1 = true
 				}
 			}
 		}
@@ -1720,17 +1835,12 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			if !out.reachable {
 				return
 			}
-			slot := make(map[types.Object]bool)
-			rhsEffects[i] = slot
-			if boolInPhase1[i] {
-				facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot, boolLHSEscaped[i])
-				boolOutcomes[i] = facts
-				boolPreSlots[i] = preSlot
-				hasBoolOutcome[i] = true
-				eaRestores[i] = eaRestore
-				hasEARestore[i] = hasRestore
+			slot := &slots[i]
+			slot.effects = make(map[types.Object]bool)
+			if slot.boolInPhase1 {
+				f.evalBoolAssignRHSSlot(r, out, ec, slot, slot.boolLHSEscaped)
 			} else {
-				f.evalSequencedOps(r, out, ec, slot)
+				f.evalSequencedOps(r, out, ec, slot.effects)
 			}
 		}
 	}, func() {
@@ -1739,36 +1849,34 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			if !out.reachable {
 				return
 			}
-			if boolInPhase1[i] {
+			slot := &slots[i]
+			if slot.boolInPhase1 {
 				continue
 			}
-			slot := rhsEffects[i]
 			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
 				if !f.exprHasSequencedOp(r) {
-					facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot, boolLHSEscaped[i])
-					boolOutcomes[i] = facts
-					boolPreSlots[i] = preSlot
-					hasBoolOutcome[i] = true
-					eaRestores[i] = eaRestore
-					hasEARestore[i] = hasRestore
+					f.evalBoolAssignRHSSlot(r, out, ec, slot, slot.boolLHSEscaped)
 				} else {
-					f.evalRemainingOps(r, out, ec, slot)
+					f.evalRemainingOps(r, out, ec, slot.effects)
 					if out.reachable {
 						if bin, ok := unwrapParen(r).(*ast.BinaryExpr); ok && (bin.Op == token.EQL || bin.Op == token.NEQ) {
 							preSlot := out.clone()
 							tState, fState := f.condEq(bin.X, bin.Y, bin.Op, *out, ec)
-							facts := diffBoolOutcomeFacts(preSlot, tState, fState, boolLHSEscaped[i])
-							mergePolicyStrippedSoftFacts(preSlot, &facts, ec, boolLHSEscaped[i], func(base flowState, pureEC *evalCtx) (flowState, flowState) {
+							facts := diffBoolOutcomeFacts(preSlot, tState, fState, slot.boolLHSEscaped)
+							refineNilCheckOutcomeFacts(preSlot, &facts, ec, func(base flowState, pureEC *evalCtx) (flowState, flowState) {
 								return f.condEq(bin.X, bin.Y, bin.Op, base, pureEC)
 							})
-							boolOutcomes[i] = facts
-							boolPreSlots[i] = preSlot
-							hasBoolOutcome[i] = true
+							mergePolicyStrippedSoftFacts(preSlot, &facts, ec, slot.boolLHSEscaped, func(base flowState, pureEC *evalCtx) (flowState, flowState) {
+								return f.condEq(bin.X, bin.Y, bin.Op, base, pureEC)
+							})
+							slot.boolFacts = facts
+							slot.boolPreSlot = preSlot
+							slot.hasBoolOutcome = true
 						}
 					}
 				}
 			} else {
-				f.evalRemainingOps(r, out, ec, slot)
+				f.evalRemainingOps(r, out, ec, slot.effects)
 			}
 		}
 		for _, l := range lhs {
@@ -1786,16 +1894,11 @@ type singleAssignInput struct {
 	preAssign            flowState
 	lhsKilled            map[types.Object]bool
 	lhsEffects           map[types.Object]bool
-	rhsEffects           []map[types.Object]bool
+	rhsSlots             []rhsSlot
 	allEffects           map[types.Object]bool
 	clearedPrefixes      []holderKey
 	slot                 int
 	rhsSnap              holderSubtree
-	hasBoolOutcome       bool
-	boolFacts            boolOutcomeFacts
-	boolPreSlot          flowState
-	hasErrorsAsRestore   bool
-	errorsAsRestore      errorsAsRestore
 	siblingHasCallOrRecv bool
 }
 
@@ -1827,12 +1930,14 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 		return
 	}
 
+	curSlot := &in.rhsSlots[in.slot]
+
 	// Differential ok-link, falseOk-link, and nil-link transfer: only link facts
 	// that actually distinguish the true/false outcomes (not already-invariant
 	// facts that hold on both branches), tracking proven vs policy-trusted links
 	// and nil-edge revocations separately.
-	if in.hasBoolOutcome {
-		facts := in.boolFacts
+	if curSlot.hasBoolOutcome {
+		facts := curSlot.boolFacts
 		clearDirect := func(objs map[types.Object]bool) {
 			f.clearObjectsFromBitSet(&facts.okNonNil, objs)
 			f.clearObjectsFromBitSet(&facts.okProven, objs)
@@ -1840,6 +1945,8 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 			f.clearObjectsFromBitSet(&facts.falseProven, objs)
 			f.clearObjectsFromBitSet(&facts.trueNil, objs)
 			f.clearObjectsFromBitSet(&facts.falseNil, objs)
+			f.clearObjectsFromBitSet(&facts.trueNilCheck, objs)
+			f.clearObjectsFromBitSet(&facts.falseNilCheck, objs)
 		}
 		clearWithLinks := func(objs map[types.Object]bool) {
 			clearDirect(objs)
@@ -1851,23 +1958,25 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 					facts.falseProven.andNot(bs)
 					facts.trueNil.andNot(bs)
 					facts.falseNil.andNot(bs)
+					facts.trueNilCheck.andNot(bs)
+					facts.falseNilCheck.andNot(bs)
 				}
 			}
 			for obj := range objs {
-				clearMap(in.boolPreSlot.errLinks, obj)
-				clearMap(in.boolPreSlot.okLinks, obj)
-				clearMap(in.boolPreSlot.falseOkLinks, obj)
-				clearMap(in.boolPreSlot.provenOkLinks, obj)
-				clearMap(in.boolPreSlot.provenFalseOkLinks, obj)
-				clearMap(in.boolPreSlot.trueNilLinks, obj)
-				clearMap(in.boolPreSlot.falseNilLinks, obj)
+				clearMap(curSlot.boolPreSlot.errLinks, obj)
+				clearMap(curSlot.boolPreSlot.okLinks, obj)
+				clearMap(curSlot.boolPreSlot.falseOkLinks, obj)
+				clearMap(curSlot.boolPreSlot.provenOkLinks, obj)
+				clearMap(curSlot.boolPreSlot.provenFalseOkLinks, obj)
+				clearMap(curSlot.boolPreSlot.trueNilLinks, obj)
+				clearMap(curSlot.boolPreSlot.falseNilLinks, obj)
 			}
 		}
 		clearDirect(in.lhsKilled)
 		clearWithLinks(in.lhsEffects)
-		for j, taken := range in.rhsEffects {
+		for j := range in.rhsSlots {
 			if j != in.slot {
-				clearWithLinks(taken)
+				clearWithLinks(in.rhsSlots[j].effects)
 			}
 		}
 		if in.siblingHasCallOrRecv {
@@ -1878,6 +1987,8 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				facts.falseProven = bitSet{}
 				facts.trueNil = bitSet{}
 				facts.falseNil = bitSet{}
+				facts.trueNilCheck = bitSet{}
+				facts.falseNilCheck = bitSet{}
 			} else {
 				if !f.escapedProvenDemoteTargets.isEmpty() {
 					demote := facts.okProven.clone()
@@ -1893,6 +2004,8 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() {
 					facts.trueNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
 					facts.falseNil.andNot(f.pkgAndAddrTakenKnownNilTargets)
+					facts.trueNilCheck.andNot(f.pkgAndAddrTakenKnownNilTargets)
+					facts.falseNilCheck.andNot(f.pkgAndAddrTakenKnownNilTargets)
 				}
 			}
 		}
@@ -1908,8 +2021,8 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 			}
 			hasSiblingMut := len(in.lhsEffects) > 0
 			if !hasSiblingMut {
-				for j, taken := range in.rhsEffects {
-					if j != in.slot && len(taken) > 0 {
+				for j := range in.rhsSlots {
+					if j != in.slot && len(in.rhsSlots[j].effects) > 0 {
 						hasSiblingMut = true
 						break
 					}
@@ -1918,9 +2031,9 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 			if hasSiblingMut {
 				refs := f.collectReferencedVars(in.rhs)
 				clearInfeasibleIfMutated(in.lhsEffects, refs)
-				for j, taken := range in.rhsEffects {
+				for j := range in.rhsSlots {
 					if j != in.slot && (facts.infeasibleTrue || facts.infeasibleFalse) {
-						clearInfeasibleIfMutated(taken, refs)
+						clearInfeasibleIfMutated(in.rhsSlots[j].effects, refs)
 					}
 				}
 			}
@@ -1930,6 +2043,7 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 		} else {
 			if !ec.hardOnly {
 				out.setOkLinkSet(lhsObj, facts.okNonNil)
+				out.setTrueNilCheckLinkSet(lhsObj, facts.trueNilCheck)
 			}
 			out.setProvenOkLinkSet(lhsObj, facts.okProven)
 			out.setTrueNilLinkSet(lhsObj, facts.trueNil)
@@ -1939,18 +2053,19 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 		} else {
 			if !ec.hardOnly {
 				out.setFalseOkLinkSet(lhsObj, facts.falseNonNil)
+				out.setFalseNilCheckLinkSet(lhsObj, facts.falseNilCheck)
 			}
 			out.setProvenFalseOkLinkSet(lhsObj, facts.falseProven)
 			out.setFalseNilLinkSet(lhsObj, facts.falseNil)
 		}
 	}
-	if in.hasErrorsAsRestore {
-		r := in.errorsAsRestore
+	if curSlot.hasErrorsAsRestore {
+		r := curSlot.errorsAsRestore
 		targetObj := f.paths.objOf(r.target)
 		invalid := targetObj == nil || in.lhsKilled[targetObj] || in.lhsEffects[targetObj]
 		if !invalid {
-			for j, taken := range in.rhsEffects {
-				if j != in.slot && taken[targetObj] {
+			for j := range in.rhsSlots {
+				if j != in.slot && in.rhsSlots[j].effects[targetObj] {
 					invalid = true
 					break
 				}
@@ -1988,8 +2103,42 @@ type boolOutcomeFacts struct {
 	falseProven     bitSet
 	trueNil         bitSet
 	falseNil        bitSet
+	trueNilCheck    bitSet
+	falseNilCheck   bitSet
 	infeasibleTrue  bool
 	infeasibleFalse bool
+}
+
+// refineNilCheckOutcomeFacts strips pre-existing priorNilCheck bits that did
+// not arise from a genuine nil comparison inside the boolean RHS itself (e.g.
+// copying a plain-assignment knownNil flag when the pointer happened to have
+// an earlier priorNilCheck before reassignment), keeping nil-check provenance
+// exact and monotone in Phase 1b.
+func refineNilCheckOutcomeFacts(
+	preSlot flowState,
+	facts *boolOutcomeFacts,
+	ec *evalCtx,
+	evalCond func(flowState, *evalCtx) (flowState, flowState),
+) {
+	if (ec != nil && (ec.hardOnly || ec.suppressPriorNilCheck)) || preSlot.priorNilCheck.isEmpty() {
+		return
+	}
+	if !facts.trueNilCheck.intersects(preSlot.priorNilCheck) && !facts.falseNilCheck.intersects(preSlot.priorNilCheck) {
+		return
+	}
+	baseNoPrior := preSlot.clone()
+	baseNoPrior.priorNilCheck = bitSet{}
+	tNoPrior, fNoPrior := evalCond(baseNoPrior, &evalCtx{})
+	if tNoPrior.reachable {
+		facts.trueNilCheck.intersect(tNoPrior.priorNilCheck)
+	} else {
+		facts.trueNilCheck = bitSet{}
+	}
+	if fNoPrior.reachable {
+		facts.falseNilCheck.intersect(fNoPrior.priorNilCheck)
+	} else {
+		facts.falseNilCheck = bitSet{}
+	}
 }
 
 // mergePolicyStrippedSoftFacts recomputes soft ok/falseOk differentials with
@@ -2034,6 +2183,10 @@ func diffBoolOutcomeFacts(in, t, fState flowState, lhsEscaped bool) boolOutcomeF
 		out.trueNil.andNot(fState.knownNil)
 		out.falseNil = fState.knownNil.clone()
 		out.falseNil.andNot(t.knownNil)
+		out.trueNilCheck = out.trueNil.clone()
+		out.trueNilCheck.intersect(t.priorNilCheck)
+		out.falseNilCheck = out.falseNil.clone()
+		out.falseNilCheck.intersect(fState.priorNilCheck)
 	case t.reachable:
 		out.okNonNil = t.nonNil.clone()
 		out.okNonNil.andNot(in.nonNil)
@@ -2041,6 +2194,8 @@ func diffBoolOutcomeFacts(in, t, fState flowState, lhsEscaped bool) boolOutcomeF
 		out.okProven.andNot(in.provenNonNil())
 		out.trueNil = t.knownNil.clone()
 		out.trueNil.andNot(in.knownNil)
+		out.trueNilCheck = out.trueNil.clone()
+		out.trueNilCheck.intersect(t.priorNilCheck)
 
 		if !lhsEscaped {
 			// False outcome is infeasible: mark the unescaped bool as TOP on
@@ -2058,6 +2213,8 @@ func diffBoolOutcomeFacts(in, t, fState flowState, lhsEscaped bool) boolOutcomeF
 		out.falseProven.andNot(in.provenNonNil())
 		out.falseNil = fState.knownNil.clone()
 		out.falseNil.andNot(in.knownNil)
+		out.falseNilCheck = out.falseNil.clone()
+		out.falseNilCheck.intersect(fState.priorNilCheck)
 
 		if !lhsEscaped {
 			// True outcome is infeasible: mark the unescaped bool as TOP on
@@ -2156,6 +2313,8 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 		copyLinksForVar(in.errLinks, &out.errLinks, srcPID, lhsPID, lhsKilled, allEffects)
 		copyLinksForVar(in.okLinks, &out.okLinks, srcPID, lhsPID, lhsKilled, allEffects)
 		copyLinksForVar(in.falseOkLinks, &out.falseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
+		copyLinksForVar(in.trueNilCheckLinks, &out.trueNilCheckLinks, srcPID, lhsPID, lhsKilled, allEffects)
+		copyLinksForVar(in.falseNilCheckLinks, &out.falseNilCheckLinks, srcPID, lhsPID, lhsKilled, allEffects)
 	}
 	copyLinksForVar(in.provenOkLinks, &out.provenOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
 	copyLinksForVar(in.provenFalseOkLinks, &out.provenFalseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)
@@ -2294,6 +2453,8 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 		clearBitInLinkMap(state.provenFalseOkLinks, pid)
 		clearBitInLinkMap(state.trueNilLinks, pid)
 		clearBitInLinkMap(state.falseNilLinks, pid)
+		clearBitInLinkMap(state.trueNilCheckLinks, pid)
+		clearBitInLinkMap(state.falseNilCheckLinks, pid)
 		clearTargetInErrorsAsRestores(state.errorsAsRestores, pid)
 	}
 	delete(state.errLinks, obj)
@@ -2303,6 +2464,8 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 	delete(state.provenFalseOkLinks, obj)
 	delete(state.trueNilLinks, obj)
 	delete(state.falseNilLinks, obj)
+	delete(state.trueNilCheckLinks, obj)
+	delete(state.falseNilCheckLinks, obj)
 	delete(state.infeasibleTrueBools, obj)
 	delete(state.infeasibleFalseBools, obj)
 	delete(state.errorsAsRestores, obj)
@@ -2356,7 +2519,7 @@ func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowSta
 		f.propagateCopyTaint(call, state)
 		return
 	}
-	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) && f.iifeDepth < 4 {
+	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) && f.canInlineIIFE() {
 		if argMask.isEmpty() {
 			if f.applyDirectIIFE(call, lit, state, ec, recorded) {
 				return
@@ -2396,7 +2559,8 @@ func (f *funcFlow) clearEscapedKnownNil(state *flowState, ec *evalCtx) {
 		state.demoteEscapedProven(f.escapedProvenDemoteTargets, hardOnly)
 	}
 	if !f.pkgAndAddrTakenKnownNilTargets.isEmpty() &&
-		(!state.knownNil.isEmpty() || len(state.trueNilLinks) > 0 || len(state.falseNilLinks) > 0 || len(state.errorsAsRestores) > 0) {
+		(!state.knownNil.isEmpty() || len(state.trueNilLinks) > 0 || len(state.falseNilLinks) > 0 ||
+			len(state.trueNilCheckLinks) > 0 || len(state.falseNilCheckLinks) > 0 || len(state.errorsAsRestores) > 0) {
 		f.pkgAndAddrTakenKnownNilTargets.forEach(func(pid pathID) {
 			state.clearKnownNilOnPossibleNonNilWrite(pid)
 		})

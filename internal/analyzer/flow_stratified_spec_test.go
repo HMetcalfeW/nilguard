@@ -959,6 +959,15 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 	s.addFalseOkLink(vOk, 4)
 	s.addProvenOkLink(vOk, 5)
 	s.addProvenFalseOkLink(vOk, 6)
+	var b5, b6, b56 bitSet
+	b5.set(5)
+	b6.set(6)
+	b56.set(5)
+	b56.set(6)
+	s.setTrueNilLinkSet(vOk, b5)
+	s.setFalseNilLinkSet(vOk, b6)
+	s.setTrueNilCheckLinkSet(vOk, b56)
+	s.setFalseNilCheckLinkSet(vOk, b56)
 	s.setInfeasibleTrueBool(vInfT)
 	s.setInfeasibleFalseBool(vInfF)
 
@@ -970,7 +979,9 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 	if !hp.reachable || !hp.nonNil.has(0) || hp.nonNil.has(1) || !hp.policyTrusted.isEmpty() ||
 		!hp.postReportNonNil.isEmpty() || !hp.knownNil.has(3) || !hp.priorNilCheck.isEmpty() ||
 		!hp.maskedPriorCheck.isEmpty() || len(hp.errLinks) != 0 || len(hp.okLinks) != 0 ||
-		len(hp.falseOkLinks) != 0 || !hp.provenOkLinks[vOk].has(5) || !hp.provenFalseOkLinks[vOk].has(6) {
+		len(hp.falseOkLinks) != 0 || !hp.provenOkLinks[vOk].has(5) || !hp.provenFalseOkLinks[vOk].has(6) ||
+		!hp.trueNilLinks[vOk].has(5) || !hp.falseNilLinks[vOk].has(6) ||
+		len(hp.trueNilCheckLinks) != 0 || len(hp.falseNilCheckLinks) != 0 {
 		t.Fatalf("unexpected hardProjection: %+v", hp)
 	}
 	if _, ok := hp.infeasibleTrueBools[vInfT]; !ok {
@@ -988,21 +999,36 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 	}
 
 	// clampToPhase1a demotes non-frozen nonNil to policyTrusted, pins knownNil,
-	// pins infeasible bool sets, and clears redundant soft ok/falseOk links.
+	// pins infeasible bool sets, clears redundant soft ok/falseOk links, and
+	// restricts trueNilCheckLinks/falseNilCheckLinks to frozen1a nil links.
 	frozen := flowState{reachable: true}
 	frozen.setProvenNonNil(0)
 	frozen.knownNil.set(1)
+	frozen.setTrueNilLinkSet(vOk, b5)
 	frozen.setInfeasibleTrueBool(vInfT)
 	frozen.setInfeasibleFalseBool(vInfF)
 	clamped := s.clone()
 	clamped.setProvenNonNil(7) // not in frozen -> demoted to policyTrusted
 	clamped.addOkLink(vInfT, 7)
 	clamped.addFalseOkLink(vInfF, 7)
+	clamped.setTrueNilCheckLinkSet(vErr, b6)
 	clamped.clampToPhase1a(frozen)
 	if !clamped.isHardProvenNonNil(0) || clamped.nonNil.has(1) || !clamped.knownNil.has(1) ||
 		!clamped.nonNil.has(7) || !clamped.policyTrusted.has(7) ||
 		!clamped.errLinks[vErr].has(4) || !clamped.okLinks[vOk].has(4) || !clamped.falseOkLinks[vOk].has(4) {
 		t.Fatalf("unexpected clampToPhase1a result: %+v", clamped)
+	}
+	if !clamped.trueNilCheckLinks[vOk].has(5) || clamped.trueNilCheckLinks[vOk].has(6) ||
+		len(clamped.trueNilCheckLinks) != 1 || clamped.falseNilCheckLinks != nil {
+		t.Fatalf("clampToPhase1a failed to restrict nil-check links: true=%+v false=%+v", clamped.trueNilCheckLinks, clamped.falseNilCheckLinks)
+	}
+	// Verify restrictLinkMap deletes key when intersection is empty and nils map.
+	var disjoint bitSet
+	disjoint.set(9)
+	emptyRestrict := map[types.Object]bitSet{vOk: disjoint}
+	restrictLinkMap(&emptyRestrict, map[types.Object]bitSet{vOk: b5})
+	if emptyRestrict != nil {
+		t.Fatalf("restrictLinkMap with disjoint bitSets must nil map, got %+v", emptyRestrict)
 	}
 	if _, ok := clamped.infeasibleTrueBools[vInfT]; !ok || len(clamped.okLinks[vInfT].hi) != 0 || clamped.okLinks[vInfT].lo != 0 {
 		t.Fatalf("clampToPhase1a failed to pin infeasibleTrueBools / clear soft okLinks: %+v", clamped)
@@ -3872,4 +3898,384 @@ func item3SyncIIFELoopMaskNegShadowedLocal(n8 *S) {
 `,
 	}
 	runFlowPackageBothModes(t, files, "review12")
+}
+
+func TestFlowReview13FixesAndDeterminism(t *testing.T) {
+	files := map[string]string{
+		"review13/review13.go": `package review13
+
+import "log"
+
+type S struct{ X int }
+type flagBool bool
+
+func lookup() *S          { return nil }
+func def() *S             { return nil }
+func okItem(_ *S) bool    { return true }
+func sideEffect() int     { return 1 }
+func mutateBool(_ *bool)  {}
+
+// --- Fix 1: Nil-link comparison provenance (no false NG004 from TOP-synthesized knownNil links) ---
+
+func item1PlainVarAndFoundLoopStaysNG001(xs []*S) {
+	var best *S
+	found := false
+	for _, x := range xs {
+		if okItem(x) {
+			best = x
+			found = true
+		}
+	}
+	if !found {
+		best = def()
+	}
+	_ = best.X // want "pointer \"best\" is used in this function but never nil-checked"
+}
+
+func item1PlainNilBranchAndFoundStaysNG001(q *S, c bool) {
+	found := false
+	if c {
+		q = nil
+		found = true
+	}
+	if found {
+		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	}
+}
+
+func item1CopiedAndNegatedPlainNilFlagStaysNG001(q1, q2 *S, c bool) {
+	found := false
+	if c {
+		q1 = nil
+		found = true
+	}
+	found2 := found
+	if found2 {
+		_ = q1.X // want "pointer \"q1\" is used in this function but never nil-checked"
+	}
+
+	found3 := false
+	if c {
+		q2 = nil
+		found3 = true
+	}
+	notFound := !found3
+	if !notFound {
+		_ = q2.X // want "pointer \"q2\" is used in this function but never nil-checked"
+	}
+}
+
+func item1IIFEPlainNilFlagStaysNG001(q *S, c bool) {
+	found := false
+	if c {
+		q = nil
+		found = true
+	}
+	func(r *S, k bool) {
+		if k {
+			_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+		}
+	}(q, found)
+}
+
+func item1LoopMaskedPlainNilAfterPriorCheckStaysNG001(p *S, cond func() bool, c bool) {
+	var found2 bool
+	for cond() {
+		if found2 {
+			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		}
+		p = lookup()
+		if p == nil {
+			log.Print()
+		}
+		p = lookup()
+		found := false
+		if c {
+			p = nil
+			found = true
+		}
+		found2 = found
+	}
+}
+
+func item1RealNilComparePositiveControlsNG004(p1, p2, p3, p4, p5, p6 *S, cond func() bool, c bool) {
+	// Direct comparison stored in bool -> NG004.
+	missing1 := p1 == nil
+	if missing1 {
+		_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	}
+
+	// Compound loop comparison with diamond -> NG004.
+	var q *S
+	for cond() {
+		missing2 := p2 == nil && q == nil
+		if c {
+			log.Print()
+		}
+		if missing2 {
+			_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+		}
+		q = lookup()
+	}
+
+	// Loop-carried real comparison across loop-masked priorNilCheck -> NG004.
+	missing3 := false
+	for cond() {
+		if missing3 {
+			_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+		}
+		p3 = lookup()
+		missing3 = p3 == nil
+	}
+
+	// Equality with known-nil local stored in bool -> NG004.
+	var z *S
+	missing4 := p4 == z
+	if missing4 {
+		_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	}
+
+	// Phased sequenced equality with sibling call -> NG004.
+	missing5, _ := (p5 == nil) == (true && true), sideEffect()
+	if missing5 {
+		_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	}
+
+	// Real comparison forwarded through IIFE bool parameter -> NG004.
+	missing6 := p6 == nil
+	func(r *S, k bool) {
+		if k {
+			_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+		}
+	}(p6, missing6)
+}
+
+// --- Fix 2: Range-over-func iterator exit effects on non-local exits ---
+
+func item2LabeledBreakOuter(other *S, register func(func()), extSeq func(func() bool)) {
+	var p *S
+	seq := func(yield func() bool) {
+		yield()
+		p = nil
+	}
+outer:
+	for {
+		for range seq {
+			p = &S{}
+			break outer
+		}
+	}
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Escaped local demotion on break outer: if p2 == nil must NOT be pruned.
+	var p2 *S
+	register(func() { p2 = lookup() })
+outer2:
+	for {
+		for range extSeq {
+			p2 = &S{}
+			break outer2
+		}
+	}
+	if p2 == nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+}
+
+func item2LabeledContinueOuter(cond func() bool, other *S, register func(func()), extSeq func(func() bool)) {
+	p := &S{}
+	seq := func(yield func() bool) {
+		yield()
+		p = nil
+	}
+outer:
+	for cond() {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		for range seq {
+			p = &S{}
+			continue outer
+		}
+	}
+
+	// Escaped local demotion on continue outer -> if p2 == nil not pruned -> NG001 on other.
+	p2 := &S{}
+	register(func() { p2 = lookup() })
+outer2:
+	for cond() {
+		if p2 == nil {
+			_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+		}
+		for range extSeq {
+			p2 = &S{}
+			continue outer2
+		}
+	}
+}
+
+func item2GotoDoneAndIntraBodyControl(other *S) {
+	var p *S
+	seq := func(yield func() bool) {
+		yield()
+		p = nil
+	}
+	for range seq {
+		p = &S{}
+		goto done
+	}
+done:
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Forward nil-check search must stop at non-local range-over-func exit -> NG001 (not NG004).
+	var pFwd *S
+	seqFwd := func(yield func() bool) {
+		yield()
+		pFwd = nil
+	}
+	for range seqFwd {
+		_ = pFwd.X // want "pointer \"pFwd\" is used in this function but never nil-checked"
+		goto afterFwd
+	}
+afterFwd:
+	if pFwd == nil {
+		return
+	}
+
+	// Negative control: intra-body goto stays inside range-over-func -> 0 diagnostics.
+	for range seq {
+		q := &S{}
+		goto inner
+	inner:
+		_ = q.X
+		_ = other
+	}
+}
+
+func item2ReturnInsideIIFEAndNestedRangeFuncs(cond func() bool) {
+	// Return inside IIFE runs range-over-func post-yield exit before IIFE returns.
+	var p *S
+	seq := func(yield func() bool) {
+		yield()
+		p = nil
+	}
+	func() {
+		for range seq {
+			p = &S{}
+			return
+		}
+	}()
+	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+
+	// Nested range-over-func with labeled break outer runs both inner and outer iterator exits.
+	var a, b *S
+	seqOuter := func(yield func() bool) {
+		yield()
+		a = nil
+	}
+	seqInner := func(yield func() bool) {
+		yield()
+		b = nil
+	}
+outerNested:
+	for cond() {
+		for range seqOuter {
+			for range seqInner {
+				a = &S{}
+				b = &S{}
+				break outerNested
+			}
+		}
+	}
+	_ = a.X // want "pointer \"a\" is used in this function but never nil-checked"
+	_ = b.X // want "pointer \"b\" is used in this function but never nil-checked"
+
+	// Nested range-over-func with return inside IIFE (with named result) runs both exits.
+	var c1, c2 *S
+	seq1 := func(yield func() bool) {
+		yield()
+		c1 = nil
+	}
+	seq2 := func(yield func() bool) {
+		yield()
+		c2 = nil
+	}
+	_ = func() (res *S) {
+		for range seq1 {
+			for range seq2 {
+				c1 = &S{}
+				c2 = &S{}
+				return &S{}
+			}
+		}
+		return nil
+	}()
+	_ = c1.X // want "pointer \"c1\" is used in this function but never nil-checked"
+	_ = c2.X // want "pointer \"c2\" is used in this function but never nil-checked"
+
+	// Recovering IIFE with panic inside range-over-func runs iterator defer exit effects.
+	var pr *S
+	seqPanic := func(yield func() bool) {
+		defer func() { pr = nil }()
+		yield()
+	}
+	func() {
+		defer func() { _ = recover() }()
+		for range seqPanic {
+			pr = &S{}
+			panic("boom")
+		}
+	}()
+	_ = pr.X // want "pointer \"pr\" is used in this function but never nil-checked"
+}
+
+// --- Fix 3: Zero-value unescaped var bool seeds infeasibleTrueBools ---
+
+func item3ZeroValueVarBool(p1, p2, p3, p4, q *S, c bool) {
+	// Unescaped var found bool matches found := false -> 0 diagnostics.
+	var found bool
+	if c {
+		p1 = &S{}
+		found = true
+	}
+	if found {
+		_ = p1.X
+	}
+
+	// Named bool type also seeds infeasibleTrueBools -> 0 diagnostics.
+	var namedFound flagBool
+	if c {
+		p2 = &S{}
+		namedFound = true
+	}
+	if namedFound {
+		_ = p2.X
+	}
+
+	// Escaped address-taken var bool must NOT seed infeasibleTrueBools -> NG001.
+	var addrFound bool
+	mutateBool(&addrFound)
+	if addrFound {
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	}
+
+	// Escaped closure-written var bool must NOT seed infeasibleTrueBools -> NG001.
+	var closFound bool
+	flip := func() { closFound = true }
+	flip()
+	if closFound {
+		_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	}
+
+	// Combined Fix 1 + Fix 3: var found bool + plain nil assignment stays NG001 (not NG004).
+	var nilFound bool
+	if c {
+		q = nil
+		nilFound = true
+	}
+	if nilFound {
+		_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review13")
 }

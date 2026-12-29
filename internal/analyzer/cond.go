@@ -284,13 +284,13 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState, ec *evalCtx) (flowStat
 		if _, infeasible := in.infeasibleTrueBools[obj]; infeasible {
 			whenTrue = flowState{}
 		} else {
-			whenTrue.applyNilLinks(whenTrue.trueNilLinks, obj, hardOnly, suppressPrior)
+			whenTrue.applyNilLinks(whenTrue.trueNilLinks, whenTrue.trueNilCheckLinks, obj, hardOnly, suppressPrior)
 			whenTrue.promoteOkLink(obj, hardOnly)
 		}
 		if _, infeasible := in.infeasibleFalseBools[obj]; infeasible {
 			whenFalse = flowState{}
 		} else {
-			whenFalse.applyNilLinks(whenFalse.falseNilLinks, obj, hardOnly, suppressPrior)
+			whenFalse.applyNilLinks(whenFalse.falseNilLinks, whenFalse.falseNilCheckLinks, obj, hardOnly, suppressPrior)
 			whenFalse.promoteFalseOkLink(obj, hardOnly)
 		}
 		if r, ok := in.errorsAsRestores[obj]; ok {
@@ -670,6 +670,8 @@ func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 			clearBitInLinkMap(argState.provenFalseOkLinks, pid)
 			clearBitInLinkMap(argState.trueNilLinks, pid)
 			clearBitInLinkMap(argState.falseNilLinks, pid)
+			clearBitInLinkMap(argState.trueNilCheckLinks, pid)
+			clearBitInLinkMap(argState.falseNilCheckLinks, pid)
 		}
 		delete(argState.errLinks, obj)
 		delete(argState.okLinks, obj)
@@ -678,6 +680,8 @@ func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 		delete(argState.provenFalseOkLinks, obj)
 		delete(argState.trueNilLinks, obj)
 		delete(argState.falseNilLinks, obj)
+		delete(argState.trueNilCheckLinks, obj)
+		delete(argState.falseNilCheckLinks, obj)
 		delete(argState.infeasibleTrueBools, obj)
 		delete(argState.infeasibleFalseBools, obj)
 	}

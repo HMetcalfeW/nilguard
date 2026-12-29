@@ -446,6 +446,8 @@ type flowState struct {
 	provenFalseOkLinks   map[types.Object]bitSet
 	trueNilLinks         map[types.Object]bitSet
 	falseNilLinks        map[types.Object]bitSet
+	trueNilCheckLinks    map[types.Object]bitSet
+	falseNilCheckLinks   map[types.Object]bitSet
 	infeasibleTrueBools  map[types.Object]struct{}
 	infeasibleFalseBools map[types.Object]struct{}
 	errorsAsRestores     map[types.Object]errorsAsRestore
@@ -748,6 +750,8 @@ func (s flowState) clone() flowState {
 		provenFalseOkLinks:   cloneLinkMap(s.provenFalseOkLinks),
 		trueNilLinks:         cloneLinkMap(s.trueNilLinks),
 		falseNilLinks:        cloneLinkMap(s.falseNilLinks),
+		trueNilCheckLinks:    cloneLinkMap(s.trueNilCheckLinks),
+		falseNilCheckLinks:   cloneLinkMap(s.falseNilCheckLinks),
 		infeasibleTrueBools:  cloneObjSet(s.infeasibleTrueBools),
 		infeasibleFalseBools: cloneObjSet(s.infeasibleFalseBools),
 		errorsAsRestores:     cloneErrorsAsRestores(s.errorsAsRestores),
@@ -775,6 +779,8 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.provenFalseOkLinks, other.provenFalseOkLinks) &&
 		linkMapsEqual(s.trueNilLinks, other.trueNilLinks) &&
 		linkMapsEqual(s.falseNilLinks, other.falseNilLinks) &&
+		linkMapsEqual(s.trueNilCheckLinks, other.trueNilCheckLinks) &&
+		linkMapsEqual(s.falseNilCheckLinks, other.falseNilCheckLinks) &&
 		objSetsEqual(s.infeasibleTrueBools, other.infeasibleTrueBools) &&
 		objSetsEqual(s.infeasibleFalseBools, other.infeasibleFalseBools) &&
 		errorsAsRestoresEqual(s.errorsAsRestores, other.errorsAsRestores) &&
@@ -852,6 +858,8 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.provenFalseOkLinks = cloneLinkMap(frozen1a.provenFalseOkLinks)
 	s.trueNilLinks = cloneLinkMap(frozen1a.trueNilLinks)
 	s.falseNilLinks = cloneLinkMap(frozen1a.falseNilLinks)
+	restrictLinkMap(&s.trueNilCheckLinks, frozen1a.trueNilLinks)
+	restrictLinkMap(&s.falseNilCheckLinks, frozen1a.falseNilLinks)
 	s.infeasibleTrueBools = cloneObjSet(frozen1a.infeasibleTrueBools)
 	s.infeasibleFalseBools = cloneObjSet(frozen1a.infeasibleFalseBools)
 	for obj := range s.infeasibleTrueBools {
@@ -929,7 +937,7 @@ func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
 	s.knownNil.set(pid)
 }
 
-func (s *flowState) applyNilLinks(links map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
+func (s *flowState) applyNilLinks(links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
 	if !s.reachable {
 		return
 	}
@@ -938,8 +946,12 @@ func (s *flowState) applyNilLinks(links map[types.Object]bitSet, obj types.Objec
 			*s = flowState{}
 			return
 		}
+		var checkBS bitSet
+		if !hardOnly && !suppressPriorNilCheck {
+			checkBS = checkLinks[obj]
+		}
 		bs.forEach(func(pid pathID) {
-			if !hardOnly && !suppressPriorNilCheck {
+			if checkBS.has(pid) {
 				s.priorNilCheck.set(pid)
 			}
 			s.revokeAndMarkKnownNil(pid)
@@ -1019,6 +1031,7 @@ func demoteProvenLinks(proven, trusted *map[types.Object]bitSet, targets bitSet)
 func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool, hardOnly bool) {
 	if len(s.provenOkLinks) == 0 && len(s.provenFalseOkLinks) == 0 &&
 		len(s.trueNilLinks) == 0 && len(s.falseNilLinks) == 0 &&
+		len(s.trueNilCheckLinks) == 0 && len(s.falseNilCheckLinks) == 0 &&
 		len(s.infeasibleTrueBools) == 0 && len(s.infeasibleFalseBools) == 0 &&
 		len(s.errorsAsRestores) == 0 {
 		return
@@ -1038,6 +1051,8 @@ func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool
 		}
 		delete(s.trueNilLinks, obj)
 		delete(s.falseNilLinks, obj)
+		delete(s.trueNilCheckLinks, obj)
+		delete(s.falseNilCheckLinks, obj)
 		delete(s.infeasibleTrueBools, obj)
 		delete(s.infeasibleFalseBools, obj)
 		if r, ok := s.errorsAsRestores[obj]; ok {
@@ -1083,6 +1098,8 @@ func (s *flowState) demoteOnErrorsAs(pid pathID, hardOnly bool) {
 func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 	clearBitInLinkMap(s.trueNilLinks, pid)
 	clearBitInLinkMap(s.falseNilLinks, pid)
+	clearBitInLinkMap(s.trueNilCheckLinks, pid)
+	clearBitInLinkMap(s.falseNilCheckLinks, pid)
 	clearKnownNilInErrorsAsRestores(&s.errorsAsRestores, pid)
 	if !s.knownNil.has(pid) {
 		return
@@ -1196,6 +1213,14 @@ func (s *flowState) setFalseNilLinkSet(okObj types.Object, bs bitSet) {
 	setBitSetInMap(&s.falseNilLinks, okObj, bs)
 }
 
+func (s *flowState) setTrueNilCheckLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.trueNilCheckLinks, okObj, bs)
+}
+
+func (s *flowState) setFalseNilCheckLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.falseNilCheckLinks, okObj, bs)
+}
+
 func (s *flowState) setInfeasibleTrueBool(okObj types.Object) {
 	if okObj == nil {
 		return
@@ -1207,6 +1232,7 @@ func (s *flowState) setInfeasibleTrueBool(okObj types.Object) {
 	delete(s.okLinks, okObj)
 	delete(s.provenOkLinks, okObj)
 	delete(s.trueNilLinks, okObj)
+	delete(s.trueNilCheckLinks, okObj)
 }
 
 func (s *flowState) setInfeasibleFalseBool(okObj types.Object) {
@@ -1220,6 +1246,7 @@ func (s *flowState) setInfeasibleFalseBool(okObj types.Object) {
 	delete(s.falseOkLinks, okObj)
 	delete(s.provenFalseOkLinks, okObj)
 	delete(s.falseNilLinks, okObj)
+	delete(s.falseNilCheckLinks, okObj)
 }
 
 func (s *flowState) setErrorsAsRestore(okObj types.Object, r errorsAsRestore) {
@@ -1472,6 +1499,8 @@ func meetFlowState(a, b flowState) flowState {
 		provenFalseOkLinks:   meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
 		trueNilLinks:         meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, a.infeasibleTrueBools, b.infeasibleTrueBools),
 		falseNilLinks:        meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil, a.infeasibleFalseBools, b.infeasibleFalseBools),
+		trueNilCheckLinks:    unionLinkMaps(a.trueNilCheckLinks, b.trueNilCheckLinks),
+		falseNilCheckLinks:   unionLinkMaps(a.falseNilCheckLinks, b.falseNilCheckLinks),
 		infeasibleTrueBools:  intersectObjSets(a.infeasibleTrueBools, b.infeasibleTrueBools),
 		infeasibleFalseBools: intersectObjSets(a.infeasibleFalseBools, b.infeasibleFalseBools),
 		errorsAsRestores:     meetErrorsAsRestores(a.errorsAsRestores, b.errorsAsRestores),
@@ -1874,6 +1903,32 @@ func clearBitInLinkMap(m map[types.Object]bitSet, pid pathID) {
 		} else {
 			m[k] = bs
 		}
+	}
+}
+
+func restrictLinkMap(m *map[types.Object]bitSet, bound map[types.Object]bitSet) {
+	if len(*m) == 0 {
+		return
+	}
+	if len(bound) == 0 {
+		*m = nil
+		return
+	}
+	for k, bs := range *m {
+		allowed, ok := bound[k]
+		if !ok {
+			delete(*m, k)
+			continue
+		}
+		bs.intersect(allowed)
+		if bs.isEmpty() {
+			delete(*m, k)
+		} else {
+			(*m)[k] = bs
+		}
+	}
+	if len(*m) == 0 {
+		*m = nil
 	}
 }
 

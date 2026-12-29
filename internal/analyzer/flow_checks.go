@@ -721,6 +721,9 @@ func (f *funcFlow) prescanRangeStmt(s *ast.RangeStmt) {
 	if s.Value != nil {
 		f.rangeKeyVal[s.Value] = true
 	}
+	if f.isRangeOverFunc(s) {
+		f.rangeOverFuncStmts = append(f.rangeOverFuncStmts, s)
+	}
 	if rangeLoopEntersFirstIter(f.info, s) {
 		f.guaranteedRangeStmts[s] = true
 	}
@@ -869,6 +872,9 @@ func (f *funcFlow) hasReachableSameValueNilCheck(curBlock *cfg.Block, curNodeIdx
 					continue
 				}
 				target := f.resolveEdgeTarget(curBlock, succ)
+				if f.edgeRangeOverFuncWritesObj(curBlock, target, obj) {
+					continue
+				}
 				if feas.isBlockReachable(target) {
 					seeds = append(seeds, target)
 				}
@@ -926,6 +932,9 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Obj
 			if !feas.isBlockReachable(pred) || !f.hasFeasibleEdge(pred, blk, feas) {
 				continue
 			}
+			if f.edgeRangeOverFuncWritesObj(pred, blk, obj) {
+				continue
+			}
 			if hasPID && f.isNaturalBackEdge(pred, blk) && f.loopReassigned[blk.Index].has(pid) {
 				continue
 			}
@@ -938,6 +947,9 @@ func (f *funcFlow) collectSiblingForwardSeeds(curBlock *cfg.Block, obj types.Obj
 					continue
 				}
 				target := f.resolveEdgeTarget(pred, succ)
+				if f.edgeRangeOverFuncWritesObj(pred, target, obj) {
+					continue
+				}
 				if feas.isBlockReachable(target) {
 					seeds = append(seeds, target)
 				}
@@ -989,6 +1001,9 @@ func (f *funcFlow) forwardSearchNilCheck(seeds []*cfg.Block, obj types.Object, s
 				continue
 			}
 			target := f.resolveEdgeTarget(blk, succ)
+			if f.edgeRangeOverFuncWritesObj(blk, target, obj) {
+				continue
+			}
 			if !visited[target] && feas.isBlockReachable(target) {
 				visited[target] = true
 				queue = append(queue, target)
@@ -1004,6 +1019,15 @@ func (f *funcFlow) blockWritesObj(blk *cfg.Block, obj types.Object) bool {
 	}
 	for i := range blk.Nodes {
 		if f.nodeWritesObj(blk, i, obj) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) edgeRangeOverFuncWritesObj(src, dst *cfg.Block, obj types.Object) bool {
+	for _, rs := range f.exitedRangeOverFuncs(src, dst) {
+		if f.exprTaintMutatesObj(rs.X, obj) {
 			return true
 		}
 	}
