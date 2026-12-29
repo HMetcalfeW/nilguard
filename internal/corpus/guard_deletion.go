@@ -94,6 +94,8 @@ func (s posSpan) strictlyInside(outer posSpan) bool {
 type guardTarget struct {
 	site              GuardSite
 	guardSpan         posSpan
+	guardStmt         *ast.IfStmt
+	guardRootVars     []*types.Var
 	guardMatchTargets []string
 	matchTargets      []string
 	prefixTargets     []string
@@ -138,6 +140,125 @@ func (t guardTarget) matchesGuardSiteTarget(diagTarget string) bool {
 		return diagTarget != "" && slices.Contains(t.guardMatchTargets, diagTarget)
 	}
 	return t.matchesDiagTarget(diagTarget)
+}
+
+func (t guardTarget) matchesGuardSiteFinding(line, col int, diagTarget string) bool {
+	if !t.matchesGuardSiteTarget(diagTarget) {
+		return false
+	}
+	if t.guardStmt == nil || t.basePkg == nil || t.basePkg.Fset == nil || t.basePkg.TypesInfo == nil || len(t.guardRootVars) == 0 {
+		return true
+	}
+	vars := resolveGuardSiteRootVars(t.basePkg.Fset, t.basePkg.TypesInfo, t.guardStmt, line, col, diagTarget)
+	if len(vars) == 0 {
+		return true
+	}
+	for _, v := range vars {
+		if slices.Contains(t.guardRootVars, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func diagTargetRootName(diagTarget string) string {
+	if i := strings.IndexAny(diagTarget, ".["); i >= 0 {
+		return diagTarget[:i]
+	}
+	return diagTarget
+}
+
+func resolveExprRootVar(info *types.Info, expr ast.Expr) *types.Var {
+	if info == nil || expr == nil {
+		return nil
+	}
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.UnaryExpr:
+			expr = e.X
+		case *ast.SelectorExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.SliceExpr:
+			expr = e.X
+		case *ast.TypeAssertExpr:
+			expr = e.X
+		case *ast.BinaryExpr:
+			if other := otherSideOfNil(info, e); other != nil {
+				expr = other
+			} else {
+				expr = e.X
+			}
+		case *ast.CallExpr:
+			if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
+				expr = e.Args[0]
+			} else {
+				expr = e.Fun
+			}
+		case *ast.Ident:
+			if v, ok := info.ObjectOf(e).(*types.Var); ok {
+				return v
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func resolveGuardSiteRootVars(
+	fset *token.FileSet,
+	info *types.Info,
+	guardStmt *ast.IfStmt,
+	line, col int,
+	diagTarget string,
+) []*types.Var {
+	if fset == nil || info == nil || guardStmt == nil || line <= 0 {
+		return nil
+	}
+	var out []*types.Var
+	add := func(v *types.Var) {
+		if v != nil && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	wantRootName := diagTargetRootName(diagTarget)
+	ast.Inspect(guardStmt, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		expr, ok := n.(ast.Expr)
+		if !ok {
+			return true
+		}
+		if col > 0 {
+			if sel, isSel := expr.(*ast.SelectorExpr); isSel && sel.Sel != nil {
+				sp := fset.Position(sel.Sel.Pos())
+				if sp.Line == line && sp.Column == col {
+					add(resolveExprRootVar(info, sel.X))
+				}
+			}
+			p := fset.Position(expr.Pos())
+			if p.Line == line && p.Column == col {
+				add(resolveExprRootVar(info, expr))
+			}
+			return true
+		}
+		p := fset.Position(expr.Pos())
+		if p.Line == line {
+			if v := resolveExprRootVar(info, expr); v != nil && (wantRootName == "" || v.Name() == wantRootName) {
+				add(v)
+			}
+		}
+		return true
+	})
+	return out
 }
 
 func (t guardTarget) inGuardSpan(line, col int) bool {
@@ -531,7 +652,7 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		} else if slices.Contains(target.prefixTargets, diagTarget) {
 			prefixCovered[lc] = true
 		}
-		if !deletionSiteConflict && target.inGuardSpan(bf.Line, bf.Col) && target.matchesGuardSiteTarget(diagTarget) {
+		if !deletionSiteConflict && target.inGuardSpan(bf.Line, bf.Col) && target.matchesGuardSiteFinding(bf.Line, bf.Col, diagTarget) {
 			deletionSiteConflict = true
 		}
 	}
@@ -1481,7 +1602,7 @@ func scanRangeStmtGuards(
 		applyRangeMapEntryNonNil(ctx, s, bodyHeadFacts)
 		invalidateMutatedVars(ctx, bodyHeadFacts, s)
 		applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, bodyHeadFacts)
-		applyRangeBodyEntryEqLink(ctx, s, bodyHeadFacts)
+		applyRangeBodyEntryEqLinkWithDemotion(ctx, s, bodyHeadFacts, rangeLoopBodyFallbackDemotionForRange(ctx, s))
 
 		exitFacts = maps.Clone(preLoopFacts)
 		if isChanOrFuncRange(info, s) {
@@ -1903,7 +2024,11 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	var guardMatchTargets []string
+	var guardRootVars []*types.Var
 	for _, ap := range initialAliases {
+		if ap.root != nil && !slices.Contains(guardRootVars, ap.root) {
+			guardRootVars = append(guardRootVars, ap.root)
+		}
 		for _, mt := range ap.matchTargets() {
 			if !slices.Contains(guardMatchTargets, mt) {
 				guardMatchTargets = append(guardMatchTargets, mt)
@@ -1914,6 +2039,8 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	ctx.targets = append(ctx.targets, guardTarget{
 		site:              site,
 		guardSpan:         nodePosSpan(ctx.tf, stmt),
+		guardStmt:         stmt,
+		guardRootVars:     guardRootVars,
 		guardMatchTargets: guardMatchTargets,
 		matchTargets:      postRes.matchTargets,
 		prefixTargets:     postRes.prefixTargets,

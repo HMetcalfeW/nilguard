@@ -157,9 +157,11 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 	entry.eqAliases = bodyHead.eqAliases.clone()
 
 	const maxNestedRangeDirtyPasses = 4
+	innerSim.initRangeDemotion(s)
 	rangeValAllNonNil := sim.c.isRangeSourceAllElemsNonNil(s.X, bodyHead.eqAliases, bodyHead.nonNilPaths, bodyHead.allElemsNonNil, bodyHead.knownSliceLen, bodyHead.knownNilPaths)
 	passInput := entry.clone()
 	for pass := 0; pass < maxNestedRangeDirtyPasses; pass++ {
+		prevDem := innerSim.rangeBackEdgeDem
 		cur := passInput.clone()
 		innerSim.probeInto(cur, func(probe *postFlowState) {
 			if isChanOrFuncRange(sim.c.ctx.pkg.TypesInfo, s) {
@@ -167,7 +169,7 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 			}
 			sim.c.applyRangeHeaderInvalidation(s, probe, rangeValAllNonNil)
 		})
-		applyRangeBodyEntryEqLinkToPartition(sim.c.ctx.pkg.TypesInfo, sim.c.curScope, sim.c.ctx.paths, s, &cur.eqAliases)
+		applyRangeBodyEntryEqLinkToPartitionWithDemotion(sim.c.ctx.pkg.TypesInfo, sim.c.curScope, sim.c.ctx.paths, s, &cur.eqAliases, innerSim.rangeBackEdgeDem)
 		if rangeValAllNonNil && s.Value != nil {
 			if vp, st := resolveGuardPath(sim.c.ctx.pkg.TypesInfo, s.Value); st == pathOK {
 				vid := sim.c.ctx.paths.intern(vp)
@@ -187,8 +189,9 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 		}
 		if !exited {
 			innerSim.backEdge.mergeDirtyOr(cur)
+			innerSim.recordRangeBackEdgeDemotion(cur)
 		}
-		if !passInput.mergeDirtyOrChanged(innerSim.backEdge) {
+		if !passInput.mergeDirtyOrChanged(innerSim.backEdge) && innerSim.rangeBackEdgeDem == prevDem {
 			break
 		}
 	}
@@ -376,6 +379,7 @@ func (c *postUseCollector) applyLoopBackEdgeInvalidation(
 			sim.backEdge.mergeDirtyOr(cur)
 		}
 	case *ast.RangeStmt:
+		sim.initRangeDemotion(s)
 		rangeValAllNonNil := c.isRangeSourceAllElemsNonNil(s.X, head.eqAliases, head.nonNilPaths, head.allElemsNonNil, head.knownSliceLen, head.knownNilPaths)
 		sim.probeInto(cur, func(probe *postFlowState) {
 			if isChanOrFuncRange(c.ctx.pkg.TypesInfo, s) {
@@ -383,6 +387,7 @@ func (c *postUseCollector) applyLoopBackEdgeInvalidation(
 			}
 			c.applyRangeHeaderInvalidation(s, probe, rangeValAllNonNil)
 		})
+		applyRangeBodyEntryEqLinkToPartition(c.ctx.pkg.TypesInfo, c.curScope, c.ctx.paths, s, &cur.eqAliases)
 		if rangeValAllNonNil && s.Value != nil {
 			if vp, st := resolveGuardPath(c.ctx.pkg.TypesInfo, s.Value); st == pathOK {
 				vid := c.ctx.paths.intern(vp)
@@ -402,6 +407,7 @@ func (c *postUseCollector) applyLoopBackEdgeInvalidation(
 		}
 		if !exited {
 			sim.backEdge.mergeDirtyOr(cur)
+			sim.recordRangeBackEdgeDemotion(cur)
 		}
 	}
 
@@ -631,15 +637,41 @@ func (d *loopDirtyState) mergeOr(paths *pathTable, other *loopDirtyState) {
 }
 
 type loopBackEdgeSim struct {
-	c          *postUseCollector
-	parent     *loopBackEdgeSim
-	base       *postFlowState
-	loopLabel  string
-	post       ast.Stmt
-	backEdge   *loopDirtyState
-	breakEdge  *loopDirtyState
-	breakStack []loopBreakTarget
-	sawBreak   bool
+	c                *postUseCollector
+	parent           *loopBackEdgeSim
+	base             *postFlowState
+	loopLabel        string
+	post             ast.Stmt
+	backEdge         *loopDirtyState
+	breakEdge        *loopDirtyState
+	breakStack       []loopBreakTarget
+	sawBreak         bool
+	rangeValID       pathID
+	rangeElemID      pathID
+	rangeBackEdgeDem linkDemotion
+	rangeFallbackDem linkDemotion
+}
+
+func (sim *loopBackEdgeSim) initRangeDemotion(s *ast.RangeStmt) {
+	info := sim.c.ctx.pkg.TypesInfo
+	valPath, elemPath, containerPath, isValueArray, ok := resolveRangeElemEqPaths(info, s)
+	if !ok || rangeLoopSuppressesBodyEntryLink(info, sim.c.curScope, sim.c.ctx.paths, s, containerPath, isValueArray) {
+		return
+	}
+	sim.rangeValID = sim.c.ctx.paths.intern(valPath)
+	sim.rangeElemID = sim.c.ctx.paths.intern(elemPath)
+	sim.rangeFallbackDem = rangeLoopBodyFallbackDemotionInScope(info, sim.c.curScope, sim.c.ctx.pkgNonNilVars, s, containerPath, elemPath)
+}
+
+func (sim *loopBackEdgeSim) recordRangeBackEdgeDemotion(d *loopDirtyState) {
+	if sim == nil || d == nil || sim.rangeValID == 0 || sim.rangeElemID == 0 {
+		return
+	}
+	if slices.Contains(d.eqAliases.peers[sim.rangeValID], sim.rangeElemID) {
+		sim.rangeBackEdgeDem |= d.eqAliases.pairDemotion(sim.rangeValID, sim.rangeElemID) & (linkTargeting | linkNonTargeting)
+		return
+	}
+	sim.rangeBackEdgeDem |= sim.rangeFallbackDem
 }
 
 func (sim *loopBackEdgeSim) recordBreakDirty(label *ast.Ident, d *loopDirtyState) {
@@ -862,6 +894,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 					target.walkStmt(target.post, contD)
 				}
 				target.backEdge.mergeDirtyOr(contD)
+				target.recordRangeBackEdgeDemotion(contD)
 			}
 			return true
 		case token.BREAK:
@@ -1637,18 +1670,121 @@ func buildRangeIter0BodyFacts(ctx *fileGuardCtx, s *ast.RangeStmt, preLoopFacts 
 	return out
 }
 
+func rangeLoopBodyFallbackDemotionForRange(ctx *fileGuardCtx, s *ast.RangeStmt) linkDemotion {
+	if ctx == nil || s == nil {
+		return 0
+	}
+	_, elemPath, containerPath, isValueArray, ok := resolveRangeElemEqPaths(ctx.pkg.TypesInfo, s)
+	if !ok || rangeLoopSuppressesBodyEntryLink(ctx.pkg.TypesInfo, ctx.funcScope, ctx.paths, s, containerPath, isValueArray) {
+		return 0
+	}
+	return rangeLoopBodyFallbackDemotionInScope(ctx.pkg.TypesInfo, ctx.funcScope, ctx.pkgNonNilVars, s, containerPath, elemPath)
+}
+
+func rangeLoopBodyFallbackDemotionInScope(
+	info *types.Info,
+	scope *funcScopeInfo,
+	pkgNonNilVars map[*types.Var]string,
+	s *ast.RangeStmt,
+	containerPath guardPath,
+	elemPath guardPath,
+) linkDemotion {
+	if info == nil || s == nil || s.Body == nil {
+		return 0
+	}
+	elemUnescaped := isUnescapedLocalStorageInScope(scope, pkgNonNilVars, elemPath)
+	var dem linkDemotion
+	if isChanOrFuncRange(info, s) && !elemUnescaped {
+		dem |= linkNonTargeting
+	}
+	ast.Inspect(s.Body, func(n ast.Node) bool {
+		if n == nil || (dem&(linkTargeting|linkNonTargeting)) == (linkTargeting|linkNonTargeting) {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			if scope != nil {
+				if _, isSync := scope.syncIIFEs[x]; isSync {
+					return true
+				}
+			}
+			return false
+		case *ast.CallExpr:
+			if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+				return true
+			}
+			if op, c, matched := resolveContainerMutationCall(info, x); matched && (op == "delete" || op == "clear") && c.equal(containerPath) {
+				dem |= linkTargeting
+			}
+			if _, c, matched := resolveSliceAppendOrCopyCall(info, x); matched && c.equal(containerPath) {
+				dem |= linkTargeting
+			}
+			if _, isBuiltin := resolveBuiltinCallName(info, x); !isBuiltin {
+				if !elemUnescaped {
+					dem |= linkNonTargeting
+				}
+				for _, arg := range x.Args {
+					baseExpr, _ := unwrapSliceBaseExpr(info, arg)
+					if u, isU := unwrapParens(baseExpr).(*ast.UnaryExpr); isU && u.Op == token.AND {
+						baseExpr = unwrapParens(u.X)
+					}
+					if ap, st := decomposePath(info, baseExpr); st == pathOK && (ap.equal(containerPath) || containerPath.hasPrefix(ap) || ap.hasPrefix(containerPath)) {
+						dem |= linkTargeting
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr); isIdx {
+					baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+					if base, st := decomposePath(info, baseExpr); st == pathOK && base.equal(containerPath) {
+						dem |= linkTargeting
+					}
+				}
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.ARROW && !elemUnescaped {
+				dem |= linkNonTargeting
+			}
+		case *ast.SendStmt:
+			if !elemUnescaped {
+				dem |= linkNonTargeting
+			}
+		}
+		return true
+	})
+	return dem
+}
+
+func rangeBackEdgeLinkDemotion(ctx *fileGuardCtx, s *ast.RangeStmt, edge map[pathID]ptrFacts) linkDemotion {
+	if ctx == nil || s == nil {
+		return 0
+	}
+	valPath, elemPath, containerPath, isValueArray, ok := resolveRangeElemEqPaths(ctx.pkg.TypesInfo, s)
+	if !ok || rangeLoopSuppressesBodyEntryLink(ctx.pkg.TypesInfo, ctx.funcScope, ctx.paths, s, containerPath, isValueArray) {
+		return 0
+	}
+	valID := ctx.paths.intern(valPath)
+	elemID := ctx.paths.intern(elemPath)
+	if slices.Contains(edge[valID].eqAliases, elemID) {
+		return lookupPeerDemotion(edge[valID].eqDemotion, elemID) & (linkTargeting | linkNonTargeting)
+	}
+	return rangeLoopBodyFallbackDemotionInScope(ctx.pkg.TypesInfo, ctx.funcScope, ctx.pkgNonNilVars, s, containerPath, elemPath)
+}
+
 func buildRangeBackEdgeBodyFacts(ctx *fileGuardCtx, s *ast.RangeStmt, preLoopFacts, edge map[pathID]ptrFacts) map[pathID]ptrFacts {
 	out := maps.Clone(edge)
 	if isChanOrFuncRange(ctx.pkg.TypesInfo, s) {
 		demoteFactsForNonTargetingOp(ctx, out)
 	}
+	backEdgeDem := rangeBackEdgeLinkDemotion(ctx, s, out)
 	if assignLHSMayPanic(ctx.pkg.TypesInfo, s.Key) || assignLHSMayPanic(ctx.pkg.TypesInfo, s.Value) {
 		ctx.recordExplicitRecoverPrePanic(out)
 	}
 	invalidateRangeHeaderTarget(ctx, out, s.Key)
 	invalidateRangeHeaderTarget(ctx, out, s.Value)
 	applyRangeValueCompositeLitFacts(ctx, s, preLoopFacts, out)
-	applyRangeBodyEntryEqLink(ctx, s, out)
+	applyRangeBodyEntryEqLinkWithDemotion(ctx, s, out, backEdgeDem)
 	return out
 }
 
@@ -1836,6 +1972,7 @@ func evalLoopBodyPasses(
 				invalidateMutatedVars(ctx, widened, forStmt.Body)
 			} else {
 				invalidateMutatedVars(ctx, widened, rangeStmt)
+				applyRangeBodyEntryEqLinkWithDemotion(ctx, rangeStmt, widened, rangeLoopBodyFallbackDemotionForRange(ctx, rangeStmt))
 			}
 			prePost, postPost, breaks = runPass(widened)
 			return prePost, postPost, breaks, widened
@@ -1895,7 +2032,7 @@ func evalForLoopFacts(
 		}
 	}
 	if len(normalExits) > 0 && len(postPost) > 0 {
-		applyPopulationLoopExitClears(ctx, s.Body, s.Post, preLoopFacts, normalExits)
+		applyPopulationLoopExitClears(ctx, s, label, preLoopFacts, normalExits)
 	}
 	exitEdges := make([]map[pathID]ptrFacts, 0, len(normalExits)+len(breaks))
 	exitEdges = append(exitEdges, normalExits...)
@@ -1935,7 +2072,7 @@ func evalRangeLoopFacts(
 		}
 	}
 	if len(postPost) > 0 && s.Body != nil {
-		applyPopulationLoopExitClears(ctx, s.Body, nil, preLoopFacts, normalExits)
+		applyPopulationLoopExitClears(ctx, s, label, preLoopFacts, normalExits)
 	}
 	exitEdges := make([]map[pathID]ptrFacts, 0, len(normalExits)+len(breaks))
 	exitEdges = append(exitEdges, normalExits...)
@@ -1963,12 +2100,22 @@ func evalRangeLoopFacts(
 // container-init elemsZeroNilEvidence while preserving elemsWrittenNilEvidence.
 func applyPopulationLoopExitClears(
 	ctx *fileGuardCtx,
-	body *ast.BlockStmt,
-	post ast.Stmt,
+	loopNode ast.Node,
+	loopLabel string,
 	preLoopFacts map[pathID]ptrFacts,
 	normalExits []map[pathID]ptrFacts,
 ) {
-	if ctx == nil || body == nil || len(normalExits) == 0 {
+	if ctx == nil || loopNode == nil || len(normalExits) == 0 {
+		return
+	}
+	var body *ast.BlockStmt
+	switch l := loopNode.(type) {
+	case *ast.ForStmt:
+		body = l.Body
+	case *ast.RangeStmt:
+		body = l.Body
+	}
+	if body == nil {
 		return
 	}
 	candidates := make(map[pathID]bool)
@@ -1992,7 +2139,7 @@ func applyPopulationLoopExitClears(
 		gp := ctx.paths.get(cid)
 		exact, mayAlias := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, gp, false)
 		allAliases := append(slices.Clone(exact), mayAlias...)
-		if !loopPopulatesContainerOnAllBackEdges(info, exact, allAliases, body, post) {
+		if !loopPopulatesContainerOnAllBackEdges(info, exact, allAliases, loopNode, loopLabel) {
 			continue
 		}
 		for _, ex := range normalExits {
@@ -2011,16 +2158,152 @@ func applyPopulationLoopExitClears(
 	}
 }
 
+func isIntegerType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if basic, ok := t.Underlying().(*types.Basic); ok {
+		return basic.Info()&types.IsInteger != 0
+	}
+	if tp, ok := types.Unalias(t).(*types.TypeParam); ok {
+		return constraintMatchesType(tp.Constraint(), isIntegerType)
+	}
+	return false
+}
+
+func collectLoopPopulationIndexVars(info *types.Info, loopNode ast.Node) map[*types.Var]bool {
+	if info == nil || loopNode == nil {
+		return nil
+	}
+	out := make(map[*types.Var]bool)
+	var body *ast.BlockStmt
+	var post ast.Stmt
+	switch l := loopNode.(type) {
+	case *ast.RangeStmt:
+		body = l.Body
+		if l.Key != nil {
+			if id, ok := unwrapParens(l.Key).(*ast.Ident); ok && id.Name != "_" {
+				if v, ok := info.ObjectOf(id).(*types.Var); ok && !isPackageScopeVar(v) && isIntegerType(v.Type()) {
+					out[v] = true
+				}
+			}
+		}
+	case *ast.ForStmt:
+		body = l.Body
+		post = l.Post
+	default:
+		return nil
+	}
+	if body == nil {
+		return out
+	}
+	recordMutated := func(expr ast.Expr) {
+		id, ok := unwrapParens(expr).(*ast.Ident)
+		if !ok || id.Name == "_" {
+			return
+		}
+		// Require info.Uses[id] (mutating an existing variable, NOT a loop-body `:=` local)
+		// declared outside body (e.g. ForStmt.Init or enclosing block).
+		v, ok := info.Uses[id].(*types.Var)
+		if !ok || v == nil || isPackageScopeVar(v) || !isIntegerType(v.Type()) {
+			return
+		}
+		if v.Pos() > body.Lbrace && v.Pos() < body.Rbrace {
+			return
+		}
+		out[v] = true
+	}
+	scanMutated := func(node ast.Node) {
+		if node == nil {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if _, isLit := n.(*ast.FuncLit); isLit {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					recordMutated(lhs)
+				}
+			case *ast.IncDecStmt:
+				recordMutated(x.X)
+			case *ast.RangeStmt:
+				recordMutated(x.Key)
+				recordMutated(x.Value)
+			}
+			return true
+		})
+	}
+	scanMutated(body)
+	scanMutated(post)
+	return out
+}
+
+func isValidLoopPopulationIndexExpr(info *types.Info, expr ast.Expr, validIndexVars map[*types.Var]bool) bool {
+	if info == nil || expr == nil || len(validIndexVars) == 0 {
+		return false
+	}
+	e := unwrapParens(expr)
+	if tv, ok := info.Types[e]; ok && tv.Value != nil {
+		// Explicitly reject compile-time constants (e.g. xs[0], xs[constIdx]).
+		return false
+	}
+	// Allow integer type conversion of a valid induction variable (e.g. int(i)).
+	if call, isCall := e.(*ast.CallExpr); isCall && len(call.Args) == 1 {
+		if tv, ok := info.Types[call.Fun]; ok && tv.IsType() && isIntegerType(tv.Type) {
+			e = unwrapParens(call.Args[0])
+			if tv2, ok2 := info.Types[e]; ok2 && tv2.Value != nil {
+				return false
+			}
+		}
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return false
+	}
+	v, ok := info.ObjectOf(id).(*types.Var)
+	return ok && validIndexVars[v]
+}
+
+type popBreakCollector struct {
+	label  string
+	hit    bool
+	allPop bool
+}
+
+func (c *popBreakCollector) record(pop bool) {
+	if !c.hit {
+		c.hit = true
+		c.allPop = pop
+		return
+	}
+	c.allPop = c.allPop && pop
+}
+
 func loopPopulatesContainerOnAllBackEdges(
 	info *types.Info,
 	exact []guardPath,
 	allAliases []guardPath,
-	body *ast.BlockStmt,
-	post ast.Stmt,
+	loopNode ast.Node,
+	loopLabel string,
 ) bool {
+	var body *ast.BlockStmt
+	var post ast.Stmt
+	switch l := loopNode.(type) {
+	case *ast.ForStmt:
+		body = l.Body
+		post = l.Post
+	case *ast.RangeStmt:
+		body = l.Body
+	}
 	if body == nil || len(exact) == 0 {
 		return false
 	}
+	validIndexVars := collectLoopPopulationIndexVars(info, loopNode)
 	// Reject if any literal-nil element write or clear(xs) occurs anywhere in
 	// the loop body or post statement (ignoring nested FuncLit bodies).
 	hasDisqualifier := false
@@ -2105,10 +2388,31 @@ func loopPopulatesContainerOnAllBackEdges(
 				return true
 			}
 			// Non-builtin call targeting exact container directly (e.g., fill(xs),
-			// fill(xs[:]), json.Unmarshal(b, &xs), load(&xs[i]), xs.Fill()).
+			// fill(xs[:]), json.Unmarshal(b, &xs), load(&xs[i]), (&xs[i]).M(), xs[i].M(), xs.Fill()).
 			if recv, _, ok := pointerReceiverMethodPath(info, call.Fun); ok && containsGuardPath(exact, recv) {
 				populated = true
 				return false
+			}
+			if sel, isSel := unwrapParens(call.Fun).(*ast.SelectorExpr); isSel {
+				if selection, hasSel := info.Selections[sel]; hasSel && selection.Kind() == types.MethodVal {
+					if fn, isFn := selection.Obj().(*types.Func); isFn {
+						if sig, isSig := fn.Type().(*types.Signature); isSig && sig.Recv() != nil {
+							if _, isPtrRecv := sig.Recv().Type().Underlying().(*types.Pointer); isPtrRecv {
+								recvExpr := unwrapParens(sel.X)
+								if u, isU := recvExpr.(*ast.UnaryExpr); isU && u.Op == token.AND {
+									recvExpr = unwrapParens(u.X)
+								}
+								if idx, isIdx := recvExpr.(*ast.IndexExpr); isIdx && isValidLoopPopulationIndexExpr(info, idx.Index, validIndexVars) {
+									baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+									if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
+										populated = true
+										return false
+									}
+								}
+							}
+						}
+					}
+				}
 			}
 			for _, arg := range call.Args {
 				if arg == nil {
@@ -2116,10 +2420,12 @@ func loopPopulatesContainerOnAllBackEdges(
 				}
 				if u, isU := unwrapParens(arg).(*ast.UnaryExpr); isU && u.Op == token.AND {
 					if idx, isIdx := unwrapParens(u.X).(*ast.IndexExpr); isIdx {
-						baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
-						if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
-							populated = true
-							return false
+						if isValidLoopPopulationIndexExpr(info, idx.Index, validIndexVars) {
+							baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+							if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
+								populated = true
+								return false
+							}
 						}
 					} else if ap, st := decomposePath(info, u.X); st == pathOK && containsGuardPath(exact, ap) {
 						populated = true
@@ -2152,7 +2458,7 @@ func loopPopulatesContainerOnAllBackEdges(
 					pop = false
 					continue
 				}
-				if idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr); isIdx {
+				if idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr); isIdx && isValidLoopPopulationIndexExpr(info, idx.Index, validIndexVars) {
 					baseExpr, isInline := unwrapSliceBaseExpr(info, idx.X)
 					if !isInline {
 						if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
@@ -2172,17 +2478,53 @@ func loopPopulatesContainerOnAllBackEdges(
 				return true, pop
 			}
 			return false, pop
+		case *ast.SendStmt:
+			if exprPopulatesExact(s.Chan) || exprPopulatesExact(s.Value) {
+				pop = true
+			}
+			return false, pop
 		}
 		return false, pop
 	}
 
-	var walkStmts func(stmts []ast.Stmt, pop bool) (exitsAll bool, outPop bool, allContinuesOK bool)
-	walkStmts = func(stmts []ast.Stmt, pop bool) (bool, bool, bool) {
+	nestedLoopMayContinueOuterOrReassign := func(nested ast.Node) (mayContOuter, mayReassign bool) {
+		ast.Inspect(nested, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			if _, isLit := n.(*ast.FuncLit); isLit {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.BranchStmt:
+				if x.Tok == token.CONTINUE && loopLabel != "" && x.Label != nil && x.Label.Name == loopLabel {
+					mayContOuter = true
+				} else if x.Tok == token.GOTO {
+					mayContOuter = true
+				}
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					if assignsExactContainer(lhs) {
+						mayReassign = true
+					}
+				}
+			}
+			return true
+		})
+		return mayContOuter, mayReassign
+	}
+
+	var walkStmts func(stmts []ast.Stmt, pop bool, breakStack []*popBreakCollector, pendingLabel string) (exitsAll bool, outPop bool, allContinuesOK bool)
+	walkStmts = func(stmts []ast.Stmt, pop bool, breakStack []*popBreakCollector, pendingLabel string) (bool, bool, bool) {
 		allContOK := true
-		for _, stmt := range stmts {
+		for idxStmt, stmt := range stmts {
+			stmtLabel := ""
+			if idxStmt == 0 {
+				stmtLabel = pendingLabel
+			}
 			switch s := stmt.(type) {
 			case *ast.BlockStmt:
-				ex, nextPop, contOK := walkStmts(s.List, pop)
+				ex, nextPop, contOK := walkStmts(s.List, pop, breakStack, "")
 				allContOK = allContOK && contOK
 				if ex {
 					return true, nextPop, allContOK
@@ -2193,9 +2535,34 @@ func loopPopulatesContainerOnAllBackEdges(
 			case *ast.BranchStmt:
 				switch s.Tok {
 				case token.BREAK:
+					if s.Label == nil {
+						if len(breakStack) > 0 {
+							// Unlabeled break inside switch/typeswitch/select exits that
+							// construct (continuing after it), NOT the enclosing loop.
+							breakStack[len(breakStack)-1].record(pop)
+						}
+						return true, pop, allContOK
+					}
+					for bi := len(breakStack) - 1; bi >= 0; bi-- {
+						if breakStack[bi].label == s.Label.Name {
+							breakStack[bi].record(pop)
+							return true, pop, allContOK
+						}
+					}
+					// Labeled break targeting the enclosing loop or an outer construct exits the loop.
 					return true, pop, allContOK
 				case token.CONTINUE:
-					return true, pop, allContOK && pop
+					if s.Label == nil || s.Label.Name == loopLabel {
+						contPop := pop
+						if post != nil {
+							_, contPop = stepSimpleStmt(post, contPop)
+						}
+						return true, pop, allContOK && contPop
+					}
+					// Labeled continue targeting an outer loop exits this loop.
+					return true, pop, allContOK
+				case token.GOTO:
+					return false, false, false
 				}
 			case *ast.IfStmt:
 				if s.Init != nil {
@@ -2208,15 +2575,15 @@ func loopPopulatesContainerOnAllBackEdges(
 				if exprPopulatesExact(s.Cond) {
 					pop = true
 				}
-				tEx, tPop, tCont := walkStmts(s.Body.List, pop)
+				tEx, tPop, tCont := walkStmts(s.Body.List, pop, breakStack, "")
 				allContOK = allContOK && tCont
 				eEx, ePop, eCont := false, pop, true
 				if s.Else != nil {
 					switch e := s.Else.(type) {
 					case *ast.BlockStmt:
-						eEx, ePop, eCont = walkStmts(e.List, pop)
+						eEx, ePop, eCont = walkStmts(e.List, pop, breakStack, "")
 					default:
-						eEx, ePop, eCont = walkStmts([]ast.Stmt{e}, pop)
+						eEx, ePop, eCont = walkStmts([]ast.Stmt{e}, pop, breakStack, "")
 					}
 				}
 				allContOK = allContOK && eCont
@@ -2238,9 +2605,86 @@ func loopPopulatesContainerOnAllBackEdges(
 					}
 					pop = nextPop
 				}
+				if exprPopulatesExact(s.Tag) {
+					pop = true
+				}
 				if s.Body == nil {
 					continue
 				}
+				col := &popBreakCollector{label: stmtLabel}
+				swBreakStack := append(breakStack, col)
+				hasDefault := false
+				allEx := true
+				joinedPop := true
+				var fallthroughPop bool
+				hasFallthrough := false
+				for _, item := range s.Body.List {
+					cc, ok := item.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					if len(cc.List) == 0 {
+						hasDefault = true
+					}
+					casePop := pop
+					if hasFallthrough {
+						casePop = casePop && fallthroughPop
+						hasFallthrough = false
+					}
+					endsWithFallthrough := false
+					bodyList := cc.Body
+					if len(bodyList) > 0 {
+						if br, isBr := bodyList[len(bodyList)-1].(*ast.BranchStmt); isBr && br.Tok == token.FALLTHROUGH {
+							endsWithFallthrough = true
+							bodyList = bodyList[:len(bodyList)-1]
+						}
+					}
+					cEx, cPop, cCont := walkStmts(bodyList, casePop, swBreakStack, "")
+					allContOK = allContOK && cCont
+					if endsWithFallthrough {
+						if !cEx {
+							hasFallthrough = true
+							fallthroughPop = cPop
+						}
+						continue
+					}
+					if !cEx {
+						allEx = false
+						joinedPop = joinedPop && cPop
+					}
+				}
+				if !hasDefault {
+					allEx = false
+					joinedPop = joinedPop && pop
+				}
+				if col.hit {
+					allEx = false
+					joinedPop = joinedPop && col.allPop
+				}
+				if allEx {
+					return true, joinedPop, allContOK
+				}
+				pop = joinedPop
+			case *ast.TypeSwitchStmt:
+				if s.Init != nil {
+					ex, nextPop := stepSimpleStmt(s.Init, pop)
+					if ex {
+						return true, nextPop, allContOK
+					}
+					pop = nextPop
+				}
+				if s.Assign != nil {
+					ex, nextPop := stepSimpleStmt(s.Assign, pop)
+					if ex {
+						return true, nextPop, allContOK
+					}
+					pop = nextPop
+				}
+				if s.Body == nil {
+					continue
+				}
+				col := &popBreakCollector{label: stmtLabel}
+				swBreakStack := append(breakStack, col)
 				hasDefault := false
 				allEx := true
 				joinedPop := true
@@ -2252,7 +2696,7 @@ func loopPopulatesContainerOnAllBackEdges(
 					if len(cc.List) == 0 {
 						hasDefault = true
 					}
-					cEx, cPop, cCont := walkStmts(cc.Body, pop)
+					cEx, cPop, cCont := walkStmts(cc.Body, pop, swBreakStack, "")
 					allContOK = allContOK && cCont
 					if !cEx {
 						allEx = false
@@ -2263,12 +2707,63 @@ func loopPopulatesContainerOnAllBackEdges(
 					allEx = false
 					joinedPop = joinedPop && pop
 				}
+				if col.hit {
+					allEx = false
+					joinedPop = joinedPop && col.allPop
+				}
 				if allEx {
 					return true, joinedPop, allContOK
 				}
 				pop = joinedPop
+			case *ast.SelectStmt:
+				if s.Body == nil {
+					continue
+				}
+				if len(s.Body.List) == 0 {
+					return true, pop, allContOK
+				}
+				col := &popBreakCollector{label: stmtLabel}
+				selBreakStack := append(breakStack, col)
+				allEx := true
+				joinedPop := true
+				for _, item := range s.Body.List {
+					cc, ok := item.(*ast.CommClause)
+					if !ok {
+						continue
+					}
+					casePop := pop
+					if cc.Comm != nil {
+						ex, nextPop := stepSimpleStmt(cc.Comm, casePop)
+						if ex {
+							continue
+						}
+						casePop = nextPop
+					}
+					cEx, cPop, cCont := walkStmts(cc.Body, casePop, selBreakStack, "")
+					allContOK = allContOK && cCont
+					if !cEx {
+						allEx = false
+						joinedPop = joinedPop && cPop
+					}
+				}
+				if col.hit {
+					allEx = false
+					joinedPop = joinedPop && col.allPop
+				}
+				if allEx {
+					return true, joinedPop, allContOK
+				}
+				pop = joinedPop
+			case *ast.ForStmt, *ast.RangeStmt:
+				mayCont, mayReassign := nestedLoopMayContinueOuterOrReassign(s)
+				if mayCont && !pop {
+					allContOK = false
+				}
+				if mayReassign {
+					pop = false
+				}
 			case *ast.LabeledStmt:
-				ex, nextPop, contOK := walkStmts([]ast.Stmt{s.Stmt}, pop)
+				ex, nextPop, contOK := walkStmts([]ast.Stmt{s.Stmt}, pop, breakStack, s.Label.Name)
 				allContOK = allContOK && contOK
 				if ex {
 					return true, nextPop, allContOK
@@ -2285,7 +2780,7 @@ func loopPopulatesContainerOnAllBackEdges(
 		return false, pop, allContOK
 	}
 
-	exitsAll, endPop, allContOK := walkStmts(body.List, false)
+	exitsAll, endPop, allContOK := walkStmts(body.List, false, nil, "")
 	if !allContOK {
 		return false
 	}

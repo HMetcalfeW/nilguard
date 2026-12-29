@@ -27734,3 +27734,1440 @@ func NotNil(t TestingT, obj any, msgAndArgs ...any)    {}
 		}
 	})
 }
+
+func TestPR11FinalPolishFixes(t *testing.T) {
+	t.Run("1. Companion links preserved on known-nil rebuilds (http.Client.Do, pre-err check, comma-ok, AsType, testify)", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item1links\n\ngo 1.25\n")
+		if err := os.MkdirAll(filepath.Join(dir, "github.com/stretchr/testify/require"), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		writeTestFile(t, filepath.Join(dir, "github.com/stretchr/testify/require/require.go"), `package require
+type TestingT interface{}
+func Nil(t TestingT, object any, msgAndArgs ...any) {}
+func NoError(t TestingT, err error, msgAndArgs ...any) {}
+`)
+		lines := []string{
+			`package item1links`,
+			``,
+			`import (`,
+			`	"log"`,
+			`	"net/http"`,
+			`	"example.com/item1links/github.com/stretchr/testify/require"`,
+			`)`,
+			``,
+			`type Res struct{ X int }`,
+			`func open() (*Res, error) { return nil, nil }`,
+			``,
+			`func HTTPClientDoDeferClose(c *http.Client, req *http.Request) error {`,
+			`	resp, err := c.Do(req)`,
+			`	if resp != nil {`,
+			`		defer resp.Body.Close()`,
+			`	}`,
+			`	if err != nil {`,
+			`		return err`,
+			`	}`,
+			`	if resp == nil { // I:http-do-err-guarded`,
+			`		return nil`,
+			`	}`,
+			`	_ = resp.StatusCode`,
+			`	return nil`,
+			`}`,
+			``,
+			`func PreErrNilCheckPreservesErrLink() error {`,
+			`	res, err := open()`,
+			`	if res == nil {`,
+			`		log.Print()`,
+			`	}`,
+			`	if err != nil {`,
+			`		return err`,
+			`	}`,
+			`	if res == nil { // I:pre-err-check-err-guarded`,
+			`		return nil`,
+			`	}`,
+			`	_ = res.X`,
+			`	return nil`,
+			`}`,
+			``,
+			`func SameEdgeAndPostErrContrasts() error {`,
+			`	res1, err1 := open()`,
+			`	if res1 == nil && err1 == nil {`,
+			`		if res1 == nil { // E:same-edge-known-nil-blocks-unlock`,
+			`			return nil`,
+			`		}`,
+			`		_ = res1.X`,
+			`	}`,
+			`	res2, err2 := open()`,
+			`	if res2 == nil && err2 == nil {`,
+			`		log.Print()`,
+			`	}`,
+			`	if err2 != nil {`,
+			`		return err2`,
+			`	}`,
+			`	if res2 == nil { // E:same-edge-fallthrough-clears-err-link`,
+			`		return nil`,
+			`	}`,
+			`	_ = res2.X`,
+			`	res3, err3 := open()`,
+			`	if err3 != nil {`,
+			`		return err3`,
+			`	}`,
+			`	if res3 == nil {`,
+			`		log.Print()`,
+			`	}`,
+			`	if res3 == nil { // E:post-err-check-clears-err-guarded`,
+			`		return nil`,
+			`	}`,
+			`	_ = res3.X`,
+			`	return nil`,
+			`}`,
+			``,
+			`func CommaOkPreCheckAndSameEdge(m map[string]*http.Request, k string) {`,
+			`	v, ok := m[k]`,
+			`	if v == nil {`,
+			`		log.Print()`,
+			`	}`,
+			`	if !ok {`,
+			`		return`,
+			`	}`,
+			`	if v.URL == nil { // I:comma-ok-precheck-trusted`,
+			`		return`,
+			`	}`,
+			`	_ = v.URL.Path`,
+			`	v2, ok2 := m[k]`,
+			`	if v2 == nil && ok2 {`,
+			`		if v2 == nil { // E:comma-ok-same-edge-known-nil`,
+			`			return`,
+			`		}`,
+			`		_ = v2.Method`,
+			`	}`,
+			`}`,
+			``,
+			`func TestifyMarkNilPreservesAndBlocks(tt require.TestingT, flag bool) {`,
+			`	r1, e1 := open()`,
+			`	if flag {`,
+			`		require.Nil(tt, r1)`,
+			`	} else if r1 == nil {`,
+			`		return`,
+			`	}`,
+			`	require.NoError(tt, e1)`,
+			`	if r1 == nil { // I:testify-marknil-branch-join-err-guarded`,
+			`		return`,
+			`	}`,
+			`	_ = r1.X`,
+			`	r2, e2 := open()`,
+			`	require.Nil(tt, r2)`,
+			`	require.NoError(tt, e2)`,
+			`	if r2 == nil { // E:testify-marknil-same-path-blocks-unlock`,
+			`		return`,
+			`	}`,
+			`	_ = r2.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "links.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		wantInelig := map[string]string{
+			"I:http-do-err-guarded":                     "pointer from error-checked (T, error) call",
+			"I:pre-err-check-err-guarded":               "pointer from error-checked (T, error) call",
+			"I:comma-ok-precheck-trusted":               "trusted type (*net/http.Request).URL",
+			"I:testify-marknil-branch-join-err-guarded": "pointer from error-checked (T, error) call",
+		}
+		for marker, wantReason := range wantInelig {
+			ln := lineOf(marker)
+			if got := ineligByLine[ln]; got != wantReason {
+				t.Errorf("%s (line %d) Ineligible reason = %q (eligible=%v), want %q", marker, ln, got, targetByLine[ln], wantReason)
+			}
+		}
+		for _, marker := range []string{
+			"E:same-edge-known-nil-blocks-unlock",
+			"E:same-edge-fallthrough-clears-err-link",
+			"E:post-err-check-clears-err-guarded",
+			"E:comma-ok-same-edge-known-nil",
+			"E:testify-marknil-same-path-blocks-unlock",
+		} {
+			ln := lineOf(marker)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+			}
+		}
+
+		// Verify rebuildKnownNilFact preserves all three companion links (fromErrVar, fromAsTypeOk, fromCommaOk).
+		vErr := types.NewVar(token.NoPos, nil, "err", types.Universe.Lookup("error").Type())
+		vAsOk := types.NewVar(token.NoPos, nil, "asOk", types.Typ[types.Bool])
+		vCommaOk := types.NewVar(token.NoPos, nil, "ok", types.Typ[types.Bool])
+		rebuilt := rebuildKnownNilFact(ptrFacts{
+			fromErrVar:   vErr,
+			fromAsTypeOk: vAsOk,
+			fromCommaOk:  vCommaOk,
+			nilGuarded:   true,
+			errGuarded:   true,
+		})
+		if !rebuilt.knownNil || !rebuilt.localNilEvidence || rebuilt.nilGuarded || rebuilt.errGuarded ||
+			rebuilt.fromErrVar != vErr || rebuilt.fromAsTypeOk != vAsOk || rebuilt.fromCommaOk != vCommaOk {
+			t.Errorf("rebuildKnownNilFact did not preserve companion links cleanly: %+v", rebuilt)
+		}
+	})
+
+	t.Run("2. Gated unsafe-reslice elemsZeroNilEvidence (post-append idioms vs provable zeroed-cap exposure)", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item2reslice\n\ngo 1.25\n")
+		lines := []string{
+			`package item2reslice`,
+			``,
+			`import "net/http"`,
+			``,
+			`func makeReq() *http.Request { return nil }`,
+			``,
+			`func PostAppendResliceIdioms(in []*http.Request, limit, i, end int) {`,
+			`	out1 := make([]*http.Request, 0, len(in))`,
+			`	for _, r := range in {`,
+			`		out1 = append(out1, r)`,
+			`	}`,
+			`	out1 = out1[:limit]`,
+			`	for _, r := range out1 {`,
+			`		if r == nil { // I:post-append-truncate`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	out2 := make([]*http.Request, 0, len(in))`,
+			`	for _, r := range in {`,
+			`		out2 = append(out2, r)`,
+			`	}`,
+			`	batch := out2[i:end]`,
+			`	for _, r := range batch {`,
+			`		if r == nil { // I:post-append-batch`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	out3 := make([]*http.Request, 0, len(in))`,
+			`	for _, r := range in {`,
+			`		out3 = append(out3, r)`,
+			`	}`,
+			`	out3 = append(out3[:i], out3[i+1:]...)`,
+			`	for _, r := range out3 {`,
+			`		if r == nil { // I:post-append-delete`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`}`,
+			``,
+			`func ProvableZeroedCapExposure(n int) {`,
+			`	xs := make([]*http.Request, 0, n)`,
+			`	for _, r := range xs[:n] {`,
+			`		if r == nil { // E:len0-reslice-dynamic`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	ys := make([]*http.Request, 1, 4)`,
+			`	ys[0] = makeReq()`,
+			`	for _, r := range ys[:2] {`,
+			`		if r == nil { // E:const-hi-gt-known-len`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	zs := make([]*http.Request, 1, 4)`,
+			`	zs[0] = makeReq()`,
+			`	for _, r := range zs[:n] {`,
+			`		if r == nil { // I:len1-reslice-dynamic-not-provable`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "reslice.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, marker := range []string{
+			"I:post-append-truncate",
+			"I:post-append-batch",
+			"I:post-append-delete",
+			"I:len1-reslice-dynamic-not-provable",
+		} {
+			ln := lineOf(marker)
+			if got := ineligByLine[ln]; got != "trusted type *net/http.Request" {
+				t.Errorf("%s (line %d) Ineligible reason = %q (eligible=%v), want %q", marker, ln, got, targetByLine[ln], "trusted type *net/http.Request")
+			}
+		}
+		for _, marker := range []string{
+			"E:len0-reslice-dynamic",
+			"E:const-hi-gt-known-len",
+		} {
+			ln := lineOf(marker)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+			}
+		}
+	})
+
+	t.Run("3. Trigger (a) induction index validation & switch/select-local break", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item3loop\n\ngo 1.25\n")
+		lines := []string{
+			`package item3loop`,
+			``,
+			`import "net/http"`,
+			``,
+			`func makeReq() *http.Request { return nil }`,
+			`func load(dst **http.Request) {}`,
+			`func logPrint() {}`,
+			``,
+			`func TriggerANegatives(n, k, kind int, val any, ch <-chan int) {`,
+			`	xsConst := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsConst); i++ {`,
+			`		xsConst[0] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsConst {`,
+			`		if r == nil { // E:const-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsInvar := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsInvar); i++ {`,
+			`		xsInvar[k] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsInvar {`,
+			`		if r == nil { // E:invariant-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsAddr0 := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsAddr0); i++ {`,
+			`		load(&xsAddr0[0])`,
+			`	}`,
+			`	for _, r := range xsAddr0 {`,
+			`		if r == nil { // E:addr-const-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsFreshLocal := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsFreshLocal); i++ {`,
+			`		j := 0`,
+			`		xsFreshLocal[j] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsFreshLocal {`,
+			`		if r == nil { // E:fresh-body-local-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsSwBreak := make([]*http.Request, n)`,
+			`	for i := range xsSwBreak {`,
+			`		switch kind {`,
+			`		case 1:`,
+			`			break`,
+			`		default:`,
+			`			xsSwBreak[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsSwBreak {`,
+			`		if r == nil { // E:switch-break-skips-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsTypeSwBreak := make([]*http.Request, n)`,
+			`	for i := range xsTypeSwBreak {`,
+			`		switch val.(type) {`,
+			`		case int:`,
+			`			break`,
+			`		default:`,
+			`			xsTypeSwBreak[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsTypeSwBreak {`,
+			`		if r == nil { // E:typeswitch-break-skips-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsSelBreak := make([]*http.Request, n)`,
+			`	for i := range xsSelBreak {`,
+			`		select {`,
+			`		case <-ch:`,
+			`			break`,
+			`		default:`,
+			`			xsSelBreak[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsSelBreak {`,
+			`		if r == nil { // E:select-break-skips-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsLabeledSw := make([]*http.Request, n)`,
+			`	for i := range xsLabeledSw {`,
+			`	sw:`,
+			`		switch kind {`,
+			`		case 1:`,
+			`			break sw`,
+			`		default:`,
+			`			xsLabeledSw[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsLabeledSw {`,
+			`		if r == nil { // E:labeled-switch-break-skips-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`}`,
+			``,
+			`func TriggerAPositives(n, kind int, flag bool, ch <-chan int) {`,
+			`	xsRange := make([]*http.Request, n)`,
+			`	for i := range xsRange {`,
+			`		xsRange[i] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsRange {`,
+			`		if r == nil { // I:range-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsFor := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsFor); i++ {`,
+			`		xsFor[i] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsFor {`,
+			`		if r == nil { // I:for-induction-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsAddr := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsAddr); i++ {`,
+			`		load(&xsAddr[i])`,
+			`	}`,
+			`	for _, r := range xsAddr {`,
+			`		if r == nil { // I:addr-induction-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsSwThenPop := make([]*http.Request, n)`,
+			`	for i := range xsSwThenPop {`,
+			`		switch kind {`,
+			`		case 1:`,
+			`			if flag {`,
+			`				break`,
+			`			}`,
+			`			logPrint()`,
+			`		}`,
+			`		xsSwThenPop[i] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsSwThenPop {`,
+			`		if r == nil { // I:switch-break-then-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsSelThenPop := make([]*http.Request, n)`,
+			`	for i := range xsSelThenPop {`,
+			`		select {`,
+			`		case <-ch:`,
+			`			break`,
+			`		default:`,
+			`			logPrint()`,
+			`		}`,
+			`		xsSelThenPop[i] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsSelThenPop {`,
+			`		if r == nil { // I:select-break-then-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "loop.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, marker := range []string{
+			"E:const-index",
+			"E:invariant-index",
+			"E:addr-const-index",
+			"E:fresh-body-local-index",
+			"E:switch-break-skips-pop",
+			"E:typeswitch-break-skips-pop",
+			"E:select-break-skips-pop",
+			"E:labeled-switch-break-skips-pop",
+		} {
+			ln := lineOf(marker)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+			}
+		}
+		for _, marker := range []string{
+			"I:range-index",
+			"I:for-induction-index",
+			"I:addr-induction-index",
+			"I:switch-break-then-pop",
+			"I:select-break-then-pop",
+		} {
+			ln := lineOf(marker)
+			if got := ineligByLine[ln]; got != "trusted type *net/http.Request" {
+				t.Errorf("%s (line %d) Ineligible reason = %q (eligible=%v), want %q", marker, ln, got, targetByLine[ln], "trusted type *net/http.Request")
+			}
+		}
+	})
+
+	t.Run("4. Propagate elemsWrittenNilEvidence onto mayAlias parent containers", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item4mayalias\n\ngo 1.25\n")
+		lines := []string{
+			`package item4mayalias`,
+			``,
+			`import "net/http"`,
+			``,
+			`func MayAliasNilWrites(reqs1, reqs2, reqs3, reqs4, reqs5, reqs6, clean []*http.Request) {`,
+			`	ys1 := reqs1[:1]`,
+			`	ys1[0] = nil`,
+			`	if reqs1[0] == nil { // E:subslice-explicit-nil`,
+			`		return`,
+			`	}`,
+			`	_ = reqs1[0].Method`,
+			``,
+			`	var nilReq *http.Request`,
+			`	ys2 := reqs2[:1]`,
+			`	ys2[0] = nilReq`,
+			`	for _, r := range reqs2 {`,
+			`		if r == nil { // E:subslice-nilev-val`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			``,
+			`	_ = append(reqs3[:0], nil)`,
+			`	for _, r := range reqs3 {`,
+			`		if r == nil { // E:append-subslice-nil`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			``,
+			`	_ = append(reqs4[:0], nilReq)`,
+			`	for _, r := range reqs4 {`,
+			`		if r == nil { // E:append-subslice-nilev-val`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			``,
+			`	srcWithNil := []*http.Request{nil}`,
+			`	copy(reqs5[:1], srcWithNil)`,
+			`	for _, r := range reqs5 {`,
+			`		if r == nil { // E:copy-inline-subslice-nilsrc`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			``,
+			`	ys6 := reqs6[:1]`,
+			`	copy(ys6, srcWithNil)`,
+			`	for _, r := range reqs6 {`,
+			`		if r == nil { // E:copy-subslice-var-nilsrc`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			``,
+			`	for _, r := range clean {`,
+			`		if r == nil { // I:clean-trusted`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "mayalias.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, marker := range []string{
+			"E:subslice-explicit-nil",
+			"E:subslice-nilev-val",
+			"E:append-subslice-nil",
+			"E:append-subslice-nilev-val",
+			"E:copy-inline-subslice-nilsrc",
+			"E:copy-subslice-var-nilsrc",
+		} {
+			ln := lineOf(marker)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+			}
+		}
+		if ln := lineOf("I:clean-trusted"); ineligByLine[ln] != "trusted type *net/http.Request" {
+			t.Errorf("I:clean-trusted (line %d) Ineligible=%q (eligible=%v), want trusted type *net/http.Request", ln, ineligByLine[ln], targetByLine[ln])
+		}
+	})
+
+	t.Run("5. Deterministic closure/addr collection and order-independent joined write summaries (50 iterations)", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item5det\n\ngo 1.25\n")
+		lines := []string{
+			`package item5det`,
+			``,
+			`import "net/http"`,
+			``,
+			`type hooks struct {`,
+			`	A func()`,
+			`	B func()`,
+			`}`,
+			``,
+			`func load() *http.Request { return nil }`,
+			`func run(h hooks) {}`,
+			`func run2(a, b func()) {}`,
+			``,
+			`func DeterministicHooks(r1, r2, r3, r4 *http.Request) {`,
+			`	h1 := hooks{A: func() { r1 = nil }, B: func() { r1 = load() }}`,
+			`	g1 := h1`,
+			`	run(g1)`,
+			`	if r1 == nil { // E:hooks-ab`,
+			`		return`,
+			`	}`,
+			`	_ = r1.Method`,
+			``,
+			`	h2 := hooks{B: func() { r2 = load() }, A: func() { r2 = nil }}`,
+			`	g2 := h2`,
+			`	run(g2)`,
+			`	if r2 == nil { // E:hooks-ba`,
+			`		return`,
+			`	}`,
+			`	_ = r2.Method`,
+			``,
+			`	var h3 hooks`,
+			`	h3.A = func() { r3 = nil }`,
+			`	h3.B = func() { r3 = load() }`,
+			`	run(h3)`,
+			`	if r3 == nil { // E:hooks-field-assign`,
+			`		return`,
+			`	}`,
+			`	_ = r3.Method`,
+			``,
+			`	run2(func() { r4 = nil }, func() { r4 = load() })`,
+			`	if r4 == nil { // E:multi-arg-closures`,
+			`		return`,
+			`	}`,
+			`	_ = r4.Method`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "det.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		wantLines := []int{
+			lineOf("E:hooks-ab"),
+			lineOf("E:hooks-ba"),
+			lineOf("E:hooks-field-assign"),
+			lineOf("E:multi-arg-closures"),
+		}
+		pkgs, err := loadPackages(dir, []string{"./..."}, false, nil)
+		if err != nil {
+			t.Fatalf("loadPackages: %v", err)
+		}
+		pkg := selectPackages(pkgs)[0]
+		f := pkg.Syntax[0]
+		tf := pkg.Fset.File(f.Pos())
+		trusted := buildTrustedTypeSet(nil)
+		pkgNonNil := collectPkgNonNilVars(pkg)
+		pkgNilEv := collectPkgNilEvidenceVars(pkg)
+		pkgRecovers := collectPkgFuncRecovers(pkg)
+		for iter := range 50 {
+			targets, ineligible, _ := scanFileGuards(pkg, f, tf, dir, trusted, pkgNonNil, pkgNilEv, pkgRecovers, true)
+			got := make([]int, 0, len(targets))
+			for _, gt := range targets {
+				got = append(got, gt.site.Line)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, wantLines) {
+				t.Fatalf("iter %d: got eligible lines %v (ineligible=%+v), want %v", iter, got, ineligible, wantLines)
+			}
+		}
+	})
+
+	t.Run("6. Phase-0 escapedContainers & range body-entry {U,T}/{U,NT} demotion", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item6escape\n\ngo 1.25\n")
+		lines := []string{
+			`package item6escape`,
+			``,
+			`type T struct{ X int }`,
+			`func logPrint() {}`,
+			`func sink(xs []*T) {}`,
+			`func maybeT() *T { return nil }`,
+			``,
+			`func LaterReturnEscapes(other *T) []*T {`,
+			`	xs := []*T{{}, {}}`,
+			`	logPrint()`,
+			`	if xs[0] == nil {`,
+			`		if other == nil { // E:later-return-prevents-pruning`,
+			`			return nil`,
+			`		}`,
+			`		_ = other.X`,
+			`		return nil`,
+			`	}`,
+			`	_ = xs[0].X`,
+			`	return xs`,
+			`}`,
+			``,
+			`func LaterSinkEscapes(other *T) {`,
+			`	xs := []*T{{}, {}}`,
+			`	logPrint()`,
+			`	if xs[0] == nil {`,
+			`		if other == nil { // E:later-sink-prevents-pruning`,
+			`			return`,
+			`		}`,
+			`		_ = other.X`,
+			`		return`,
+			`	}`,
+			`	_ = xs[0].X`,
+			`	sink(xs)`,
+			`}`,
+			``,
+			`func LaterAliasSinkEscapes(other *T) {`,
+			`	xs := []*T{{}, {}}`,
+			`	logPrint()`,
+			`	if xs[0] == nil {`,
+			`		if other == nil { // E:later-alias-sink-prevents-pruning`,
+			`			return`,
+			`		}`,
+			`		_ = other.X`,
+			`		return`,
+			`	}`,
+			`	_ = xs[0].X`,
+			`	ys := xs[:1]`,
+			`	sink(ys)`,
+			`}`,
+			``,
+			`func LaterClosureCaptureEscapes(other *T) func() {`,
+			`	xs := []*T{{}, {}}`,
+			`	logPrint()`,
+			`	if xs[0] == nil {`,
+			`		if other == nil { // E:later-closure-capture-prevents-pruning`,
+			`			return nil`,
+			`		}`,
+			`		_ = other.X`,
+			`		return nil`,
+			`	}`,
+			`	_ = xs[0].X`,
+			`	return func() { _ = xs[0] }`,
+			`}`,
+			``,
+			`func TrulyUnescapedStillPrunes(other *T) {`,
+			`	xs := []*T{{}, {}}`,
+			`	logPrint()`,
+			`	if xs[0] == nil {`,
+			`		if other == nil { // I:unescaped-still-prunes`,
+			`			return`,
+			`		}`,
+			`		_ = other.X`,
+			`		return`,
+			`	}`,
+			`	_ = xs[0].X`,
+			`}`,
+			``,
+			`func RangeDemotedLinks(xs []*T, m map[string]*T, other1, other2, other3, other4 *T) {`,
+			`	for i, v := range xs {`,
+			`		if v != nil {`,
+			`			if xs[i] == nil { // I:range-nt-soft-redundant`,
+			`				if other1 == nil { // E:range-nt-not-pruned`,
+			`					return`,
+			`				}`,
+			`				_ = other1.X`,
+			`				return`,
+			`			}`,
+			`			_ = xs[i].X`,
+			`		}`,
+			`		logPrint()`,
+			`	}`,
+			`	ys := xs[:1]`,
+			`	for i, v := range xs {`,
+			`		if v != nil {`,
+			`			if xs[i] == nil {`,
+			`				if other2 == nil { // E:range-t-not-pruned`,
+			`					return`,
+			`				}`,
+			`				_ = other2.X`,
+			`				return`,
+			`			}`,
+			`			_ = xs[i].X`,
+			`		}`,
+			`		ys[0] = maybeT()`,
+			`	}`,
+			`	for k, v := range m {`,
+			`		if v != nil {`,
+			`			if m[k] == nil {`,
+			`				if other3 == nil { // E:map-range-nt-not-pruned`,
+			`					return`,
+			`				}`,
+			`				_ = other3.X`,
+			`				return`,
+			`			}`,
+			`			_ = m[k].X`,
+			`		}`,
+			`		logPrint()`,
+			`	}`,
+			`	for i, v := range xs {`,
+			`		if v != nil {`,
+			`			if xs[i] == nil {`,
+			`				if other4 == nil { // I:range-clean-still-prunes`,
+			`					return`,
+			`				}`,
+			`				_ = other4.X`,
+			`				return`,
+			`			}`,
+			`			_ = xs[i].X`,
+			`		}`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "escape.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, marker := range []string{
+			"E:later-return-prevents-pruning",
+			"E:later-sink-prevents-pruning",
+			"E:later-alias-sink-prevents-pruning",
+			"E:later-closure-capture-prevents-pruning",
+			"E:range-nt-not-pruned",
+			"E:range-t-not-pruned",
+			"E:map-range-nt-not-pruned",
+		} {
+			ln := lineOf(marker)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+			}
+		}
+		for marker, wantReason := range map[string]string{
+			"I:unescaped-still-prunes":   "infeasible-branch",
+			"I:range-clean-still-prunes": "infeasible-branch",
+			"I:range-nt-soft-redundant":  "already guarded by dominating nil check",
+		} {
+			ln := lineOf(marker)
+			if got := ineligByLine[ln]; got != wantReason {
+				t.Errorf("%s (line %d) Ineligible reason = %q (eligible=%v), want %q", marker, ln, got, targetByLine[ln], wantReason)
+			}
+		}
+	})
+
+	t.Run("7. Deletion-site BaselineConflict matches by *types.Var identity, not bare name", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item7shadow\n\ngo 1.25\n")
+		lines := []string{
+			`package item7shadow`,
+			``,
+			`type T struct{ X int }`,
+			`func newDefault() *T { return nil }`,
+			``,
+			`func ShadowInnerVarInGuard(p *T) int {`,
+			`	if p == nil { // guard-shadow`,
+			`		p := newDefault()`,
+			`		return p.X`, // baseline NG001 on inner p
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func ShadowInnerVarSameLine(p *T) int {`,
+			`	if p == nil { p := newDefault(); return p.X } // guard-shadow-sameline`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func ShadowAliasInGuard(p *T) int {`,
+			`	q := p`,
+			`	_ = q`,
+			`	if p == nil { // guard-shadow-alias`,
+			`		q := newDefault()`,
+			`		return q.X`, // baseline NG001 on inner q
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func GenuineSameVarConflict(p *T) int {`,
+			`	if p == nil { // guard-same-var-conflict`,
+			`		return p.X`, // oracle reports outer p here
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func GenuineLiveAliasConflict(p *T) int {`,
+			`	q := p`,
+			`	_ = q`,
+			`	if p == nil { // guard-live-alias-conflict`,
+			`		return q.X`, // oracle reports outer alias q here
+			`	}`,
+			`	return p.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "shadow.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+
+		// 1. Real nilguard analyzer: shadowing inner p / inner q produce baseline NG001
+		// inside the guard span, and MUST register BaselineConflict=false (while the
+		// genuine live-alias NG001 on outer q inside GenuineLiveAliasConflict registers
+		// BaselineConflict=true).
+		shadowLine := lineOf("guard-shadow")
+		sameLine := lineOf("guard-shadow-sameline")
+		shadowAliasLine := lineOf("guard-shadow-alias")
+		sameVarLine := lineOf("guard-same-var-conflict")
+		liveAliasLine := lineOf("guard-live-alias-conflict")
+		rep, err := RunGuardDeletion(dir, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("RunGuardDeletion: %v", err)
+		}
+		if rep.TotalGuards != 5 || rep.Errors != 0 || rep.BaselineConflicts != 1 {
+			t.Fatalf("real nilguard report = Total:%d Detected:%d Conflicts:%d Errors:%d (results=%+v)",
+				rep.TotalGuards, rep.Detected, rep.BaselineConflicts, rep.Errors, rep.Results)
+		}
+		realConflictByLine := make(map[int]bool, len(rep.Results))
+		for _, r := range rep.Results {
+			realConflictByLine[r.Site.Line] = r.BaselineConflict
+		}
+		if realConflictByLine[shadowLine] || realConflictByLine[sameLine] || realConflictByLine[shadowAliasLine] {
+			t.Errorf("shadowing guards had unexpected real BaselineConflict: %+v", realConflictByLine)
+		}
+		if !realConflictByLine[liveAliasLine] {
+			t.Errorf("GenuineLiveAliasConflict (line %d) expected real BaselineConflict=true", liveAliasLine)
+		}
+
+		// 2. Oracle reporting baseline diagnostics inside every guard body's return expr:
+		// shadowing inner p/q MUST remain BaselineConflict=false, while genuine same-var p
+		// and live alias q inside the guard span MUST register BaselineConflict=true!
+		factory := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "shadow_varid_oracle",
+				Doc:  "reports baseline diagnostics on every guard body's return selector",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						ast.Inspect(f, func(n ast.Node) bool {
+							ifStmt, ok := n.(*ast.IfStmt)
+							if !ok || ifStmt.Body == nil {
+								return true
+							}
+							ast.Inspect(ifStmt.Body, func(bn ast.Node) bool {
+								sel, isSel := bn.(*ast.SelectorExpr)
+								if !isSel || sel.Sel.Name != "X" {
+									return true
+								}
+								if id, isID := sel.X.(*ast.Ident); isID {
+									pass.Report(analysis.Diagnostic{
+										Pos:      sel.Pos(),
+										Category: nilguard.CategoryUnguardedPointer,
+										Message:  fmt.Sprintf(`pointer %q may be nil`, id.Name),
+									})
+								}
+								return false
+							})
+							return true
+						})
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		oracleRep, err := runGuardDeletionPackages(dir, []string{"./..."}, nilguard.Config{Strict: true}, factory)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages: %v", err)
+		}
+		conflictByLine := make(map[int]bool, len(oracleRep.Results))
+		for _, r := range oracleRep.Results {
+			conflictByLine[r.Site.Line] = r.BaselineConflict
+		}
+		if conflictByLine[shadowLine] {
+			t.Errorf("ShadowInnerVarInGuard (line %d) BaselineConflict = true, want false", shadowLine)
+		}
+		if conflictByLine[sameLine] {
+			t.Errorf("ShadowInnerVarSameLine (line %d) BaselineConflict = true, want false", sameLine)
+		}
+		if conflictByLine[shadowAliasLine] {
+			t.Errorf("ShadowAliasInGuard (line %d) BaselineConflict = true, want false", shadowAliasLine)
+		}
+		if !conflictByLine[sameVarLine] {
+			t.Errorf("GenuineSameVarConflict (line %d) BaselineConflict = false, want true", sameVarLine)
+		}
+		if !conflictByLine[liveAliasLine] {
+			t.Errorf("GenuineLiveAliasConflict (line %d) BaselineConflict = false, want true", liveAliasLine)
+		}
+		if oracleRep.BaselineConflicts != 2 {
+			t.Errorf("oracle BaselineConflicts = %d, want 2 (results=%+v)", oracleRep.BaselineConflicts, oracleRep.Results)
+		}
+
+		// Direct unit tests for resolveGuardSiteRootVars edge cases (col==0, sel.Sel pos, nil==p, (*p).X).
+		targets, _, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{Strict: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		for _, gt := range targets {
+			switch gt.site.Line {
+			case shadowLine:
+				// Line-only (col == 0) diagnostic on `return p.X` inside guard body resolves to inner p -> false!
+				if gt.matchesGuardSiteFinding(shadowLine+2, 0, "p") {
+					t.Errorf("col=0 finding on inner p.X should not match outer p")
+				}
+				// Line-only (col == 0) diagnostic on `if p == nil` resolves to outer p -> true!
+				if !gt.matchesGuardSiteFinding(shadowLine, 0, "p") {
+					t.Errorf("col=0 finding on outer if p == nil should match outer p")
+				}
+			case sameVarLine:
+				// Diagnostic positioned at sel.Sel (`X` of `p.X`) resolves via sel.X to outer p -> true!
+				var selPos token.Position
+				ast.Inspect(gt.guardStmt.Body, func(n ast.Node) bool {
+					if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "X" {
+						selPos = gt.basePkg.Fset.Position(sel.Sel.Pos())
+						return false
+					}
+					return true
+				})
+				if !gt.matchesGuardSiteFinding(selPos.Line, selPos.Column, "p") {
+					t.Errorf("sel.Sel.Pos() finding on outer p.X should match outer p")
+				}
+			}
+		}
+	})
+
+	t.Run("8. Additional branch coverage for index conversions, switch fallthrough/nested loops, range fallback demotion, and root-var resolution", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item8cov\n\ngo 1.25\n")
+		lines := []string{
+			`package item8cov`,
+			``,
+			`import "net/http"`,
+			``,
+			`type T struct{ X int }`,
+			`type ReqBox struct{ R *http.Request }`,
+			`func (b *ReqBox) Fill() {}`,
+			`type RecNode struct { Next *RecNode; Items []*T }`,
+			`type ValBox struct { Items []*T; Arr [2]*T }`,
+			`var globalSlice []*T`,
+			`func makeReq() *http.Request { return nil }`,
+			`func maybeT() *T { return nil }`,
+			`func logPrint() {}`,
+			`func sink(xs []*T) {}`,
+			`func sinkAny(v any) {}`,
+			``,
+			`func LoopAndSwitchEdgeCases(n, kind int, flag bool, val any, ch chan int) {`,
+			`	xsConv := make([]*http.Request, n)`,
+			`	for i := uint(0); i < uint(len(xsConv)); i++ {`,
+			`		xsConv[int(i)] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsConv {`,
+			`		if r == nil { // I:uint-conv-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsExprIdx := make([]*http.Request, n)`,
+			`	for i := 0; i < len(xsExprIdx); i++ {`,
+			`		xsExprIdx[i+0] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsExprIdx {`,
+			`		if r == nil { // E:non-ident-index`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsFall := make([]*http.Request, n)`,
+			`	for i := range xsFall {`,
+			`		switch kind {`,
+			`		case 1:`,
+			`			fallthrough`,
+			`		default:`,
+			`			xsFall[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsFall {`,
+			`		if r == nil { // I:switch-fallthrough`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsMultiBrk := make([]*http.Request, n)`,
+			`	for i := range xsMultiBrk {`,
+			`		switch kind {`,
+			`		case 1:`,
+			`			if flag {`,
+			`				break`,
+			`			}`,
+			`			xsMultiBrk[i] = makeReq()`,
+			`			break`,
+			`		default:`,
+			`			xsMultiBrk[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsMultiBrk {`,
+			`		if r == nil { // E:multi-switch-break-one-unpop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsNested := make([]*http.Request, n)`,
+			`outer:`,
+			`	for i := range xsNested {`,
+			`		for j := 0; j < 2; j++ {`,
+			`			if flag {`,
+			`				continue outer`,
+			`			}`,
+			`		}`,
+			`		xsNested[i] = makeReq()`,
+			`	}`,
+			`	for _, r := range xsNested {`,
+			`		if r == nil { // E:nested-loop-continue-outer`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsTypeSw := make([]*http.Request, n)`,
+			`	for i := range xsTypeSw {`,
+			`		switch x := val; x.(type) {`,
+			`		case int:`,
+			`			xsTypeSw[i] = makeReq()`,
+			`		default:`,
+			`			xsTypeSw[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsTypeSw {`,
+			`		if r == nil { // I:typeswitch-all-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsSelSend := make([]*http.Request, n)`,
+			`	for i := range xsSelSend {`,
+			`		select {`,
+			`		case ch <- i:`,
+			`			xsSelSend[i] = makeReq()`,
+			`		default:`,
+			`			xsSelSend[i] = makeReq()`,
+			`		}`,
+			`	}`,
+			`	for _, r := range xsSelSend {`,
+			`		if r == nil { // I:select-send-all-pop`,
+			`			return`,
+			`		}`,
+			`		_ = r.Method`,
+			`	}`,
+			`	xsPtrRecv := make([]ReqBox, n)`,
+			`	for i := range xsPtrRecv {`,
+			`		(&xsPtrRecv[i]).Fill()`,
+			`	}`,
+			`	for i := range xsPtrRecv {`,
+			`		if xsPtrRecv[i].R == nil { // I:ptr-recv-elem-method`,
+			`			return`,
+			`		}`,
+			`		_ = xsPtrRecv[i].R.Method`,
+			`	}`,
+			`	xsPtrRecv0 := make([]ReqBox, n)`,
+			`	for i := 0; i < len(xsPtrRecv0); i++ {`,
+			`		(&xsPtrRecv0[0]).Fill()`,
+			`	}`,
+			`	for i := range xsPtrRecv0 {`,
+			`		if xsPtrRecv0[i].R == nil { // E:ptr-recv-const-index`,
+			`			return`,
+			`		}`,
+			`		_ = xsPtrRecv0[i].R.Method`,
+			`	}`,
+			`}`,
+			``,
+			`func RangeFallbackAndEscapeEdgeCases(xs []*T, m map[string]*T, ch chan int, other *T, flag bool) (namedOut []*T) {`,
+			`	for i, v := range xs {`,
+			`		if v != nil {`,
+			`			if xs[i] == nil {`,
+			`				if other == nil { // E:range-reassigned-v-fallback-nt`,
+			`					return nil`,
+			`				}`,
+			`				_ = other.X`,
+			`				return nil`,
+			`			}`,
+			`			_ = xs[i].X`,
+			`		}`,
+			`		v = maybeT()`,
+			`		func() { sink(xs) }()`,
+			`		_ = copy(xs, xs)`,
+			`		xs[i] = maybeT()`,
+			`		ch <- 1`,
+			`		<-ch`,
+			`		logPrint()`,
+			`	}`,
+			`	for k, v := range m {`,
+			`		if v != nil {`,
+			`			if m[k] == nil {`,
+			`				if other == nil { // E:map-range-reassigned-v-delete`,
+			`					return nil`,
+			`				}`,
+			`				_ = other.X`,
+			`				return nil`,
+			`			}`,
+			`			_ = m[k].X`,
+			`		}`,
+			`		v = maybeT()`,
+			`		delete(m, k)`,
+			`	}`,
+			`	for i, v := range xs {`,
+			`		if flag {`,
+			`			goto skip`,
+			`		}`,
+			`	skip:`,
+			`		if v != nil {`,
+			`			if xs[i] == nil {`,
+			`				if other == nil { // E:goto-range-fallback`,
+			`					return nil`,
+			`				}`,
+			`				_ = other.X`,
+			`				return nil`,
+			`			}`,
+			`			_ = xs[i].X`,
+			`		}`,
+			`		logPrint()`,
+			`	}`,
+			`	namedOut = []*T{{}, {}}`,
+			`	logPrint()`,
+			`	if namedOut[0] == nil {`,
+			`		if other == nil { // E:named-return-escapes`,
+			`			return`,
+			`		}`,
+			`		_ = other.X`,
+			`		return`,
+			`	}`,
+			`	_ = namedOut[0].X`,
+			`	locGlobal := []*T{{}, {}}`,
+			`	var box ValBox`,
+			`	var rec RecNode`,
+			`	_ = rec`,
+			`	box.Items = []*T{{}, {}}`,
+			`	_ = &locGlobal[0]`,
+			`	var anyHold any = locGlobal`,
+			`	sinkAny(anyHold)`,
+			`	globalSlice = locGlobal`,
+			`	return`,
+			`}`,
+			``,
+			`type wrap struct {`,
+			`	S *T`,
+			`	F func()`,
+			`}`,
+			`func runAny(v any) {}`,
+			`func ClosureSubLitsAndShallowOrder(w *wrap, r *http.Request) {`,
+			`	sub := func() { r = nil }`,
+			`	fnSlice := []func(){func() { sub() }, func() { r = makeReq() }}`,
+			`	runAny(fnSlice[0])`,
+			`	if r == nil { // E:closure-sublit-index`,
+			`		return`,
+			`	}`,
+			`	_ = r.Method`,
+			`	w2 := wrap{F: func() { w = nil; w.S = nil }}`,
+			`	runAny(w2.F)`,
+			`	if w == nil { // E:closure-nested-nil-order`,
+			`		return`,
+			`	}`,
+			`	_ = w.S`,
+			`}`,
+			``,
+			`func RootVarExprForms(p *T, xs []*T, x any) {`,
+			`	_ = (*p).X`,
+			`	_ = *p`,
+			`	_ = &p`,
+			`	_ = xs[0]`,
+			`	_ = xs[:1]`,
+			`	_ = x.(*T)`,
+			`	_ = (nil == p)`,
+			`	_ = (*T)(p)`,
+			`	_ = p == nil`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "cov8.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, marker := range []string{
+			"E:non-ident-index",
+			"E:multi-switch-break-one-unpop",
+			"E:nested-loop-continue-outer",
+			"E:ptr-recv-const-index",
+			"E:range-reassigned-v-fallback-nt",
+			"E:map-range-reassigned-v-delete",
+			"E:goto-range-fallback",
+			"E:named-return-escapes",
+			"E:closure-sublit-index",
+			"E:closure-nested-nil-order",
+		} {
+			ln := lineOf(marker)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+			}
+		}
+		for _, marker := range []string{
+			"I:uint-conv-index",
+			"I:switch-fallthrough",
+			"I:typeswitch-all-pop",
+			"I:select-send-all-pop",
+			"I:ptr-recv-elem-method",
+		} {
+			ln := lineOf(marker)
+			if got := ineligByLine[ln]; got != "trusted type *net/http.Request" {
+				t.Errorf("%s (line %d) Ineligible=%q (eligible=%v), want trusted type *net/http.Request", marker, ln, got, targetByLine[ln])
+			}
+		}
+
+		// Exercise resolveExprRootVar and diagTargetRootName on every AST expression kind.
+		if diagTargetRootName("s.P") != "s" || diagTargetRootName("xs[0]") != "xs" || diagTargetRootName("p") != "p" {
+			t.Errorf("diagTargetRootName mismatch")
+		}
+		if resolveExprRootVar(nil, nil) != nil {
+			t.Errorf("resolveExprRootVar(nil, nil) should be nil")
+		}
+		pkgs, err := loadPackages(dir, []string{"./..."}, false, nil)
+		if err != nil {
+			t.Fatalf("loadPackages: %v", err)
+		}
+		pkg := selectPackages(pkgs)[0]
+		ast.Inspect(pkg.Syntax[0], func(n ast.Node) bool {
+			fd, ok := n.(*ast.FuncDecl)
+			if !ok || fd.Name.Name != "RootVarExprForms" {
+				return true
+			}
+			for _, stmt := range fd.Body.List {
+				if as, ok := stmt.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
+					if v := resolveExprRootVar(pkg.TypesInfo, as.Rhs[0]); v == nil {
+						t.Errorf("resolveExprRootVar returned nil for RHS %T", as.Rhs[0])
+					}
+				}
+			}
+			return false
+		})
+	})
+}

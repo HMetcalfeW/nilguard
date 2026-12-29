@@ -1,6 +1,7 @@
 package corpus
 
 import (
+	"cmp"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -1009,7 +1010,13 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		rangeValAllNonNil := c.isRangeSourceAllElemsNonNil(s.X, bodyHead.eqAliases, state.nonNilPaths, bodyHead.allElemsNonNil, bodyHead.knownSliceLen, bodyHead.knownNilPaths)
 		c.applyRangeHeaderInvalidation(s, bodyState, rangeValAllNonNil)
 		sim := c.applyLoopBackEdgeInvalidation(s, label, bodyState, bodyHead)
-		applyRangeBodyEntryEqLinkToPartition(info, c.curScope, c.ctx.paths, s, &bodyState.eqAliases)
+		var backEdgeDem linkDemotion
+		if sim != nil {
+			backEdgeDem = sim.rangeBackEdgeDem
+		} else {
+			backEdgeDem = rangeLoopBodyFallbackDemotionForRange(c.ctx, s)
+		}
+		applyRangeBodyEntryEqLinkToPartitionWithDemotion(info, c.curScope, c.ctx.paths, s, &bodyState.eqAliases, backEdgeDem)
 		// Policy [R-JOIN] / F2-23: entering `for range m` proves the map base m
 		// (and any path must-equal to m at loop entry, including prefix aliases)
 		// non-nil inside the loop body independently of any pre-loop nil guard on m.
@@ -1947,6 +1954,10 @@ func collectMapClosuresAndAddrsUnderPrefix(
 			outAddrs = unionPathIDs(outAddrs, tgts)
 		}
 	}
+	slices.SortFunc(outClosures, func(a, b *ast.FuncLit) int {
+		return cmp.Compare(a.Pos(), b.Pos())
+	})
+	slices.Sort(outAddrs)
 	return outClosures, outAddrs
 }
 
@@ -3826,7 +3837,7 @@ func (c *postUseCollector) isPostUnescapedLocalStorage(gp guardPath) bool {
 }
 
 func (c *postUseCollector) isPostContainerUnescapedLocal(state *postFlowState, id pathID, gp guardPath) bool {
-	if !c.isPostUnescapedLocalStorage(gp) {
+	if !c.isPostUnescapedLocalStorage(gp) || isContainerEscapedInScope(c.curScope, gp.root) {
 		return false
 	}
 	if isArrayType(gp.typ) {
@@ -3837,12 +3848,14 @@ func (c *postUseCollector) isPostContainerUnescapedLocal(state *postFlowState, i
 		return false
 	}
 	for _, peer := range state.eqAliases.peers[id] {
-		if !c.isPostUnescapedLocalStorage(c.ctx.paths.get(peer)) {
+		pgp := c.ctx.paths.get(peer)
+		if !c.isPostUnescapedLocalStorage(pgp) || isContainerEscapedInScope(c.curScope, pgp.root) {
 			return false
 		}
 	}
 	for _, bid := range state.sliceBases[id] {
-		if !c.isPostUnescapedLocalStorage(c.ctx.paths.get(bid)) {
+		bgp := c.ctx.paths.get(bid)
+		if !c.isPostUnescapedLocalStorage(bgp) || isContainerEscapedInScope(c.curScope, bgp.root) {
 			return false
 		}
 	}

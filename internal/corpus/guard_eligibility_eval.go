@@ -1,6 +1,7 @@
 package corpus
 
 import (
+	"cmp"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -787,18 +788,17 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 		invalidateAssignLHS(ctx, facts, l, rhs[i], rhsHardNonNil, rhsNonNil, rhsExplicitNil)
 
 		// Direct element write of a non-literal-nil RHS carrying local nil-evidence
-		// records elemsWrittenNilEvidence on exact containers (preserved across
-		// triggers (a)/(d) clearing container-init elemsZeroNilEvidence).
+		// records elemsWrittenNilEvidence on exact and may-alias containers
+		// (preserved across triggers (a)/(d) clearing container-init elemsZeroNilEvidence).
 		if idxExpr, isIdx := unwrapParens(l).(*ast.IndexExpr); isIdx && !rhsNonNil && !rhsExplicitNil && rhsSnapshots[i].localNilEvidence {
-			if baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idxExpr.X); !isInlineSlice {
-				if base, bst := decomposePath(info, baseExpr); bst == pathOK && !isMapType(base.typ) {
-					exact, _ := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, base, false)
-					for _, c := range exact {
-						if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth {
-							cpf := facts[cid]
-							cpf.elemsWrittenNilEvidence = true
-							facts[cid] = cpf
-						}
+			baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idxExpr.X)
+			if base, bst := decomposePath(info, baseExpr); bst == pathOK && !isMapType(base.typ) {
+				exact, mayAlias := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, base, isInlineSlice)
+				for _, c := range append(exact, mayAlias...) {
+					if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth && !isMapType(c.typ) {
+						cpf := facts[cid]
+						cpf.elemsWrittenNilEvidence = true
+						facts[cid] = cpf
 					}
 				}
 			}
@@ -902,7 +902,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 					pf := facts[id]
 					pf.elemsZeroNilEvidence = true
 					pf.hasZeroedSpareCap = rhsContainers[i].hasZeroedSpareCap
-					if isUnescapedLocalStorage(ctx, basePath) {
+					if isUnescapedLocalStorage(ctx, basePath) && !isContainerEscapedInScope(ctx.funcScope, basePath.root) {
 						pf.localFreshContainer = true
 					}
 					if rhsContainers[i].knownLenPlusOne > 0 {
@@ -962,7 +962,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 				if ci.hasZeroedSpareCap {
 					pf.hasZeroedSpareCap = true
 				}
-				if ci.localFreshContainer && isUnescapedLocalStorage(ctx, wt) {
+				if ci.localFreshContainer && isUnescapedLocalStorage(ctx, wt) && !isContainerEscapedInScope(ctx.funcScope, wt.root) {
 					pf.localFreshContainer = true
 				}
 				if ci.knownLenPlusOne > 0 {
@@ -1030,6 +1030,11 @@ func collectFactsClosuresAndAddrsUnderPrefix(
 			}
 		}
 	}
+	slices.SortFunc(outClosures, func(a, b *ast.FuncLit) int {
+		return cmp.Compare(a.Pos(), b.Pos())
+	})
+	slices.Sort(outAddrs)
+	slices.Sort(outRecvs)
 	return outClosures, outAddrs, outRecvs
 }
 
@@ -1573,11 +1578,20 @@ func rangeLoopSuppressesBodyEntryLink(
 }
 
 func applyRangeBodyEntryEqLink(ctx *fileGuardCtx, s *ast.RangeStmt, out map[pathID]ptrFacts) {
+	applyRangeBodyEntryEqLinkWithDemotion(ctx, s, out, 0)
+}
+
+func applyRangeBodyEntryEqLinkWithDemotion(ctx *fileGuardCtx, s *ast.RangeStmt, out map[pathID]ptrFacts, backEdgeDem linkDemotion) {
 	valPath, elemPath, containerPath, isValueArray, ok := resolveRangeElemEqPaths(ctx.pkg.TypesInfo, s)
 	if !ok || rangeLoopSuppressesBodyEntryLink(ctx.pkg.TypesInfo, ctx.funcScope, ctx.paths, s, containerPath, isValueArray) {
 		return
 	}
-	linkEqGroup(out, []pathID{ctx.paths.intern(valPath), ctx.paths.intern(elemPath)})
+	valID := ctx.paths.intern(valPath)
+	elemID := ctx.paths.intern(elemPath)
+	linkEqGroup(out, []pathID{valID, elemID})
+	if dem := backEdgeDem & (linkTargeting | linkNonTargeting); dem != 0 {
+		setFactPairDemotion(out, valID, elemID, linkUndemoted|dem)
+	}
 }
 
 func applyRangeBodyEntryEqLinkToPartition(
@@ -1587,11 +1601,27 @@ func applyRangeBodyEntryEqLinkToPartition(
 	s *ast.RangeStmt,
 	eq *eqPartition,
 ) {
+	applyRangeBodyEntryEqLinkToPartitionWithDemotion(info, scope, paths, s, eq, 0)
+}
+
+func applyRangeBodyEntryEqLinkToPartitionWithDemotion(
+	info *types.Info,
+	scope *funcScopeInfo,
+	paths *pathTable,
+	s *ast.RangeStmt,
+	eq *eqPartition,
+	backEdgeDem linkDemotion,
+) {
 	valPath, elemPath, containerPath, isValueArray, ok := resolveRangeElemEqPaths(info, s)
 	if !ok || rangeLoopSuppressesBodyEntryLink(info, scope, paths, s, containerPath, isValueArray) {
 		return
 	}
-	linkEqPartitionGroup(eq, []pathID{paths.intern(valPath), paths.intern(elemPath)})
+	valID := paths.intern(valPath)
+	elemID := paths.intern(elemPath)
+	linkEqPartitionGroup(eq, []pathID{valID, elemID})
+	if dem := backEdgeDem & (linkTargeting | linkNonTargeting); dem != 0 {
+		eq.setDemotion(valID, elemID, linkUndemoted|dem)
+	}
 }
 
 func isBuiltinNewExprCall(info *types.Info, call *ast.CallExpr) bool {
@@ -1998,7 +2028,7 @@ func propagateCompositeLitElements(
 			if len(lit.Elts) == 0 {
 				pf.knownLenPlusOne = 1
 			}
-			if isUnescapedLocalStorage(ctx, basePath) {
+			if isUnescapedLocalStorage(ctx, basePath) && !isContainerEscapedInScope(ctx.funcScope, basePath.root) {
 				pf.localFreshContainer = true
 			}
 			if !pf.isEmpty() {
@@ -2119,7 +2149,7 @@ func propagateCompositeLitElements(
 				pf.softInitConstIndices = softMask
 				pf.overwrittenConstIndices = overMask
 			}
-			if isSliceLit && isUnescapedLocalStorage(ctx, basePath) {
+			if isSliceLit && isUnescapedLocalStorage(ctx, basePath) && !isContainerEscapedInScope(ctx.funcScope, basePath.root) {
 				pf.localFreshContainer = true
 			}
 			if !pf.isEmpty() {
@@ -2692,11 +2722,22 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 		}
 		safe := isArrBase || isHighBoundWithinSliceLen(env, baseExpr, baseKnownLen, sl.High)
 		if !safe {
-			// Reslicing past provable len(s) (e.g., xs[:n]) clears allElems* and
-			// injects elemsZeroNilEvidence ONLY when hasZeroedSpareCap(s) is true
-			// (Policy [R-COPY] — never for parameters like `reqs[:n]`).
+			// Reslicing past provable len(s) clears allElems* and injects
+			// elemsZeroNilEvidence ONLY when hasZeroedSpareCap(s) holds AND the
+			// reslice provably exposes zeroed spare capacity:
+			//   (i) knownConstLen == 0 with hi not provably compile-time constant 0, OR
+			//   (ii) knownConstLen >= 0 and hi is a compile-time constant > knownConstLen.
+			provablyExposesZeroedCap := false
+			if baseInfo.hasZeroedSpareCap && baseKnownLen > 0 {
+				knownConstLen := int64(baseKnownLen - 1)
+				hiConst, hasHiConst := nonNegIntConst(env.info, sl.High)
+				if (knownConstLen == 0 && (!hasHiConst || hiConst != 0)) ||
+					(hasHiConst && hiConst > knownConstLen) {
+					provablyExposesZeroedCap = true
+				}
+			}
 			return containerElemsInfo{
-				elemsZeroNilEvidence:    baseInfo.elemsZeroNilEvidence || baseInfo.hasZeroedSpareCap,
+				elemsZeroNilEvidence:    baseInfo.elemsZeroNilEvidence || provablyExposesZeroedCap,
 				elemsWrittenNilEvidence: baseInfo.elemsWrittenNilEvidence,
 				hasZeroedSpareCap:       outSpareCap,
 				localFreshContainer:     outFresh,
@@ -2874,44 +2915,50 @@ func factsContainerElemsEnv(ctx *fileGuardCtx, facts map[pathID]ptrFacts, eq eqP
 	}
 }
 
-func classifyAppendArgsInFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, call *ast.CallExpr) (allHard, allSoft, hasExplicitNil bool) {
+func classifyAppendArgsInFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, call *ast.CallExpr) (allHard, allSoft, hasExplicitNil, hasNilEvidence bool) {
 	if call == nil || len(call.Args) < 2 {
-		return true, true, false
+		return true, true, false, false
 	}
 	info := ctx.pkg.TypesInfo
 	ct := info.TypeOf(call)
 	if ct == nil {
-		return false, false, false
+		return false, false, false, false
 	}
 	sl, isSlice := ct.Underlying().(*types.Slice)
 	if !isSlice || !isPtrOrMapType(sl.Elem()) {
-		return false, false, false
+		return false, false, false, false
 	}
 	env := factsContainerElemsEnv(ctx, facts, eqPartitionFromFacts(facts))
 	if call.Ellipsis.IsValid() {
 		if len(call.Args) != 2 {
-			return false, false, false
+			return false, false, false, false
 		}
 		oi := evalContainerElemsExpr(env, call.Args[1], ct)
-		return oi.allElemsHardNonNil, oi.hasAllElemsNonNil(), false
+		return oi.allElemsHardNonNil, oi.hasAllElemsNonNil(), false, oi.elemsZeroNilEvidence || oi.elemsWrittenNilEvidence
 	}
 	allHard = true
 	allSoft = true
 	for _, arg := range call.Args[1:] {
 		if isExplicitNilExpr(info, arg) {
 			hasExplicitNil = true
+			hasNilEvidence = true
 			allHard = false
 			allSoft = false
 			continue
 		}
-		if !env.isElemHardNonNil(sl.Elem(), arg) {
+		hardOK := env.isElemHardNonNil(sl.Elem(), arg)
+		softOK := hardOK || env.isElemSoftNonNil(sl.Elem(), arg)
+		if !hardOK {
 			allHard = false
 		}
-		if !env.isElemSoftNonNil(sl.Elem(), arg) {
+		if !softOK {
 			allSoft = false
+			if env.isElemNilEvidence != nil && env.isElemNilEvidence(sl.Elem(), arg) {
+				hasNilEvidence = true
+			}
 		}
 	}
-	return allHard, allSoft, hasExplicitNil
+	return allHard, allSoft, hasExplicitNil, hasNilEvidence
 }
 
 func classifyRangeSourceFacts(

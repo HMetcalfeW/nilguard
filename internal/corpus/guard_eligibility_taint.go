@@ -1,6 +1,7 @@
 package corpus
 
 import (
+	"cmp"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -733,24 +734,34 @@ func invalidateIndexedSiblingsOpts(
 			}
 		}
 		// May-alias containers (sub-slices, array-slices, converted slices, (*[N]T)(s))
-		// and field-aliased containers: clear allElems* and const masks; on non-literal-nil
-		// write, also clear elemsZeroNilEvidence (trigger (c)).
+		// and field-aliased containers: clear allElems* and const masks; on explicit
+		// nil writes, propagate elemsWrittenNilEvidence onto all may-alias containers;
+		// on non-literal-nil writes, clear elemsZeroNilEvidence (trigger (c)).
 		for _, c := range mayAlias {
 			cid := ctx.paths.intern(c)
-			if pf, ok := facts[cid]; ok {
-				pf.allElemsHardNonNil = false
-				pf.allElemsSoftNonNil = false
-				pf.initConstIndices = 0
-				pf.softInitConstIndices = 0
-				pf.overwrittenConstIndices = 0
-				if !rhsExplicitNil {
-					pf.elemsZeroNilEvidence = false
+			if cid == 0 || c.depth > maxTrackedPathDepth {
+				continue
+			}
+			pf, ok := facts[cid]
+			if !ok && !(rhsExplicitNil && !isMapType(c.typ)) {
+				continue
+			}
+			pf.allElemsHardNonNil = false
+			pf.allElemsSoftNonNil = false
+			pf.initConstIndices = 0
+			pf.softInitConstIndices = 0
+			pf.overwrittenConstIndices = 0
+			if rhsExplicitNil {
+				if !isMapType(c.typ) {
+					pf.elemsWrittenNilEvidence = true
 				}
-				if pf.isEmpty() {
-					delete(facts, cid)
-				} else {
-					facts[cid] = pf
-				}
+			} else {
+				pf.elemsZeroNilEvidence = false
+			}
+			if pf.isEmpty() {
+				delete(facts, cid)
+			} else {
+				facts[cid] = pf
 			}
 		}
 		// Field-aliased containers sharing a heap-reachable field name with container.
@@ -1461,24 +1472,38 @@ func applySliceAppendOrCopyCall(ctx *fileGuardCtx, facts map[pathID]ptrFacts, ca
 			// or its exact must-equal aliases.
 			return
 		}
-		allHard, allSoft, hasExplicitNil := classifyAppendArgsInFacts(ctx, facts, call)
+		allHard, allSoft, hasExplicitNil, hasNilEvidence := classifyAppendArgsInFacts(ctx, facts, call)
 		downgradeSliceContainersOpts(ctx, facts, mayAlias, !allHard, !allSoft, !hasExplicitNil, !hasExplicitNil)
+		if hasExplicitNil || hasNilEvidence {
+			for _, c := range mayAlias {
+				if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth && !isMapType(c.typ) {
+					pf := facts[cid]
+					pf.elemsWrittenNilEvidence = true
+					facts[cid] = pf
+				}
+			}
+		}
 		return
 	}
 	// op == "copy": clears dst's container-init elemsZeroNilEvidence, propagates src's
-	// element nil-evidence, and transfers closure/addr aliases.
+	// element nil-evidence onto exact and may-alias containers, and transfers closure/addr aliases.
 	var srcHasNilEv bool
 	if len(call.Args) >= 2 {
 		srcInfo := evalContainerElemsExpr(factsContainerElemsEnv(ctx, facts, eqPartitionFromFacts(facts)), call.Args[1], nil)
 		srcHasNilEv = srcInfo.elemsZeroNilEvidence || srcInfo.elemsWrittenNilEvidence
 	}
+	preEq := eqPartitionFromFacts(facts)
+	preSliceBases := sliceBasesFromFacts(facts)
+	_, isInlineDst := unwrapSliceBaseExpr(info, call.Args[0])
+	exactDst, mayAliasDst := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, container, isInlineDst)
 	downgradeSliceCopyOrAppendOpts(ctx, facts, container, true)
 	if srcHasNilEv {
-		for _, ct := range expandContainerAliases(ctx.paths, eqPartitionFromFacts(facts), container) {
-			id := ctx.paths.intern(ct)
-			pf := facts[id]
-			pf.elemsWrittenNilEvidence = true
-			facts[id] = pf
+		for _, ct := range append(exactDst, mayAliasDst...) {
+			if id := ctx.paths.intern(ct); id != 0 && ct.depth <= maxTrackedPathDepth && !isMapType(ct.typ) {
+				pf := facts[id]
+				pf.elemsWrittenNilEvidence = true
+				facts[id] = pf
+			}
 		}
 	}
 	if len(call.Args) >= 2 {
@@ -1497,7 +1522,7 @@ func applySliceAppendOrCopyCall(ctx *fileGuardCtx, facts map[pathID]ptrFacts, ca
 }
 
 func invalidateAppendAndCopyCallsInExpr(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr ast.Expr) {
-	if expr == nil || len(facts) == 0 {
+	if expr == nil || facts == nil {
 		return
 	}
 	ast.Inspect(expr, func(n ast.Node) bool {
@@ -1716,9 +1741,7 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 			for _, tid := range ad {
 				invalidateTarget(ctx.paths.get(tid))
 			}
-			for _, lit := range cls {
-				applyClosureWritesToEnclosingFactsVisited(ctx, lit, facts, localClosures, nil)
-			}
+			applyClosureGroupWritesToEnclosingFactsVisited(ctx, cls, facts, localClosures, nil)
 		}
 		ast.Inspect(expr, func(en ast.Node) bool {
 			if en == nil {
@@ -1726,7 +1749,7 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 			}
 			switch xe := en.(type) {
 			case *ast.FuncLit:
-				applyClosureWritesToEnclosingFactsVisited(ctx, xe, facts, localClosures, nil)
+				applyClosureGroupWritesToEnclosingFactsVisited(ctx, []*ast.FuncLit{xe}, facts, localClosures, nil)
 				return false
 			case *ast.UnaryExpr:
 				if xe.Op == token.AND {
@@ -1736,9 +1759,7 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 						for _, tid := range held {
 							invalidateTarget(ctx.paths.get(tid))
 						}
-						for _, lit := range cls {
-							applyClosureWritesToEnclosingFactsVisited(ctx, lit, facts, localClosures, nil)
-						}
+						applyClosureGroupWritesToEnclosingFactsVisited(ctx, cls, facts, localClosures, nil)
 						return false
 					}
 				}
@@ -1884,9 +1905,7 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 					for _, tid := range held {
 						invalidateMayMutatedPath(ctx, facts, ctx.paths.get(tid))
 					}
-					for _, lit := range cls {
-						applyClosureWritesToEnclosingFactsVisited(ctx, lit, facts, localClosures, nil)
-					}
+					applyClosureGroupWritesToEnclosingFactsVisited(ctx, cls, facts, localClosures, nil)
 				} else if sel, isSel := unwrapParens(x.Fun).(*ast.SelectorExpr); isSel {
 					if selection, hasSel := info.Selections[sel]; hasSel && selection.Kind() == types.MethodVal {
 						if recvBase, st := decomposePath(info, sel.X); st == pathOK {
@@ -1894,20 +1913,16 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 							for _, tid := range held {
 								invalidateMayMutatedPath(ctx, facts, ctx.paths.get(tid))
 							}
-							for _, lit := range cls {
-								applyClosureWritesToEnclosingFactsVisited(ctx, lit, facts, localClosures, nil)
-							}
+							applyClosureGroupWritesToEnclosingFactsVisited(ctx, cls, facts, localClosures, nil)
 						}
 					}
 				}
 				fun := unwrapParens(x.Fun)
 				if lit, ok := fun.(*ast.FuncLit); ok {
-					applyClosureWritesToEnclosingFactsVisited(ctx, lit, facts, localClosures, nil)
+					applyClosureGroupWritesToEnclosingFactsVisited(ctx, []*ast.FuncLit{lit}, facts, localClosures, nil)
 				} else if fp, st := decomposePath(info, fun); st == pathOK {
 					cls, held := collectMapClosuresAndAddrsUnderPrefix(ctx.paths, eqPartition{}, fp, localClosures, localAddrs)
-					for _, lit := range cls {
-						applyClosureWritesToEnclosingFactsVisited(ctx, lit, facts, localClosures, nil)
-					}
+					applyClosureGroupWritesToEnclosingFactsVisited(ctx, cls, facts, localClosures, nil)
 					for _, tid := range held {
 						invalidateMayMutatedPath(ctx, facts, ctx.paths.get(tid))
 					}
@@ -2054,7 +2069,14 @@ func isCapturedVarForLit(v *types.Var, lit *ast.FuncLit) bool {
 //   - guaranteed non-nil writes only (`u = &User{}`): preserves non-nil facts
 //     and downgrades prior zero-value localNilEvidence to unknown.
 func applyClosureWritesToEnclosingFacts(ctx *fileGuardCtx, lit *ast.FuncLit, enclosingFacts map[pathID]ptrFacts) {
-	if lit == nil || lit.Body == nil || enclosingFacts == nil {
+	if lit == nil {
+		return
+	}
+	applyClosureGroupWritesToEnclosingFacts(ctx, []*ast.FuncLit{lit}, enclosingFacts)
+}
+
+func applyClosureGroupWritesToEnclosingFacts(ctx *fileGuardCtx, lits []*ast.FuncLit, enclosingFacts map[pathID]ptrFacts) {
+	if len(lits) == 0 || enclosingFacts == nil {
 		return
 	}
 	var closures map[pathID][]*ast.FuncLit
@@ -2066,203 +2088,249 @@ func applyClosureWritesToEnclosingFacts(ctx *fileGuardCtx, lit *ast.FuncLit, enc
 			closures[id] = slices.Clone(pf.closureLits)
 		}
 	}
-	applyClosureWritesToEnclosingFactsVisited(ctx, lit, enclosingFacts, closures, nil)
+	applyClosureGroupWritesToEnclosingFactsVisited(ctx, lits, enclosingFacts, closures, nil)
 }
 
-func applyClosureWritesToEnclosingFactsVisited(
+func applyClosureGroupWritesToEnclosingFactsVisited(
 	ctx *fileGuardCtx,
-	lit *ast.FuncLit,
+	lits []*ast.FuncLit,
 	enclosingFacts map[pathID]ptrFacts,
 	closures map[pathID][]*ast.FuncLit,
 	visited map[*ast.FuncLit]bool,
 ) {
-	if lit == nil || lit.Body == nil || enclosingFacts == nil {
+	if len(lits) == 0 || enclosingFacts == nil {
 		return
 	}
 	if visited == nil {
 		visited = make(map[*ast.FuncLit]bool)
 	}
-	if visited[lit] {
-		return
-	}
-	visited[lit] = true
+	sortedLits := slices.Clone(lits)
+	slices.SortFunc(sortedLits, func(a, b *ast.FuncLit) int {
+		if a == nil && b == nil {
+			return 0
+		}
+		if a == nil {
+			return -1
+		}
+		if b == nil {
+			return 1
+		}
+		return cmp.Compare(a.Pos(), b.Pos())
+	})
 
 	info := ctx.pkg.TypesInfo
 	writes := make(map[pathID]closureWriteSummary)
 
-	recordWrite := func(gp guardPath, explicitNil, guaranteedNonNil bool) {
-		if !isCapturedVarForLit(gp.root, lit) {
+	var collect func(lit *ast.FuncLit)
+	collect = func(lit *ast.FuncLit) {
+		if lit == nil || lit.Body == nil || visited[lit] {
 			return
 		}
-		id := ctx.paths.intern(gp)
-		cur := writes[id]
-		switch {
-		case explicitNil:
-			cur.hasExplicitNil = true
-		case guaranteedNonNil:
-			cur.hasNonNil = true
-		default:
-			cur.hasUnknown = true
-		}
-		writes[id] = cur
-	}
+		visited[lit] = true
 
-	ast.Inspect(lit.Body, func(n ast.Node) bool {
-		if n == nil {
-			return false
+		recordWrite := func(gp guardPath, explicitNil, guaranteedNonNil bool) {
+			if !isCapturedVarForLit(gp.root, lit) {
+				return
+			}
+			id := ctx.paths.intern(gp)
+			cur := writes[id]
+			switch {
+			case explicitNil:
+				cur.hasExplicitNil = true
+			case guaranteedNonNil:
+				cur.hasNonNil = true
+			default:
+				cur.hasUnknown = true
+			}
+			writes[id] = cur
 		}
-		switch x := n.(type) {
-		case *ast.CallExpr:
-			invalidateMapMutationCall(ctx, enclosingFacts, x)
-			if recvPath, implicitAddr, ok := pointerReceiverMethodPath(info, x.Fun); ok {
-				addrTargets, subPathTargets := resolveMethodRecvTargets(ctx.paths, recvPath, implicitAddr, func(id pathID) []pathID {
-					return enclosingFacts[id].addrTargets
-				})
-				for _, tp := range addrTargets {
-					if isCapturedVarForLit(tp.root, lit) {
-						downgradePathToUnknown(ctx, enclosingFacts, tp)
-					}
-				}
-				for _, sp := range subPathTargets {
-					if isCapturedVarForLit(sp.root, lit) {
-						downgradeSubPathNilEvidence(ctx, enclosingFacts, sp)
-					}
-				}
+
+		collectSubLits := func(subs []*ast.FuncLit) {
+			if len(subs) == 0 {
+				return
 			}
-			if fp, st := decomposePath(info, unwrapParens(x.Fun)); st == pathOK {
-				for _, subLit := range closures[ctx.paths.intern(fp)] {
-					applyClosureWritesToEnclosingFactsVisited(ctx, subLit, enclosingFacts, closures, visited)
-				}
+			ordered := slices.Clone(subs)
+			slices.SortFunc(ordered, func(a, b *ast.FuncLit) int {
+				return cmp.Compare(a.Pos(), b.Pos())
+			})
+			for _, subLit := range ordered {
+				collect(subLit)
 			}
-			if len(x.Args) == 2 && isErrorsAsTargetAddr(info, x, x.Args[1]) {
-				if targetVar := matchErrorsAsTarget(info, x); isCapturedVarForLit(targetVar, lit) {
-					recordWrite(bareVarPath(targetVar), false, false)
-				}
+		}
+
+		ast.Inspect(lit.Body, func(n ast.Node) bool {
+			if n == nil {
 				return false
 			}
-			for _, arg := range x.Args {
-				clearCallArgContainerAllElems(ctx, enclosingFacts, arg)
-				if ap, st := decomposePath(info, unwrapParens(arg)); st == pathOK {
-					for _, subLit := range closures[ctx.paths.intern(ap)] {
-						applyClosureWritesToEnclosingFactsVisited(ctx, subLit, enclosingFacts, closures, visited)
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				invalidateMapMutationCall(ctx, enclosingFacts, x)
+				if recvPath, implicitAddr, ok := pointerReceiverMethodPath(info, x.Fun); ok {
+					addrTargets, subPathTargets := resolveMethodRecvTargets(ctx.paths, recvPath, implicitAddr, func(id pathID) []pathID {
+						return enclosingFacts[id].addrTargets
+					})
+					for _, tp := range addrTargets {
+						if isCapturedVarForLit(tp.root, lit) {
+							downgradePathToUnknown(ctx, enclosingFacts, tp)
+						}
+					}
+					for _, sp := range subPathTargets {
+						if isCapturedVarForLit(sp.root, lit) {
+							downgradeSubPathNilEvidence(ctx, enclosingFacts, sp)
+						}
 					}
 				}
-			}
-			if _, isBuiltin := resolveBuiltinCallName(info, x); !isBuiltin {
-				if tv, ok := info.Types[x.Fun]; !ok || !tv.IsType() {
-					demoteFactsForNonTargetingOp(ctx, enclosingFacts)
+				if fp, st := decomposePath(info, unwrapParens(x.Fun)); st == pathOK {
+					collectSubLits(closures[ctx.paths.intern(fp)])
 				}
-			}
-		case *ast.AssignStmt:
-			for i, l := range x.Lhs {
-				var rhsExpr ast.Expr
-				if len(x.Lhs) == len(x.Rhs) && (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) {
-					rhsExpr = x.Rhs[i]
+				if len(x.Args) == 2 && isErrorsAsTargetAddr(info, x, x.Args[1]) {
+					if targetVar := matchErrorsAsTarget(info, x); isCapturedVarForLit(targetVar, lit) {
+						recordWrite(bareVarPath(targetVar), false, false)
+					}
+					return false
 				}
-				rhsNonNil := rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != ""
-				rhsNil := rhsExpr != nil && isExplicitNilExpr(info, rhsExpr)
-				if gp, st := resolveGuardPath(info, l); st == pathOK && isCapturedVarForLit(gp.root, lit) {
-					recordWrite(gp, rhsNil, rhsNonNil)
+				for _, arg := range x.Args {
+					clearCallArgContainerAllElems(ctx, enclosingFacts, arg)
+					if ap, st := decomposePath(info, unwrapParens(arg)); st == pathOK {
+						collectSubLits(closures[ctx.paths.intern(ap)])
+					}
 				}
-				switch ul := unwrapParens(l).(type) {
-				case *ast.Ident:
-					if ul.Name != "_" {
-						if v, ok := info.Uses[ul].(*types.Var); ok && isCapturedVarForLit(v, lit) {
-							if !isPtrOrMapType(v.Type()) {
+				if _, isBuiltin := resolveBuiltinCallName(info, x); !isBuiltin {
+					if tv, ok := info.Types[x.Fun]; !ok || !tv.IsType() {
+						demoteFactsForNonTargetingOp(ctx, enclosingFacts)
+					}
+				}
+			case *ast.AssignStmt:
+				for i, l := range x.Lhs {
+					var rhsExpr ast.Expr
+					if len(x.Lhs) == len(x.Rhs) && (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) {
+						rhsExpr = x.Rhs[i]
+					}
+					rhsNonNil := rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != ""
+					rhsNil := rhsExpr != nil && isExplicitNilExpr(info, rhsExpr)
+					if gp, st := resolveGuardPath(info, l); st == pathOK && isCapturedVarForLit(gp.root, lit) {
+						recordWrite(gp, rhsNil, rhsNonNil)
+					}
+					switch ul := unwrapParens(l).(type) {
+					case *ast.Ident:
+						if ul.Name != "_" {
+							if v, ok := info.Uses[ul].(*types.Var); ok && isCapturedVarForLit(v, lit) {
+								if !isPtrOrMapType(v.Type()) {
+									invalidateVarAndDerivedPaths(ctx, enclosingFacts, v)
+								}
+							}
+						}
+					case *ast.SelectorExpr:
+						if lp, st := decomposePath(info, ul); st == pathOK && isCapturedVarForLit(lp.root, lit) {
+							recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, lp)
+						}
+						if sel, ok := info.Selections[ul]; ok && sel.Kind() == types.FieldVal {
+							invalidateFieldAliases(ctx, enclosingFacts, ul, rhsExpr, rhsNonNil, rhsNil)
+						}
+					case *ast.IndexExpr:
+						baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, ul.X)
+						if lp, st := decomposePath(info, ul); st == pathOK && isCapturedVarForLit(lp.root, lit) {
+							recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, lp)
+						} else if base, bst := decomposePath(info, baseExpr); bst == pathOK && isCapturedVarForLit(base.root, lit) {
+							recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, base)
+						}
+						if base, st := decomposePath(info, baseExpr); st == pathOK && isCapturedVarForLit(base.root, lit) {
+							writtenKey, hasConstKey := constantIndexKey(info, ul.Index)
+							if isInlineSlice {
+								hasConstKey = false
+							}
+							invalidateIndexedSiblings(ctx, enclosingFacts, base, writtenKey, hasConstKey, rhsNonNil, rhsNil, isInlineSlice)
+						}
+					case *ast.StarExpr:
+						invalidateStarWritePaths(ctx, enclosingFacts, ul, rhsExpr, rhsNonNil, rhsNil)
+					}
+				}
+			case *ast.IncDecStmt:
+				if id, ok := unwrapParens(x.X).(*ast.Ident); ok && id.Name != "_" {
+					if v, ok := info.Uses[id].(*types.Var); ok && isCapturedVarForLit(v, lit) {
+						invalidateVarAndDerivedPaths(ctx, enclosingFacts, v)
+					}
+				} else if sel, ok := unwrapParens(x.X).(*ast.SelectorExpr); ok {
+					if lp, st := decomposePath(info, sel); st == pathOK && isCapturedVarForLit(lp.root, lit) {
+						recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, lp)
+					}
+					if selection, ok := info.Selections[sel]; ok && selection.Kind() == types.FieldVal {
+						invalidateFieldAliases(ctx, enclosingFacts, sel, nil, false, false)
+					}
+				}
+			case *ast.RangeStmt:
+				for _, l := range []ast.Expr{x.Key, x.Value} {
+					if id, ok := unwrapParens(l).(*ast.Ident); ok && id.Name != "_" {
+						if v, ok := info.Uses[id].(*types.Var); ok && isCapturedVarForLit(v, lit) {
+							if isPtrOrMapType(v.Type()) {
+								recordWrite(bareVarPath(v), false, false)
+							} else {
 								invalidateVarAndDerivedPaths(ctx, enclosingFacts, v)
 							}
 						}
 					}
-				case *ast.SelectorExpr:
-					if lp, st := decomposePath(info, ul); st == pathOK && isCapturedVarForLit(lp.root, lit) {
-						recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, lp)
+				}
+			case *ast.UnaryExpr:
+				if x.Op == token.AND {
+					if gp, st := decomposePath(info, x.X); st == pathOK && isCapturedVarForLit(gp.root, lit) {
+						downgradePathToUnknown(ctx, enclosingFacts, gp)
 					}
-					if sel, ok := info.Selections[ul]; ok && sel.Kind() == types.FieldVal {
-						invalidateFieldAliases(ctx, enclosingFacts, ul, rhsExpr, rhsNonNil, rhsNil)
-					}
-				case *ast.IndexExpr:
-					baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, ul.X)
-					if lp, st := decomposePath(info, ul); st == pathOK && isCapturedVarForLit(lp.root, lit) {
-						recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, lp)
-					} else if base, bst := decomposePath(info, baseExpr); bst == pathOK && isCapturedVarForLit(base.root, lit) {
-						recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, base)
-					}
-					if base, st := decomposePath(info, baseExpr); st == pathOK && isCapturedVarForLit(base.root, lit) {
-						writtenKey, hasConstKey := constantIndexKey(info, ul.Index)
-						if isInlineSlice {
-							hasConstKey = false
-						}
-						invalidateIndexedSiblings(ctx, enclosingFacts, base, writtenKey, hasConstKey, rhsNonNil, rhsNil, isInlineSlice)
-					}
-				case *ast.StarExpr:
-					invalidateStarWritePaths(ctx, enclosingFacts, ul, rhsExpr, rhsNonNil, rhsNil)
+				} else if x.Op == token.ARROW {
+					demoteFactsForNonTargetingOp(ctx, enclosingFacts)
 				}
-			}
-		case *ast.IncDecStmt:
-			if id, ok := unwrapParens(x.X).(*ast.Ident); ok && id.Name != "_" {
-				if v, ok := info.Uses[id].(*types.Var); ok && isCapturedVarForLit(v, lit) {
-					invalidateVarAndDerivedPaths(ctx, enclosingFacts, v)
-				}
-			} else if sel, ok := unwrapParens(x.X).(*ast.SelectorExpr); ok {
-				if lp, st := decomposePath(info, sel); st == pathOK && isCapturedVarForLit(lp.root, lit) {
-					recordValueStructDivergenceInFacts(ctx.paths, enclosingFacts, lp)
-				}
-				if selection, ok := info.Selections[sel]; ok && selection.Kind() == types.FieldVal {
-					invalidateFieldAliases(ctx, enclosingFacts, sel, nil, false, false)
-				}
-			}
-		case *ast.RangeStmt:
-			for _, l := range []ast.Expr{x.Key, x.Value} {
-				if id, ok := unwrapParens(l).(*ast.Ident); ok && id.Name != "_" {
-					if v, ok := info.Uses[id].(*types.Var); ok && isCapturedVarForLit(v, lit) {
-						if isPtrOrMapType(v.Type()) {
-							recordWrite(bareVarPath(v), false, false)
-						} else {
-							invalidateVarAndDerivedPaths(ctx, enclosingFacts, v)
-						}
-					}
-				}
-			}
-		case *ast.UnaryExpr:
-			if x.Op == token.AND {
-				if gp, st := decomposePath(info, x.X); st == pathOK && isCapturedVarForLit(gp.root, lit) {
-					downgradePathToUnknown(ctx, enclosingFacts, gp)
-				}
-			} else if x.Op == token.ARROW {
+			case *ast.SendStmt:
 				demoteFactsForNonTargetingOp(ctx, enclosingFacts)
-			}
-		case *ast.SendStmt:
-			demoteFactsForNonTargetingOp(ctx, enclosingFacts)
-		case *ast.SelectorExpr:
-			if recvPath, implicitAddr, ok := pointerReceiverMethodPath(info, x); ok {
-				addrTargets, subPathTargets := resolveMethodRecvTargets(ctx.paths, recvPath, implicitAddr, func(id pathID) []pathID {
-					return enclosingFacts[id].addrTargets
-				})
-				for _, tp := range addrTargets {
-					if isCapturedVarForLit(tp.root, lit) {
-						downgradePathToUnknown(ctx, enclosingFacts, tp)
+			case *ast.SelectorExpr:
+				if recvPath, implicitAddr, ok := pointerReceiverMethodPath(info, x); ok {
+					addrTargets, subPathTargets := resolveMethodRecvTargets(ctx.paths, recvPath, implicitAddr, func(id pathID) []pathID {
+						return enclosingFacts[id].addrTargets
+					})
+					for _, tp := range addrTargets {
+						if isCapturedVarForLit(tp.root, lit) {
+							downgradePathToUnknown(ctx, enclosingFacts, tp)
+						}
 					}
-				}
-				for _, sp := range subPathTargets {
-					if isCapturedVarForLit(sp.root, lit) {
-						downgradeSubPathNilEvidence(ctx, enclosingFacts, sp)
+					for _, sp := range subPathTargets {
+						if isCapturedVarForLit(sp.root, lit) {
+							downgradeSubPathNilEvidence(ctx, enclosingFacts, sp)
+						}
 					}
 				}
 			}
+			return true
+		})
+	}
+
+	for _, lit := range sortedLits {
+		collect(lit)
+	}
+
+	// Apply joined write summaries deterministically: non-nil/unknown writes first,
+	// then explicit-nil writes sorted shallowest-first so an explicit nil write in
+	// any collected closure always wins regardless of closure order or map order.
+	var nonNilIDs []pathID
+	var explicitNilIDs []pathID
+	for id, w := range writes {
+		if w.hasExplicitNil {
+			explicitNilIDs = append(explicitNilIDs, id)
+		} else {
+			nonNilIDs = append(nonNilIDs, id)
 		}
-		return true
+	}
+	slices.Sort(nonNilIDs)
+	slices.SortFunc(explicitNilIDs, func(a, b pathID) int {
+		ga := ctx.paths.get(a)
+		gb := ctx.paths.get(b)
+		if c := cmp.Compare(len(ga.segs), len(gb.segs)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
 	})
 
-	for id, w := range writes {
+	for _, id := range nonNilIDs {
+		w := writes[id]
 		gp := ctx.paths.get(id)
 		switch {
-		case w.hasExplicitNil:
-			if len(gp.segs) == 0 {
-				invalidateVarAndDerivedPaths(ctx, enclosingFacts, gp.root)
-			} else {
-				invalidateSubPaths(ctx, enclosingFacts, gp, false)
-			}
-			resetFact(enclosingFacts, id, ptrFacts{localNilEvidence: true})
 		case w.hasUnknown:
 			if len(gp.segs) == 0 {
 				invalidateVarAndDerivedPaths(ctx, enclosingFacts, gp.root)
@@ -2311,6 +2379,15 @@ func applyClosureWritesToEnclosingFactsVisited(
 				}
 			}
 		}
+	}
+	for _, id := range explicitNilIDs {
+		gp := ctx.paths.get(id)
+		if len(gp.segs) == 0 {
+			invalidateVarAndDerivedPaths(ctx, enclosingFacts, gp.root)
+		} else {
+			invalidateSubPaths(ctx, enclosingFacts, gp, false)
+		}
+		resetFact(enclosingFacts, id, ptrFacts{localNilEvidence: true})
 	}
 }
 
@@ -2510,47 +2587,63 @@ func applyClosureCallsInExpr(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr 
 					applySyncIIFEFacts(ctx, lit, x.Args, facts)
 				}
 			} else if fp, st := decomposePath(info, fun); st == pathOK {
-				for _, lit := range slices.Clone(facts[ctx.paths.intern(fp)].closureLits) {
-					applyClosureWritesToEnclosingFacts(ctx, lit, facts)
-				}
+				cls, _, _ := collectFactsClosuresAndAddrsUnderPrefix(ctx.paths, facts, fp)
+				applyClosureGroupWritesToEnclosingFacts(ctx, cls, facts)
 			}
+			var argLits []*ast.FuncLit
 			for _, arg := range x.Args {
-				applyEscapingClosureExpr(ctx, facts, arg)
+				argLits = unionFuncLits(argLits, collectEscapingClosureLits(ctx, facts, arg))
 			}
+			applyClosureGroupWritesToEnclosingFacts(ctx, argLits, facts)
 			return false
 		}
 		return true
 	})
 }
 
-func applyEscapingClosureExpr(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr ast.Expr) {
+func collectEscapingClosureLits(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr ast.Expr) []*ast.FuncLit {
 	if expr == nil || facts == nil {
-		return
+		return nil
 	}
 	info := ctx.pkg.TypesInfo
+	var out []*ast.FuncLit
 	ast.Inspect(expr, func(n ast.Node) bool {
 		if n == nil {
 			return false
 		}
 		switch x := n.(type) {
 		case *ast.FuncLit:
-			applyClosureWritesToEnclosingFacts(ctx, x, facts)
+			out = unionFuncLits(out, []*ast.FuncLit{x})
 			return false
 		case *ast.SelectorExpr:
 			if sp, st := decomposePath(info, x); st == pathOK {
-				for _, lit := range slices.Clone(facts[ctx.paths.intern(sp)].closureLits) {
-					applyClosureWritesToEnclosingFacts(ctx, lit, facts)
+				cls, _, _ := collectFactsClosuresAndAddrsUnderPrefix(ctx.paths, facts, sp)
+				if len(cls) > 0 {
+					out = unionFuncLits(out, cls)
+					return false
+				}
+			}
+		case *ast.IndexExpr:
+			if sp, st := decomposePath(info, x); st == pathOK {
+				cls, _, _ := collectFactsClosuresAndAddrsUnderPrefix(ctx.paths, facts, sp)
+				if len(cls) > 0 {
+					out = unionFuncLits(out, cls)
+					return false
 				}
 			}
 		case *ast.Ident:
 			if v, ok := info.ObjectOf(x).(*types.Var); ok {
-				for _, lit := range slices.Clone(facts[ctx.paths.bareVar(v)].closureLits) {
-					applyClosureWritesToEnclosingFacts(ctx, lit, facts)
-				}
+				cls, _, _ := collectFactsClosuresAndAddrsUnderPrefix(ctx.paths, facts, bareVarPath(v))
+				out = unionFuncLits(out, cls)
 			}
 		}
 		return true
 	})
+	return out
+}
+
+func applyEscapingClosureExpr(ctx *fileGuardCtx, facts map[pathID]ptrFacts, expr ast.Expr) {
+	applyClosureGroupWritesToEnclosingFacts(ctx, collectEscapingClosureLits(ctx, facts, expr), facts)
 }
 
 // invalidateDeferSubExprs evaluates only nested calls and escaping sub-expressions
@@ -3186,6 +3279,21 @@ func isVarElemAliased(scope *funcScopeInfo, v *types.Var) bool {
 	return false
 }
 
+func isContainerEscapedInScope(scope *funcScopeInfo, v *types.Var) bool {
+	if v == nil {
+		return false
+	}
+	for sc := scope; sc != nil; sc = sc.parent {
+		if sc.escapedContainers[v] {
+			return true
+		}
+		if sc.lit != nil && !isCapturedVarForLit(v, sc.lit) {
+			break
+		}
+	}
+	return false
+}
+
 // isUnescapedLocalStorageInScope implements Policy [R-COND]'s
 // isUnescapedLocalStorage(P) predicate:
 //   - (e) unexported package var with guaranteed non-nil initializer (no nilable write or &v);
@@ -3208,13 +3316,19 @@ func isUnescapedLocalStorageInScope(scope *funcScopeInfo, pkgNonNilVars map[*typ
 		return false
 	}
 	if len(gp.segs) == 0 {
+		if isSliceType(gp.typ) || isArrayType(gp.typ) {
+			return !hasAddrTakenPrefix(scope, gp) && !isContainerEscapedInScope(scope, gp.root)
+		}
 		return !hasAddrTakenPrefix(scope, gp)
 	}
 	if isDirectValueStructPrefix(gp, len(gp.segs)) {
+		if isSliceType(gp.typ) || isArrayType(gp.typ) {
+			return !hasAddrTakenPrefix(scope, gp) && !isContainerEscapedInScope(scope, gp.root)
+		}
 		return !hasAddrTakenPrefix(scope, gp)
 	}
 	if isDirectValueArrayOrStructElemPath(gp) {
-		return !isVarElemAliased(scope, gp.root) && !hasAddrTakenPrefix(scope, gp)
+		return !isVarElemAliased(scope, gp.root) && !hasAddrTakenPrefix(scope, gp) && !isContainerEscapedInScope(scope, gp.root)
 	}
 	return false
 }
@@ -3227,7 +3341,7 @@ func isUnescapedLocalStorage(ctx *fileGuardCtx, gp guardPath) bool {
 }
 
 func isContainerUnescapedLocalStorageInFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, id pathID, gp guardPath) bool {
-	if !isUnescapedLocalStorage(ctx, gp) {
+	if !isUnescapedLocalStorage(ctx, gp) || isContainerEscapedInScope(ctx.funcScope, gp.root) {
 		return false
 	}
 	if isArrayType(gp.typ) {
@@ -3239,7 +3353,7 @@ func isContainerUnescapedLocalStorageInFacts(ctx *fileGuardCtx, facts map[pathID
 	}
 	for _, aliasID := range pf.eqAliases {
 		agp := ctx.paths.get(aliasID)
-		if !isUnescapedLocalStorage(ctx, agp) {
+		if !isUnescapedLocalStorage(ctx, agp) || isContainerEscapedInScope(ctx.funcScope, agp.root) {
 			return false
 		}
 		if isSliceOrMapType(agp.typ) && !facts[aliasID].localFreshContainer {
@@ -3248,7 +3362,7 @@ func isContainerUnescapedLocalStorageInFacts(ctx *fileGuardCtx, facts map[pathID
 	}
 	for _, baseID := range pf.sliceBases {
 		bgp := ctx.paths.get(baseID)
-		if !isUnescapedLocalStorage(ctx, bgp) {
+		if !isUnescapedLocalStorage(ctx, bgp) || isContainerEscapedInScope(ctx.funcScope, bgp.root) {
 			return false
 		}
 		if isArrayType(bgp.typ) && isVarElemAliased(ctx.funcScope, bgp.root) {

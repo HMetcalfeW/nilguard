@@ -1454,6 +1454,27 @@ func filterUndemotedBoolLinks(boolLinks map[*types.Var]*boolGuardLink) map[*type
 	return out
 }
 
+// rebuildKnownNilFact rebuilds pf on an implied-nil edge while preserving
+// companion links (fromErrVar, fromAsTypeOk, fromCommaOk) and alias/closure
+// metadata; !pf.knownNil guards prevent same-edge companion unlocks.
+func rebuildKnownNilFact(pf ptrFacts) ptrFacts {
+	return ptrFacts{
+		fromErrVar:       pf.fromErrVar,
+		fromAsTypeOk:     pf.fromAsTypeOk,
+		fromCommaOk:      pf.fromCommaOk,
+		boolLink:         pf.boolLink,
+		knownNil:         true,
+		localNilEvidence: true,
+		closureLits:      pf.closureLits,
+		addrTargets:      pf.addrTargets,
+		methodRecvPaths:  pf.methodRecvPaths,
+		sliceBases:       pf.sliceBases,
+		eqAliases:        pf.eqAliases,
+		eqDiverged:       pf.eqDiverged,
+		eqDemotion:       pf.eqDemotion,
+	}
+}
+
 // applyPureCondFactsReachable applies branch refinements for cond without
 // re-evaluating expression side effects and reports whether the edge is feasible.
 func applyPureCondFactsReachable(ctx *fileGuardCtx, facts map[pathID]ptrFacts, cond ast.Expr, condTrue bool) bool {
@@ -1535,19 +1556,7 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				// Demoted links NEVER propagate knownNil (Policy [R-COND]).
 				continue
 			}
-			pf := facts[ep.id]
-			facts[ep.id] = ptrFacts{
-				boolLink:         pf.boolLink,
-				knownNil:         true,
-				localNilEvidence: true,
-				closureLits:      pf.closureLits,
-				addrTargets:      pf.addrTargets,
-				methodRecvPaths:  pf.methodRecvPaths,
-				sliceBases:       pf.sliceBases,
-				eqAliases:        pf.eqAliases,
-				eqDiverged:       pf.eqDiverged,
-				eqDemotion:       pf.eqDemotion,
-			}
+			facts[ep.id] = rebuildKnownNilFact(facts[ep.id])
 		}
 	}
 	for _, ptrVar := range collectCondMayMatchErrorsAsTargets(info, cond, condTrue, boolLinks) {
@@ -1594,6 +1603,9 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				pf.localNilEvidence = false
 				changed = true
 				errGuardedIDs = append(errGuardedIDs, id)
+			} else {
+				pf.fromErrVar = nil
+				changed = true
 			}
 		}
 		if pf.fromAsTypeOk != nil && condImpliesBoolVar(info, cond, pf.fromAsTypeOk, condTrue) {
@@ -1603,12 +1615,18 @@ func applyAtomicCondFacts(ctx *fileGuardCtx, st *condBranchState, cond ast.Expr,
 				pf.localNilEvidence = false
 				changed = true
 				asTypeGuardedIDs = append(asTypeGuardedIDs, id)
+			} else {
+				pf.fromAsTypeOk = nil
+				changed = true
 			}
 		}
 		if pf.fromCommaOk != nil && condImpliesBoolVar(info, cond, pf.fromCommaOk, condTrue) {
 			if !pf.knownNil {
 				pf.fromCommaOk = nil
 				pf.localNilEvidence = false
+				changed = true
+			} else {
+				pf.fromCommaOk = nil
 				changed = true
 			}
 		}
@@ -1696,18 +1714,7 @@ func propagateCondPairs(ctx *fileGuardCtx, st *condBranchState) {
 			}
 			pf := facts[ep.id]
 			if !pf.knownNil && !isHardProvenNonNil(pf) {
-				facts[ep.id] = ptrFacts{
-					boolLink:         pf.boolLink,
-					knownNil:         true,
-					localNilEvidence: true,
-					closureLits:      pf.closureLits,
-					addrTargets:      pf.addrTargets,
-					methodRecvPaths:  pf.methodRecvPaths,
-					sliceBases:       pf.sliceBases,
-					eqAliases:        pf.eqAliases,
-					eqDiverged:       pf.eqDiverged,
-					eqDemotion:       pf.eqDemotion,
-				}
+				facts[ep.id] = rebuildKnownNilFact(pf)
 				changed = true
 			}
 		}
@@ -3204,19 +3211,7 @@ func applyTestifyRequirePostCallFacts(ctx *fileGuardCtx, facts map[pathID]ptrFac
 				if ep.demoted {
 					continue
 				}
-				pf := facts[ep.id]
-				facts[ep.id] = ptrFacts{
-					boolLink:         pf.boolLink,
-					knownNil:         true,
-					localNilEvidence: true,
-					closureLits:      pf.closureLits,
-					addrTargets:      pf.addrTargets,
-					methodRecvPaths:  pf.methodRecvPaths,
-					sliceBases:       pf.sliceBases,
-					eqAliases:        pf.eqAliases,
-					eqDiverged:       pf.eqDiverged,
-					eqDemotion:       pf.eqDemotion,
-				}
+				facts[ep.id] = rebuildKnownNilFact(facts[ep.id])
 			}
 		},
 		unlockError: func(errVar *types.Var) {

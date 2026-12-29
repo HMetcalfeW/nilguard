@@ -1538,6 +1538,7 @@ type funcScopeInfo struct {
 	addrTakenExact      map[*types.Var]bool
 	addrTakenFieldPaths map[*types.Var][]guardPath
 	elemAliased         map[*types.Var]bool
+	escapedContainers   map[*types.Var]bool
 	loopHeaderDefVars   map[*types.Var]ast.Node
 	syncIIFEs           map[*ast.FuncLit]token.Pos
 	syncStoredLits      map[*ast.FuncLit]bool
@@ -1553,28 +1554,32 @@ func (s *funcScopeInfo) isGotoTargetLabel(name string) bool {
 }
 
 type scopeClosureTracker struct {
-	inlineDeferLits map[*ast.FuncLit]bool
-	varLits         map[*types.Var][]*ast.FuncLit
-	varCopiedTo     map[*types.Var][]*types.Var
-	varNonLitWrite  map[*types.Var]bool
-	varCalledSync   map[*types.Var]bool
-	varCalledDefer  map[*types.Var]bool
-	varEscapes      map[*types.Var]bool
-	callFunIdents   map[*ast.Ident]bool
-	assignLHSIdents map[*ast.Ident]bool
+	inlineDeferLits       map[*ast.FuncLit]bool
+	varLits               map[*types.Var][]*ast.FuncLit
+	varCopiedTo           map[*types.Var][]*types.Var
+	varNonLitWrite        map[*types.Var]bool
+	varCalledSync         map[*types.Var]bool
+	varCalledDefer        map[*types.Var]bool
+	varEscapes            map[*types.Var]bool
+	callFunIdents         map[*ast.Ident]bool
+	assignLHSIdents       map[*ast.Ident]bool
+	containerCopiedTo     map[*types.Var][]*types.Var
+	litCapturedContainers map[*ast.FuncLit][]*types.Var
 }
 
 func newScopeClosureTracker() *scopeClosureTracker {
 	return &scopeClosureTracker{
-		inlineDeferLits: make(map[*ast.FuncLit]bool),
-		varLits:         make(map[*types.Var][]*ast.FuncLit),
-		varCopiedTo:     make(map[*types.Var][]*types.Var),
-		varNonLitWrite:  make(map[*types.Var]bool),
-		varCalledSync:   make(map[*types.Var]bool),
-		varCalledDefer:  make(map[*types.Var]bool),
-		varEscapes:      make(map[*types.Var]bool),
-		callFunIdents:   make(map[*ast.Ident]bool),
-		assignLHSIdents: make(map[*ast.Ident]bool),
+		inlineDeferLits:       make(map[*ast.FuncLit]bool),
+		varLits:               make(map[*types.Var][]*ast.FuncLit),
+		varCopiedTo:           make(map[*types.Var][]*types.Var),
+		varNonLitWrite:        make(map[*types.Var]bool),
+		varCalledSync:         make(map[*types.Var]bool),
+		varCalledDefer:        make(map[*types.Var]bool),
+		varEscapes:            make(map[*types.Var]bool),
+		callFunIdents:         make(map[*ast.Ident]bool),
+		assignLHSIdents:       make(map[*ast.Ident]bool),
+		containerCopiedTo:     make(map[*types.Var][]*types.Var),
+		litCapturedContainers: make(map[*ast.FuncLit][]*types.Var),
 	}
 }
 
@@ -1619,6 +1624,7 @@ func collectFuncScopeInfo(
 		addrTakenExact:      make(map[*types.Var]bool),
 		addrTakenFieldPaths: make(map[*types.Var][]guardPath),
 		elemAliased:         make(map[*types.Var]bool),
+		escapedContainers:   make(map[*types.Var]bool),
 		loopHeaderDefVars:   make(map[*types.Var]ast.Node),
 		syncIIFEs:           make(map[*ast.FuncLit]token.Pos),
 		syncStoredLits:      make(map[*ast.FuncLit]bool),
@@ -1863,6 +1869,149 @@ func finalizeClosureTracker(scope *funcScopeInfo, ct *scopeClosureTracker) {
 			}
 		}
 	}
+	// Any container variable captured by a non-IIFE closure escapes.
+	for lit, vars := range ct.litCapturedContainers {
+		if _, isSyncIIFE := scope.syncIIFEs[lit]; isSyncIIFE {
+			continue
+		}
+		for _, v := range vars {
+			scope.escapedContainers[v] = true
+		}
+	}
+	// Propagate container escape backwards through local copy/sub-slice/append aliases.
+	changed = true
+	for changed {
+		changed = false
+		for src, dsts := range ct.containerCopiedTo {
+			if scope.escapedContainers[src] {
+				continue
+			}
+			for _, dst := range dsts {
+				if scope.escapedContainers[dst] {
+					scope.escapedContainers[src] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+}
+
+func typeMayContainContainer(t types.Type) bool {
+	return typeMayContainContainerVisited(t, nil)
+}
+
+func typeMayContainContainerVisited(t types.Type, seen map[*types.Struct]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Array, *types.Interface, *types.TypeParam:
+		return true
+	case *types.Pointer:
+		_, isArr := u.Elem().Underlying().(*types.Array)
+		return isArr
+	case *types.Struct:
+		if seen[u] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[u] = true
+		for i := range u.NumFields() {
+			if typeMayContainContainerVisited(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func extractContainerBaseVars(info *types.Info, expr ast.Expr) []*types.Var {
+	if info == nil || expr == nil {
+		return nil
+	}
+	var out []*types.Var
+	add := func(v *types.Var) {
+		if v != nil && !isPackageScopeVar(v) && typeMayContainContainer(v.Type()) && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	var visit func(e ast.Expr)
+	visit = func(e ast.Expr) {
+		if e == nil {
+			return
+		}
+		switch x := unwrapParens(e).(type) {
+		case *ast.SliceExpr:
+			visit(x.X)
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				if idx, isIdx := unwrapParens(x.X).(*ast.IndexExpr); isIdx {
+					baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+					if base, st := decomposePath(info, baseExpr); st == pathOK {
+						add(base.root)
+					}
+					return
+				}
+				visit(x.X)
+			}
+		case *ast.CallExpr:
+			if tv, ok := info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
+				visit(x.Args[0])
+				return
+			}
+			if bName, isBuiltin := resolveBuiltinCallName(info, x); isBuiltin && bName == "append" && len(x.Args) >= 1 {
+				visit(x.Args[0])
+			}
+		case *ast.CompositeLit:
+			for _, elt := range x.Elts {
+				if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
+					visit(kv.Value)
+				} else {
+					visit(elt)
+				}
+			}
+		case *ast.Ident:
+			if v, ok := info.ObjectOf(x).(*types.Var); ok {
+				add(v)
+			}
+		case *ast.SelectorExpr:
+			if typeMayContainContainer(info.TypeOf(x)) {
+				if gp, st := decomposePath(info, x); st == pathOK {
+					add(gp.root)
+				}
+			}
+		case *ast.IndexExpr:
+			if typeMayContainContainer(info.TypeOf(x)) {
+				baseExpr, _ := unwrapSliceBaseExpr(info, x.X)
+				if base, st := decomposePath(info, baseExpr); st == pathOK {
+					add(base.root)
+				}
+			}
+		}
+	}
+	visit(expr)
+	return out
+}
+
+func markEscapedContainerExpr(info *types.Info, scope *funcScopeInfo, expr ast.Expr) {
+	if scope == nil {
+		return
+	}
+	for _, v := range extractContainerBaseVars(info, expr) {
+		scope.escapedContainers[v] = true
+	}
+}
+
+func isNonEscapingContainerBuiltin(name string) bool {
+	switch name {
+	case "len", "cap", "delete", "clear", "copy", "make", "new", "close", "min", "max", "real", "imag", "complex":
+		return true
+	}
+	return false
 }
 
 func collectNamedResultVars(info *types.Info, fnType *ast.FuncType) (map[*types.Var]int, int) {
@@ -1962,6 +2111,28 @@ func walkFuncScopeNode(
 					recordScopeWrite(scope, targetVar, x, x.End(), st.inClosure, st.ownerLit, st.loops, nil, nil, nil, false)
 				}
 				return false
+			}
+			if tv, ok := info.Types[x.Fun]; !ok || !tv.IsType() {
+				if bName, isBuiltin := resolveBuiltinCallName(info, x); isBuiltin {
+					if bName == "append" {
+						for _, arg := range x.Args[1:] {
+							markEscapedContainerExpr(info, scope, arg)
+						}
+					} else if !isNonEscapingContainerBuiltin(bName) {
+						for _, arg := range x.Args {
+							markEscapedContainerExpr(info, scope, arg)
+						}
+					}
+				} else {
+					for _, arg := range x.Args {
+						markEscapedContainerExpr(info, scope, arg)
+					}
+					if sel, isSel := unwrapParens(x.Fun).(*ast.SelectorExpr); isSel {
+						if selection, ok := info.Selections[sel]; ok && selection.Kind() == types.MethodVal {
+							markEscapedContainerExpr(info, scope, sel.X)
+						}
+					}
+				}
 			}
 		case *ast.CommClause:
 			if x.Comm != nil {
@@ -2084,30 +2255,66 @@ func walkFuncScopeNode(
 							}
 						}
 					}
+					if isDirect {
+						if dstVar, ok := info.ObjectOf(id).(*types.Var); ok {
+							if isPackageScopeVar(dstVar) {
+								markEscapedContainerExpr(info, scope, x.Rhs[i])
+							} else if st.ct != nil {
+								for _, srcVar := range extractContainerBaseVars(info, x.Rhs[i]) {
+									if srcVar != dstVar {
+										st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], dstVar)
+									}
+								}
+							}
+						}
+					}
+				} else if isDirect {
+					// Storing a container into a struct field, map/slice/array element, or *ptr escapes it.
+					markEscapedContainerExpr(info, scope, x.Rhs[i])
 				}
 			}
 		case *ast.ValueSpec:
-			if !st.inClosure && st.ct != nil && len(x.Names) == len(x.Values) {
+			if len(x.Names) == len(x.Values) {
 				for i, name := range x.Names {
 					if name == nil || name.Name == "_" {
 						continue
 					}
 					if v, ok := info.ObjectOf(name).(*types.Var); ok && !isPackageScopeVar(v) {
-						switch r := unwrapParens(x.Values[i]).(type) {
-						case *ast.FuncLit:
-							st.ct.varLits[v] = append(st.ct.varLits[v], r)
-							st.ct.assignLHSIdents[name] = true
-						case *ast.Ident:
-							if srcVar, ok := info.ObjectOf(r).(*types.Var); ok {
-								st.ct.varCopiedTo[srcVar] = append(st.ct.varCopiedTo[srcVar], v)
+						if !st.inClosure && st.ct != nil {
+							switch r := unwrapParens(x.Values[i]).(type) {
+							case *ast.FuncLit:
+								st.ct.varLits[v] = append(st.ct.varLits[v], r)
+								st.ct.assignLHSIdents[name] = true
+							case *ast.Ident:
+								if srcVar, ok := info.ObjectOf(r).(*types.Var); ok {
+									st.ct.varCopiedTo[srcVar] = append(st.ct.varCopiedTo[srcVar], v)
+								}
+								st.ct.varNonLitWrite[v] = true
+							default:
+								st.ct.varNonLitWrite[v] = true
 							}
-							st.ct.varNonLitWrite[v] = true
-						default:
-							st.ct.varNonLitWrite[v] = true
+						}
+						if st.ct != nil {
+							for _, srcVar := range extractContainerBaseVars(info, x.Values[i]) {
+								if srcVar != v {
+									st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], v)
+								}
+							}
 						}
 					}
 				}
 			}
+		case *ast.CompositeLit:
+			for _, elt := range x.Elts {
+				if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
+					markEscapedContainerExpr(info, scope, kv.Key)
+					markEscapedContainerExpr(info, scope, kv.Value)
+				} else {
+					markEscapedContainerExpr(info, scope, elt)
+				}
+			}
+		case *ast.SendStmt:
+			markEscapedContainerExpr(info, scope, x.Value)
 		case *ast.IncDecStmt:
 			if id, ok := unwrapParens(x.X).(*ast.Ident); ok && id.Name != "_" {
 				if v, ok := info.Uses[id].(*types.Var); ok {
@@ -2119,17 +2326,31 @@ func walkFuncScopeNode(
 				}
 			}
 		case *ast.ReturnStmt:
-			if !st.inClosure && len(x.Results) > 0 {
-				scope.hasResultReturn = true
-				for nr, slot := range scope.namedResults {
-					explicitNil := slot < len(x.Results) && isExplicitNilExpr(info, x.Results[slot])
-					recordScopeWrite(scope, nr, x, x.End(), false, nil, st.loops, nil, nil, nil, explicitNil)
+			for _, res := range x.Results {
+				markEscapedContainerExpr(info, scope, res)
+			}
+			if !st.inClosure {
+				if len(x.Results) > 0 {
+					scope.hasResultReturn = true
+					for nr, slot := range scope.namedResults {
+						explicitNil := slot < len(x.Results) && isExplicitNilExpr(info, x.Results[slot])
+						recordScopeWrite(scope, nr, x, x.End(), false, nil, st.loops, nil, nil, nil, explicitNil)
+					}
+				} else {
+					for nr := range scope.namedResults {
+						if typeMayContainContainer(nr.Type()) {
+							scope.escapedContainers[nr] = true
+						}
+					}
 				}
 			}
 		case *ast.SliceExpr:
 			baseExpr, _ := unwrapSliceBaseExpr(info, x)
 			if gp, st := decomposePath(info, baseExpr); st == pathOK && gp.root != nil && isArrayType(gp.typ) {
 				scope.elemAliased[gp.root] = true
+				if !isPackageScopeVar(gp.root) {
+					scope.escapedContainers[gp.root] = true
+				}
 			}
 		case *ast.UnaryExpr:
 			if x.Op == token.AND {
@@ -2137,8 +2358,27 @@ func walkFuncScopeNode(
 					if v, ok := info.ObjectOf(id).(*types.Var); ok {
 						scope.addrTaken[v] = true
 						scope.addrTakenExact[v] = true
+						if !isPackageScopeVar(v) && typeMayContainContainer(v.Type()) {
+							scope.escapedContainers[v] = true
+						}
+					}
+				} else if idx, ok := unwrapParens(x.X).(*ast.IndexExpr); ok {
+					baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+					if base, bst := decomposePath(info, baseExpr); bst == pathOK && base.root != nil {
+						if !isPackageScopeVar(base.root) {
+							scope.escapedContainers[base.root] = true
+						}
+						if isArrayType(base.typ) {
+							scope.elemAliased[base.root] = true
+						}
+					}
+					if gp, st := decomposePath(info, x.X); st == pathOK && gp.root != nil && isDirectValueArrayOrStructElemPath(gp) {
+						scope.elemAliased[gp.root] = true
 					}
 				} else if gp, st := decomposePath(info, x.X); st == pathOK && gp.root != nil {
+					if !isPackageScopeVar(gp.root) && typeMayContainContainer(gp.root.Type()) {
+						scope.escapedContainers[gp.root] = true
+					}
 					if isDirectValueStructPrefix(gp, len(gp.segs)) {
 						// Taking &cfg.Field on a value-struct local exposes cfg's stack
 						// memory to aliasing without marking pointer roots address-taken.
@@ -2153,6 +2393,9 @@ func walkFuncScopeNode(
 			}
 		case *ast.SelectorExpr:
 			if gp, ok := exprImplicitlyTakesAddr(info, x); ok && gp.root != nil {
+				if !isPackageScopeVar(gp.root) && typeMayContainContainer(gp.root.Type()) {
+					scope.escapedContainers[gp.root] = true
+				}
 				if len(gp.segs) == 0 {
 					scope.addrTaken[gp.root] = true
 					scope.addrTakenExact[gp.root] = true
@@ -2170,6 +2413,9 @@ func walkFuncScopeNode(
 				if v, ok := info.ObjectOf(x).(*types.Var); ok {
 					if st.inClosure || (!st.ct.callFunIdents[x] && !st.ct.assignLHSIdents[x]) {
 						st.ct.varEscapes[v] = true
+					}
+					if st.inClosure && st.ownerLit != nil && !isPackageScopeVar(v) && typeMayContainContainer(v.Type()) && isCapturedVarForLit(v, st.ownerLit) {
+						st.ct.litCapturedContainers[st.ownerLit] = append(st.ct.litCapturedContainers[st.ownerLit], v)
 					}
 				}
 			}
