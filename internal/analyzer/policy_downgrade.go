@@ -59,13 +59,14 @@ func (s SlotState) Join(other SlotState) SlotState {
 
 // DowngradeLocalNil clears pre-trigger zero/literal local nil-evidence on s,
 // stripping local-only literal/zero origins ({explicit nil, zero-initialized local})
-// from Unguarded while preserving ExportedBoundary origins, OriginDefaultElement,
-// other concrete origins, and Retained ([R-COPY]).
+// and clearing per-token LocalNilEv from BOTH Unguarded and Retained while
+// preserving ExportedBoundary origins, OriginDefaultElement, and other concrete
+// origins ([R-COPY]).
 func DowngradeLocalNil(s SlotState) SlotState {
 	return SlotState{
 		LocalNilEv: false,
-		Unguarded:  s.Unguarded.withoutMask(literalOrZeroLocalNilMask),
-		Retained:   s.Retained.Clone(),
+		Unguarded:  s.Unguarded.withoutMask(literalOrZeroLocalNilMask).clearLocalNilEv(),
+		Retained:   s.Retained.withoutMask(literalOrZeroLocalNilMask).clearLocalNilEv(),
 	}
 }
 
@@ -84,19 +85,23 @@ const (
 // ClosureWriteScope models closureWriteScope in P_fin({0..15}) U {ALL} ordered
 // by subset inclusion with All absorbing finite SlotMask sets ([R-COPY]).
 type ClosureWriteScope struct {
-	All       bool
-	SlotMask  uint16
-	WritesNil bool
+	All               bool
+	SlotMask          uint16
+	WritesNil         bool
+	DerivedConstWrite bool
 }
 
 // IsEmpty reports whether no slots are covered by this scope.
 func (s ClosureWriteScope) IsEmpty() bool {
-	return !s.All && s.SlotMask == 0
+	return !s.All && !s.DerivedConstWrite && s.SlotMask == 0
 }
 
-// Canonical returns s with SlotMask normalized to 0 whenever All is true so Go
-// value equality is canonical across equivalent scopes.
+// Canonical returns s with DerivedConstWrite widened to All and SlotMask
+// normalized to 0 whenever All is true so Go value equality is canonical.
 func (s ClosureWriteScope) Canonical() ClosureWriteScope {
+	if s.DerivedConstWrite {
+		s.All = true
+	}
 	if s.All {
 		s.SlotMask = 0
 	}
@@ -106,11 +111,12 @@ func (s ClosureWriteScope) Canonical() ClosureWriteScope {
 // Join computes the semilattice join of s and other, with All absorbing finite
 // SlotMask sets.
 func (s ClosureWriteScope) Join(other ClosureWriteScope) ClosureWriteScope {
-	if s.All || other.All {
+	if s.All || other.All || s.DerivedConstWrite || other.DerivedConstWrite {
 		return ClosureWriteScope{
-			All:       true,
-			SlotMask:  0,
-			WritesNil: s.WritesNil || other.WritesNil,
+			All:               true,
+			SlotMask:          0,
+			WritesNil:         s.WritesNil || other.WritesNil,
+			DerivedConstWrite: s.DerivedConstWrite || other.DerivedConstWrite,
 		}
 	}
 	return ClosureWriteScope{
@@ -127,15 +133,16 @@ func (s ClosureWriteScope) WidenToAll() ClosureWriteScope {
 		return ClosureWriteScope{}
 	}
 	return ClosureWriteScope{
-		All:       true,
-		SlotMask:  0,
-		WritesNil: s.WritesNil,
+		All:               true,
+		SlotMask:          0,
+		WritesNil:         s.WritesNil,
+		DerivedConstWrite: s.DerivedConstWrite,
 	}
 }
 
 // CoversConstSlot reports whether compile-time constant slot idx is covered.
 func (s ClosureWriteScope) CoversConstSlot(idx int) bool {
-	if s.All {
+	if s.All || s.DerivedConstWrite {
 		return true
 	}
 	if idx < 0 || idx >= MaxTrackedContainerSlots {
@@ -152,7 +159,7 @@ func (s ClosureWriteScope) AppliesToIndex(idx int, isConst bool) bool {
 	if s.IsEmpty() {
 		return false
 	}
-	if s.All || !isConst {
+	if s.All || s.DerivedConstWrite || !isConst {
 		return true
 	}
 	return s.CoversConstSlot(idx)
@@ -234,10 +241,7 @@ func tier4CitationBefore(a, b Tier4Imprecision) bool {
 func imprecisionSiteBefore(aPos, bPos token.Pos, aLine, bLine int) (before, decided bool) {
 	aHasPos := aPos > token.NoPos
 	bHasPos := bPos > token.NoPos
-	if aHasPos != bHasPos {
-		return aHasPos, true
-	}
-	if aHasPos && aPos != bPos {
+	if aHasPos && bHasPos && aPos != bPos {
 		return aPos < bPos, true
 	}
 	if aLine != bLine {
@@ -245,6 +249,9 @@ func imprecisionSiteBefore(aPos, bPos token.Pos, aLine, bLine int) (before, deci
 			return aLine > 0, true
 		}
 		return aLine < bLine, true
+	}
+	if aHasPos != bHasPos {
+		return aHasPos, true
 	}
 	return false, false
 }
@@ -483,7 +490,7 @@ func ApplyFullCopyTriggerB(dst *ContainerPolicyState, src ContainerPolicyState, 
 // whole-container Row 4a, Row 4b, and Row-3 &xs mutations: first runs
 // UniversalFold, clears ElemInit*, downgrades ElemOverflow via
 // DowngradeLocalNil, and records Tier 4 imprecision.
-func ApplyOpaqueTargetTriggerC(c *ContainerPolicyState, kind ContainerImprecisionKind, line int, containerDisp string) {
+func ApplyOpaqueTargetTriggerC(c *ContainerPolicyState, kind ContainerImprecisionKind, pos token.Pos, line int, containerDisp string) {
 	if c == nil {
 		return
 	}
@@ -500,6 +507,7 @@ func ApplyOpaqueTargetTriggerC(c *ContainerPolicyState, kind ContainerImprecisio
 		Present:       true,
 		Kind:          kind,
 		Line:          line,
+		Pos:           normalizePos(pos),
 		ContainerDisp: containerDisp,
 	})
 }
@@ -537,18 +545,22 @@ func ApplyAllConstSlotsOverwritten(c *ContainerPolicyState) {
 
 // ApplyClosureElemWriteTriggerE implements [R-COPY] Trigger (e) for stored, go,
 // and non-IIFE defer closure element writes:
-//   - Constant-slot scope (!scope.All && scope.SlotMask != 0): scopes strictly
-//     to the covered slot(s) in ElemSlots, leaving ElemInit* and untouched
-//     sibling slots completely unaffected.
-//   - Non-constant / derivedBacking / map scope (scope.All || scope.SlotMask == 0):
-//     sets ClosureWriteScope.All = true, downgrades whole-container ElemInit*,
-//     ElemSlots, and ElemOverflow when !scope.WritesNil, and unions rhs into
-//     ElemOverflow.
-func ApplyClosureElemWriteTriggerE(c *ContainerPolicyState, rhs SlotState, line int, containerDisp string, scope ClosureWriteScope) {
+//   - Constant-slot scope (!scope.All && !scope.DerivedConstWrite && scope.SlotMask != 0):
+//     scopes strictly to the covered slot(s) in ElemSlots, leaving ElemInit* and
+//     untouched sibling slots completely unaffected.
+//   - Non-literal derivedBacking constant-slot write (scope.DerivedConstWrite && !scope.WritesNil):
+//     sets ClosureImprecision.Scope.All = true and unions rhs into ElemOverflow
+//     WITHOUT clearing ElemInit* or downgrading pre-existing ElemSlots/ElemOverflow.
+//   - Non-constant / map / literal-nil scope: sets ClosureImprecision.Scope.All = true,
+//     downgrades whole-container ElemInit*, ElemSlots, and ElemOverflow when
+//     !scope.WritesNil, and unions rhs into ElemOverflow.
+func ApplyClosureElemWriteTriggerE(c *ContainerPolicyState, rhs SlotState, pos token.Pos, line int, containerDisp string, scope ClosureWriteScope) {
 	if c == nil {
 		return
 	}
+	normPos := normalizePos(pos)
 	ensureDefaultElemOrigin(&c.ElemOverflow)
+	isDerivedConst := scope.DerivedConstWrite
 	scope = scope.Canonical()
 
 	if !scope.All && scope.SlotMask != 0 {
@@ -556,6 +568,7 @@ func ApplyClosureElemWriteTriggerE(c *ContainerPolicyState, rhs SlotState, line 
 		c.ClosureImprecision = c.ClosureImprecision.Join(ClosureImprecision{
 			Present:       true,
 			Line:          line,
+			Pos:           normPos,
 			ContainerDisp: containerDisp,
 			Scope:         scope,
 		})
@@ -567,10 +580,13 @@ func ApplyClosureElemWriteTriggerE(c *ContainerPolicyState, rhs SlotState, line 
 		SlotMask:  0,
 		WritesNil: scope.WritesNil,
 	}
-	if scope.WritesNil {
+	switch {
+	case scope.WritesNil:
 		nilSlot := ensureExplicitNilSlot(rhs)
 		c.ElemOverflow = c.ElemOverflow.Join(nilSlot)
-	} else {
+	case isDerivedConst:
+		c.ElemOverflow = c.ElemOverflow.Join(rhs)
+	default:
 		c.ElemInitNilEv = false
 		c.ElemInitOrigins = OriginSet{}
 		for i := range c.ElemSlots {
@@ -583,6 +599,7 @@ func ApplyClosureElemWriteTriggerE(c *ContainerPolicyState, rhs SlotState, line 
 	c.ClosureImprecision = c.ClosureImprecision.Join(ClosureImprecision{
 		Present:       true,
 		Line:          line,
+		Pos:           normPos,
 		ContainerDisp: containerDisp,
 		Scope:         allScope,
 	})
@@ -616,46 +633,48 @@ func ensureExplicitNilSlot(rhs SlotState) SlotState {
 	})
 }
 
-// ApplyIndirectDowngrade implements [R-DOWNGRADE] items 1-4 for scalar, struct
-// field, and map paths:
+// ApplyIndirectDowngrade implements [R-DOWNGRADE] items 1-5 for scalar, struct
+// field, element, and map paths:
 //   - Inherent map-lookup nil-evidence (isMapLookupPath) and explicit = nil
 //     package-variable nil-evidence (hasExplicitPkgNil) are NEVER downgraded.
 //   - Otherwise, clears LocalNilEv while preserving all ExportedBoundary and
-//     non-literal concrete origins, mapping {explicit nil, zero-initialized local}
-//     in Unguarded to OriginLocalVar so downgraded locals stay non-empty and
-//     monotone in -strict mode without claiming literal nil.
-func ApplyIndirectDowngrade(cur SlotState, isMapLookupPath, hasExplicitPkgNil bool) SlotState {
+//     non-literal concrete origins, applying the literal/zero -> fallbackKind
+//     homomorphism independently to BOTH Unguarded and Retained (defaulting
+//     zero/invalid fallbackKind to OriginLocalVar, or using OriginStructField
+//     for field paths) and clearing nilEvMask so re-seeding never resurrects
+//     local nil-evidence.
+func ApplyIndirectDowngrade(cur SlotState, isMapLookupPath, hasExplicitPkgNil bool, fallbackKind OriginKind) SlotState {
 	if isMapLookupPath || hasExplicitPkgNil {
 		return cur.Clone()
 	}
-	ung, ret := downgradeScalarOrigins(cur.Unguarded, cur.Retained)
+	if !fallbackKind.Valid() || fallbackKind.IsLiteralOrZeroLocalNil() {
+		fallbackKind = OriginLocalVar
+	}
 	return SlotState{
 		LocalNilEv: false,
-		Unguarded:  ung,
-		Retained:   ret,
+		Unguarded:  downgradeOriginSetWithFallback(cur.Unguarded, fallbackKind),
+		Retained:   downgradeOriginSetWithFallback(cur.Retained, fallbackKind),
 	}
 }
 
-func downgradeScalarOrigins(ung, ret OriginSet) (OriginSet, OriginSet) {
-	stripped := ung.mask & literalOrZeroLocalNilMask
+func downgradeOriginSetWithFallback(s OriginSet, fallbackKind OriginKind) OriginSet {
+	stripped := s.mask & literalOrZeroLocalNilMask
 	if stripped == 0 {
-		return ung.Clone(), ret.Clone()
+		return s.clearLocalNilEv()
 	}
 	minDepth := ExportedDepthInf
 	minPos := token.NoPos
 	for w := stripped; w != 0; w &= w - 1 {
 		k := OriginKind(bits.TrailingZeros32(w))
-		minDepth = MinExportedDepth(minDepth, ung.depths[k])
-		minPos = minValidPos(minPos, ung.pos[k])
+		minDepth = MinExportedDepth(minDepth, s.depths[k])
+		minPos = minValidPos(minPos, s.pos[k])
 	}
 	fallback := OriginToken{
-		Kind:      OriginLocalVar,
+		Kind:      fallbackKind,
 		Depth:     minDepth,
 		AssignPos: minPos,
 	}
-	newUng := ung.withoutMask(literalOrZeroLocalNilMask).WithToken(fallback)
-	newRet := ret.WithToken(fallback)
-	return newUng, newRet
+	return s.withoutMask(literalOrZeroLocalNilMask).WithToken(fallback).clearLocalNilEv()
 }
 
 func ensureDefaultElemOrigin(s *SlotState) {

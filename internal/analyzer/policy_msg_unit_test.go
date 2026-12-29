@@ -472,7 +472,7 @@ func TestPOL08a_Tier1DirectAndCopies(t *testing.T) {
 				Target:     "m[fn()]",
 			},
 			wantCat:   CategoryNilMapWrite,
-			wantMsg:   `possibly unguarded write to map "m[fn()]"; prior write at line 10 may not refer to the same entry; assign to a local variable and check before writing`,
+			wantMsg:   `possibly unguarded write to map "m[fn()]" (non-stable map lookup): prior write at line 10 may not refer to the same entry; assign to a local variable and check before writing`,
 			forbidSub: "may have written nil",
 		},
 		{
@@ -750,6 +750,50 @@ func TestPOL08a_Tier1DirectAndCopies(t *testing.T) {
 			},
 			wantCat: CategoryNilMapWrite,
 			wantMsg: `possibly unguarded write to map "*pm" (non-stable expression): prior write at line 13 may have written nil or may not refer to the same value; assign the expression to a local variable and check before writing`,
+		},
+		{
+			name: "if *pp != nil { *pp = x; _ = (*pp).X } qualifies for NG004 checked-expr template",
+			req: DiagFormatRequest{
+				Tier:                 Tier1Untracked,
+				Tier1Sub:             Tier1DirectWrittenExprUnproven,
+				CheckKind:            CheckDominatingInvalidated,
+				CheckLine:            10,
+				SourceLine:           11,
+				IsPointerIndirection: true,
+				Target:               "*pp",
+			},
+			wantCat: CategoryIncompleteGuard,
+			wantMsg: `possibly unguarded use of pointer "*pp" (pointer indirection): prior nil check on non-stable expression "*pp" may not cover this use; assign to a local variable and check before dereferencing`,
+		},
+		{
+			name: "if items[i+1].Ptr != nil { items[i+1].Ptr = x; _ = items[i+1].Ptr.X } qualifies for NG004 checked-expr template",
+			req: DiagFormatRequest{
+				Tier:           Tier1Untracked,
+				Tier1Sub:       Tier1DirectWrittenExprUnproven,
+				CheckKind:      CheckDominatingInvalidated,
+				CheckLine:      10,
+				SourceLine:     11,
+				IsCompoundPath: true,
+				Target:         "items[i+1].Ptr",
+				Origin:         MsgOriginCandidate{Kind: MsgOriginStructField},
+			},
+			wantCat: CategoryIncompleteGuard,
+			wantMsg: `possibly unguarded use of path "items[i+1].Ptr" (struct field): prior nil check on non-stable expression "items[i+1].Ptr" may not cover this use; assign to a local variable and check before dereferencing`,
+		},
+		{
+			name: "invalidated written non-map expr with post-use check qualifies for NG004 without prior",
+			req: DiagFormatRequest{
+				Tier:           Tier1Untracked,
+				Tier1Sub:       Tier1DirectWrittenExprInvalidated,
+				CheckKind:      CheckPostUse,
+				CheckLine:      16,
+				SourceLine:     11,
+				IsCompoundPath: true,
+				Target:         "items[i+1].Ptr",
+				Origin:         MsgOriginCandidate{Kind: MsgOriginStructField},
+			},
+			wantCat: CategoryIncompleteGuard,
+			wantMsg: `possibly unguarded use of path "items[i+1].Ptr" (struct field): nil check at line 16 does not cover this non-stable expression "items[i+1].Ptr"; assign to a local variable and check before dereferencing`,
 		},
 		// Tier 1 copies: non-stable map
 		{
@@ -1319,6 +1363,36 @@ func TestPOL08b_Tiers2To4ClosuresMayAliasAndUnsafe(t *testing.T) {
 			},
 			wantCat: CategoryUnguardedPointer,
 			wantMsg: `possibly unguarded use of pointer "v" copied from untracked depth->3 path "a.B.C.D.E"; nilguard does not track guards on paths deeper than depth 3 (checked at line 10) — check "v" directly`,
+		},
+		{
+			name: "Tier 3 carried Limitation #5 copy with carried outer check qualifies for NG004",
+			req: DiagFormatRequest{
+				Tier:                    Tier3ClosureImprecision,
+				Tier3Sub:                Tier3SubCarriedLimitation5Copy,
+				Tier1Sub:                Tier1CopyNonStableExpr,
+				Tier1CopyReason:         Tier1ReasonPriorCheck,
+				IsCarriedEnclosingCheck: true,
+				CarriedCheckLine:        15,
+				SourceLine:              10,
+				Target:                  "v",
+				SourceExpr:              "items[i+1]",
+			},
+			wantCat: CategoryIncompleteGuard,
+			wantMsg: `possibly unguarded use of pointer "v" copied from non-stable expression "items[i+1]": nil check at line 15 may not cover this use (prior check at line 10 may not guard this expression); check "v" before dereferencing`,
+		},
+		{
+			name: "Tier 3 post-creation literal-nil captured slice indexing falls back to element of slice/array",
+			req: DiagFormatRequest{
+				Tier:      Tier3ClosureImprecision,
+				Tier3Sub:  Tier3SubPostCreationLiteralNil,
+				Op:        DerefSliceIndex,
+				Target:    "xs[0]",
+				Container: "xs",
+				Origins:   []MsgOriginCandidate{{Kind: MsgOriginExplicitNil}},
+				WriteLine: 19,
+			},
+			wantCat: CategoryUnguardedPath,
+			wantMsg: `possibly unguarded use of path "xs[0]" (element of slice/array): "xs[0]" may be nil (elements of "xs" may be modified to nil by enclosing scope at line 19 before this closure runs); check "xs[0]" inside the closure`,
 		},
 		{
 			name: "Tier 3 carried Limitation #3 mutating call with carried enclosing check",
@@ -2437,7 +2511,93 @@ func TestClosedOriginLabelsAndPrecedence(t *testing.T) {
 }
 
 func TestSubOrderPrecedenceAndEdgeFallbacks(t *testing.T) {
-	t.Run("sub-tier candidate precedence Tiers 3, 5, 6, 12", func(t *testing.T) {
+	t.Run("CheckKind iota aligns 1-to-1 with checkKindPriority", func(t *testing.T) {
+		if CheckNone != 0 || CheckBranchLocal != 1 || CheckDominatingInvalidated != 2 || CheckPostUse != 3 {
+			t.Fatalf("unexpected CheckKind iota values: None=%d BranchLocal=%d Dominating=%d PostUse=%d",
+				CheckNone, CheckBranchLocal, CheckDominatingInvalidated, CheckPostUse)
+		}
+		for _, ck := range []CheckKind{CheckNone, CheckBranchLocal, CheckDominatingInvalidated, CheckPostUse} {
+			if checkKindPriority(ck) != int(ck) {
+				t.Errorf("checkKindPriority(%v) = %d, want %d", ck, checkKindPriority(ck), ck)
+			}
+		}
+		if got := ResolveCheckKind(CheckBranchLocal, CheckDominatingInvalidated, CheckPostUse); got != CheckPostUse {
+			t.Errorf("ResolveCheckKind((c), (a), (b)) = %v, want CheckPostUse", got)
+		}
+	})
+
+	t.Run("sub-tier candidate precedence Tiers 3, 5, 6, 12 including primary=#1 vs lower candidates", func(t *testing.T) {
+		// Primary = #1 highest-priority sub-kind MUST beat lower-priority Candidates!
+		_, msg3Top := FormatDiagnostic(DiagFormatRequest{
+			Tier:            Tier3ClosureImprecision,
+			Tier3Sub:        Tier3SubClosureWriteScalar,
+			Tier3Candidates: []Tier3SubKind{Tier3SubPostCreationGuard, Tier3SubNonInheritedCopyAlias},
+			Target:          "p",
+			WriteLine:       14,
+			Origin:          MsgOriginCandidate{Kind: MsgOriginExportedParam},
+		})
+		if !strings.Contains(msg3Top, `"p" may be modified by closure at line 14`) {
+			t.Errorf("primary=#1 Tier3SubClosureWriteScalar lost to lower candidates: %s", msg3Top)
+		}
+
+		_, msg5Top := FormatDiagnostic(DiagFormatRequest{
+			Tier:            Tier5BranchOrFallThrough,
+			Tier5Sub:        Tier5SubProvenNil,
+			Tier5Candidates: []Tier5SubKind{Tier5SubNotOkFallThrough, Tier5SubErrNotNilFallThrough},
+			CheckLine:       12,
+			Target:          "p",
+			Origin:          MsgOriginCandidate{Kind: MsgOriginExportedParam},
+		})
+		if !strings.Contains(msg5Top, `"p" is nil on this branch (checked at line 12)`) {
+			t.Errorf("primary=#1 Tier5SubProvenNil lost to lower candidates: %s", msg5Top)
+		}
+
+		_, msg6Top := FormatDiagnostic(DiagFormatRequest{
+			Tier:            Tier6PrefixOrErrorsAs,
+			Tier6Sub:        Tier6SubPrefixReassignment,
+			Tier6Candidates: []Tier6SubKind{Tier6SubErrorsAsModification},
+			CheckLine:       10,
+			WriteLine:       12,
+			Target:          "s.conn",
+			Origin:          MsgOriginCandidate{Kind: MsgOriginStructField},
+		})
+		if !strings.Contains(msg6Top, `prefix "s" reassigned at line 12`) {
+			t.Errorf("primary=#1 Tier6SubPrefixReassignment lost to lower candidates: %s", msg6Top)
+		}
+
+		// Auto (0) primary yields to non-empty Candidates.
+		_, msg3Auto := FormatDiagnostic(DiagFormatRequest{
+			Tier:            Tier3ClosureImprecision,
+			Tier3Candidates: []Tier3SubKind{Tier3SubPostCreationGuard},
+			Target:          "p",
+			WriteLine:       19,
+			Origin:          MsgOriginCandidate{Kind: MsgOriginExportedParam},
+		})
+		if !strings.Contains(msg3Auto, "after closure creation (checked at line 19)") {
+			t.Errorf("Tier3SubAuto wrongly overrode candidate: %s", msg3Auto)
+		}
+
+		_, msg5Auto := FormatDiagnostic(DiagFormatRequest{
+			Tier:            Tier5BranchOrFallThrough,
+			Tier5Candidates: []Tier5SubKind{Tier5SubNotOkFallThrough},
+			Target:          "v",
+			Origin:          MsgOriginCandidate{Kind: MsgOriginMapLookup},
+		})
+		if !strings.Contains(msg5Auto, `"ok == false" branch may fall through`) {
+			t.Errorf("Tier5SubAuto wrongly overrode candidate: %s", msg5Auto)
+		}
+
+		_, msg6Auto := FormatDiagnostic(DiagFormatRequest{
+			Tier:            Tier6PrefixOrErrorsAs,
+			Tier6Candidates: []Tier6SubKind{Tier6SubErrorsAsModification},
+			CheckLine:       10,
+			WriteLine:       14,
+			Target:          "t.Inner",
+			Origin:          MsgOriginCandidate{Kind: MsgOriginStructField},
+		})
+		if !strings.Contains(msg6Auto, `"t.Inner" may have been modified by errors.As at line 14`) {
+			t.Errorf("Tier6SubAuto wrongly overrode candidate: %s", msg6Auto)
+		}
 		_, msg3 := FormatDiagnostic(DiagFormatRequest{
 			Tier:            Tier3ClosureImprecision,
 			Tier3Sub:        Tier3SubNonInheritedCopyAlias,
@@ -2635,5 +2795,170 @@ func TestSubOrderPrecedenceAndEdgeFallbacks(t *testing.T) {
 				t.Errorf("moreEdges[%d] produced empty output: (%q, %q)", i, cat, msg)
 			}
 		}
+	})
+}
+
+func TestOriginSetToFormatDiagnosticIntegration(t *testing.T) {
+	t.Run("copied exported depth-1 field preserves original parameter Root on bare local target", func(t *testing.T) {
+		// `u := req.User; _ = u.Name` -> target is "u", but OriginSet preserves Root: "req"!
+		copiedFieldOrigins := NewOriginSet(OriginToken{
+			Kind:      OriginExportedParamField,
+			Depth:     ExportedDepth1,
+			Root:      "req",
+			AssignPos: token.Pos(12),
+		})
+		assertDiag(t, DiagFormatRequest{
+			Tier:           Tier12Plain,
+			IsExportedFunc: true,
+			Target:         "u",
+			Origins:        copiedFieldOrigins.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`unguarded use of pointer "u" (field of exported parameter "req"): no nil check dominates this use; return an error or validate at the caller`)
+
+		// Empty root on non-identifier target falls back cleanly to "exported parameter".
+		emptyRootOrigins := NewOriginSet(OriginToken{
+			Kind:      OriginExportedSliceElem,
+			Depth:     ExportedDepth1,
+			AssignPos: token.Pos(14),
+		})
+		assertDiag(t, DiagFormatRequest{
+			Tier:           Tier12Plain,
+			IsExportedFunc: true,
+			Target:         "fn()",
+			Origins:        emptyRootOrigins.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`unguarded use of pointer "fn()" (exported parameter): no nil check dominates this use; return an error or validate at the caller`)
+	})
+
+	t.Run("dynamic concrete LocalNilEv in OriginSet outranks exported parameter while ok==true map lookup yields", func(t *testing.T) {
+		// `func Handle(p *T) { if cond { var err error; p, err = load(); _ = err }; _ = p.X }`
+		// Unchecked (..., error) result carries dynamic LocalNilEv=true and MUST outrank exported param p!
+		expSet := NewOriginSet(OriginToken{
+			Kind:      OriginExportedParam,
+			Depth:     ExportedDepth0,
+			AssignPos: token.Pos(10),
+		})
+		errCallSet := NewOriginSet(OriginToken{
+			Kind:       OriginErrorReturnCall,
+			Depth:      ExportedDepthInf,
+			LocalNilEv: true,
+			AssignPos:  token.Pos(40),
+		})
+		joined := JoinOriginSets(expSet, errCallSet)
+		assertDiag(t, DiagFormatRequest{
+			Tier:           Tier8BranchMerge,
+			IsExportedFunc: true,
+			Target:         "p",
+			PathFromLine:   14,
+			Origins:        joined.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`possibly unguarded use of pointer "p" (result of error-returning call): "p" may be nil on a path from line 14; initialize on all paths or check for nil before dereferencing`)
+
+		// Conversely, an ok==true map lookup has LocalNilEv=false, so exported param wins at the join!
+		okMapSet := NewOriginSet(OriginToken{
+			Kind:       OriginMapLookup,
+			Depth:      ExportedDepthInf,
+			LocalNilEv: false,
+			AssignPos:  token.Pos(5),
+		})
+		joinedTrustedMap := JoinOriginSets(okMapSet, expSet)
+		assertDiag(t, DiagFormatRequest{
+			Tier:           Tier8BranchMerge,
+			IsExportedFunc: true,
+			Target:         "p",
+			PathFromLine:   9,
+			Origins:        joinedTrustedMap.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`possibly unguarded use of pointer "p" (exported parameter): "p" may be nil on a path from line 9; initialize on all paths or check for nil before dereferencing`)
+	})
+
+	t.Run("downgraded OriginSet labels across guarded local re-seed, struct field, named result, and PreCaptureOrigins", func(t *testing.T) {
+		callNode := &ast.CallExpr{Fun: ast.NewIdent("mutate")}
+
+		// 1. Guarded zero-init local + mutate(&u) + ReseedUnguardedOrigins -> "local variable" in -strict.
+		guardedLocal := SlotState{
+			LocalNilEv: false,
+			Unguarded:  OriginSet{},
+			Retained:   OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, 15),
+		}
+		downgradedLocal := ApplyIndirectDowngrade(guardedLocal, false, false, OriginLocalVar)
+		reseededLocal := ReseedUnguardedOrigins(downgradedLocal.Retained)
+		assertDiag(t, DiagFormatRequest{
+			Tier:      Tier4MayAlias,
+			Tier4Site: callNode,
+			CheckKind: CheckDominatingInvalidated,
+			Strict:    true,
+			Target:    "u",
+			WriteLine: 12,
+			Origins:   reseededLocal.MsgCandidates(),
+		}, CategoryIncompleteGuard,
+			`possibly unguarded use of pointer "u" (local variable): prior nil check on "u" may not cover this use (possible mutating call at line 12); re-check for nil before dereferencing`)
+
+		// 2. Omitted struct field downgraded via json.Unmarshal(b, &cfg) -> "struct field" in -strict.
+		omittedField := SlotState{
+			LocalNilEv: true,
+			Unguarded:  OriginSetOf(OriginExplicitNilAssign, ExportedDepthInf, 22),
+			Retained:   OriginSetOf(OriginExplicitNilAssign, ExportedDepthInf, 22),
+		}
+		downgradedField := ApplyIndirectDowngrade(omittedField, false, false, OriginStructField)
+		assertDiag(t, DiagFormatRequest{
+			Tier:           Tier4MayAlias,
+			Tier4Site:      callNode,
+			Strict:         true,
+			Target:         "cfg.DB",
+			IsCompoundPath: true,
+			WriteLine:      16,
+			Origins:        downgradedField.Unguarded.MsgCandidates(),
+		}, CategoryUnguardedPath,
+			`possibly unguarded use of path "cfg.DB" (struct field): "cfg.DB" may be nil before dereference (possible mutating call at line 16); re-check for nil before dereferencing`)
+
+		// 3. Downgraded named result clears LocalNilEv so exported param outranks it at join,
+		// while alone in -strict it still formats as "named result".
+		namedResSlot := SlotState{
+			LocalNilEv: true,
+			Unguarded:  NewOriginSet(OriginToken{Kind: OriginNamedResult, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 4}),
+			Retained:   NewOriginSet(OriginToken{Kind: OriginNamedResult, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 4}),
+		}
+		downgradedNamed := ApplyIndirectDowngrade(namedResSlot, false, false, OriginLocalVar)
+		assertDiag(t, DiagFormatRequest{
+			Tier:      Tier4MayAlias,
+			Tier4Site: callNode,
+			Strict:    true,
+			Target:    "res",
+			WriteLine: 11,
+			Origins:   downgradedNamed.Unguarded.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`possibly unguarded use of pointer "res" (named result): "res" may be nil before dereference (possible mutating call at line 11); re-check for nil before dereferencing`)
+
+		expPlusDowngradedNamed := downgradedNamed.Unguarded.Union(OriginSetOf(OriginExportedParam, ExportedDepth0, 20))
+		assertDiag(t, DiagFormatRequest{
+			Tier:         Tier8BranchMerge,
+			Target:       "res",
+			PathFromLine: 8,
+			Origins:      expPlusDowngradedNamed.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`possibly unguarded use of pointer "res" (exported parameter): "res" may be nil on a path from line 8; initialize on all paths or check for nil before dereferencing`)
+
+		// 4. PreCaptureOrigins projected directly from OriginSet into Tier 3 post-creation nil write.
+		preCapture := NewOriginSet(OriginToken{
+			Kind:      OriginExportedParamField,
+			Depth:     ExportedDepth1,
+			Root:      "req",
+			AssignPos: 6,
+		})
+		postCapture := preCapture.WithToken(OriginToken{
+			Kind:      OriginExplicitNilAssign,
+			Depth:     ExportedDepthInf,
+			AssignPos: 30,
+		})
+		assertDiag(t, DiagFormatRequest{
+			Tier:              Tier3ClosureImprecision,
+			Tier3Sub:          Tier3SubPostCreationLiteralNil,
+			Target:            "u",
+			WriteLine:         18,
+			Origins:           postCapture.MsgCandidates(),
+			PreCaptureOrigins: preCapture.MsgCandidates(),
+		}, CategoryUnguardedPointer,
+			`possibly unguarded use of pointer "u" (field of exported parameter "req"): "u" may be modified to nil by enclosing scope at line 18 before this closure runs; bind a non-reassigned local or check for nil inside the closure`)
 	})
 }

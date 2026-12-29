@@ -72,40 +72,44 @@ func IsExportedFunc(decl *ast.FuncDecl) bool {
 type OriginReportabilityClass uint8
 
 const (
-	OriginClassNone OriginReportabilityClass = iota
+	OriginClassAuto OriginReportabilityClass = iota
 	OriginClassLocalNilEvidence
 	OriginClassExportedBoundary
 	OriginClassStrictDefaultTrusted
+
+	OriginClassNone = OriginClassAuto
 )
 
 // OriginKind enumerates the closed concrete <origin> kinds in exact [R-MSG]
-// join precedence order (smaller non-zero value = higher precedence), followed
-// by the lowest-ranked OriginDefaultElement sentinel.
+// join precedence order (smaller non-zero value = higher precedence within a
+// reportability class), followed by the lowest-ranked OriginDefaultElement sentinel.
 type OriginKind uint8
 
 const (
 	OriginNone OriginKind = iota
 
-	// Concrete local nil-evidence origins.
+	// Group 1: explicit nil / zero-value local / named result.
 	OriginExplicitNilAssign
 	OriginZeroValueLocal
 	OriginNamedResult
+
+	// Group 2: map lookup.
 	OriginNonStableMapLookup
 	OriginCapturedMapLookup
 	OriginMapLookup
 
-	// Exported-boundary origins (depth 0..1 from an exported parameter).
+	// Group 3: exported-boundary origins (depth 0..1 from an exported parameter).
 	OriginExportedParam
 	OriginExportedParamField
 	OriginExportedSliceElem
 	OriginExportedArrayElem
 	OriginExportedFieldElem
 
-	// Default-trusted origins checked in -strict mode (plus Tier 4 field carve-out).
+	// Groups 4-16: default-trusted origins checked in -strict mode (plus dynamic
+	// concrete local nil-evidence and Tier 4 field carve-out).
 	OriginReceiver
 	OriginPointerIndirection
 	OriginAliasedFieldAssign
-	OriginReceiverField
 	OriginStructField
 	OriginElementOfSliceArray
 	OriginErrorReturnCall
@@ -125,13 +129,15 @@ const (
 	originKindLimit
 )
 
+// OriginReceiverField aliases OriginStructField so receiver-field callers share
+// the canonical [R-MSG] "struct field" origin kind without shifting 1..27 indices.
+const OriginReceiverField = OriginStructField
+
 const (
 	localNilEvidenceOriginMask uint32 = (1 << OriginExplicitNilAssign) |
 		(1 << OriginZeroValueLocal) |
-		(1 << OriginNamedResult) |
 		(1 << OriginNonStableMapLookup) |
-		(1 << OriginCapturedMapLookup) |
-		(1 << OriginMapLookup)
+		(1 << OriginCapturedMapLookup)
 
 	exportedBoundaryOriginMask uint32 = (1 << OriginExportedParam) |
 		(1 << OriginExportedParamField) |
@@ -197,7 +203,6 @@ var originBaseLabels = [originKindLimit]string{
 	OriginReceiver:            "method receiver",
 	OriginPointerIndirection:  "pointer indirection",
 	OriginAliasedFieldAssign:  "field assigned before aliasing write",
-	OriginReceiverField:       "struct field",
 	OriginStructField:         "struct field",
 	OriginElementOfSliceArray: "element of slice/array",
 	OriginErrorReturnCall:     "result of error-returning call",
@@ -237,33 +242,73 @@ func (k OriginKind) FormatLabel(root string, forRange bool) string {
 	base := originBaseLabels[k]
 	switch k {
 	case OriginExportedParamField, OriginExportedSliceElem, OriginExportedArrayElem, OriginExportedFieldElem:
-		if root != "" {
-			return fmt.Sprintf("%s %q", base, root)
+		if root == "" {
+			return "exported parameter"
 		}
+		return fmt.Sprintf("%s %q", base, root)
 	}
 	return base
 }
 
-// OriginToken pairs a concrete OriginKind with its ExportedDepth provenance and
-// introducing AST definition/assignment position.
+// OriginToken pairs a concrete OriginKind with its ExportedDepth provenance,
+// concrete local nil-evidence flag, exported parameter root (for depth-1
+// exported sub-origins), and introducing AST definition/assignment position.
 type OriginToken struct {
-	Kind      OriginKind
-	Depth     ExportedDepth
-	AssignPos token.Pos
+	Kind       OriginKind
+	Depth      ExportedDepth
+	LocalNilEv bool
+	Root       string
+	AssignPos  token.Pos
 }
 
 // OriginSet is a canonical, value-comparable set of OriginTokens maintaining at
-// most one canonical token per OriginKind (minimum ExportedDepth and earliest
-// valid AssignPos). Unused array entries are always zeroed so Go's == operator
-// and Equal agree identically.
+// most one canonical token per OriginKind (minimum ExportedDepth, OR-joined
+// LocalNilEv, and deterministic (earliest valid AssignPos, non-empty Root,
+// lexicographic Root) tie-break). Unused array entries and mask bits are always
+// zeroed so Go's == operator and Equal agree identically with zero heap allocs.
 type OriginSet struct {
-	mask   uint32
-	depths [originKindLimit]ExportedDepth
-	pos    [originKindLimit]token.Pos
+	mask          uint32
+	nilEvMask     uint32
+	depths        [originKindLimit]ExportedDepth
+	pos           [originKindLimit]token.Pos
+	exportedRoots [4]string
+}
+
+func exportedRootIndex(k OriginKind) (int, bool) {
+	if k >= OriginExportedParamField && k <= OriginExportedFieldElem {
+		return int(k - OriginExportedParamField), true
+	}
+	return 0, false
+}
+
+func (s OriginSet) rootFor(k OriginKind) string {
+	if idx, ok := exportedRootIndex(k); ok {
+		return s.exportedRoots[idx]
+	}
+	return ""
+}
+
+func (s OriginSet) tokenAt(k OriginKind) OriginToken {
+	return OriginToken{
+		Kind:       k,
+		Depth:      s.depths[k],
+		LocalNilEv: s.nilEvMask&(uint32(1)<<k) != 0,
+		Root:       s.rootFor(k),
+		AssignPos:  s.pos[k],
+	}
+}
+
+func (s OriginSet) precedenceGroups() [3]uint32 {
+	m := s.mask & validOriginMask
+	c1 := m & s.nilEvMask
+	c2 := (m &^ c1) & exportedBoundaryOriginMask
+	c3 := m &^ (c1 | c2)
+	return [3]uint32{c1, c2, c3}
 }
 
 // NewOriginSet builds a canonical OriginSet from zero or more tokens, merging
-// duplicate kinds by minimum ExportedDepth and earliest valid AssignPos.
+// duplicate kinds by minimum ExportedDepth, OR-joined LocalNilEv, and earliest
+// valid AssignPos / Root tie-breaking.
 func NewOriginSet(tokens ...OriginToken) OriginSet {
 	var s OriginSet
 	for _, tok := range tokens {
@@ -287,20 +332,43 @@ func (s OriginSet) WithToken(tok OriginToken) OriginSet {
 	if !tok.Kind.Valid() {
 		return s
 	}
-	depth := tok.Depth
+	nilEv := (tok.LocalNilEv || tok.Kind.IsLocalNilEvidence()) && tok.Kind != OriginDefaultElement
+	return s.mergeRawToken(tok.Kind, tok.Depth, nilEv, tok.Root, tok.AssignPos)
+}
+
+func (s OriginSet) mergeRawToken(kind OriginKind, depth ExportedDepth, nilEv bool, root string, rawPos token.Pos) OriginSet {
 	if depth != ExportedDepthInf && depth > ExportedDepthMax {
 		depth = ExportedDepthMax
 	}
-	pos := normalizePos(tok.AssignPos)
-	bit := uint32(1) << tok.Kind
+	pos := normalizePos(rawPos)
+	rootIdx, hasRootSlot := exportedRootIndex(kind)
+	if !hasRootSlot {
+		root = ""
+	}
+	bit := uint32(1) << kind
+	if nilEv {
+		s.nilEvMask |= bit
+	}
 	if s.mask&bit == 0 {
 		s.mask |= bit
-		s.depths[tok.Kind] = depth
-		s.pos[tok.Kind] = pos
+		s.depths[kind] = depth
+		s.pos[kind] = pos
+		if hasRootSlot {
+			s.exportedRoots[rootIdx] = root
+		}
 		return s
 	}
-	s.depths[tok.Kind] = MinExportedDepth(s.depths[tok.Kind], depth)
-	s.pos[tok.Kind] = minValidPos(s.pos[tok.Kind], pos)
+	s.depths[kind] = MinExportedDepth(s.depths[kind], depth)
+	curRoot := ""
+	if hasRootSlot {
+		curRoot = s.exportedRoots[rootIdx]
+	}
+	if posAndRootBefore(pos, root, s.pos[kind], curRoot) {
+		s.pos[kind] = pos
+		if hasRootSlot {
+			s.exportedRoots[rootIdx] = root
+		}
+	}
 	return s
 }
 
@@ -324,43 +392,62 @@ func (s OriginSet) TokenFor(k OriginKind) (OriginToken, bool) {
 	if !s.Has(k) {
 		return OriginToken{}, false
 	}
-	return OriginToken{
-		Kind:      k,
-		Depth:     s.depths[k],
-		AssignPos: s.pos[k],
-	}, true
+	return s.tokenAt(k), true
 }
 
 // HighestPrecedence returns the single winning OriginToken under [R-MSG]
-// precedence order, or (OriginToken{}, false) when s is empty.
+// reportability-class and closed total-order precedence, or (OriginToken{}, false)
+// when s is empty.
 func (s OriginSet) HighestPrecedence() (OriginToken, bool) {
-	w := s.mask & validOriginMask
-	if w == 0 {
-		return OriginToken{}, false
+	for _, w := range s.precedenceGroups() {
+		if w != 0 {
+			return s.tokenAt(OriginKind(bits.TrailingZeros32(w))), true
+		}
 	}
-	k := OriginKind(bits.TrailingZeros32(w))
-	return OriginToken{
-		Kind:      k,
-		Depth:     s.depths[k],
-		AssignPos: s.pos[k],
-	}, true
+	return OriginToken{}, false
 }
 
-// Tokens returns all OriginTokens in deterministic [R-MSG] precedence order.
+// Tokens returns all OriginTokens in deterministic [R-MSG] precedence order:
+// concrete local nil-evidence > exported boundary > strict default-trusted,
+// then closed OriginKind order.
 func (s OriginSet) Tokens() []OriginToken {
-	w := s.mask & validOriginMask
-	if w == 0 {
+	m := s.mask & validOriginMask
+	if m == 0 {
 		return nil
 	}
-	out := make([]OriginToken, 0, bits.OnesCount32(w))
-	for w != 0 {
-		k := OriginKind(bits.TrailingZeros32(w))
-		out = append(out, OriginToken{
-			Kind:      k,
-			Depth:     s.depths[k],
-			AssignPos: s.pos[k],
-		})
-		w &= w - 1
+	out := make([]OriginToken, 0, bits.OnesCount32(m))
+	for _, group := range s.precedenceGroups() {
+		for w := group; w != 0; w &= w - 1 {
+			out = append(out, s.tokenAt(OriginKind(bits.TrailingZeros32(w))))
+		}
+	}
+	return out
+}
+
+// MsgCandidates projects s into deterministic [R-MSG] MsgOriginCandidates
+// carrying (Kind, LocalNilEv, Root, AssignPos) directly for DiagFormatRequest.
+func (s OriginSet) MsgCandidates() []MsgOriginCandidate {
+	m := s.mask & validOriginMask
+	if m == 0 {
+		return nil
+	}
+	out := make([]MsgOriginCandidate, 0, bits.OnesCount32(m))
+	for _, group := range s.precedenceGroups() {
+		for w := group; w != 0; w &= w - 1 {
+			k := OriginKind(bits.TrailingZeros32(w))
+			hasNilEv := s.nilEvMask&(uint32(1)<<k) != 0
+			cls := OriginClassAuto
+			if !hasNilEv && k.IsLocalNilEvidence() {
+				cls = OriginClassStrictDefaultTrusted
+			}
+			out = append(out, MsgOriginCandidate{
+				Kind:                k,
+				Class:               cls,
+				HasLocalNilEvidence: hasNilEv,
+				Root:                s.rootFor(k),
+				Pos:                 s.pos[k],
+			})
+		}
 	}
 	return out
 }
@@ -370,10 +457,10 @@ func (s OriginSet) HasExportedBoundary() bool {
 	return s.mask&exportedBoundaryOriginMask != 0
 }
 
-// HasLocalNilEvidenceOrigin reports whether s contains any intrinsic concrete
-// local nil-evidence origin.
+// HasLocalNilEvidenceOrigin reports whether s contains any token carrying
+// concrete local nil-evidence.
 func (s OriginSet) HasLocalNilEvidenceOrigin() bool {
-	return s.mask&localNilEvidenceOriginMask != 0
+	return (s.mask & s.nilEvMask & validOriginMask) != 0
 }
 
 // Union merges s and other deterministically, preserving minimum ExportedDepth
@@ -404,24 +491,34 @@ func (s OriginSet) MinExportedDepth() ExportedDepth {
 	return d
 }
 
+func (s OriginSet) clearLocalNilEv() OriginSet {
+	s.nilEvMask = 0
+	return s
+}
+
 // withoutMask returns a copy of s with all OriginKinds in dropMask removed and
-// their canonical array slots zeroed.
+// their canonical array slots and nilEvMask bits zeroed.
 func (s OriginSet) withoutMask(dropMask uint32) OriginSet {
 	removed := s.mask & dropMask
 	if removed == 0 {
 		return s
 	}
 	s.mask &^= dropMask
+	s.nilEvMask &^= dropMask
 	for w := removed; w != 0; w &= w - 1 {
 		k := OriginKind(bits.TrailingZeros32(w))
 		s.depths[k] = 0
 		s.pos[k] = 0
+		if idx, ok := exportedRootIndex(k); ok {
+			s.exportedRoots[idx] = ""
+		}
 	}
 	return s
 }
 
 // JoinOriginSets implements [R-JOIN] origin-set union: deterministic union
-// preserving minimum ExportedDepth and earliest valid AssignPos per OriginKind.
+// preserving minimum ExportedDepth, OR-joined LocalNilEv, and deterministic
+// (earliest valid AssignPos, non-empty Root, lexicographic Root) per OriginKind.
 func JoinOriginSets(a, b OriginSet) OriginSet {
 	if b.IsEmpty() {
 		return a
@@ -432,11 +529,8 @@ func JoinOriginSets(a, b OriginSet) OriginSet {
 	out := a
 	for w := b.mask & validOriginMask; w != 0; w &= w - 1 {
 		k := OriginKind(bits.TrailingZeros32(w))
-		out = out.WithToken(OriginToken{
-			Kind:      k,
-			Depth:     b.depths[k],
-			AssignPos: b.pos[k],
-		})
+		nilEv := b.nilEvMask&(uint32(1)<<k) != 0
+		out = out.mergeRawToken(k, b.depths[k], nilEv, b.rootFor(k), b.pos[k])
 	}
 	return out
 }
@@ -698,4 +792,21 @@ func minValidPos(a, b token.Pos) token.Pos {
 		return a
 	}
 	return b
+}
+
+func posAndRootBefore(aPos token.Pos, aRoot string, bPos token.Pos, bRoot string) bool {
+	if c := compareValidPos(aPos, bPos); c != 0 {
+		return c < 0
+	}
+	return compareOriginRoot(aRoot, bRoot) < 0
+}
+
+func compareOriginRoot(a, b string) int {
+	if (a != "") != (b != "") {
+		if a != "" {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
 }

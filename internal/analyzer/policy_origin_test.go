@@ -155,44 +155,60 @@ func TestExportedDepthLattice(t *testing.T) {
 }
 
 func TestOriginKindPrecedenceAndLabels(t *testing.T) {
+	if OriginNone != 0 || OriginExplicitNilAssign != 1 || OriginDefaultElement != 27 || originKindLimit != 28 {
+		t.Fatalf("unexpected 1..27 OriginKind numbering: None=%d ExplicitNil=%d DefaultElem=%d Limit=%d",
+			OriginNone, OriginExplicitNilAssign, OriginDefaultElement, originKindLimit)
+	}
+	if OriginReceiverField != OriginStructField {
+		t.Fatalf("OriginReceiverField (%d) != OriginStructField (%d)", OriginReceiverField, OriginStructField)
+	}
+	if OriginClassAuto != 0 || OriginClassNone != OriginClassAuto ||
+		OriginClassLocalNilEvidence != 1 || OriginClassExportedBoundary != 2 || OriginClassStrictDefaultTrusted != 3 {
+		t.Fatal("unexpected OriginReportabilityClass enum values")
+	}
+
 	ordered := []struct {
-		kind       OriginKind
-		class      OriginReportabilityClass
-		isExp      bool
-		isNilEv    bool
-		isLitZero  bool
-		baseLabel  string
-		rootLabel  string
-		rangeLabel string
+		kind           OriginKind
+		class          OriginReportabilityClass
+		isExp          bool
+		isNilEv        bool
+		isLitZero      bool
+		baseLabel      string
+		emptyRootLabel string
+		rootLabel      string
+		rangeLabel     string
 	}{
-		{OriginExplicitNilAssign, OriginClassLocalNilEvidence, false, true, true, "explicit nil", "explicit nil", "explicit nil"},
-		{OriginZeroValueLocal, OriginClassLocalNilEvidence, false, true, true, "zero-initialized local", "zero-initialized local", "zero-initialized local"},
-		{OriginNamedResult, OriginClassLocalNilEvidence, false, true, false, "named result", "named result", "named result"},
-		{OriginNonStableMapLookup, OriginClassLocalNilEvidence, false, true, false, "non-stable map lookup", "non-stable map lookup", "non-stable map lookup"},
-		{OriginCapturedMapLookup, OriginClassLocalNilEvidence, false, true, false, "captured map lookup", "captured map lookup", "captured map lookup"},
-		{OriginMapLookup, OriginClassLocalNilEvidence, false, true, false, "map lookup", "map lookup", "map lookup"},
-		{OriginExportedParam, OriginClassExportedBoundary, true, false, false, "exported parameter", "exported parameter", "exported parameter"},
-		{OriginExportedParamField, OriginClassExportedBoundary, true, false, false, "field of exported parameter", `field of exported parameter "req"`, `field of exported parameter "req"`},
-		{OriginExportedSliceElem, OriginClassExportedBoundary, true, false, false, "element of exported slice parameter", `element of exported slice parameter "items"`, `element of exported slice parameter "items"`},
-		{OriginExportedArrayElem, OriginClassExportedBoundary, true, false, false, "element of exported array parameter", `element of exported array parameter "arr"`, `element of exported array parameter "arr"`},
-		{OriginExportedFieldElem, OriginClassExportedBoundary, true, false, false, "element of field of exported parameter", `element of field of exported parameter "req"`, `element of field of exported parameter "req"`},
-		{OriginReceiver, OriginClassStrictDefaultTrusted, false, false, false, "method receiver", "method receiver", "method receiver"},
-		{OriginPointerIndirection, OriginClassStrictDefaultTrusted, false, false, false, "pointer indirection", "pointer indirection", "pointer indirection"},
-		{OriginAliasedFieldAssign, OriginClassStrictDefaultTrusted, false, false, false, "field assigned before aliasing write", "field assigned before aliasing write", "field assigned before aliasing write"},
-		{OriginReceiverField, OriginClassStrictDefaultTrusted, false, false, false, "struct field", "struct field", "struct field"},
-		{OriginStructField, OriginClassStrictDefaultTrusted, false, false, false, "struct field", "struct field", "struct field"},
-		{OriginElementOfSliceArray, OriginClassStrictDefaultTrusted, false, false, false, "element of slice/array", "element of slice/array", "element of slice/array"},
-		{OriginErrorReturnCall, OriginClassStrictDefaultTrusted, false, false, false, "result of error-returning call", "result of error-returning call", "result of error-returning call"},
-		{OriginTypeAssertion, OriginClassStrictDefaultTrusted, false, false, false, "type assertion result", "type assertion result", "type assertion result"},
-		{OriginChannelReceive, OriginClassStrictDefaultTrusted, false, false, false, "channel receive", "channel receive", "channel receive"},
-		{OriginRangeElement, OriginClassStrictDefaultTrusted, false, false, false, "range element", "range element", "range element"},
-		{OriginPackageVar, OriginClassStrictDefaultTrusted, false, false, false, "package variable", "package variable", "package variable"},
-		{OriginCapturedLocal, OriginClassStrictDefaultTrusted, false, false, false, "captured local", "captured local", "captured local"},
-		{OriginUnexportedParam, OriginClassStrictDefaultTrusted, false, false, false, "unexported parameter", "unexported parameter", "unexported parameter"},
-		{OriginClosureParam, OriginClassStrictDefaultTrusted, false, false, false, "closure parameter", "closure parameter", "closure parameter"},
-		{OriginCallResult, OriginClassStrictDefaultTrusted, false, false, false, "call result", "call result", "call result"},
-		{OriginLocalVar, OriginClassStrictDefaultTrusted, false, false, false, "local variable", "local variable", "local variable"},
-		{OriginDefaultElement, OriginClassStrictDefaultTrusted, false, false, false, "element of slice/array", "element of slice/array", "range element"},
+		{OriginExplicitNilAssign, OriginClassLocalNilEvidence, false, true, true, "explicit nil", "explicit nil", "explicit nil", "explicit nil"},
+		{OriginZeroValueLocal, OriginClassLocalNilEvidence, false, true, true, "zero-initialized local", "zero-initialized local", "zero-initialized local", "zero-initialized local"},
+		{OriginNamedResult, OriginClassStrictDefaultTrusted, false, false, false, "named result", "named result", "named result", "named result"},
+		{OriginNonStableMapLookup, OriginClassLocalNilEvidence, false, true, false, "non-stable map lookup", "non-stable map lookup", "non-stable map lookup", "non-stable map lookup"},
+		{OriginCapturedMapLookup, OriginClassLocalNilEvidence, false, true, false, "captured map lookup", "captured map lookup", "captured map lookup", "captured map lookup"},
+		{OriginMapLookup, OriginClassStrictDefaultTrusted, false, false, false, "map lookup", "map lookup", "map lookup", "map lookup"},
+		{OriginExportedParam, OriginClassExportedBoundary, true, false, false, "exported parameter", "exported parameter", "exported parameter", "exported parameter"},
+		{OriginExportedParamField, OriginClassExportedBoundary, true, false, false, "field of exported parameter", "exported parameter", `field of exported parameter "req"`, `field of exported parameter "req"`},
+		{OriginExportedSliceElem, OriginClassExportedBoundary, true, false, false, "element of exported slice parameter", "exported parameter", `element of exported slice parameter "items"`, `element of exported slice parameter "items"`},
+		{OriginExportedArrayElem, OriginClassExportedBoundary, true, false, false, "element of exported array parameter", "exported parameter", `element of exported array parameter "arr"`, `element of exported array parameter "arr"`},
+		{OriginExportedFieldElem, OriginClassExportedBoundary, true, false, false, "element of field of exported parameter", "exported parameter", `element of field of exported parameter "req"`, `element of field of exported parameter "req"`},
+		{OriginReceiver, OriginClassStrictDefaultTrusted, false, false, false, "method receiver", "method receiver", "method receiver", "method receiver"},
+		{OriginPointerIndirection, OriginClassStrictDefaultTrusted, false, false, false, "pointer indirection", "pointer indirection", "pointer indirection", "pointer indirection"},
+		{OriginAliasedFieldAssign, OriginClassStrictDefaultTrusted, false, false, false, "field assigned before aliasing write", "field assigned before aliasing write", "field assigned before aliasing write", "field assigned before aliasing write"},
+		{OriginStructField, OriginClassStrictDefaultTrusted, false, false, false, "struct field", "struct field", "struct field", "struct field"},
+		{OriginElementOfSliceArray, OriginClassStrictDefaultTrusted, false, false, false, "element of slice/array", "element of slice/array", "element of slice/array", "element of slice/array"},
+		{OriginErrorReturnCall, OriginClassStrictDefaultTrusted, false, false, false, "result of error-returning call", "result of error-returning call", "result of error-returning call", "result of error-returning call"},
+		{OriginTypeAssertion, OriginClassStrictDefaultTrusted, false, false, false, "type assertion result", "type assertion result", "type assertion result", "type assertion result"},
+		{OriginChannelReceive, OriginClassStrictDefaultTrusted, false, false, false, "channel receive", "channel receive", "channel receive", "channel receive"},
+		{OriginRangeElement, OriginClassStrictDefaultTrusted, false, false, false, "range element", "range element", "range element", "range element"},
+		{OriginPackageVar, OriginClassStrictDefaultTrusted, false, false, false, "package variable", "package variable", "package variable", "package variable"},
+		{OriginCapturedLocal, OriginClassStrictDefaultTrusted, false, false, false, "captured local", "captured local", "captured local", "captured local"},
+		{OriginUnexportedParam, OriginClassStrictDefaultTrusted, false, false, false, "unexported parameter", "unexported parameter", "unexported parameter", "unexported parameter"},
+		{OriginClosureParam, OriginClassStrictDefaultTrusted, false, false, false, "closure parameter", "closure parameter", "closure parameter", "closure parameter"},
+		{OriginCallResult, OriginClassStrictDefaultTrusted, false, false, false, "call result", "call result", "call result", "call result"},
+		{OriginLocalVar, OriginClassStrictDefaultTrusted, false, false, false, "local variable", "local variable", "local variable", "local variable"},
+		{OriginDefaultElement, OriginClassStrictDefaultTrusted, false, false, false, "element of slice/array", "element of slice/array", "element of slice/array", "range element"},
+	}
+
+	if len(ordered) != 27 {
+		t.Fatalf("expected 27 concrete OriginKinds, got %d", len(ordered))
 	}
 
 	roots := map[OriginKind]string{
@@ -203,11 +219,8 @@ func TestOriginKindPrecedenceAndLabels(t *testing.T) {
 	}
 
 	for i, tc := range ordered {
-		if i > 0 && ordered[i-1].kind >= tc.kind {
-			t.Fatalf("expected strict precedence order: %v (%d) < %v (%d)", ordered[i-1].kind, ordered[i-1].kind, tc.kind, tc.kind)
-		}
-		if i > 0 && ordered[i-1].class > tc.class {
-			t.Fatalf("reportability class regressed from %v to %v", ordered[i-1].kind, tc.kind)
+		if int(tc.kind) != i+1 {
+			t.Fatalf("expected 1-to-1 kind index %d, got %v (%d)", i+1, tc.kind, tc.kind)
 		}
 		if !tc.kind.Valid() {
 			t.Errorf("expected %v to be Valid()", tc.kind)
@@ -231,8 +244,8 @@ func TestOriginKindPrecedenceAndLabels(t *testing.T) {
 		if got := tc.kind.FormatLabel(root, false); got != tc.rootLabel {
 			t.Errorf("%v.FormatLabel(%q, false) = %q, want %q", tc.kind, root, got, tc.rootLabel)
 		}
-		if got := tc.kind.FormatLabel("", false); got != tc.baseLabel {
-			t.Errorf("%v.FormatLabel(\"\", false) = %q, want %q", tc.kind, got, tc.baseLabel)
+		if got := tc.kind.FormatLabel("", false); got != tc.emptyRootLabel {
+			t.Errorf("%v.FormatLabel(\"\", false) = %q, want %q", tc.kind, got, tc.emptyRootLabel)
 		}
 		if got := tc.kind.FormatLabel(root, true); got != tc.rangeLabel {
 			t.Errorf("%v.FormatLabel(%q, true) = %q, want %q", tc.kind, root, got, tc.rangeLabel)
@@ -276,6 +289,9 @@ func TestOriginSetOperationsAndJoinSemilattice(t *testing.T) {
 		if toks := empty.Tokens(); toks != nil {
 			t.Errorf("empty OriginSet Tokens() = %v, want nil", toks)
 		}
+		if cands := empty.MsgCandidates(); cands != nil {
+			t.Errorf("empty OriginSet MsgCandidates() = %v, want nil", cands)
+		}
 		if got := empty.MinExportedDepth(); got != ExportedDepthInf {
 			t.Errorf("empty MinExportedDepth() = %d, want ExportedDepthInf", got)
 		}
@@ -288,12 +304,12 @@ func TestOriginSetOperationsAndJoinSemilattice(t *testing.T) {
 
 	t.Run("deterministic token ordering, value comparability, and per-kind merge", func(t *testing.T) {
 		a := NewOriginSet(
-			OriginToken{Kind: OriginCallResult, Depth: ExportedDepthInf, AssignPos: 80},
-			OriginToken{Kind: OriginExportedParamField, Depth: ExportedDepth2, AssignPos: 50},
-			OriginToken{Kind: OriginDefaultElement, Depth: ExportedDepth(77), AssignPos: token.Pos(-5)},
+			OriginToken{Kind: OriginCallResult, Depth: ExportedDepthInf, Root: "ignored", AssignPos: 80},
+			OriginToken{Kind: OriginExportedParamField, Depth: ExportedDepth2, Root: "cfg", AssignPos: 50},
+			OriginToken{Kind: OriginDefaultElement, Depth: ExportedDepth(77), LocalNilEv: true, AssignPos: token.Pos(-5)},
 		)
 		b := NewOriginSet(
-			OriginToken{Kind: OriginExportedParamField, Depth: ExportedDepth1, AssignPos: 30},
+			OriginToken{Kind: OriginExportedParamField, Depth: ExportedDepth1, Root: "req", AssignPos: 30},
 			OriginToken{Kind: OriginCallResult, Depth: ExportedDepth3, AssignPos: token.NoPos},
 			OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, AssignPos: 95},
 			OriginToken{Kind: OriginDefaultElement, Depth: ExportedDepthInf, AssignPos: 12},
@@ -320,19 +336,23 @@ func TestOriginSetOperationsAndJoinSemilattice(t *testing.T) {
 		}
 
 		top, ok := joinedAB.HighestPrecedence()
-		if !ok || top.Kind != OriginExplicitNilAssign || top.AssignPos != 95 {
+		if !ok || top.Kind != OriginExplicitNilAssign || !top.LocalNilEv || top.AssignPos != 95 {
 			t.Fatalf("HighestPrecedence() = (%+v, %v), want OriginExplicitNilAssign@95", top, ok)
 		}
 
 		toks := joinedAB.Tokens()
 		wantOrder := []OriginToken{
-			{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, AssignPos: 95},
-			{Kind: OriginExportedParamField, Depth: ExportedDepth1, AssignPos: 30},
+			{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 95},
+			{Kind: OriginExportedParamField, Depth: ExportedDepth1, Root: "req", AssignPos: 30},
 			{Kind: OriginCallResult, Depth: ExportedDepth3, AssignPos: 80},
-			{Kind: OriginDefaultElement, Depth: ExportedDepthMax, AssignPos: 12},
+			{Kind: OriginDefaultElement, Depth: ExportedDepthMax, LocalNilEv: false, AssignPos: 12},
 		}
 		if len(toks) != len(wantOrder) {
 			t.Fatalf("Tokens() len = %d, want %d: %+v", len(toks), len(wantOrder), toks)
+		}
+		cands := joinedAB.MsgCandidates()
+		if len(cands) != len(wantOrder) {
+			t.Fatalf("MsgCandidates() len = %d, want %d", len(cands), len(wantOrder))
 		}
 		for i, want := range wantOrder {
 			if toks[i] != want {
@@ -341,6 +361,10 @@ func TestOriginSetOperationsAndJoinSemilattice(t *testing.T) {
 			gotTok, exists := joinedAB.TokenFor(want.Kind)
 			if !exists || gotTok != want {
 				t.Errorf("TokenFor(%v) = (%+v, %v), want (%+v, true)", want.Kind, gotTok, exists, want)
+			}
+			if cands[i].Kind != want.Kind || cands[i].HasLocalNilEvidence != want.LocalNilEv ||
+				cands[i].Root != want.Root || cands[i].Pos != want.AssignPos {
+				t.Errorf("MsgCandidates()[%d] = %+v, want projection of %+v", i, cands[i], want)
 			}
 		}
 
@@ -353,6 +377,72 @@ func TestOriginSetOperationsAndJoinSemilattice(t *testing.T) {
 		mutated := cloned.WithToken(OriginToken{Kind: OriginReceiver, Depth: ExportedDepthInf, AssignPos: 5})
 		if mutated.Equal(joinedAB) || joinedAB.Has(OriginReceiver) {
 			t.Fatal("WithToken mutated original OriginSet")
+		}
+	})
+
+	t.Run("dynamic LocalNilEv outranks exported boundary and exportedRoots tie-break", func(t *testing.T) {
+		// Dynamic concrete nil-evidence (OriginErrorReturnCall with LocalNilEv: true)
+		// must outrank OriginExportedParam, which must outrank ok==true OriginMapLookup
+		// and downgraded OriginNamedResult (LocalNilEv: false).
+		set := NewOriginSet(
+			OriginToken{Kind: OriginMapLookup, Depth: ExportedDepthInf, LocalNilEv: false, AssignPos: 5},
+			OriginToken{Kind: OriginNamedResult, Depth: ExportedDepthInf, LocalNilEv: false, AssignPos: 3},
+			OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0, AssignPos: 10},
+			OriginToken{Kind: OriginErrorReturnCall, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 50},
+		)
+		top, ok := set.HighestPrecedence()
+		if !ok || top.Kind != OriginErrorReturnCall || !top.LocalNilEv {
+			t.Fatalf("expected dynamic LocalNilEv OriginErrorReturnCall to win, got (%+v, %v)", top, ok)
+		}
+		toks := set.Tokens()
+		wantKinds := []OriginKind{OriginErrorReturnCall, OriginExportedParam, OriginNamedResult, OriginMapLookup}
+		for i, wk := range wantKinds {
+			if toks[i].Kind != wk {
+				t.Errorf("Tokens()[%d].Kind = %v, want %v", i, toks[i].Kind, wk)
+			}
+		}
+
+		// OR-joining LocalNilEv on duplicate dynamic OriginKind is commutative.
+		dFalse := NewOriginSet(OriginToken{Kind: OriginTypeAssertion, LocalNilEv: false, AssignPos: 10})
+		dTrue := NewOriginSet(OriginToken{Kind: OriginTypeAssertion, LocalNilEv: true, AssignPos: 20})
+		if dFalse.Union(dTrue) != dTrue.Union(dFalse) {
+			t.Fatal("OR-join of LocalNilEv across duplicate dynamic OriginKind not commutative")
+		}
+		if tok, _ := dFalse.Union(dTrue).TokenFor(OriginTypeAssertion); !tok.LocalNilEv || tok.AssignPos != 10 {
+			t.Fatalf("expected LocalNilEv=true and AssignPos=10, got %+v", tok)
+		}
+
+		// exportedRoots tie-breaking: (earliest valid AssignPos, non-empty Root, lexicographic Root).
+		rEmpty := NewOriginSet(OriginToken{Kind: OriginExportedSliceElem, Depth: ExportedDepth1, Root: "", AssignPos: 20})
+		rItemsB := NewOriginSet(OriginToken{Kind: OriginExportedSliceElem, Depth: ExportedDepth1, Root: "itemsB", AssignPos: 20})
+		rItemsA := NewOriginSet(OriginToken{Kind: OriginExportedSliceElem, Depth: ExportedDepth1, Root: "itemsA", AssignPos: 20})
+		if rEmpty.Union(rItemsB) != rItemsB.Union(rEmpty) {
+			t.Fatal("non-empty vs empty Root tie-break not commutative")
+		}
+		if tok, _ := rEmpty.Union(rItemsB).TokenFor(OriginExportedSliceElem); tok.Root != "itemsB" {
+			t.Fatalf("expected non-empty Root to beat empty Root, got %q", tok.Root)
+		}
+		if rItemsB.Union(rItemsA) != rItemsA.Union(rItemsB) {
+			t.Fatal("lexicographic Root tie-break not commutative")
+		}
+		if tok, _ := rItemsB.Union(rItemsA).TokenFor(OriginExportedSliceElem); tok.Root != "itemsA" {
+			t.Fatalf("expected lexicographically smaller Root 'itemsA', got %q", tok.Root)
+		}
+		lhs := rEmpty.Union(rItemsB).Union(rItemsA)
+		rhs := rEmpty.Union(rItemsB.Union(rItemsA))
+		if lhs != rhs {
+			t.Fatal("exportedRoots tie-breaking is not associative")
+		}
+
+		// Stripping exported-boundary bits zeroes exportedRoots so result == OriginSet{}.
+		allFourRoots := NewOriginSet(
+			OriginToken{Kind: OriginExportedParamField, Depth: ExportedDepth1, Root: "req", AssignPos: 1},
+			OriginToken{Kind: OriginExportedSliceElem, Depth: ExportedDepth1, Root: "xs", AssignPos: 2},
+			OriginToken{Kind: OriginExportedArrayElem, Depth: ExportedDepth1, Root: "arr", AssignPos: 3},
+			OriginToken{Kind: OriginExportedFieldElem, Depth: ExportedDepth1, Root: "box", AssignPos: 4},
+		)
+		if stripped := allFourRoots.withoutMask(exportedBoundaryOriginMask); stripped != (OriginSet{}) {
+			t.Fatalf("withoutMask did not zero exportedRoots cleanly: %+v", stripped)
 		}
 	})
 

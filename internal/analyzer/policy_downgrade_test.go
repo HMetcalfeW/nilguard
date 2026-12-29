@@ -54,34 +54,81 @@ func TestSlotStateAndDowngradeLocalNil(t *testing.T) {
 		}
 	})
 
-	t.Run("DowngradeLocalNil strips literal/zero local origins while preserving boundary and Retained", func(t *testing.T) {
-		origRetained := NewOriginSet(
+	t.Run("DowngradeLocalNil strips literal/zero local origins from BOTH Unguarded and Retained and prevents re-seed resurrection", func(t *testing.T) {
+		origSet := NewOriginSet(
 			OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, AssignPos: 12},
 			OriginToken{Kind: OriginZeroValueLocal, Depth: ExportedDepthInf, AssignPos: 8},
-			OriginToken{Kind: OriginExportedSliceElem, Depth: ExportedDepth1, AssignPos: 4},
+			OriginToken{Kind: OriginStructField, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 15},
+			OriginToken{Kind: OriginExportedSliceElem, Depth: ExportedDepth1, Root: "items", AssignPos: 4},
 			OriginToken{Kind: OriginCallResult, Depth: ExportedDepthInf, AssignPos: 20},
 		)
 		s := SlotState{
 			LocalNilEv: true,
-			Unguarded:  origRetained,
-			Retained:   origRetained,
+			Unguarded:  origSet,
+			Retained:   origSet,
 		}
 		got := DowngradeLocalNil(s)
 		if got.LocalNilEv {
 			t.Error("DowngradeLocalNil did not clear LocalNilEv")
 		}
-		if got.Unguarded.Has(OriginExplicitNilAssign) || got.Unguarded.Has(OriginZeroValueLocal) {
-			t.Errorf("DowngradeLocalNil left literal/zero local origins in Unguarded: %+v", got.Unguarded.Tokens())
-		}
-		if !got.Unguarded.Has(OriginExportedSliceElem) || !got.Unguarded.Has(OriginCallResult) {
-			t.Errorf("DowngradeLocalNil dropped exported or call-result origin: %+v", got.Unguarded.Tokens())
-		}
-		if !got.Retained.Equal(origRetained) {
-			t.Errorf("DowngradeLocalNil modified Retained: got %+v, want %+v", got.Retained.Tokens(), origRetained.Tokens())
+		for _, setName := range []struct {
+			name string
+			set  OriginSet
+		}{
+			{"Unguarded", got.Unguarded},
+			{"Retained", got.Retained},
+		} {
+			if setName.set.Has(OriginExplicitNilAssign) || setName.set.Has(OriginZeroValueLocal) {
+				t.Errorf("DowngradeLocalNil left literal/zero local origins in %s: %+v", setName.name, setName.set.Tokens())
+			}
+			if setName.set.HasLocalNilEvidenceOrigin() {
+				t.Errorf("DowngradeLocalNil left nilEvMask set in %s: %+v", setName.name, setName.set.Tokens())
+			}
+			if !setName.set.Has(OriginExportedSliceElem) || !setName.set.Has(OriginCallResult) || !setName.set.Has(OriginStructField) {
+				t.Errorf("DowngradeLocalNil dropped exported or non-literal origin in %s: %+v", setName.name, setName.set.Tokens())
+			}
+			if tok, ok := setName.set.TokenFor(OriginExportedSliceElem); !ok || tok.Root != "items" {
+				t.Errorf("DowngradeLocalNil lost exported Root in %s: %+v", setName.name, tok)
+			}
 		}
 		// Exported-boundary origin still reports in default mode even after local-nil downgrade.
 		if !ShouldReportInMode(false, false, false, got.LocalNilEv, got.Unguarded) {
 			t.Error("expected exported-boundary origin to remain reportable in default mode after DowngradeLocalNil")
+		}
+
+		// Re-seed non-resurrection test: downgrading a local-only zero/literal slot
+		// (even when currently guarded so Unguarded == empty) and then re-seeding
+		// from Retained MUST NOT resurrect literal/zero origins or default-mode reportability!
+		localSlot := SlotState{
+			LocalNilEv: true,
+			Unguarded:  OriginSet{},
+			Retained: NewOriginSet(
+				OriginToken{Kind: OriginZeroValueLocal, Depth: ExportedDepthInf, AssignPos: 10},
+				OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, AssignPos: 14},
+				OriginToken{Kind: OriginDefaultElement, Depth: ExportedDepthInf},
+			),
+		}
+		downgradedLocal := DowngradeLocalNil(localSlot)
+		reseeded := ReseedUnguardedOrigins(downgradedLocal.Retained)
+		if reseeded.Has(OriginZeroValueLocal) || reseeded.Has(OriginExplicitNilAssign) || reseeded.HasLocalNilEvidenceOrigin() {
+			t.Fatalf("ReseedUnguardedOrigins resurrected downgraded local nil-evidence: %+v", reseeded.Tokens())
+		}
+		if ShouldReportInMode(false, false, false, downgradedLocal.LocalNilEv, reseeded) {
+			t.Error("re-seeded downgraded local container slot must NOT report in default mode")
+		}
+		if !ShouldReportInMode(true, false, false, downgradedLocal.LocalNilEv, reseeded) {
+			t.Error("re-seeded downgraded local container slot with OriginDefaultElement MUST report in -strict mode")
+		}
+
+		// Synthetic intrinsic map-lookup kind with nilEvMask cleared projects StrictDefaultTrusted in MsgCandidates.
+		synth := DowngradeLocalNil(SlotState{
+			LocalNilEv: true,
+			Unguarded:  OriginSetOf(OriginCapturedMapLookup, ExportedDepthInf, 9),
+			Retained:   OriginSetOf(OriginCapturedMapLookup, ExportedDepthInf, 9),
+		})
+		cands := synth.Unguarded.MsgCandidates()
+		if len(cands) != 1 || cands[0].HasLocalNilEvidence || cands[0].Class != OriginClassStrictDefaultTrusted {
+			t.Fatalf("expected cleared intrinsic kind to project StrictDefaultTrusted, got %+v", cands)
 		}
 	})
 }
@@ -133,6 +180,22 @@ func TestClosureWriteScopeAndContainerImprecision(t *testing.T) {
 		if !absorbed.All || absorbed.SlotMask != 0 {
 			t.Fatalf("All did not absorb finite SlotMask cleanly: %+v", absorbed)
 		}
+
+		// DerivedConstWrite widens canonically to All while preserving semilattice laws.
+		derived := ClosureWriteScope{SlotMask: 1 << 0, DerivedConstWrite: true}
+		if derived.IsEmpty() || !derived.CoversConstSlot(1) || !derived.AppliesToIndex(1, true) {
+			t.Fatal("DerivedConstWrite scope must cover all slots for container imprecision")
+		}
+		canonDerived := derived.Canonical()
+		if !canonDerived.All || canonDerived.SlotMask != 0 || !canonDerived.DerivedConstWrite {
+			t.Fatalf("unexpected Canonical() on DerivedConstWrite: %+v", canonDerived)
+		}
+		if canonDerived.Join(canonDerived) != canonDerived || s0.Join(canonDerived) != canonDerived.Join(s0) {
+			t.Fatal("DerivedConstWrite Join violated idempotence or commutativity")
+		}
+		if derived.WidenToAll() != canonDerived {
+			t.Fatalf("DerivedConstWrite WidenToAll mismatch: %+v vs %+v", derived.WidenToAll(), canonDerived)
+		}
 	})
 
 	t.Run("independent (ClosureWrite, Tier4) pair never shadows Tier 4 on untouched sibling slots", func(t *testing.T) {
@@ -183,15 +246,29 @@ func TestClosureWriteScopeAndContainerImprecision(t *testing.T) {
 	})
 
 	t.Run("citation tie-breaking determinism across Pos, Line, Kind, and ContainerDisp", func(t *testing.T) {
-		// Pos present beats missing Pos; smaller Pos wins; when Pos absent, positive smaller Line wins; then Kind, then ContainerDisp.
-		cWithPos := ClosureImprecision{Present: true, Line: 20, Pos: 50, ContainerDisp: "b", Scope: ClosureWriteScope{SlotMask: 1}}
-		cNoPos := ClosureImprecision{Present: true, Line: 5, Pos: token.NoPos, ContainerDisp: "a", Scope: ClosureWriteScope{SlotMask: 2}}
-		if got := cNoPos.Join(cWithPos); got.Pos != 50 || got.SlotMaskCheck() != 3 {
-			t.Errorf("expected valid Pos to win tie-break while unioning Scope: %+v", got)
+		// When only one entry has a valid Pos, fall back to Line so an earlier line with NoPos wins!
+		cWithLaterPos := ClosureImprecision{Present: true, Line: 20, Pos: 50, ContainerDisp: "b", Scope: ClosureWriteScope{SlotMask: 1}}
+		cEarlierLineNoPos := ClosureImprecision{Present: true, Line: 5, Pos: token.NoPos, ContainerDisp: "a", Scope: ClosureWriteScope{SlotMask: 2}}
+		if got := cEarlierLineNoPos.Join(cWithLaterPos); got.Line != 5 || got.Pos != token.NoPos || got.SlotMaskCheck() != 3 {
+			t.Errorf("expected earlier Line=5 (NoPos) to beat later Line=20 (Pos=50): %+v", got)
 		}
+		if cEarlierLineNoPos.Join(cWithLaterPos) != cWithLaterPos.Join(cEarlierLineNoPos) {
+			t.Error("Join across NoPos and valid Pos on different lines must be commutative")
+		}
+
+		// On the SAME line, valid Pos beats missing Pos commutatively.
+		cSameLineNoPos := ClosureImprecision{Present: true, Line: 20, Pos: token.NoPos, ContainerDisp: "a", Scope: ClosureWriteScope{SlotMask: 2}}
+		if got := cSameLineNoPos.Join(cWithLaterPos); got.Pos != 50 || got.SlotMaskCheck() != 3 {
+			t.Errorf("expected valid Pos to win same-line tie-break: %+v", got)
+		}
+		if cSameLineNoPos.Join(cWithLaterPos) != cWithLaterPos.Join(cSameLineNoPos) {
+			t.Error("Join across NoPos and valid Pos on same line must be commutative")
+		}
+
+		// When BOTH have valid Pos, smaller Pos wins regardless of Line.
 		cEarlierPos := ClosureImprecision{Present: true, Line: 25, Pos: 30, ContainerDisp: "z", Scope: ClosureWriteScope{SlotMask: 4}}
-		if got := cWithPos.Join(cEarlierPos); got.Pos != 30 || got.Scope.SlotMask != 5 {
-			t.Errorf("expected smaller Pos to win: %+v", got)
+		if got := cWithLaterPos.Join(cEarlierPos); got.Pos != 30 || got.Scope.SlotMask != 5 {
+			t.Errorf("expected smaller Pos to win when both Pos are valid: %+v", got)
 		}
 
 		tZeroLine := Tier4Imprecision{Present: true, Kind: ContainerImprecisionMutatingCall, Line: 0, ContainerDisp: "xs"}
@@ -266,10 +343,10 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 		nilContainer.UniversalFold()
 		ApplyLoopExitTriggerA(nil, callSlot, true)
 		ApplyFullCopyTriggerB(nil, c, true)
-		ApplyOpaqueTargetTriggerC(nil, ContainerImprecisionMutatingCall, 1, "xs")
+		ApplyOpaqueTargetTriggerC(nil, ContainerImprecisionMutatingCall, 10, 1, "xs")
 		ApplyCompleteOverwriteTriggerD(nil, false, OriginSet{})
 		ApplyAllConstSlotsOverwritten(nil)
-		ApplyClosureElemWriteTriggerE(nil, callSlot, 1, "xs", ClosureWriteScope{All: true})
+		ApplyClosureElemWriteTriggerE(nil, callSlot, 10, 1, "xs", ClosureWriteScope{All: true})
 
 		// Clone independence and canonical Equal.
 		c.ClosureImprecision = ClosureImprecision{Present: true, Line: 11, ContainerDisp: "xs", Scope: ClosureWriteScope{SlotMask: 1 << 0}}
@@ -404,8 +481,8 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 		c.SetConstSlot(0, nilSlot)
 		c.SetConstSlot(1, callSlot)
 
-		// Pass ContainerImprecisionNone to also verify default fallback to MutatingCall.
-		ApplyOpaqueTargetTriggerC(&c, ContainerImprecisionNone, 27, "items")
+		// Pass ContainerImprecisionNone to also verify default fallback to MutatingCall and Pos recording.
+		ApplyOpaqueTargetTriggerC(&c, ContainerImprecisionNone, 270, 27, "items")
 		eff := c.EffectiveSlotState()
 		if eff.LocalNilEv || eff.Unguarded.Has(OriginExplicitNilAssign) || eff.Unguarded.Has(OriginZeroValueLocal) {
 			t.Fatalf("Trigger (c) did not downgrade pre-trigger local nil-evidence: %+v", eff)
@@ -414,8 +491,8 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 			t.Fatalf("Trigger (c) lost exported-boundary or folded slot origins: %+v", eff.Unguarded.Tokens())
 		}
 		kind, line, disp, ok := c.Imprecision().ResolveForIndex(0, true)
-		if !ok || kind != ContainerImprecisionMutatingCall || line != 27 || disp != "items" {
-			t.Fatalf("Trigger (c) imprecision = (%v, %d, %q, %v), want MutatingCall@27", kind, line, disp, ok)
+		if !ok || kind != ContainerImprecisionMutatingCall || line != 27 || disp != "items" || c.Tier4Imprecision.Pos != 270 {
+			t.Fatalf("Trigger (c) imprecision = (%v, %d, %q, pos=%d, %v), want MutatingCall@27 pos=270", kind, line, disp, c.Tier4Imprecision.Pos, ok)
 		}
 	})
 
@@ -461,7 +538,7 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 		c := NewContainerPolicyState(OriginSet{})
 		c.ElemInitNilEv = true
 		c.ElemInitOrigins = zeroInitSet
-		ApplyClosureElemWriteTriggerE(&c, SlotState{}, 18, "xs", ClosureWriteScope{SlotMask: 1 << 0})
+		ApplyClosureElemWriteTriggerE(&c, SlotState{}, 180, 18, "xs", ClosureWriteScope{SlotMask: 1 << 0})
 
 		s0 := c.SlotAt(0)
 		s1 := c.SlotAt(1)
@@ -471,8 +548,8 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 		if !s1.LocalNilEv || !s1.Unguarded.Has(OriginZeroValueLocal) {
 			t.Fatalf("untouched sibling slot 1 must keep zero-initialized local nil-evidence, got %+v", s1)
 		}
-		if k, l, _, ok := c.Imprecision().ResolveForIndex(0, true); !ok || k != ContainerImprecisionClosureWrite || l != 18 {
-			t.Errorf("slot 0 should carry Tier 3 ClosureWrite@18, got (%v, %d, %v)", k, l, ok)
+		if k, l, _, ok := c.Imprecision().ResolveForIndex(0, true); !ok || k != ContainerImprecisionClosureWrite || l != 18 || c.ClosureImprecision.Pos != 180 {
+			t.Errorf("slot 0 should carry Tier 3 ClosureWrite@18 pos=180, got (%v, %d, pos=%d, %v)", k, l, c.ClosureImprecision.Pos, ok)
 		}
 		if k, _, _, ok := c.Imprecision().ResolveForIndex(1, true); ok {
 			t.Errorf("untouched sibling slot 1 MUST NOT carry false Tier 3 closure claim, got %v", k)
@@ -480,7 +557,7 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 
 		// 2. Exact constant-index literal-nil closure write: `go func() { xs[0] = nil }()`
 		cConstNil := NewContainerPolicyState(OriginSet{})
-		ApplyClosureElemWriteTriggerE(&cConstNil, SlotState{}, 21, "xs", ClosureWriteScope{SlotMask: 1 << 0, WritesNil: true})
+		ApplyClosureElemWriteTriggerE(&cConstNil, SlotState{}, 210, 21, "xs", ClosureWriteScope{SlotMask: 1 << 0, WritesNil: true})
 		if !cConstNil.SlotAt(0).LocalNilEv || !cConstNil.SlotAt(0).Unguarded.Has(OriginExplicitNilAssign) {
 			t.Fatalf("const-slot literal-nil closure write missing explicit nil on slot 0: %+v", cConstNil.SlotAt(0))
 		}
@@ -492,7 +569,7 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 		cFanOut := NewContainerPolicyState(OriginSet{})
 		cFanOut.ElemInitNilEv = true
 		cFanOut.ElemInitOrigins = zeroInitSet
-		ApplyClosureElemWriteTriggerE(&cFanOut, callSlot, 30, "xs", ClosureWriteScope{})
+		ApplyClosureElemWriteTriggerE(&cFanOut, callSlot, 300, 30, "xs", ClosureWriteScope{})
 		if cFanOut.EffectiveSlotState().LocalNilEv || !cFanOut.EffectiveSlotState().Unguarded.Has(OriginCallResult) {
 			t.Fatalf("errgroup fan-out failed to downgrade zero-init and union call result: %+v", cFanOut.EffectiveSlotState())
 		}
@@ -505,9 +582,52 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 
 		// 4. Non-constant literal-nil closure write: `g.Go(func() error { xs[i] = nil; return nil })`
 		cFanNil := NewContainerPolicyState(OriginSet{})
-		ApplyClosureElemWriteTriggerE(&cFanNil, nilSlot, 35, "xs", ClosureWriteScope{All: true, WritesNil: true})
+		ApplyClosureElemWriteTriggerE(&cFanNil, nilSlot, 350, 35, "xs", ClosureWriteScope{All: true, WritesNil: true})
 		if !cFanNil.EffectiveSlotState().LocalNilEv || !cFanNil.EffectiveSlotState().Unguarded.Has(OriginExplicitNilAssign) {
 			t.Fatalf("non-const literal-nil closure write failed to union explicit nil: %+v", cFanNil.EffectiveSlotState())
+		}
+
+		// 5. Derived-backing constant-index non-nil closure write (`docs/policy.md:231`):
+		// `xs := make([]*T, 2); ys := xs[:1]; go func() { ys[0] = &T{} }(); _ = xs[1].X`
+		// MUST set ClosureImprecision.Scope.All = true and union rhs into ElemOverflow
+		// WITHOUT clearing ElemInit* or downgrading pre-existing ElemSlots/ElemOverflow!
+		cDerived := NewContainerPolicyState(OriginSet{})
+		cDerived.ElemInitNilEv = true
+		cDerived.ElemInitOrigins = zeroInitSet
+		cDerived.SetConstSlot(0, nilSlot)
+		ApplyClosureElemWriteTriggerE(&cDerived, callSlot, 400, 14, "xs", ClosureWriteScope{SlotMask: 1 << 0, DerivedConstWrite: true})
+
+		if !cDerived.ElemInitNilEv || !cDerived.ElemInitOrigins.Has(OriginZeroValueLocal) {
+			t.Fatalf("derived const closure write wrongly cleared ElemInit*: (%v, %+v)", cDerived.ElemInitNilEv, cDerived.ElemInitOrigins.Tokens())
+		}
+		if !cDerived.SlotAt(0).LocalNilEv || !cDerived.SlotAt(0).Unguarded.Has(OriginExplicitNilAssign) {
+			t.Fatalf("derived const closure write wrongly downgraded pre-existing ElemSlots[0]: %+v", cDerived.SlotAt(0))
+		}
+		xs1 := cDerived.SlotAt(1)
+		if !xs1.LocalNilEv || !xs1.Unguarded.Has(OriginZeroValueLocal) || !xs1.Unguarded.Has(OriginCallResult) {
+			t.Fatalf("xs[1] must retain zero-init local nil-evidence and union rhs into ElemOverflow, got %+v", xs1)
+		}
+		if !ShouldReportInMode(false, false, false, xs1.LocalNilEv, xs1.Unguarded) {
+			t.Error("xs[1].X after go func() { ys[0] = &T{} }() MUST still report in default mode")
+		}
+		if !cDerived.ClosureImprecision.Scope.All {
+			t.Fatal("derived const closure write must set ClosureImprecision.Scope.All = true")
+		}
+		if k, l, disp, ok := cDerived.Imprecision().ResolveForIndex(1, true); !ok || k != ContainerImprecisionClosureWrite || l != 14 || disp != "xs" {
+			t.Fatalf("expected Tier 3 ClosureWrite@14 on xs[1], got (%v, %d, %q, %v)", k, l, disp, ok)
+		}
+		cat, msg := FormatDiagnostic(DiagFormatRequest{
+			Tier:           Tier3ClosureImprecision,
+			Tier3Sub:       Tier3SubClosureWriteContainer,
+			Target:         "xs[1]",
+			Container:      "xs",
+			IsCompoundPath: true,
+			WriteLine:      14,
+			Origins:        xs1.Unguarded.MsgCandidates(),
+		})
+		wantMsg := `possibly unguarded use of path "xs[1]" (zero-initialized local): "xs[1]" may be nil (elements of "xs" may be written by closure at line 14); check for nil before dereferencing`
+		if cat != CategoryUnguardedPath || msg != wantMsg {
+			t.Errorf("derived const closure write diagnostic = (%q, %q), want (%q, %q)", cat, msg, CategoryUnguardedPath, wantMsg)
 		}
 	})
 }
@@ -535,26 +655,26 @@ func TestApplyIndirectDowngrade(t *testing.T) {
 	}
 	structField := SlotState{
 		LocalNilEv: true,
-		Unguarded:  OriginSetOf(OriginStructField, ExportedDepthInf, 18),
-		Retained:   OriginSetOf(OriginStructField, ExportedDepthInf, 18),
+		Unguarded:  NewOriginSet(OriginToken{Kind: OriginStructField, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 18}),
+		Retained:   NewOriginSet(OriginToken{Kind: OriginStructField, Depth: ExportedDepthInf, LocalNilEv: true, AssignPos: 18}),
 	}
 
 	t.Run("preserves inherent map-lookup nil-evidence", func(t *testing.T) {
-		got := ApplyIndirectDowngrade(mapLookup, true, false)
+		got := ApplyIndirectDowngrade(mapLookup, true, false, OriginLocalVar)
 		if !got.Equal(mapLookup) || !got.LocalNilEv {
 			t.Fatalf("inherent m[k] lookup nil-evidence must NEVER downgrade: %+v", got)
 		}
 	})
 
 	t.Run("preserves explicit = nil package-var nil-evidence", func(t *testing.T) {
-		got := ApplyIndirectDowngrade(explicitPkgNil, false, true)
+		got := ApplyIndirectDowngrade(explicitPkgNil, false, true, OriginLocalVar)
 		if !got.Equal(explicitPkgNil) || !got.LocalNilEv {
 			t.Fatalf("explicit = nil package-var evidence must NEVER downgrade: %+v", got)
 		}
 	})
 
-	t.Run("downgrades zero-init local to default-trusted local variable (POL-07)", func(t *testing.T) {
-		got := ApplyIndirectDowngrade(zeroLocal, false, false)
+	t.Run("downgrades zero-init local to default-trusted local variable (POL-07) including zero fallbackKind", func(t *testing.T) {
+		got := ApplyIndirectDowngrade(zeroLocal, false, false, OriginNone)
 		if got.LocalNilEv {
 			t.Fatal("expected LocalNilEv == false after ApplyIndirectDowngrade")
 		}
@@ -565,21 +685,109 @@ func TestApplyIndirectDowngrade(t *testing.T) {
 			t.Error("downgraded local variable MUST report in -strict mode")
 		}
 		top, ok := got.Unguarded.HighestPrecedence()
-		if !ok || top.Kind != OriginLocalVar || top.AssignPos != 15 {
+		if !ok || top.Kind != OriginLocalVar || top.LocalNilEv || top.AssignPos != 15 {
 			t.Fatalf("expected non-empty OriginLocalVar@15 in -strict, got (%+v, %v)", top, ok)
 		}
-		// Idempotence.
-		if !ApplyIndirectDowngrade(got, false, false).Equal(got) {
+		retTop, retOk := got.Retained.HighestPrecedence()
+		if !retOk || retTop.Kind != OriginLocalVar || retTop.LocalNilEv || got.Retained.Has(OriginZeroValueLocal) {
+			t.Fatalf("expected Retained to replace OriginZeroValueLocal with OriginLocalVar@15, got (%+v, %v)", retTop, retOk)
+		}
+		// Literal fallbackKind is also guarded to OriginLocalVar, and operation is idempotent.
+		if !ApplyIndirectDowngrade(zeroLocal, false, false, OriginExplicitNilAssign).Equal(got) {
+			t.Fatal("literal fallbackKind did not normalize to OriginLocalVar")
+		}
+		if !ApplyIndirectDowngrade(got, false, false, OriginLocalVar).Equal(got) {
 			t.Fatal("ApplyIndirectDowngrade is not idempotent")
+		}
+
+		// Joined {explicit nil, zero-initialized local} (both pos1 > pos2 and valid Pos + NoPos)
+		// collapses both bits to a single OriginLocalVar carrying the earliest valid AssignPos.
+		bothLitAndZero := SlotState{
+			LocalNilEv: true,
+			Unguarded: NewOriginSet(
+				OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, AssignPos: 30},
+				OriginToken{Kind: OriginZeroValueLocal, Depth: ExportedDepthInf, AssignPos: 10},
+			),
+			Retained: NewOriginSet(
+				OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, AssignPos: 12},
+				OriginToken{Kind: OriginZeroValueLocal, Depth: ExportedDepthInf, AssignPos: token.NoPos},
+			),
+		}
+		gotBoth := ApplyIndirectDowngrade(bothLitAndZero, false, false, OriginLocalVar)
+		if uTok, ok := gotBoth.Unguarded.HighestPrecedence(); !ok || uTok.Kind != OriginLocalVar || uTok.AssignPos != 10 || gotBoth.Unguarded.Len() != 1 {
+			t.Fatalf("expected Unguarded to collapse to OriginLocalVar@10, got (%+v, len=%d)", uTok, gotBoth.Unguarded.Len())
+		}
+		if rTok, ok := gotBoth.Retained.HighestPrecedence(); !ok || rTok.Kind != OriginLocalVar || rTok.AssignPos != 12 || gotBoth.Retained.Len() != 1 {
+			t.Fatalf("expected Retained to collapse to OriginLocalVar@12, got (%+v, len=%d)", rTok, gotBoth.Retained.Len())
+		}
+	})
+
+	t.Run("guarded target + mutate(&u) re-seed never resurrects zero-init local nil-evidence", func(t *testing.T) {
+		// `var u *User; if u != nil { mutate(&u); _ = u.Name }`:
+		// Inside `if u != nil`, Unguarded is empty while Retained still holds OriginZeroValueLocal@15.
+		guardedU := SlotState{
+			LocalNilEv: false,
+			Unguarded:  OriginSet{},
+			Retained:   OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, 15),
+		}
+		downgraded := ApplyIndirectDowngrade(guardedU, false, false, OriginLocalVar)
+		if !downgraded.Unguarded.IsEmpty() {
+			t.Fatalf("empty Unguarded should stay empty prior to re-seed, got %+v", downgraded.Unguarded.Tokens())
+		}
+		reseeded := ReseedUnguardedOrigins(downgraded.Retained)
+		if reseeded.Has(OriginZeroValueLocal) || reseeded.HasLocalNilEvidenceOrigin() {
+			t.Fatalf("re-seed resurrected zero-init local nil-evidence after mutate(&u): %+v", reseeded.Tokens())
+		}
+		if ShouldReportInMode(false, false, false, downgraded.LocalNilEv, reseeded) {
+			t.Error("guarded zero-init local after mutate(&u) must NOT report in default mode")
+		}
+		if !ShouldReportInMode(true, false, false, downgraded.LocalNilEv, reseeded) {
+			t.Error("guarded zero-init local after mutate(&u) MUST report in -strict mode")
+		}
+		top, ok := reseeded.HighestPrecedence()
+		if !ok || top.Kind != OriginLocalVar || top.AssignPos != 15 {
+			t.Fatalf("expected re-seeded OriginLocalVar@15 in -strict, got (%+v, %v)", top, ok)
+		}
+	})
+
+	t.Run("struct field downgrade maps literal/zero to OriginStructField and clears nilEvMask", func(t *testing.T) {
+		omittedField := SlotState{
+			LocalNilEv: true,
+			Unguarded:  OriginSetOf(OriginExplicitNilAssign, ExportedDepthInf, 22),
+			Retained:   OriginSetOf(OriginExplicitNilAssign, ExportedDepthInf, 22),
+		}
+		got := ApplyIndirectDowngrade(omittedField, false, false, OriginStructField)
+		if got.LocalNilEv || got.Unguarded.HasLocalNilEvidenceOrigin() || got.Retained.HasLocalNilEvidenceOrigin() {
+			t.Fatalf("struct field downgrade left local nil-evidence active: %+v", got)
+		}
+		if ShouldReportInMode(false, false, false, got.LocalNilEv, got.Unguarded) {
+			t.Error("downgraded omitted struct field must NOT report in default mode")
+		}
+		top, ok := got.Unguarded.HighestPrecedence()
+		if !ok || top.Kind != OriginStructField || top.AssignPos != 22 {
+			t.Fatalf("expected OriginStructField@22 after field downgrade, got (%+v, %v)", top, ok)
+		}
+
+		// Guarded omitted struct field (`if cfg.DB != nil { json.Unmarshal(b, cfg); _ = cfg.DB.Host }`).
+		guardedField := SlotState{
+			LocalNilEv: false,
+			Unguarded:  OriginSet{},
+			Retained:   OriginSetOf(OriginExplicitNilAssign, ExportedDepthInf, 22),
+		}
+		gotGuarded := ApplyIndirectDowngrade(guardedField, false, false, OriginStructField)
+		reseededField := ReseedUnguardedOrigins(gotGuarded.Retained)
+		fTop, fOk := reseededField.HighestPrecedence()
+		if !fOk || fTop.Kind != OriginStructField || fTop.LocalNilEv || reseededField.Has(OriginExplicitNilAssign) {
+			t.Fatalf("expected re-seeded OriginStructField@22 without explicit nil, got (%+v, %v)", fTop, fOk)
 		}
 	})
 
 	t.Run("preserves exported-boundary origin and selects exported parameter over downgraded literal nil", func(t *testing.T) {
-		got := ApplyIndirectDowngrade(exportedWithNil, false, false)
+		got := ApplyIndirectDowngrade(exportedWithNil, false, false, OriginLocalVar)
 		if got.LocalNilEv {
 			t.Fatal("expected LocalNilEv cleared")
 		}
-		if !got.Unguarded.HasExportedBoundary() {
+		if !got.Unguarded.HasExportedBoundary() || !got.Retained.HasExportedBoundary() {
 			t.Fatal("ApplyIndirectDowngrade waived exported-boundary origin")
 		}
 		if !ShouldReportInMode(false, false, false, got.LocalNilEv, got.Unguarded) {
@@ -591,14 +799,14 @@ func TestApplyIndirectDowngrade(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves non-literal struct field origin and distributes over Join (monotone homomorphism)", func(t *testing.T) {
-		gotField := ApplyIndirectDowngrade(structField, false, false)
-		if gotField.LocalNilEv || !gotField.Unguarded.Equal(structField.Unguarded) {
+	t.Run("clears dynamic LocalNilEv on struct field and distributes over Join (monotone homomorphism)", func(t *testing.T) {
+		gotField := ApplyIndirectDowngrade(structField, false, false, OriginStructField)
+		if gotField.LocalNilEv || gotField.Unguarded.HasLocalNilEvidenceOrigin() || !gotField.Unguarded.Has(OriginStructField) {
 			t.Fatalf("unexpected structField downgrade: %+v", gotField)
 		}
 		// Distributivity: f(A Join B) == f(A) Join f(B).
-		lhs := ApplyIndirectDowngrade(zeroLocal.Join(exportedWithNil), false, false)
-		rhs := ApplyIndirectDowngrade(zeroLocal, false, false).Join(ApplyIndirectDowngrade(exportedWithNil, false, false))
+		lhs := ApplyIndirectDowngrade(zeroLocal.Join(exportedWithNil), false, false, OriginLocalVar)
+		rhs := ApplyIndirectDowngrade(zeroLocal, false, false, OriginLocalVar).Join(ApplyIndirectDowngrade(exportedWithNil, false, false, OriginLocalVar))
 		if !lhs.Equal(rhs) {
 			t.Fatalf("ApplyIndirectDowngrade is not distributive/monotone: %+v vs %+v", lhs, rhs)
 		}

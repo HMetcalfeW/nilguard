@@ -21,18 +21,20 @@ const (
 )
 
 // CheckKind classifies the CFG relation between a qualifying nil check and an unproven use ([R-CHECK]).
+// Its iota order matches [R-CHECK]'s deterministic priority: CheckPostUse (3) >
+// CheckDominatingInvalidated (2) > CheckBranchLocal (1) > CheckNone (0).
 type CheckKind uint8
 
 const (
 	// CheckNone indicates no qualifying nil check applies to the use.
 	CheckNone CheckKind = iota
+	// CheckBranchLocal represents [R-CHECK] kind (c): a disjoint sibling-branch nil check
+	// that is neither prior nor forward-reachable from the unproven use.
+	CheckBranchLocal
 	// CheckDominatingInvalidated represents [R-CHECK] kind (a): a prior nil check on a
 	// reaching CFG path (incomplete, fall-through, unbranched, proven-nil, or invalidated).
 	// Only kind (a) may emit phrases containing "prior".
 	CheckDominatingInvalidated
-	// CheckBranchLocal represents [R-CHECK] kind (c): a disjoint sibling-branch nil check
-	// that is neither prior nor forward-reachable from the unproven use.
-	CheckBranchLocal
 	// CheckPostUse represents [R-CHECK] kind (b): a post-use nil check forward-reachable
 	// from the unproven use with no intervening invalidating write or declaration re-execution.
 	CheckPostUse
@@ -103,112 +105,44 @@ const (
 	Tier12Plain
 )
 
-// MsgOriginClass ranks candidate origins at CFG joins before closed-order tie-breaking ([R-JOIN], [R-MSG]).
-type MsgOriginClass uint8
+// MsgOriginClass aliases OriginReportabilityClass so provenance tracking and
+// [R-MSG] formatting share a single reportability class enum ([R-JOIN], [R-MSG]).
+type MsgOriginClass = OriginReportabilityClass
+
+// MsgOriginKind aliases OriginKind so provenance tracking and [R-MSG] formatting
+// share a single 1..27 origin kind enum.
+type MsgOriginKind = OriginKind
 
 const (
-	// OriginClassAuto infers the default reportability class from MsgOriginKind and HasLocalNilEvidence.
-	OriginClassAuto MsgOriginClass = iota
-	// OriginClassLocalNilEvidence is the highest-priority concrete local nil-evidence class.
-	OriginClassLocalNilEvidence
-	// OriginClassExportedBoundary is the exported function parameter boundary class (depth 0..1).
-	OriginClassExportedBoundary
-	// OriginClassStrictDefaultTrusted is the default-trusted (-strict reportable) class.
-	OriginClassStrictDefaultTrusted
+	MsgOriginNone                     = OriginNone
+	MsgOriginExplicitNil              = OriginExplicitNilAssign
+	MsgOriginZeroInitLocal            = OriginZeroValueLocal
+	MsgOriginNamedResult              = OriginNamedResult
+	MsgOriginNonStableMapLookup       = OriginNonStableMapLookup
+	MsgOriginCapturedMapLookup        = OriginCapturedMapLookup
+	MsgOriginMapLookup                = OriginMapLookup
+	MsgOriginExportedParam            = OriginExportedParam
+	MsgOriginExportedField            = OriginExportedParamField
+	MsgOriginExportedSliceElem        = OriginExportedSliceElem
+	MsgOriginExportedArrayElem        = OriginExportedArrayElem
+	MsgOriginExportedFieldElem        = OriginExportedFieldElem
+	MsgOriginMethodReceiver           = OriginReceiver
+	MsgOriginPointerIndirection       = OriginPointerIndirection
+	MsgOriginFieldAssignedBeforeAlias = OriginAliasedFieldAssign
+	MsgOriginStructField              = OriginStructField
+	MsgOriginSliceOrArrayElem         = OriginElementOfSliceArray
+	MsgOriginErrorCallResult          = OriginErrorReturnCall
+	MsgOriginTypeAssertionResult      = OriginTypeAssertion
+	MsgOriginChannelReceive           = OriginChannelReceive
+	MsgOriginRangeElement             = OriginRangeElement
+	MsgOriginPackageVar               = OriginPackageVar
+	MsgOriginCapturedLocal            = OriginCapturedLocal
+	MsgOriginUnexportedParam          = OriginUnexportedParam
+	MsgOriginClosureParam             = OriginClosureParam
+	MsgOriginCallResult               = OriginCallResult
+	MsgOriginLocalVar                 = OriginLocalVar
+	MsgOriginDefaultElement           = OriginDefaultElement
 )
-
-// MsgOriginKind enumerates the closed set of <origin> kinds in exact [R-MSG] total-order precedence,
-// followed by the emission-time MsgOriginDefaultElement sentinel.
-type MsgOriginKind uint8
-
-const (
-	// MsgOriginNone indicates an unspecified origin (falls back deterministically).
-	MsgOriginNone MsgOriginKind = iota
-
-	// Group 1: explicit nil / zero-value local (sub-order: explicit nil > zero-initialized local > named result).
-	MsgOriginExplicitNil
-	MsgOriginZeroInitLocal
-	MsgOriginNamedResult
-
-	// Group 2: map lookup (sub-order: non-stable map lookup > captured map lookup > map lookup).
-	MsgOriginNonStableMapLookup
-	MsgOriginCapturedMapLookup
-	MsgOriginMapLookup
-
-	// Group 3: exported boundary (sub-order: param > field > slice/array elem > elem of field).
-	MsgOriginExportedParam
-	MsgOriginExportedField
-	MsgOriginExportedSliceElem
-	MsgOriginExportedArrayElem
-	MsgOriginExportedFieldElem
-
-	// Group 4–5: method receiver > pointer indirection.
-	MsgOriginMethodReceiver
-	MsgOriginPointerIndirection
-
-	// Group 6: struct field (sub-order: field assigned before aliasing write > struct field).
-	MsgOriginFieldAssignedBeforeAlias
-	MsgOriginStructField
-
-	// Group 7–13: slice/array elem > (..., error) result > type assertion > channel > range > pkg var > captured local.
-	MsgOriginSliceOrArrayElem
-	MsgOriginErrorCallResult
-	MsgOriginTypeAssertionResult
-	MsgOriginChannelReceive
-	MsgOriginRangeElement
-	MsgOriginPackageVar
-	MsgOriginCapturedLocal
-
-	// Group 14: unexported parameter (sub-order: unexported parameter > closure parameter).
-	MsgOriginUnexportedParam
-	MsgOriginClosureParam
-
-	// Group 15–16: call result > local variable.
-	MsgOriginCallResult
-	MsgOriginLocalVar
-
-	// MsgOriginDefaultElement is the lowest-ranked strict default-trusted sentinel ([R-COPY], [R-MSG]),
-	// rendered at Phase-2 emission time as "range element" (range) or "element of slice/array" (indexing)
-	// only when no higher-ranked concrete origin survives.
-	MsgOriginDefaultElement
-)
-
-// IsExportedBoundary reports whether k is one of the exported-parameter boundary origins ([R-MSG]).
-func (k MsgOriginKind) IsExportedBoundary() bool {
-	switch k {
-	case MsgOriginExportedParam,
-		MsgOriginExportedField,
-		MsgOriginExportedSliceElem,
-		MsgOriginExportedArrayElem,
-		MsgOriginExportedFieldElem:
-		return true
-	default:
-		return false
-	}
-}
-
-func (k MsgOriginKind) isValid() bool {
-	return k >= MsgOriginExplicitNil && k <= MsgOriginDefaultElement
-}
-
-func (k MsgOriginKind) defaultClass() MsgOriginClass {
-	switch k {
-	case MsgOriginExplicitNil,
-		MsgOriginZeroInitLocal,
-		MsgOriginNamedResult,
-		MsgOriginNonStableMapLookup,
-		MsgOriginCapturedMapLookup:
-		return OriginClassLocalNilEvidence
-	case MsgOriginExportedParam,
-		MsgOriginExportedField,
-		MsgOriginExportedSliceElem,
-		MsgOriginExportedArrayElem,
-		MsgOriginExportedFieldElem:
-		return OriginClassExportedBoundary
-	default:
-		return OriginClassStrictDefaultTrusted
-	}
-}
 
 // MsgOriginCandidate pairs an origin kind with its reportability class, root parameter name,
 // and introducing token.Pos for deterministic join ranking ([R-JOIN], [R-MSG]).
@@ -230,7 +164,7 @@ func (c MsgOriginCandidate) effectiveClass() MsgOriginClass {
 	if c.Class >= OriginClassLocalNilEvidence && c.Class <= OriginClassStrictDefaultTrusted {
 		return c.Class
 	}
-	return c.Kind.defaultClass()
+	return c.Kind.ReportabilityClass()
 }
 
 // OriginSelectContext provides tier and emission-site context needed for [R-MSG]'s
@@ -240,8 +174,10 @@ type OriginSelectContext struct {
 	Tier3Sub                 Tier3SubKind
 	Category                 string
 	Target                   string
+	Container                string
 	IsRangeRead              bool
 	IsExportedFunc           bool
+	IsPointerIndirection     bool
 	PathDepth                int
 	Op                       DerefOpKind
 	FieldAssignedBeforeAlias bool
@@ -285,9 +221,7 @@ func (s Tier1SubKind) isUncoveredOrWriteSupersededDirect() bool {
 		Tier1DirectUncoveredMapOtherCheck,
 		Tier1DirectUncoveredMapInvalidatedWrite,
 		Tier1DirectUncoveredMapNilOrReportableWrite,
-		Tier1DirectWrittenExprProven,
-		Tier1DirectWrittenExprUnproven,
-		Tier1DirectWrittenExprInvalidated:
+		Tier1DirectWrittenExprProven:
 		return true
 	default:
 		return false
@@ -308,7 +242,8 @@ const (
 type Tier3SubKind uint8
 
 const (
-	Tier3SubClosureWriteScalar Tier3SubKind = iota
+	Tier3SubAuto Tier3SubKind = iota
+	Tier3SubClosureWriteScalar
 	Tier3SubClosureWriteContainer
 	Tier3SubPostCreationLiteralNil
 	Tier3SubPostCreationNonLiteral
@@ -322,6 +257,8 @@ const (
 	Tier3SubNonInheritedPresenceLink
 	Tier3SubNonInheritedCompanionLink
 	Tier3SubNonInheritedCopyAlias
+
+	tier3SubLimit
 )
 
 // Tier4Selector selects the 3-way parenthetical or unsafe.Pointer variant in [R-MSG] Tier 4
@@ -352,21 +289,27 @@ func ClassifyTier4Site(site ast.Node, isDirectContainerElemWrite bool) Tier4Sele
 type Tier5SubKind uint8
 
 const (
-	Tier5SubProvenNil Tier5SubKind = iota
+	Tier5SubAuto Tier5SubKind = iota
+	Tier5SubProvenNil
 	Tier5SubCallKilledNil
 	Tier5SubNilFallThrough
 	Tier5SubDirectErrNotNil
 	Tier5SubErrNotNilFallThrough
 	Tier5SubNotOkFallThrough
 	Tier5SubNotErrorsAsFallThrough
+
+	tier5SubLimit
 )
 
 // Tier6SubKind enumerates Tier 6 sub-cases in exact [R-MSG] sub-order (prefix reassignment > errors.As).
 type Tier6SubKind uint8
 
 const (
-	Tier6SubPrefixReassignment Tier6SubKind = iota
+	Tier6SubAuto Tier6SubKind = iota
+	Tier6SubPrefixReassignment
 	Tier6SubErrorsAsModification
+
+	tier6SubLimit
 )
 
 // Tier12SubKind enumerates Tier 12 sub-cases in exact [R-MSG] sub-order.
@@ -486,8 +429,9 @@ func SelectOriginLabel(ctx OriginSelectContext, candidates []MsgOriginCandidate,
 	}
 
 	pool := candidates
+	isContainerElem := ctx.IsRangeRead || strings.TrimSpace(ctx.Container) != "" || ctx.Op == DerefSliceIndex
 	if ctx.Tier == Tier3ClosureImprecision && ctx.Tier3Sub == Tier3SubPostCreationLiteralNil {
-		pool = filterPostCreationNilOrigins(candidates, preCapture, ctx.IsRangeRead)
+		pool = filterPostCreationNilOrigins(candidates, preCapture, isContainerElem)
 	}
 
 	best, ok := pickBestOriginCandidate(pool, ctx.Tier, ctx.Category)
@@ -497,14 +441,14 @@ func SelectOriginLabel(ctx OriginSelectContext, candidates []MsgOriginCandidate,
 	return best.Kind, renderOriginCandidate(best, ctx.Target, ctx.IsRangeRead)
 }
 
-func filterPostCreationNilOrigins(candidates, preCapture []MsgOriginCandidate, isRangeRead bool) []MsgOriginCandidate {
+func filterPostCreationNilOrigins(candidates, preCapture []MsgOriginCandidate, isContainerElem bool) []MsgOriginCandidate {
 	src := candidates
 	if len(preCapture) > 0 {
 		src = preCapture
 	}
 	filtered := make([]MsgOriginCandidate, 0, len(src))
 	for _, c := range src {
-		if c.Kind.isValid() && c.Kind != MsgOriginExplicitNil {
+		if c.Kind.Valid() && c.Kind != MsgOriginExplicitNil {
 			filtered = append(filtered, c)
 		}
 	}
@@ -513,7 +457,7 @@ func filterPostCreationNilOrigins(candidates, preCapture []MsgOriginCandidate, i
 	}
 	for _, c := range src {
 		if c.Kind == MsgOriginExplicitNil {
-			if isRangeRead {
+			if isContainerElem {
 				return []MsgOriginCandidate{{Kind: MsgOriginDefaultElement}}
 			}
 			return []MsgOriginCandidate{{Kind: MsgOriginCapturedLocal}}
@@ -527,7 +471,7 @@ func pickBestOriginCandidate(pool []MsgOriginCandidate, tier DiagTier, category 
 	found := false
 	for _, raw := range pool {
 		c := normalizeOriginForContext(raw, tier, category)
-		if !c.Kind.isValid() {
+		if !c.Kind.Valid() {
 			continue
 		}
 		if !found || compareOriginCandidates(c, best) < 0 {
@@ -555,7 +499,7 @@ func compareOriginCandidates(a, b MsgOriginCandidate) int {
 	if c := compareValidPos(a.Pos, b.Pos); c != 0 {
 		return c
 	}
-	return cmp.Compare(a.Root, b.Root)
+	return compareOriginRoot(a.Root, b.Root)
 }
 
 func compareValidPos(a, b token.Pos) int {
@@ -574,6 +518,9 @@ func compareValidPos(a, b token.Pos) int {
 }
 
 func fallbackOriginCandidate(ctx OriginSelectContext) MsgOriginCandidate {
+	if ctx.IsPointerIndirection {
+		return MsgOriginCandidate{Kind: MsgOriginPointerIndirection}
+	}
 	if ctx.IsExportedFunc && ctx.PathDepth == 0 {
 		return MsgOriginCandidate{Kind: MsgOriginExportedParam}
 	}
@@ -596,83 +543,14 @@ func fallbackOriginCandidate(ctx OriginSelectContext) MsgOriginCandidate {
 }
 
 func renderOriginCandidate(c MsgOriginCandidate, target string, isRangeRead bool) string {
+	if !c.Kind.Valid() {
+		return "local variable"
+	}
 	root := c.Root
 	if root == "" {
 		root = extractTargetRoot(target)
 	}
-	switch c.Kind {
-	case MsgOriginExplicitNil:
-		return "explicit nil"
-	case MsgOriginZeroInitLocal:
-		return "zero-initialized local"
-	case MsgOriginNamedResult:
-		return "named result"
-	case MsgOriginNonStableMapLookup:
-		return "non-stable map lookup"
-	case MsgOriginCapturedMapLookup:
-		return "captured map lookup"
-	case MsgOriginMapLookup:
-		return "map lookup"
-	case MsgOriginExportedParam:
-		return "exported parameter"
-	case MsgOriginExportedField:
-		if root == "" {
-			return "exported parameter"
-		}
-		return fmt.Sprintf("field of exported parameter %q", root)
-	case MsgOriginExportedSliceElem:
-		if root == "" {
-			return "exported parameter"
-		}
-		return fmt.Sprintf("element of exported slice parameter %q", root)
-	case MsgOriginExportedArrayElem:
-		if root == "" {
-			return "exported parameter"
-		}
-		return fmt.Sprintf("element of exported array parameter %q", root)
-	case MsgOriginExportedFieldElem:
-		if root == "" {
-			return "exported parameter"
-		}
-		return fmt.Sprintf("element of field of exported parameter %q", root)
-	case MsgOriginMethodReceiver:
-		return "method receiver"
-	case MsgOriginPointerIndirection:
-		return "pointer indirection"
-	case MsgOriginFieldAssignedBeforeAlias:
-		return "field assigned before aliasing write"
-	case MsgOriginStructField:
-		return "struct field"
-	case MsgOriginSliceOrArrayElem:
-		return "element of slice/array"
-	case MsgOriginErrorCallResult:
-		return "result of error-returning call"
-	case MsgOriginTypeAssertionResult:
-		return "type assertion result"
-	case MsgOriginChannelReceive:
-		return "channel receive"
-	case MsgOriginRangeElement:
-		return "range element"
-	case MsgOriginPackageVar:
-		return "package variable"
-	case MsgOriginCapturedLocal:
-		return "captured local"
-	case MsgOriginUnexportedParam:
-		return "unexported parameter"
-	case MsgOriginClosureParam:
-		return "closure parameter"
-	case MsgOriginCallResult:
-		return "call result"
-	case MsgOriginLocalVar:
-		return "local variable"
-	case MsgOriginDefaultElement:
-		if isRangeRead {
-			return "range element"
-		}
-		return "element of slice/array"
-	default:
-		return "local variable"
-	}
+	return c.Kind.FormatLabel(root, isRangeRead)
 }
 
 func extractTargetRoot(target string) string {
@@ -863,11 +741,11 @@ func normalizeRequest(req DiagFormatRequest) normalizedDiag {
 	t5Sub := resolveTier5Sub(req.Tier5Sub, req.Tier5Candidates)
 	t6Sub := resolveTier6Sub(req.Tier6Sub, req.Tier6Candidates)
 	t12Sub := resolveTier12Sub(req.Tier12Sub, req.Tier12Candidates)
-	tier := resolveEffectiveTier(req, ck, t3Sub, t5Sub)
+	tier := resolveEffectiveTier(req, ck, t5Sub)
 
 	isMapWrite := req.Op == DerefMapWrite || req.Category == CategoryNilMapWrite
 	isPath := computeIsPathTarget(req, tier, t3Sub, target, isMapWrite)
-	category := selectCategory(req, tier, t3Sub, ck, isMapWrite, isPath)
+	category := selectCategory(req, tier, ck, isMapWrite, isPath)
 
 	// Re-align tier when an NG004-only tier has no check kind or vice versa.
 	if tier == Tier11PriorFallback && ck == CheckPostUse {
@@ -882,8 +760,10 @@ func normalizeRequest(req DiagFormatRequest) normalizedDiag {
 		Tier3Sub:                 t3Sub,
 		Category:                 category,
 		Target:                   target,
+		Container:                strings.TrimSpace(req.Container),
 		IsRangeRead:              req.IsRangeRead,
 		IsExportedFunc:           req.IsExportedFunc,
+		IsPointerIndirection:     req.IsPointerIndirection,
 		PathDepth:                effectivePathDepth(req, isPath),
 		Op:                       req.Op,
 		FieldAssignedBeforeAlias: req.FieldAssignedBeforeAlias,
@@ -910,12 +790,12 @@ func normalizeRequest(req DiagFormatRequest) normalizedDiag {
 
 func collectOriginCandidates(req DiagFormatRequest) []MsgOriginCandidate {
 	if len(req.Origins) == 0 {
-		if req.Origin.Kind.isValid() {
+		if req.Origin.Kind.Valid() {
 			return []MsgOriginCandidate{req.Origin}
 		}
 		return nil
 	}
-	if !req.Origin.Kind.isValid() {
+	if !req.Origin.Kind.Valid() {
 		return req.Origins
 	}
 	out := make([]MsgOriginCandidate, 0, len(req.Origins)+1)
@@ -925,17 +805,19 @@ func collectOriginCandidates(req DiagFormatRequest) []MsgOriginCandidate {
 }
 
 func resolveTier3Sub(primary Tier3SubKind, extra []Tier3SubKind) Tier3SubKind {
-	if len(extra) == 0 {
-		return primary
+	best := Tier3SubAuto
+	if primary > Tier3SubAuto && primary < tier3SubLimit {
+		best = primary
 	}
-	best := extra[0]
-	for _, s := range extra[1:] {
-		if s < best {
-			best = s
+	for _, s := range extra {
+		if s > Tier3SubAuto && s < tier3SubLimit {
+			if best == Tier3SubAuto || s < best {
+				best = s
+			}
 		}
 	}
-	if primary != 0 && primary < best {
-		best = primary
+	if best == Tier3SubAuto {
+		return Tier3SubClosureWriteScalar
 	}
 	return best
 }
@@ -948,33 +830,37 @@ func resolveTier4Selector(req DiagFormatRequest) Tier4Selector {
 }
 
 func resolveTier5Sub(primary Tier5SubKind, extra []Tier5SubKind) Tier5SubKind {
-	if len(extra) == 0 {
-		return primary
+	best := Tier5SubAuto
+	if primary > Tier5SubAuto && primary < tier5SubLimit {
+		best = primary
 	}
-	best := extra[0]
-	for _, s := range extra[1:] {
-		if s < best {
-			best = s
+	for _, s := range extra {
+		if s > Tier5SubAuto && s < tier5SubLimit {
+			if best == Tier5SubAuto || s < best {
+				best = s
+			}
 		}
 	}
-	if primary != 0 && primary < best {
-		best = primary
+	if best == Tier5SubAuto {
+		return Tier5SubProvenNil
 	}
 	return best
 }
 
 func resolveTier6Sub(primary Tier6SubKind, extra []Tier6SubKind) Tier6SubKind {
-	if len(extra) == 0 {
-		return primary
+	best := Tier6SubAuto
+	if primary > Tier6SubAuto && primary < tier6SubLimit {
+		best = primary
 	}
-	best := extra[0]
-	for _, s := range extra[1:] {
-		if s < best {
-			best = s
+	for _, s := range extra {
+		if s > Tier6SubAuto && s < tier6SubLimit {
+			if best == Tier6SubAuto || s < best {
+				best = s
+			}
 		}
 	}
-	if primary != 0 && primary < best {
-		best = primary
+	if best == Tier6SubAuto {
+		return Tier6SubPrefixReassignment
 	}
 	return best
 }
@@ -992,8 +878,7 @@ func resolveTier12Sub(primary Tier12SubKind, extra []Tier12SubKind) Tier12SubKin
 // resolveEffectiveTier applies [R-MSG]'s strict 1 > 2 > ... > 12 precedence and documented
 // superseding carve-outs (Tier 1 copy -> Tier 5 proven-nil; Tiers 2–3 -> inner Tier 5 proven-nil;
 // Tier 4 -> later superseding Tier 5 or Tier 8; Tiers 5/7 -> subsequent branch merge Tier 8).
-func resolveEffectiveTier(req DiagFormatRequest, ck CheckKind, t3Sub Tier3SubKind, t5Sub Tier5SubKind) DiagTier {
-	_ = t3Sub
+func resolveEffectiveTier(req DiagFormatRequest, ck CheckKind, t5Sub Tier5SubKind) DiagTier {
 	tier := pickHighestTier(req.Tier, req.CandidateTiers)
 	hasTier5 := hasCandidateTier(Tier5BranchOrFallThrough, req.Tier, req.CandidateTiers)
 	hasTier8 := hasCandidateTier(Tier8BranchMerge, req.Tier, req.CandidateTiers)
@@ -1112,8 +997,8 @@ func effectivePathDepth(req DiagFormatRequest, isPath bool) int {
 }
 
 // selectCategory enforces [R-CHECK]'s deterministic category order: NG004 > NG003 > NG002 > NG001.
-func selectCategory(req DiagFormatRequest, tier DiagTier, t3Sub Tier3SubKind, ck CheckKind, isMapWrite bool, isPath bool) string {
-	if qualifiesForNG004(req, tier, t3Sub, ck) {
+func selectCategory(req DiagFormatRequest, tier DiagTier, ck CheckKind, isMapWrite bool, isPath bool) string {
+	if qualifiesForNG004(req, tier, ck) {
 		return CategoryIncompleteGuard
 	}
 	if isMapWrite {
@@ -1125,7 +1010,7 @@ func selectCategory(req DiagFormatRequest, tier DiagTier, t3Sub Tier3SubKind, ck
 	return CategoryUnguardedPointer
 }
 
-func qualifiesForNG004(req DiagFormatRequest, tier DiagTier, t3Sub Tier3SubKind, ck CheckKind) bool {
+func qualifiesForNG004(req DiagFormatRequest, tier DiagTier, ck CheckKind) bool {
 	if tier == Tier12Plain {
 		return false
 	}
@@ -1146,9 +1031,6 @@ func qualifiesForNG004(req DiagFormatRequest, tier DiagTier, t3Sub Tier3SubKind,
 	case Tier1Untracked:
 		return req.Tier1Sub == Tier1DirectCheckedCall || req.Tier1Sub == Tier1DirectCheckedExpr
 	case Tier3ClosureImprecision:
-		if t3Sub == Tier3SubCarriedLimitation5Copy {
-			return false
-		}
 		return req.IsCarriedEnclosingCheck || req.CarriedCheckLine > 0
 	case Tier5BranchOrFallThrough:
 		sub := resolveTier5Sub(req.Tier5Sub, req.Tier5Candidates)
@@ -1282,7 +1164,7 @@ func formatTier1DirectMap(d normalizedDiag) string {
 	lineN := d.sourceLine()
 	if d.req.Tier1Sub == Tier1DirectCoveredMapProvenWrite {
 		if d.isMapWrite {
-			return fmt.Sprintf("possibly unguarded write to map %q; prior write at line %d may not refer to the same entry; assign to a local variable and check before writing", d.target, lineN)
+			return fmt.Sprintf("possibly unguarded write to map %q (non-stable map lookup): prior write at line %d may not refer to the same entry; assign to a local variable and check before writing", d.target, lineN)
 		}
 		return fmt.Sprintf("possibly unguarded use of non-stable map lookup %q; prior write at line %d may not refer to the same entry; assign to a local variable and check before dereferencing", d.target, lineN)
 	}
@@ -1322,13 +1204,13 @@ func formatTier1DirectNonMap(d normalizedDiag) string {
 		coverObj = "this write"
 	}
 
-	switch d.req.Tier1Sub {
-	case Tier1DirectCheckedCall:
+	if d.req.Tier1Sub == Tier1DirectCheckedCall {
 		if d.checkKind == CheckPostUse || d.checkKind == CheckBranchLocal {
 			return d.prefix(true) + fmt.Sprintf("nil check at line %d does not cover this non-stable call %q (call may return a different value); assign to a local variable and check %s", d.checkLine(), d.target, action)
 		}
 		return d.prefix(true) + fmt.Sprintf("prior nil check on non-stable call %q may not cover %s (call may return a different value); assign to a local variable and check %s", d.target, coverObj, action)
-	case Tier1DirectCheckedExpr:
+	}
+	if d.req.Tier1Sub == Tier1DirectCheckedExpr || d.category == CategoryIncompleteGuard {
 		if d.checkKind == CheckPostUse || d.checkKind == CheckBranchLocal {
 			return d.prefix(true) + fmt.Sprintf("nil check at line %d does not cover this non-stable expression %q; assign to a local variable and check %s", d.checkLine(), d.target, action)
 		}
