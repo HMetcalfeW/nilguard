@@ -340,6 +340,7 @@ type fileGuardCtx struct {
 	activeLoops            map[ast.Node]bool
 	breakStack             []breakTarget
 	continueStack          []breakTarget
+	loopWrittenNilStack    []map[pathID]bool
 	enclosingFrames        []enclosingFrame
 	syncIIFECallers        []syncIIFECaller
 	pruneGuard             *ast.IfStmt
@@ -362,6 +363,13 @@ func (c *fileGuardCtx) recordUnsupported(reason string) {
 		return
 	}
 	c.unsupportedByReason[reason]++
+}
+
+func (c *fileGuardCtx) recordContainerNilWrite(id pathID) {
+	if c == nil || id == 0 || len(c.loopWrittenNilStack) == 0 {
+		return
+	}
+	c.loopWrittenNilStack[len(c.loopWrittenNilStack)-1][id] = true
 }
 
 func (c *fileGuardCtx) isPosNoLintSuppressed(pos token.Pos) bool {

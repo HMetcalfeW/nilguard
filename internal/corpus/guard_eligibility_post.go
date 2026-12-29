@@ -2934,32 +2934,14 @@ func (c *postUseCollector) collectInheritableClosureWithArgs(lit *ast.FuncLit, c
 		if childKnownNil == nil {
 			childKnownNil = make(map[pathID]bool)
 		}
-		childAllElemsNonNil = maps.Clone(state.allElemsNonNil)
-		if childAllElemsNonNil == nil {
-			childAllElemsNonNil = make(map[pathID]bool)
-		}
-		childLocalFresh = maps.Clone(state.localFreshContainer)
-		if childLocalFresh == nil {
-			childLocalFresh = make(map[pathID]bool)
-		}
-		childKnownSliceLen = maps.Clone(state.knownSliceLen)
-		if childKnownSliceLen == nil {
-			childKnownSliceLen = make(map[pathID]int)
-		}
-		childConstInitElems = maps.Clone(state.constInitElems)
-		if childConstInitElems == nil {
-			childConstInitElems = make(map[pathID]uint64)
-		}
+		childAllElemsNonNil, childLocalFresh, childKnownSliceLen, childConstInitElems = seedPostClosureContainers(c.ctx.paths, lit, c.activeLoops, c.curScope, state, true)
 		childSliceBases = maps.Clone(state.sliceBases)
 		childBoolLinks = maps.Clone(state.boolNilLinks)
 		childErrLinks = maps.Clone(state.errLinks)
 		childEqAliases = state.eqAliases.clone()
 	} else {
+		childAllElemsNonNil, childLocalFresh, childKnownSliceLen, childConstInitElems = seedPostClosureContainers(c.ctx.paths, lit, c.activeLoops, c.curScope, state, false)
 		childNonNil = make(map[pathID]bool)
-		childAllElemsNonNil = make(map[pathID]bool)
-		childLocalFresh = make(map[pathID]bool)
-		childKnownSliceLen = make(map[pathID]int)
-		childConstInitElems = make(map[pathID]uint64)
 		for id := range state.nonNilPaths {
 			if canInheritBarePath(id) {
 				childNonNil[id] = true
@@ -4014,6 +3996,88 @@ func (c *postUseCollector) clearPostSubPathAllElemsNonNil(target guardPath, stat
 	}
 }
 
+// seedPostClosureContainers mirrors seedClosureFacts's container inheritance
+// for postFlowState using the shared canInheritContainerInClosure policy:
+//   - Direct IIFEs inherit all container state.
+//   - Non-IIFE closures inherit full container state iff the captured container
+//     is read-only across the entire function and not escaped except by capture.
+func seedPostClosureContainers(
+	paths *pathTable,
+	lit *ast.FuncLit,
+	activeLoops map[ast.Node]bool,
+	scope *funcScopeInfo,
+	state *postFlowState,
+	isSyncIIFE bool,
+) (allElems, localFresh map[pathID]bool, knownLen map[pathID]int, constInit map[pathID]uint64) {
+	if isSyncIIFE {
+		allElems = maps.Clone(state.allElemsNonNil)
+		if allElems == nil {
+			allElems = make(map[pathID]bool)
+		}
+		localFresh = maps.Clone(state.localFreshContainer)
+		if localFresh == nil {
+			localFresh = make(map[pathID]bool)
+		}
+		knownLen = maps.Clone(state.knownSliceLen)
+		if knownLen == nil {
+			knownLen = make(map[pathID]int)
+		}
+		constInit = maps.Clone(state.constInitElems)
+		if constInit == nil {
+			constInit = make(map[pathID]uint64)
+		}
+		return allElems, localFresh, knownLen, constInit
+	}
+	allElems = make(map[pathID]bool)
+	localFresh = make(map[pathID]bool)
+	knownLen = make(map[pathID]int)
+	constInit = make(map[pathID]uint64)
+	canInheritContainerPath := func(id pathID) bool {
+		gp := paths.get(id)
+		return len(gp.segs) == 0 && canInheritContainerInClosure(gp.root, lit, activeLoops, scope)
+	}
+	for id := range state.allElemsNonNil {
+		if canInheritContainerPath(id) {
+			allElems[id] = true
+		}
+	}
+	for id := range state.localFreshContainer {
+		if canInheritContainerPath(id) {
+			localFresh[id] = true
+		}
+	}
+	for id, n := range state.knownSliceLen {
+		if canInheritContainerPath(id) {
+			knownLen[id] = n
+		}
+	}
+	for id, mask := range state.constInitElems {
+		if canInheritContainerPath(id) {
+			constInit[id] = mask
+		}
+	}
+	return allElems, localFresh, knownLen, constInit
+}
+
+// applyPostContainerTargetingMask applies Policy [R-COPY] Row 4a vs Row 4b
+// softInit retention to postFlowState.constInitElems using the same shared
+// isContainerTargetingRow4b / containerRetainsConstLen helpers as forward
+// ptrFacts: Row 4a retains constInitElems (softInit' = softInit | init)
+// whenever knownConstLen is retained; Row 4b or lost knownConstLen clears it.
+func applyPostContainerTargetingMask(
+	scope *funcScopeInfo,
+	id pathID,
+	gp guardPath,
+	state *postFlowState,
+	clearSoft bool,
+	isStrictSub bool,
+) {
+	row4b := isContainerTargetingRow4b(gp, clearSoft, isStrictSub)
+	if row4b || !containerRetainsConstLen(scope, gp, row4b) {
+		delete(state.constInitElems, id)
+	}
+}
+
 func (c *postUseCollector) demotePostContainerTargetingOp(container guardPath, clearSoft bool, state *postFlowState) {
 	exact, mayAlias := expandSliceStorageAliases(c.ctx.paths, state.eqAliases, state.sliceBases, container, false)
 	containers := append(exact, mayAlias...)
@@ -4045,20 +4109,24 @@ func (c *postUseCollector) demotePostContainerTargetingOp(container guardPath, c
 		}
 	}
 	for id := range state.constInitElems {
-		if matched, _ := matchesContainer(c.ctx.paths.get(id)); matched {
-			delete(state.constInitElems, id)
+		gp := c.ctx.paths.get(id)
+		if matched, isStrictSub := matchesContainer(gp); matched {
+			applyPostContainerTargetingMask(c.curScope, id, gp, state, clearSoft, isStrictSub)
 		}
 	}
 	for id := range state.allElemsNonNil {
 		gp := c.ctx.paths.get(id)
-		if matched, isStrictSub := matchesContainer(gp); matched && (clearSoft || isStrictSub || isMapType(gp.typ)) {
+		if matched, isStrictSub := matchesContainer(gp); matched && isContainerTargetingRow4b(gp, clearSoft, isStrictSub) {
 			delete(state.allElemsNonNil, id)
 		}
 	}
 	for id := range state.knownSliceLen {
 		gp := c.ctx.paths.get(id)
-		if matched, _ := matchesContainer(gp); matched && !isArrayOrArrayPtrType(gp.typ) && !(isSliceType(gp.typ) && isUnescapedLocalHeaderInScope(c.curScope, gp)) {
-			delete(state.knownSliceLen, id)
+		if matched, isStrictSub := matchesContainer(gp); matched {
+			row4b := isContainerTargetingRow4b(gp, clearSoft, isStrictSub)
+			if !containerRetainsConstLen(c.curScope, gp, row4b) {
+				delete(state.knownSliceLen, id)
+			}
 		}
 	}
 	matchesElem := func(gp guardPath) bool {
@@ -4189,7 +4257,7 @@ func (c *postUseCollector) clearPostCallArgAllElemsNonNil(arg ast.Expr, state *p
 				gp := c.ctx.paths.get(id)
 				if matchesShared(gp) {
 					recordContainerOp(gp)
-					delete(state.constInitElems, id)
+					applyPostContainerTargetingMask(c.curScope, id, gp, state, matchesRow4b(gp), false)
 				}
 			}
 			for id := range state.localFreshContainer {
@@ -4203,7 +4271,8 @@ func (c *postUseCollector) clearPostCallArgAllElemsNonNil(arg ast.Expr, state *p
 				gp := c.ctx.paths.get(id)
 				if matchesShared(gp) {
 					recordContainerOp(gp)
-					if !isArrayOrArrayPtrType(gp.typ) && (matchesRow4b(gp) || !isUnescapedLocalHeaderInScope(c.curScope, gp)) {
+					row4b := isContainerTargetingRow4b(gp, matchesRow4b(gp), false)
+					if !containerRetainsConstLen(c.curScope, gp, row4b) {
 						delete(state.knownSliceLen, id)
 					}
 				}
@@ -4270,20 +4339,21 @@ func (c *postUseCollector) demotePostStateForNonTargetingOp(state *postFlowState
 	}
 	// Policy [R-COND]/[R-COPY]: NonTargetingOps demotes allElemsHard -> allElemsSoft
 	// (keeping optimistic allElemsNonNil intact) while retaining knownSliceLen and
-	// constInitElems on unescaped local slice/array headers (and unescaped local
-	// containers) and demoting surviving eq/bool links {U} -> {NT}.
-	retainPostHeaderLen := func(id pathID, gp guardPath) bool {
-		return isUnescapedLocalHeaderInScope(c.curScope, gp) || c.isPostContainerUnescapedLocal(state, id, gp)
+	// constInitElems whenever knownConstLen is retained (unescaped local header,
+	// unescaped local container, OR [N]*T / *[N]*T whose length is type-invariant)
+	// and demoting surviving eq/bool links {U} -> {NT}.
+	retainPostConstLen := func(id pathID, gp guardPath) bool {
+		return containerRetainsConstLen(c.curScope, gp, false) || c.isPostContainerUnescapedLocal(state, id, gp)
 	}
 	for id := range state.knownSliceLen {
 		gp := c.ctx.paths.get(id)
-		if !retainPostHeaderLen(id, gp) {
+		if !retainPostConstLen(id, gp) {
 			delete(state.knownSliceLen, id)
 		}
 	}
 	for id := range state.constInitElems {
 		gp := c.ctx.paths.get(id)
-		if !retainPostHeaderLen(id, gp) {
+		if !retainPostConstLen(id, gp) {
 			delete(state.constInitElems, id)
 		}
 	}

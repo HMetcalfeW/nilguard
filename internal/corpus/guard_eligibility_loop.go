@@ -1887,7 +1887,7 @@ func evalLoopBodyPasses(
 	loopNode ast.Node,
 	label string,
 	preLoopFacts map[pathID]ptrFacts,
-) (prePost, postPost, breaks []map[pathID]ptrFacts, convergedSeed map[pathID]ptrFacts) {
+) (prePost, postPost, breaks []map[pathID]ptrFacts, convergedSeed map[pathID]ptrFacts, writtenNil map[pathID]bool) {
 	var body *ast.BlockStmt
 	var forStmt *ast.ForStmt
 	var rangeStmt *ast.RangeStmt
@@ -1903,10 +1903,10 @@ func evalLoopBodyPasses(
 		body = s.Body
 		iter0 = buildRangeIter0BodyFacts(ctx, s, preLoopFacts)
 	default:
-		return nil, nil, nil, maps.Clone(preLoopFacts)
+		return nil, nil, nil, maps.Clone(preLoopFacts), nil
 	}
 	if body == nil {
-		return nil, nil, nil, iter0
+		return nil, nil, nil, iter0, nil
 	}
 
 	savedFactsOnly := ctx.factsOnly
@@ -1919,6 +1919,7 @@ func evalLoopBodyPasses(
 	savedBreaks := ctx.breakStack
 	savedConts := ctx.continueStack
 	savedLoops := ctx.activeLoops
+	savedLoopWrittenNil := ctx.loopWrittenNilStack
 
 	ctx.factsOnly = true
 	ctx.enclosingFrames = nil
@@ -1931,6 +1932,7 @@ func evalLoopBodyPasses(
 		ctx.breakStack = nil
 		ctx.continueStack = nil
 		ctx.activeLoops = make(map[ast.Node]bool)
+		ctx.loopWrittenNilStack = nil
 	} else if ctx.activeLoops == nil {
 		ctx.activeLoops = make(map[ast.Node]bool)
 	}
@@ -1947,6 +1949,13 @@ func evalLoopBodyPasses(
 		ctx.breakStack = savedBreaks
 		ctx.continueStack = savedConts
 		ctx.activeLoops = savedLoops
+		ctx.loopWrittenNilStack = savedLoopWrittenNil
+		if len(ctx.loopWrittenNilStack) > 0 {
+			parent := ctx.loopWrittenNilStack[len(ctx.loopWrittenNilStack)-1]
+			for id := range writtenNil {
+				parent[id] = true
+			}
+		}
 	}()
 
 	outerBreakSnaps := snapshotStackCollectors(ctx.breakStack)
@@ -1960,7 +1969,7 @@ func evalLoopBodyPasses(
 		outerDeferLen = len(*ctx.iifeDeferCalls)
 	}
 
-	runPass := func(seed map[pathID]ptrFacts) (pPre, pPost, pBreaks []map[pathID]ptrFacts) {
+	runPass := func(seed map[pathID]ptrFacts) (pPre, pPost, pBreaks []map[pathID]ptrFacts, writtenNil map[pathID]bool) {
 		restoreStackCollectors(outerBreakSnaps)
 		restoreStackCollectors(outerContSnaps)
 		if ctx.returnExitFacts != nil {
@@ -1971,8 +1980,10 @@ func evalLoopBodyPasses(
 		}
 		breakCol := &loopBreakCollector{}
 		contCol := &loopBreakCollector{}
+		writtenNil = make(map[pathID]bool)
 		ctx.breakStack = append(ctx.breakStack, breakTarget{label: label, collector: breakCol})
 		ctx.continueStack = append(ctx.continueStack, breakTarget{label: label, collector: contCol})
+		ctx.loopWrittenNilStack = append(ctx.loopWrittenNilStack, writtenNil)
 		prevActive := ctx.activeLoops[loopNode]
 		ctx.activeLoops[loopNode] = true
 
@@ -1983,6 +1994,7 @@ func evalLoopBodyPasses(
 		} else {
 			delete(ctx.activeLoops, loopNode)
 		}
+		ctx.loopWrittenNilStack = ctx.loopWrittenNilStack[:len(ctx.loopWrittenNilStack)-1]
 		ctx.continueStack = ctx.continueStack[:len(ctx.continueStack)-1]
 		ctx.breakStack = ctx.breakStack[:len(ctx.breakStack)-1]
 
@@ -1993,6 +2005,7 @@ func evalLoopBodyPasses(
 		pBreaks = breakCol.breakFacts
 		if forStmt != nil && forStmt.Post != nil {
 			postMayPanic := simpleStmtMayPanic(ctx.pkg.TypesInfo, forStmt.Post)
+			ctx.loopWrittenNilStack = append(ctx.loopWrittenNilStack, writtenNil)
 			for _, edge := range pPre {
 				if postMayPanic {
 					ctx.recordExplicitRecoverPrePanic(edge)
@@ -2001,20 +2014,21 @@ func evalLoopBodyPasses(
 				updateFactsForSimpleStmt(ctx, afterPost, forStmt.Post)
 				pPost = append(pPost, afterPost)
 			}
+			ctx.loopWrittenNilStack = ctx.loopWrittenNilStack[:len(ctx.loopWrittenNilStack)-1]
 		} else {
 			pPost = pPre
 		}
-		return pPre, pPost, pBreaks
+		return pPre, pPost, pBreaks, writtenNil
 	}
 
 	seed := maps.Clone(iter0)
 	for pass := range maxLoopFactsPasses {
 		prevRecover := ctx.iifeHasRecoverDefer
 		prevExplicit := ctx.iifeHasExplicitRecover
-		prePost, postPost, breaks = runPass(seed)
+		prePost, postPost, breaks, writtenNil = runPass(seed)
 		recoverFlipped := (!prevRecover && ctx.iifeHasRecoverDefer) || (!prevExplicit && ctx.iifeHasExplicitRecover)
 		if len(postPost) == 0 {
-			return prePost, postPost, breaks, seed
+			return prePost, postPost, breaks, seed, writtenNil
 		}
 		nextSeed := maps.Clone(iter0)
 		for _, edge := range postPost {
@@ -2027,7 +2041,7 @@ func evalLoopBodyPasses(
 			nextSeed = joinFacts(ctx.paths, nextSeed, nextEntry)
 		}
 		if factsEqual(seed, nextSeed) && !recoverFlipped {
-			return prePost, postPost, breaks, seed
+			return prePost, postPost, breaks, seed, writtenNil
 		}
 		seed = nextSeed
 		if pass == maxLoopFactsPasses-1 {
@@ -2040,11 +2054,11 @@ func evalLoopBodyPasses(
 				invalidateMutatedVars(ctx, widened, rangeStmt)
 				applyRangeBodyEntryEqLinkWithDemotion(ctx, rangeStmt, widened, rangeLoopBodyFallbackDemotionForRange(ctx, rangeStmt))
 			}
-			prePost, postPost, breaks = runPass(widened)
-			return prePost, postPost, breaks, widened
+			prePost, postPost, breaks, writtenNil = runPass(widened)
+			return prePost, postPost, breaks, widened, writtenNil
 		}
 	}
-	return prePost, postPost, breaks, seed
+	return prePost, postPost, breaks, seed, writtenNil
 }
 
 func evalForLoopFacts(
@@ -2079,7 +2093,7 @@ func evalForLoopFacts(
 		return head, exit, false
 	}
 
-	_, postPost, breaks, _ := evalLoopBodyPasses(ctx, s, label, preLoopFacts)
+	_, postPost, breaks, _, loopWrittenNil := evalLoopBodyPasses(ctx, s, label, preLoopFacts)
 
 	convergedHead := maps.Clone(preLoopFacts)
 	for _, edge := range postPost {
@@ -2098,7 +2112,7 @@ func evalForLoopFacts(
 		}
 	}
 	if len(normalExits) > 0 && len(postPost) > 0 {
-		applyPopulationLoopExitClears(ctx, s, label, preLoopFacts, normalExits)
+		applyPopulationLoopExitClears(ctx, s, label, preLoopFacts, normalExits, loopWrittenNil)
 	}
 	exitEdges := make([]map[pathID]ptrFacts, 0, len(normalExits)+len(breaks))
 	exitEdges = append(exitEdges, normalExits...)
@@ -2119,7 +2133,7 @@ func evalRangeLoopFacts(
 	label string,
 	preLoopFacts map[pathID]ptrFacts,
 ) (bodyHeadFacts, exitFacts map[pathID]ptrFacts) {
-	_, postPost, breaks, bodyHeadFacts := evalLoopBodyPasses(ctx, s, label, preLoopFacts)
+	_, postPost, breaks, bodyHeadFacts, loopWrittenNil := evalLoopBodyPasses(ctx, s, label, preLoopFacts)
 	isChanFunc := isChanOrFuncRange(ctx.pkg.TypesInfo, s)
 	isFuncIter := isFuncIterRange(ctx.pkg.TypesInfo, s)
 	normalExits := make([]map[pathID]ptrFacts, 0, 1+len(postPost))
@@ -2138,7 +2152,7 @@ func evalRangeLoopFacts(
 		}
 	}
 	if len(postPost) > 0 && s.Body != nil {
-		applyPopulationLoopExitClears(ctx, s, label, preLoopFacts, normalExits)
+		applyPopulationLoopExitClears(ctx, s, label, preLoopFacts, normalExits, loopWrittenNil)
 	}
 	exitEdges := make([]map[pathID]ptrFacts, 0, len(normalExits)+len(breaks))
 	exitEdges = append(exitEdges, normalExits...)
@@ -2160,16 +2174,19 @@ func evalRangeLoopFacts(
 
 // applyPopulationLoopExitClears implements Policy [R-COPY] trigger (a): on
 // normal exit of a natural loop whose body writes a non-literal-nil element to
-// a zero-initialized slice/array container on every reachable back-edge without
-// any literal-nil element write or clear(xs) inside the loop (and explicitly
-// excluding append(xs, ...) on xs or its live must-equal aliases), clear
-// container-init elemsZeroNilEvidence while preserving elemsWrittenNilEvidence.
+// a slice/array container on every reachable back-edge without any literal-nil
+// element write or clear(xs) inside the loop (and explicitly excluding
+// append(xs, ...) on xs or its live must-equal aliases), downgrade pre-trigger
+// container-init and pre-existing written-nil slots via downgradeContainerLocalNil
+// BEFORE re-unioning any nil-evidence written inside the loop body
+// (`loopBodyWritten(H, xs)`).
 func applyPopulationLoopExitClears(
 	ctx *fileGuardCtx,
 	loopNode ast.Node,
 	loopLabel string,
 	preLoopFacts map[pathID]ptrFacts,
 	normalExits []map[pathID]ptrFacts,
+	loopWrittenNil map[pathID]bool,
 ) {
 	if ctx == nil || loopNode == nil || len(normalExits) == 0 {
 		return
@@ -2187,7 +2204,7 @@ func applyPopulationLoopExitClears(
 	candidates := make(map[pathID]bool)
 	for _, ex := range normalExits {
 		for id, pf := range ex {
-			if pf.elemsZeroNilEvidence {
+			if pf.elemsZeroNilEvidence || pf.hasElemsWrittenNilEvidence() {
 				gp := ctx.paths.get(id)
 				if gp.root != nil && !isMapType(gp.typ) && (isSliceType(gp.typ) || isArrayOrArrayPtrType(gp.typ)) {
 					candidates[id] = true
@@ -2208,15 +2225,53 @@ func applyPopulationLoopExitClears(
 		if !loopPopulatesContainerOnAllBackEdges(info, exact, allAliases, loopNode, loopLabel) {
 			continue
 		}
+		wroteNilInLoop := false
+		for _, c := range allAliases {
+			if loopWrittenNil[ctx.paths.intern(c)] {
+				wroteNilInLoop = true
+				break
+			}
+		}
 		for _, ex := range normalExits {
 			for _, c := range exact {
 				id := ctx.paths.intern(c)
-				if pf, ok := ex[id]; ok && pf.elemsZeroNilEvidence {
-					pf.elemsZeroNilEvidence = false
-					if pf.isEmpty() {
-						delete(ex, id)
-					} else {
-						ex[id] = pf
+				if pf, ok := ex[id]; ok {
+					changed := pf.downgradeContainerLocalNil()
+					if wroteNilInLoop && !pf.elemsOverflowWrittenNil {
+						pf.elemsOverflowWrittenNil = true
+						changed = true
+					}
+					if changed {
+						if pf.isEmpty() {
+							delete(ex, id)
+						} else {
+							ex[id] = pf
+						}
+					}
+				}
+			}
+			// Also downgrade pre-header tracked element paths indexing exact
+			// containers (Policy [R-JOIN] populatedSliceElements(H)); when
+			// wroteNilInLoop is true, container elemsOverflowWrittenNil supplies
+			// the loop-body-written nil-evidence to every element.
+			for eid, epf := range ex {
+				if !epf.localNilEvidence && !epf.knownNil {
+					continue
+				}
+				egp := ctx.paths.get(eid)
+				for _, c := range exact {
+					if egp.hasStrictPrefix(c) && len(egp.segs) == len(c.segs)+1 {
+						nextSeg := egp.segs[len(c.segs)]
+						if nextSeg.kind == segIndexConst || nextSeg.kind == segIndexVar || nextSeg.kind == segIndexPath {
+							epf.localNilEvidence = false
+							epf.knownNil = false
+							if epf.isEmpty() {
+								delete(ex, eid)
+							} else {
+								ex[eid] = epf
+							}
+							break
+						}
 					}
 				}
 			}
@@ -2421,9 +2476,25 @@ func loopPopulatesContainerOnAllBackEdges(
 		return false
 	}
 
-	funcLitPopulatesExact := func(lit *ast.FuncLit) bool {
+	funcLitPopulatesExact := func(lit *ast.FuncLit, callArgs []ast.Expr) bool {
 		if lit == nil || lit.Body == nil {
 			return false
+		}
+		litIndexVars := validIndexVars
+		clonedIndexVars := false
+		if len(callArgs) > 0 {
+			for _, pb := range matchDirectFuncLitParamArgs(info, lit.Type, callArgs) {
+				if isValidLoopPopulationIndexExpr(info, pb.arg, validIndexVars) {
+					if !clonedIndexVars {
+						litIndexVars = maps.Clone(validIndexVars)
+						if litIndexVars == nil {
+							litIndexVars = make(map[*types.Var]bool)
+						}
+						clonedIndexVars = true
+					}
+					litIndexVars[pb.param] = true
+				}
+			}
 		}
 		pop := false
 		ast.Inspect(lit.Body, func(n ast.Node) bool {
@@ -2440,7 +2511,7 @@ func loopPopulatesContainerOnAllBackEdges(
 			isDirect := len(assign.Lhs) == len(assign.Rhs)
 			for i, lhs := range assign.Lhs {
 				idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr)
-				if !isIdx {
+				if !isIdx || !isValidLoopPopulationIndexExpr(info, idx.Index, litIndexVars) {
 					continue
 				}
 				baseExpr, isInline := unwrapSliceBaseExpr(info, idx.X)
@@ -2504,8 +2575,8 @@ func loopPopulatesContainerOnAllBackEdges(
 			}
 			// Trigger (e): non-literal-nil element write inside an invoked/spawned
 			// FuncLit (e.g. `g.Go(func() error { reqs[i] = build(); return nil })`,
-			// `go func() { reqs[i] = build() }()`).
-			if lit, isLit := unwrapParens(call.Fun).(*ast.FuncLit); isLit && funcLitPopulatesExact(lit) {
+			// `go func() { reqs[i] = build() }()`, `go func(idx int) { reqs[idx] = build() }(i)`).
+			if lit, isLit := unwrapParens(call.Fun).(*ast.FuncLit); isLit && funcLitPopulatesExact(lit, call.Args) {
 				populated = true
 				return false
 			}
@@ -2546,7 +2617,7 @@ func loopPopulatesContainerOnAllBackEdges(
 				if arg == nil {
 					continue
 				}
-				if lit, isLit := unwrapParens(arg).(*ast.FuncLit); isLit && funcLitPopulatesExact(lit) {
+				if lit, isLit := unwrapParens(arg).(*ast.FuncLit); isLit && funcLitPopulatesExact(lit, nil) {
 					populated = true
 					return false
 				}
@@ -2938,7 +3009,7 @@ func evalOtherLoopBackEdges(
 	guardStmt *ast.IfStmt,
 ) (prePost, postPost, breaks []map[pathID]ptrFacts) {
 	runFactsOnlyPruned(ctx, guardStmt, func() {
-		prePost, postPost, breaks, _ = evalLoopBodyPasses(ctx, f.loopNode, f.label, f.preLoopFacts)
+		prePost, postPost, breaks, _, _ = evalLoopBodyPasses(ctx, f.loopNode, f.label, f.preLoopFacts)
 	})
 	return prePost, postPost, breaks
 }

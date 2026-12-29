@@ -407,6 +407,23 @@ func (pf *ptrFacts) foldWrittenNilMaskToOverflow() {
 	}
 }
 
+// downgradeContainerLocalNil clears container-init zero-value evidence and
+// pre-existing written-nil slot/overflow evidence per Policy [R-COPY]
+// downgradeLocalNil (shared across Triggers (a), (b), (c), and (e)).
+func (pf *ptrFacts) downgradeContainerLocalNil() bool {
+	if !pf.elemsZeroNilEvidence && pf.elemsWrittenNilMask == 0 && !pf.elemsOverflowWrittenNil {
+		return false
+	}
+	pf.elemsZeroNilEvidence = false
+	pf.elemsWrittenNilMask = 0
+	pf.elemsOverflowWrittenNil = false
+	return true
+}
+
+func isContainerType(t types.Type) bool {
+	return isSliceType(t) || isArrayOrArrayPtrType(t) || isMapType(t)
+}
+
 func (pf ptrFacts) isEmpty() bool {
 	return pf.nonNilOrigin == "" &&
 		pf.fromErrVar == nil &&
@@ -2820,7 +2837,7 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 	if aNonNil && bNonNil {
 		out := ptrFacts{
 			dereferenced:            a.dereferenced && b.dereferenced,
-			softNonNil:              !(isHardProvenNonNil(a) && isHardProvenNonNil(b)),
+			softNonNil:              !isHardProvenNonNil(a) || !isHardProvenNonNil(b),
 			allElemsHardNonNil:      joinedAllElemsHard,
 			allElemsSoftNonNil:      joinedAllElemsSoft,
 			elemsZeroNilEvidence:    joinedElemsZeroNil,

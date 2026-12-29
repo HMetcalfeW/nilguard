@@ -3004,6 +3004,8 @@ func TestOptInLocalCorpus(t *testing.T) {
 	}
 
 	analyzed := 0
+	recallRepos := 0
+	totalGuards := 0
 	defaultReports := make([]*Report, 0, len(specs))
 	strictReports := make([]*Report, 0, len(specs))
 	allowedRepos := make(map[string]bool, len(specs))
@@ -3106,6 +3108,8 @@ func TestOptInLocalCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunGuardDeletionPackages(%s, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
+			recallRepos++
+			totalGuards += recallRep.TotalGuards
 			t.Logf("guard-deletion recall (%s): %s", spec.Name, strings.TrimSpace(FormatRecallReport(recallRep)))
 			if n := recallRep.UnsupportedByReason[unsupportedUnclassifiedUse]; n != 0 {
 				t.Errorf("RunGuardDeletionPackages(%s) had %d unclassified-use unsupported guard(s), want 0 (all=%v)",
@@ -3209,6 +3213,17 @@ func TestOptInLocalCorpus(t *testing.T) {
 	if analyzed == 0 {
 		t.Fatalf("NILGUARD_CORPUS_DIR=%q analyzed 0 repos", corpusRoot)
 	}
+
+	t.Run("gate4-total", func(t *testing.T) {
+		const minGate4TotalGuards = 40
+		if recallRepos != len(specs) {
+			t.Fatalf("recallRepos = %d, want %d (every manifest repo must contribute recall results)", recallRepos, len(specs))
+		}
+		if totalGuards < minGate4TotalGuards {
+			t.Errorf("corpus-wide Gate 4 TotalGuards = %d, want >= %d", totalGuards, minGate4TotalGuards)
+		}
+		t.Logf("Gate 4 corpus-wide recall total: %d eligible guards across %d repos (min %d)", totalGuards, recallRepos, minGate4TotalGuards)
+	})
 
 	t.Run("gate5a-sample", func(t *testing.T) {
 		if len(defaultReports) != len(specs) {
