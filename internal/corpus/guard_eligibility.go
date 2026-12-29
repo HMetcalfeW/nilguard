@@ -1405,20 +1405,72 @@ func indexWriteMayInvalidatePathWithEq(
 		return false
 	}
 	baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, lhsIdx.X)
-	if isInlineSlice {
-		// Policy [R-PATH]/[R-COND]: element writes through inline slice
-		// expressions (`items[:1][0] = ...`, `xs[:][0] = ...`) are may-alias
-		// TargetingOps that demote hard -> soft rather than hard-killing.
-		return false
-	}
 	container, st := decomposePath(info, baseExpr)
 	if st != pathOK {
 		return false
 	}
 	writtenKey, hasConstKey := constantIndexKey(info, lhsIdx.Index)
 	rhsIsNonNil := rhsNonNil || (rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != "")
-	exact, _ := expandSliceStorageAliases(paths, preEq, sliceBases, container, false)
-	for _, c := range exact {
+	exact, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, container, isInlineSlice)
+	checkList := func(list []guardPath, useConstKey bool) bool {
+		for _, c := range list {
+			if !target.hasStrictPrefix(c) {
+				continue
+			}
+			nextSeg := target.segs[len(c.segs)]
+			if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
+				continue
+			}
+			if useConstKey && hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenKey {
+				continue
+			}
+			isElementLevel := len(target.segs) == len(c.segs)+1
+			if isElementLevel && rhsIsNonNil {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	if checkList(exact, !isInlineSlice) {
+		return true
+	}
+	return checkList(mayAlias, !isInlineSlice && isMapType(container.typ))
+}
+
+// sliceAppendOrCopyAffectedContainers returns the slice/array containers whose
+// elements may be overwritten by a builtin `copy(dst, src)` or non-fresh
+// `append(alias, elems...)` call:
+//   - For `copy`, both exact and mayAlias containers of dst are affected.
+//   - For `append`, only mayAlias derived-backing parents/siblings are affected
+//     (and fresh/full-cap/0-extra-arg appends affect nothing).
+func sliceAppendOrCopyAffectedContainers(
+	info *types.Info,
+	paths *pathTable,
+	eq eqPartition,
+	sliceBases map[pathID][]pathID,
+	call *ast.CallExpr,
+) (op string, container guardPath, affected []guardPath, ok bool) {
+	op, container, ok = resolveSliceAppendOrCopyCall(info, call)
+	if !ok {
+		return "", guardPath{}, nil, false
+	}
+	_, isInlineSlice := unwrapSliceBaseExpr(info, call.Args[0])
+	exact, mayAlias := expandSliceStorageAliases(paths, eq, sliceBases, container, isInlineSlice)
+	if op == "append" {
+		if len(call.Args) < 2 || isFreshOrFullCapAppendArg0(info, call.Args[0]) {
+			return op, container, nil, true
+		}
+		return op, container, mayAlias, true
+	}
+	return op, container, append(exact, mayAlias...), true
+}
+
+// pathAffectedBySliceContainerWrite reports whether target is an element or
+// deeper sub-path of any container in containers, and whether it is strictly
+// at element level (as opposed to a deeper sub-path like `items[0].Profile`).
+func pathAffectedBySliceContainerWrite(target guardPath, containers []guardPath) (matched, isElementLevel bool) {
+	for _, c := range containers {
 		if !target.hasStrictPrefix(c) {
 			continue
 		}
@@ -1426,44 +1478,12 @@ func indexWriteMayInvalidatePathWithEq(
 		if nextSeg.kind != segIndexConst && nextSeg.kind != segIndexVar && nextSeg.kind != segIndexPath {
 			continue
 		}
-		if hasConstKey && nextSeg.kind == segIndexConst && nextSeg.indexKey != writtenKey {
-			continue
+		if len(target.segs) == len(c.segs)+1 {
+			return true, true
 		}
-		isElementLevel := len(target.segs) == len(c.segs)+1
-		if isElementLevel && rhsIsNonNil {
-			continue
-		}
-		return true
+		return true, false
 	}
-	return false
-}
-
-// indexWriteMayAliasContainerTargetWithEq reports whether lhs is an indexed
-// element write targeting a may-alias container (sub-slice, array-slice,
-// converted slice, or inline slice expression) of target. Used to kill
-// knownNilPaths and demote links without hard-killing optimistic non-nil.
-func indexWriteMayAliasContainerTargetWithEq(
-	info *types.Info,
-	paths *pathTable,
-	preEq eqPartition,
-	sliceBases map[pathID][]pathID,
-	lhs ast.Expr,
-	target guardPath,
-) bool {
-	if lhs == nil || target.root == nil || paths == nil {
-		return false
-	}
-	lhsIdx, ok := unwrapParens(lhs).(*ast.IndexExpr)
-	if !ok {
-		return false
-	}
-	baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, lhsIdx.X)
-	container, st := decomposePath(info, baseExpr)
-	if st != pathOK {
-		return false
-	}
-	_, mayAlias := expandSliceStorageAliases(paths, preEq, sliceBases, container, isInlineSlice)
-	return pathInvalidatedByIndexedContainerAliases(target, mayAlias, "", false)
+	return false, false
 }
 
 // mapMutationCallMayInvalidateTarget reports whether a builtin `delete(m, k)`,
@@ -1506,7 +1526,7 @@ func mapMutationCallMayInvalidateTargetWithEq(
 		}
 		return false
 	}
-	return checkList(exact, true) || checkList(mayAlias, false)
+	return checkList(exact, true) || checkList(mayAlias, isMapType(container.typ))
 }
 
 func nodeMentionsPathOrPrefixExcluding(info *types.Info, node ast.Node, target guardPath, exclude ast.Node) bool {

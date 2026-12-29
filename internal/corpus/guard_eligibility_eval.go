@@ -428,7 +428,6 @@ func updateKnownNilPathsForAssignLHSWithEq(
 		gp := paths.get(id)
 		if lhsInvalidatesPath(info, lhs, gp) ||
 			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) ||
-			indexWriteMayAliasContainerTargetWithEq(info, paths, preEq, sliceBases, lhs, gp) ||
 			pathInvalidatedByWriteTargets(gp, writeTargets) {
 			delete(knownNilPaths, id)
 			continue
@@ -2400,7 +2399,8 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 		}
 		return env.isElemSoftNonNil != nil && env.isElemSoftNonNil(elemType, ve)
 	}
-	// Type conversion (e.g., `[]*T(nil)`, `map[K]*V(nil)`, `MySlice(xs)`).
+	// Type conversion (e.g., `[]*T(nil)`, `map[K]*V(nil)`, `MySlice(xs)`,
+	// Go 1.20+ slice-to-array value conversion `[N]*T(s)`, Go 1.17+ `(*[N]*T)(s)`).
 	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
 		if tv, isType := env.info.Types[call.Fun]; isType && tv.IsType() {
 			if isExplicitNilExpr(env.info, call.Args[0]) {
@@ -2409,8 +2409,73 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 				}
 				return containerElemsInfo{}
 			}
+			// Go 1.20+ slice-to-array value conversion `[N]*T(s)`: independent-storage
+			// value array of compile-time length N with no spare capacity.
+			if t != nil {
+				if dstArr, isArr := t.Underlying().(*types.Array); isArr {
+					srcType := env.info.TypeOf(call.Args[0])
+					if srcType != nil {
+						if _, isSrcSlice := srcType.Underlying().(*types.Slice); isSrcSlice {
+							n := dstArr.Len()
+							if n < 0 {
+								return containerElemsInfo{}
+							}
+							if !isPtrOrMapType(dstArr.Elem()) {
+								return containerElemsInfo{knownLenPlusOne: int(n) + 1}
+							}
+							if n == 0 {
+								return containerElemsInfo{
+									allElemsHardNonNil: true,
+									knownLenPlusOne:    1,
+								}
+							}
+							srcInfo := evalContainerElemsExpr(env, call.Args[0], nil)
+							var initMask, softMask, overMask uint64
+							if mask, ok := fullConstIndexMask(int(n)); ok {
+								if srcInfo.allElemsHardNonNil {
+									initMask = mask
+									softMask = mask
+									overMask = mask
+								} else if srcInfo.allElemsSoftNonNil {
+									softMask = mask
+									overMask = mask
+								} else {
+									initMask = srcInfo.initConstIndices & mask
+									softMask = srcInfo.softInitConstIndices & mask
+									overMask = srcInfo.overwrittenConstIndices & mask
+									if srcInfo.knownLenPlusOne > 1 {
+										if srcMask, sok := fullConstIndexMask(srcInfo.knownLenPlusOne - 1); sok && srcInfo.overwrittenConstIndices&srcMask == srcMask {
+											overMask = mask
+										}
+									}
+								}
+							}
+							return containerElemsInfo{
+								allElemsHardNonNil:      srcInfo.allElemsHardNonNil,
+								allElemsSoftNonNil:      srcInfo.allElemsSoftNonNil,
+								elemsZeroNilEvidence:    !srcInfo.hasAllElemsNonNil() && srcInfo.elemsZeroNilEvidence,
+								elemsWrittenNilEvidence: !srcInfo.hasAllElemsNonNil() && srcInfo.elemsWrittenNilEvidence,
+								hasZeroedSpareCap:       false,
+								localFreshContainer:     false,
+								knownLenPlusOne:         int(n) + 1,
+								initConstIndices:        initMask,
+								softInitConstIndices:    softMask,
+								overwrittenConstIndices: overMask,
+							}
+						}
+					}
+				}
+			}
 			ci := evalContainerElemsExpr(env, call.Args[0], t)
 			ci.localFreshContainer = false
+			if isNonEmptySliceToArrayPtrConv(env.info, call) && t != nil {
+				if ptr, ok := t.Underlying().(*types.Pointer); ok {
+					if arr, ok := ptr.Elem().Underlying().(*types.Array); ok && arr.Len() >= 0 {
+						ci.knownLenPlusOne = int(arr.Len()) + 1
+						ci.hasZeroedSpareCap = false
+					}
+				}
+			}
 			return ci
 		}
 	}
@@ -2721,12 +2786,27 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 			}
 		}
 		safe := isArrBase || isHighBoundWithinSliceLen(env, baseExpr, baseKnownLen, sl.High)
+		outLen := 0
+		loConst, hasLoConst := int64(0), sl.Low == nil
+		if !hasLoConst {
+			loConst, hasLoConst = nonNegIntConst(env.info, sl.Low)
+		}
+		if sl.High == nil || isLenOfBaseExpr(env, baseExpr, sl.High) {
+			if hasLoConst && baseKnownLen > 0 && int64(baseKnownLen-1) >= loConst {
+				outLen = int(int64(baseKnownLen-1)-loConst) + 1
+			}
+		} else if hiConst, hasHiConst := nonNegIntConst(env.info, sl.High); hasHiConst && hasLoConst && hiConst >= loConst {
+			outLen = int(hiConst-loConst) + 1
+		}
 		if !safe {
 			// Reslicing past provable len(s) clears allElems* and injects
 			// elemsZeroNilEvidence ONLY when hasZeroedSpareCap(s) holds AND the
 			// reslice provably exposes zeroed spare capacity:
 			//   (i) knownConstLen == 0 with hi not provably compile-time constant 0, OR
 			//   (ii) knownConstLen >= 0 and hi is a compile-time constant > knownConstLen.
+			// Constant-bound reslices (`items[:2]`, `items[1:3]`) STILL record
+			// knownConstLen = hi - lo so subsequent constant-index writes can
+			// prove allElemsHardNonNil or clear elemsZeroNilEvidence.
 			provablyExposesZeroedCap := false
 			if baseInfo.hasZeroedSpareCap && baseKnownLen > 0 {
 				knownConstLen := int64(baseKnownLen - 1)
@@ -2741,19 +2821,8 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 				elemsWrittenNilEvidence: baseInfo.elemsWrittenNilEvidence,
 				hasZeroedSpareCap:       outSpareCap,
 				localFreshContainer:     outFresh,
+				knownLenPlusOne:         outLen,
 			}
-		}
-		outLen := 0
-		loConst, hasLoConst := int64(0), sl.Low == nil
-		if !hasLoConst {
-			loConst, hasLoConst = nonNegIntConst(env.info, sl.Low)
-		}
-		if sl.High == nil || isLenOfBaseExpr(env, baseExpr, sl.High) {
-			if hasLoConst && baseKnownLen > 0 && int64(baseKnownLen-1) >= loConst {
-				outLen = int(int64(baseKnownLen-1)-loConst) + 1
-			}
-		} else if hiConst, hasHiConst := nonNegIntConst(env.info, sl.High); hasHiConst && hasLoConst && hiConst >= loConst {
-			outLen = int(hiConst-loConst) + 1
 		}
 		var initMask, softMask, overMask uint64
 		if outLen > 1 {

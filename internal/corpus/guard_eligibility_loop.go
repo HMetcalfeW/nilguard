@@ -631,8 +631,10 @@ func (d *loopDirtyState) mergeOr(paths *pathTable, other *loopDirtyState) {
 	d.knownNilPaths = intersectNonNilPaths(d.knownNilPaths, other.knownNilPaths)
 	d.allElemsNonNil = intersectNonNilPaths(d.allElemsNonNil, other.allElemsNonNil)
 	d.localFreshContainer = intersectNonNilPaths(d.localFreshContainer, other.localFreshContainer)
-	d.knownSliceLen = intersectKnownSliceLen(d.knownSliceLen, other.knownSliceLen)
-	d.sliceBases = unionSliceBaseMaps(d.sliceBases, other.sliceBases)
+	d.sliceBases, d.knownSliceLen = joinContainerTrackingMaps(
+		d.sliceBases, other.sliceBases,
+		d.knownSliceLen, other.knownSliceLen,
+	)
 	d.eqAliases = intersectEqPartitions(d.eqAliases, other.eqAliases)
 }
 
@@ -1025,7 +1027,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 					}
 				}
 			} else if lp, st := decomposePath(info, lhs); st == pathOK {
-				if isSliceType(lp.typ) {
+				if isTrackedContainerBaseType(lp.typ) {
 					removeSliceBaseInMap(d.sliceBases, sim.c.ctx.paths.intern(lp))
 				}
 				writeTargets = expandStorageWriteTargets(sim.c.ctx.paths, preEq, lp)

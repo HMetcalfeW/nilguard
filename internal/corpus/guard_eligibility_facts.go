@@ -1377,23 +1377,65 @@ func expandContainerAliases(paths *pathTable, eq eqPartition, container guardPat
 	return expandStorageWriteTargets(paths, eq, container)
 }
 
-// expandContainerAllAliases returns container plus all live aliases including
-// demoted peers (demoted peers are classified as mayAlias for slice writes).
+// expandDemotedContainerPeers returns all live demoted container aliases
+// (classified as mayAlias for container writes and mutations), covering both
+// direct slice/map links and demoted pointer prefixes of array/container fields
+// (e.g., `p := s.p; s.mu.Lock(); p.arr[0] = nil`).
 func expandDemotedContainerPeers(paths *pathTable, eq eqPartition, container guardPath) []guardPath {
-	if container.root == nil || paths == nil || eq.isEmpty() || !isSliceOrMapType(container.typ) {
+	if container.root == nil || paths == nil || eq.isEmpty() {
 		return nil
 	}
-	expanded := expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eq), paths.intern(container))
+	if isSliceOrMapType(container.typ) || isArrayPointer(container.typ) {
+		expanded := expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eq), paths.intern(container))
+		var out []guardPath
+		for _, item := range expanded {
+			if !item.demoted {
+				continue
+			}
+			if gp := paths.get(item.id); gp.root != nil && !containsGuardPath(out, gp) {
+				out = append(out, gp)
+			}
+		}
+		return out
+	}
+	if len(container.segs) == 0 {
+		return nil
+	}
+	// Non-slice/map container path (e.g. pointer-rooted array field `p.arr`):
+	// expand only across prefixes whose suffix crosses a pointer or map indirection.
 	var out []guardPath
-	for _, item := range expanded {
-		if !item.demoted {
+	prefixes := container.prefixPaths()
+	for segLen := 0; segLen < len(container.segs); segLen++ {
+		if !suffixCrossesPtrOrMap(container, segLen) {
 			continue
 		}
-		if gp := paths.get(item.id); gp.root != nil && !containsGuardPath(out, gp) {
-			out = append(out, gp)
+		pref := prefixes[segLen]
+		if pref.depth > maxTrackedPathDepth {
+			continue
+		}
+		prefID := paths.intern(pref)
+		for _, item := range expandEqPathsWithPrefixesTrackingDemotion(paths, eqLookupFromPartition(eq), prefID) {
+			if !item.demoted {
+				continue
+			}
+			q := paths.get(item.id)
+			if q.root == nil {
+				continue
+			}
+			rebased, ok := q.appendSuffix(container, segLen)
+			if !ok {
+				continue
+			}
+			if !containsGuardPath(out, rebased) {
+				out = append(out, rebased)
+			}
 		}
 	}
 	return out
+}
+
+func isTrackedContainerBaseType(t types.Type) bool {
+	return isSliceOrMapType(t) || isArrayPointer(t) || isMapOrMapParamType(t)
 }
 
 func isArrayType(t types.Type) bool {
@@ -1492,6 +1534,34 @@ func removeSliceBaseInMap(sliceBases map[pathID][]pathID, removed pathID) {
 	}
 }
 
+// knownSliceLenFromFacts extracts known constant container lengths (`knownLenPlusOne - 1`)
+// from a forward ptrFacts map into the map representation used by postFlowState and loopDirtyState.
+func knownSliceLenFromFacts(facts map[pathID]ptrFacts) map[pathID]int {
+	if len(facts) == 0 {
+		return nil
+	}
+	var out map[pathID]int
+	for id, pf := range facts {
+		if pf.knownLenPlusOne > 0 {
+			if out == nil {
+				out = make(map[pathID]int)
+			}
+			out[id] = pf.knownLenPlusOne - 1
+		}
+	}
+	return out
+}
+
+// joinContainerTrackingMaps performs the canonical join of container storage-alias
+// bases (may-alias union) and known constant container lengths (must-equal intersection)
+// shared across joinPostFlowState, mergeStateWithSiblingFacts, and loopDirtyState.mergeOr.
+func joinContainerTrackingMaps(
+	aSliceBases, bSliceBases map[pathID][]pathID,
+	aKnownLen, bKnownLen map[pathID]int,
+) (sliceBases map[pathID][]pathID, knownLen map[pathID]int) {
+	return unionSliceBaseMaps(aSliceBases, bSliceBases), intersectKnownSliceLen(aKnownLen, bKnownLen)
+}
+
 func unionSliceBaseMaps(a, b map[pathID][]pathID) map[pathID][]pathID {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
@@ -1548,7 +1618,10 @@ func expandSliceStorageAliases(
 		}
 		mayAlias = append(mayAlias, gp)
 	}
-	for _, c := range aliases {
+	seedContainers := make([]guardPath, 0, len(aliases)+len(demotedPeers))
+	seedContainers = append(seedContainers, aliases...)
+	seedContainers = append(seedContainers, demotedPeers...)
+	for _, c := range seedContainers {
 		cid := paths.intern(c)
 		if cid == 0 {
 			continue
@@ -1558,6 +1631,12 @@ func expandSliceStorageAliases(
 			seedBases[bid] = true
 			if bgp := paths.get(bid); bgp.root != nil {
 				for _, ba := range expandContainerAliases(paths, eq, bgp) {
+					if baid := paths.intern(ba); baid != 0 {
+						seedBases[baid] = true
+					}
+					addMayAlias(ba)
+				}
+				for _, ba := range expandDemotedContainerPeers(paths, eq, bgp) {
 					if baid := paths.intern(ba); baid != 0 {
 						seedBases[baid] = true
 					}
@@ -1600,9 +1679,8 @@ func expandSliceStorageAliases(
 	return exact, mayAlias
 }
 
-// evalSliceBasesForRHS computes the sorted set of underlying slice/array
-// storage base pathIDs that a slice-typed or Go 1.17+ slice-to-array-pointer
-// rhs expression may alias.
+// evalSliceBasesForRHS computes the sorted set of underlying slice, array,
+// Go 1.17+ slice-to-array-pointer, or map storage base pathIDs that rhs may alias.
 func evalSliceBasesForRHS(
 	info *types.Info,
 	paths *pathTable,
@@ -1614,12 +1692,13 @@ func evalSliceBasesForRHS(
 		return nil
 	}
 	rhsType := info.TypeOf(rhs)
-	if !isSliceType(rhsType) && !isArrayPointer(rhsType) {
+	if !isSliceType(rhsType) && !isArrayPointer(rhsType) && !isMapOrMapParamType(rhsType) {
 		return nil
 	}
 	var out []pathID
 	addWithEqAndTransitive := func(gp guardPath) {
-		for _, c := range expandContainerAliases(paths, preEq, gp) {
+		allPeers := append(expandContainerAliases(paths, preEq, gp), expandDemotedContainerPeers(paths, preEq, gp)...)
+		for _, c := range allPeers {
 			cid := paths.intern(c)
 			if cid != 0 {
 				out = unionSortedPathIDs(out, []pathID{cid})
@@ -1640,7 +1719,9 @@ func evalSliceBasesForRHS(
 				}
 				return out
 			}
-			if tv, isT := info.Types[call.Fun]; isT && tv.IsType() && isSliceType(info.TypeOf(call)) && isSliceType(info.TypeOf(call.Args[0])) {
+			if tv, isT := info.Types[call.Fun]; isT && tv.IsType() &&
+				((isSliceType(info.TypeOf(call)) && isSliceType(info.TypeOf(call.Args[0]))) ||
+					(isMapType(info.TypeOf(call)) && isMapType(info.TypeOf(call.Args[0])))) {
 				sawSliceConv = true
 				cur = unwrapParens(call.Args[0])
 				continue
@@ -1665,13 +1746,18 @@ func evalSliceBasesForRHS(
 			}
 		}
 	default:
-		if sp, st := decomposePath(info, e); st == pathOK && (isSliceType(sp.typ) || isArrayPointer(sp.typ)) {
-			if sawSliceConv {
+		if sp, st := decomposePath(info, e); st == pathOK {
+			if isMapOrMapParamType(sp.typ) {
 				addWithEqAndTransitive(sp)
-			} else {
-				for _, c := range expandContainerAliases(paths, preEq, sp) {
-					if cid := paths.intern(c); cid != 0 && len(preSliceBases[cid]) > 0 {
-						out = unionSortedPathIDs(out, preSliceBases[cid])
+			} else if isSliceType(sp.typ) || isArrayPointer(sp.typ) {
+				if sawSliceConv {
+					addWithEqAndTransitive(sp)
+				} else {
+					allPeers := append(expandContainerAliases(paths, preEq, sp), expandDemotedContainerPeers(paths, preEq, sp)...)
+					for _, c := range allPeers {
+						if cid := paths.intern(c); cid != 0 && len(preSliceBases[cid]) > 0 {
+							out = unionSortedPathIDs(out, preSliceBases[cid])
+						}
 					}
 				}
 			}
@@ -2303,14 +2389,13 @@ func killEqPartitionForAssignLHS(
 		}
 	}
 	var exactContainers []guardPath
-	var mayAliasContainers []guardPath
 	var wholeArrayMayAlias []guardPath
 	var writtenConstKey string
 	hasConstKey := false
 	if idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr); isIdx {
 		baseExpr, isInlineSlice := unwrapSliceBaseExpr(info, idx.X)
 		if base, st := decomposePath(info, baseExpr); st == pathOK {
-			exactContainers, mayAliasContainers = expandSliceStorageAliases(paths, preEq, sliceBases, base, isInlineSlice)
+			exactContainers, _ = expandSliceStorageAliases(paths, preEq, sliceBases, base, isInlineSlice)
 			if !isInlineSlice {
 				writtenConstKey, hasConstKey = constantIndexKey(info, idx.Index)
 			}
@@ -2335,11 +2420,6 @@ func killEqPartitionForAssignLHS(
 	}
 	for _, id := range toUnlink {
 		unlinkEqPartition(eq, id)
-	}
-	if len(mayAliasContainers) > 0 {
-		eq.demotePairsMatching(paths, linkTargeting, func(gp guardPath) bool {
-			return pathInvalidatedByIndexedContainerAliases(gp, mayAliasContainers, "", false)
-		})
 	}
 }
 

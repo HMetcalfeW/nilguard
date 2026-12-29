@@ -266,12 +266,6 @@ func killBoolNilLinksForAssignLHSWithEq(
 			delete(links, v)
 			continue
 		}
-		for _, rid := range link.referencedPaths {
-			if indexWriteMayAliasContainerTargetWithEq(info, paths, preEq, sliceBases, lhs, paths.get(rid)) {
-				links[v] = link.withDemotion(linkTargeting)
-				break
-			}
-		}
 	}
 }
 

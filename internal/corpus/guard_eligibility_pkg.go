@@ -1960,6 +1960,11 @@ func extractContainerBaseVars(info *types.Info, expr ast.Expr) []*types.Var {
 			}
 		case *ast.CallExpr:
 			if tv, ok := info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
+				// Go 1.20+ slice-to-value-array conversion `[N]T(s)` copies elements
+				// into independent value storage and does not alias s's backing array.
+				if isArrayType(info.TypeOf(x)) {
+					return
+				}
 				visit(x.Args[0])
 				return
 			}
@@ -2268,9 +2273,20 @@ func walkFuncScopeNode(
 							}
 						}
 					}
-				} else if isDirect {
-					// Storing a container into a struct field, map/slice/array element, or *ptr escapes it.
-					markEscapedContainerExpr(info, scope, x.Rhs[i])
+				} else if isDirect && !isBlankIdent(unwrapParens(lhs)) {
+					// Self-reslice (`cfg.Items = cfg.Items[lo:hi]`) does not escape storage.
+					isSelfReslice := false
+					if lp, lOK := decomposePath(info, lhs); lOK == pathOK {
+						if baseExpr, isSlice := unwrapSliceBaseExpr(info, x.Rhs[i]); isSlice {
+							if rp, rOK := decomposePath(info, baseExpr); rOK == pathOK && lp.equal(rp) {
+								isSelfReslice = true
+							}
+						}
+					}
+					if !isSelfReslice {
+						// Storing a container into a struct field, map/slice/array element, or *ptr escapes it.
+						markEscapedContainerExpr(info, scope, x.Rhs[i])
+					}
 				}
 			}
 		case *ast.ValueSpec:
