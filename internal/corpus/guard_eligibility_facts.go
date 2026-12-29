@@ -1409,6 +1409,105 @@ func expandContainerAliases(paths *pathTable, eq eqPartition, container guardPat
 	return expandStorageWriteTargets(paths, eq, container)
 }
 
+// severDemotedContainerPeersInFacts detaches demoted must-equal links reaching
+// demotedPeers from container in facts (covering both direct container peers
+// and demoted prefix pairs) and records containerID in each demoted peer's
+// sliceBases so future destructive mutations still treat them as may-alias
+// without leaking post-mutation container guarantees across demoted links.
+func severDemotedContainerPeersInFacts(
+	paths *pathTable,
+	facts map[pathID]ptrFacts,
+	container guardPath,
+	demotedPeers []guardPath,
+) {
+	if paths == nil || len(facts) == 0 || len(demotedPeers) == 0 {
+		return
+	}
+	cid := paths.intern(container)
+	prefixes := container.prefixPaths()
+	for segLen := 0; segLen < len(container.segs); segLen++ {
+		prefID := paths.intern(prefixes[segLen])
+		suffix := leadingFieldSegs(container.segs[segLen:])
+		if len(suffix) == 0 {
+			continue
+		}
+		pf, ok := facts[prefID]
+		if !ok || len(pf.eqAliases) == 0 {
+			continue
+		}
+		for _, peer := range pf.eqAliases {
+			if !lookupPeerDemotion(pf.eqDemotion, peer).isDemoted() {
+				continue
+			}
+			cur := facts[prefID]
+			cur.eqDiverged = setPeerDiverged(cur.eqDiverged, peer, addDivergedSuffix(lookupPeerDiverged(cur.eqDiverged, peer), suffix))
+			facts[prefID] = cur
+			if ppf, pok := facts[peer]; pok {
+				ppf.eqDiverged = setPeerDiverged(ppf.eqDiverged, prefID, addDivergedSuffix(lookupPeerDiverged(ppf.eqDiverged, prefID), suffix))
+				facts[peer] = ppf
+			}
+		}
+	}
+	for _, dp := range demotedPeers {
+		dpID := paths.intern(dp)
+		if dpID == 0 || dpID == cid {
+			continue
+		}
+		unlinkEqAlias(facts, dpID)
+		if cid != 0 && dp.depth <= maxTrackedPathDepth {
+			pf := facts[dpID]
+			pf.sliceBases = removePathID(unionSortedPathIDs(pf.sliceBases, []pathID{cid}), dpID)
+			if !pf.isEmpty() {
+				facts[dpID] = pf
+			}
+		}
+	}
+}
+
+func severDemotedContainerPeersInPartition(
+	paths *pathTable,
+	eq *eqPartition,
+	sliceBases *map[pathID][]pathID,
+	container guardPath,
+	demotedPeers []guardPath,
+) {
+	if paths == nil || eq == nil || len(demotedPeers) == 0 {
+		return
+	}
+	cid := paths.intern(container)
+	prefixes := container.prefixPaths()
+	for segLen := 0; segLen < len(container.segs); segLen++ {
+		prefID := paths.intern(prefixes[segLen])
+		suffix := leadingFieldSegs(container.segs[segLen:])
+		if len(suffix) == 0 {
+			continue
+		}
+		for _, peer := range eq.peers[prefID] {
+			if !eq.pairDemotion(prefID, peer).isDemoted() {
+				continue
+			}
+			if eq.diverged == nil {
+				eq.diverged = make(map[eqPair][][]pathSeg)
+			}
+			pair := makeEqPair(prefID, peer)
+			eq.diverged[pair] = addDivergedSuffix(eq.diverged[pair], suffix)
+		}
+	}
+	for _, dp := range demotedPeers {
+		dpID := paths.intern(dp)
+		if dpID == 0 || dpID == cid {
+			continue
+		}
+		unlinkEqPartition(eq, dpID)
+		if cid != 0 && sliceBases != nil && dp.depth <= maxTrackedPathDepth {
+			if *sliceBases == nil {
+				*sliceBases = make(map[pathID][]pathID)
+			}
+			(*sliceBases)[dpID] = removePathID(unionSortedPathIDs((*sliceBases)[dpID], []pathID{cid}), dpID)
+		}
+	}
+}
+
 // expandDemotedContainerPeers returns all live demoted container aliases
 // (classified as mayAlias for container writes and mutations), covering both
 // direct slice/map links and demoted pointer prefixes of array/container fields
@@ -1666,7 +1765,7 @@ func mayEqualContainerPath(
 	bOuter := bPrefixes[bLen-1]
 	distinctConsts := aSeg.kind == segIndexConst && bSeg.kind == segIndexConst && aSeg.indexKey != bSeg.indexKey
 
-	outerExact, outerMay := expandSliceStorageAliasesCore(paths, eq, sliceBases, aOuter, false, false)
+	outerExact, outerMay := expandSliceStorageAliasesCore(paths, eq, sliceBases, aOuter, false, false, true)
 	if containsGuardPath(outerExact, bOuter) {
 		return !distinctConsts
 	}
@@ -1698,7 +1797,16 @@ func expandSliceStorageAliases(
 	container guardPath,
 	isInlineSliceExpr bool,
 ) (exact, mayAlias []guardPath) {
-	return expandSliceStorageAliasesCore(paths, eq, sliceBases, container, isInlineSliceExpr, true)
+	return expandSliceStorageAliasesCore(paths, eq, sliceBases, container, isInlineSliceExpr, true, true)
+}
+
+func expandDerivedBackingAliases(
+	paths *pathTable,
+	eq eqPartition,
+	sliceBases map[pathID][]pathID,
+	container guardPath,
+) (exact, derived []guardPath) {
+	return expandSliceStorageAliasesCore(paths, eq, sliceBases, container, false, true, false)
 }
 
 func expandSliceStorageAliasesCore(
@@ -1708,12 +1816,16 @@ func expandSliceStorageAliasesCore(
 	container guardPath,
 	isInlineSliceExpr bool,
 	includeMayEqual bool,
+	includeDemoted bool,
 ) (exact, mayAlias []guardPath) {
 	if container.root == nil {
 		return nil, nil
 	}
 	aliases := expandContainerAliases(paths, eq, container)
-	demotedPeers := expandDemotedContainerPeers(paths, eq, container)
+	var demotedPeers []guardPath
+	if includeDemoted {
+		demotedPeers = expandDemotedContainerPeers(paths, eq, container)
+	}
 	if isInlineSliceExpr {
 		mayAlias = aliases
 	} else {
@@ -1768,11 +1880,13 @@ func expandSliceStorageAliasesCore(
 					}
 					addMayAlias(ba)
 				}
-				for _, ba := range expandDemotedContainerPeers(paths, eq, bgp) {
-					if baid := paths.intern(ba); baid != 0 {
-						seedBases[baid] = true
+				if includeDemoted {
+					for _, ba := range expandDemotedContainerPeers(paths, eq, bgp) {
+						if baid := paths.intern(ba); baid != 0 {
+							seedBases[baid] = true
+						}
+						addMayAlias(ba)
 					}
-					addMayAlias(ba)
 				}
 			}
 		}
@@ -1815,11 +1929,13 @@ func expandSliceStorageAliasesCore(
 					}
 					addMayAlias(ca)
 				}
-				for _, ca := range expandDemotedContainerPeers(paths, eq, cand) {
-					if caid := paths.intern(ca); caid != 0 {
-						seedBases[caid] = true
+				if includeDemoted {
+					for _, ca := range expandDemotedContainerPeers(paths, eq, cand) {
+						if caid := paths.intern(ca); caid != 0 {
+							seedBases[caid] = true
+						}
+						addMayAlias(ca)
 					}
-					addMayAlias(ca)
 				}
 			}
 		}
@@ -2665,7 +2781,7 @@ func killEqPartitionForAssignLHS(
 	info *types.Info,
 	scope *funcScopeInfo,
 	paths *pathTable,
-	lhs ast.Expr,
+	lhs, rhsExpr ast.Expr,
 	eq *eqPartition,
 	sliceBases map[pathID][]pathID,
 ) {
@@ -2673,6 +2789,22 @@ func killEqPartitionForAssignLHS(
 		return
 	}
 	preEq := eq.clone()
+	if selfPath, isSelfAppend := isDirectSelfAppend(info, lhs, rhsExpr); isSelfAppend {
+		recordValueStructDivergenceInPartition(paths, eq, selfPath)
+		writeTargets := expandStorageWriteTargets(paths, preEq, selfPath)
+		var toUnlink []pathID
+		for id := range eq.peers {
+			gp := paths.get(id)
+			if gp.equal(selfPath) || containsGuardPath(writeTargets, gp) ||
+				assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) {
+				toUnlink = append(toUnlink, id)
+			}
+		}
+		for _, id := range toUnlink {
+			unlinkEqPartition(eq, id)
+		}
+		return
+	}
 	var writeTargets []guardPath
 	if lp, st := decomposePath(info, lhs); st == pathOK {
 		recordValueStructDivergenceInPartition(paths, eq, lp)
@@ -3007,9 +3139,15 @@ func joinFacts(paths *pathTable, a, b map[pathID]ptrFacts) map[pathID]ptrFacts {
 	out := make(map[pathID]ptrFacts)
 	aNonNil := func(id pathID) bool { return isProvenNonNil(a[id]) }
 	bNonNil := func(id pathID) bool { return isProvenNonNil(b[id]) }
+	pathOf := func(id pathID) guardPath {
+		if paths == nil {
+			return guardPath{}
+		}
+		return paths.get(id)
+	}
 	for id, pa := range a {
 		pb := b[id]
-		joined := joinPtrFacts(pa, pb)
+		joined := joinPtrFactsForPath(pathOf(id), pa, pb)
 		joined.boolLink = joinTwoBoolGuardLinks(paths, pa.boolLink, pb.boolLink, aNonNil, bNonNil)
 		if !joined.isEmpty() {
 			out[id] = joined
@@ -3019,7 +3157,7 @@ func joinFacts(paths *pathTable, a, b map[pathID]ptrFacts) map[pathID]ptrFacts {
 		if _, seen := a[id]; seen {
 			continue
 		}
-		joined := joinPtrFacts(ptrFacts{}, pb)
+		joined := joinPtrFactsForPath(pathOf(id), ptrFacts{}, pb)
 		joined.boolLink = joinTwoBoolGuardLinks(paths, nil, pb.boolLink, aNonNil, bNonNil)
 		if !joined.isEmpty() {
 			out[id] = joined
@@ -3067,6 +3205,10 @@ func containerAllElemsStateForIndexPath(ctx *fileGuardCtx, target guardPath, fac
 }
 
 func joinPtrFacts(a, b ptrFacts) ptrFacts {
+	return joinPtrFactsForPath(guardPath{}, a, b)
+}
+
+func joinPtrFactsForPath(gp guardPath, a, b ptrFacts) ptrFacts {
 	joinedAllElemsHard := a.allElemsHardNonNil && b.allElemsHardNonNil
 	joinedAllElemsSoft := !joinedAllElemsHard && a.hasAllElemsNonNil() && b.hasAllElemsNonNil()
 	joinedElemsZeroNil := a.elemsZeroNilEvidence || b.elemsZeroNilEvidence
@@ -3085,15 +3227,26 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 			joinedWrittenNilMask = 0
 		}
 	}
+	expandKnownLenMask := func(knownLenPlusOne int) uint64 {
+		if isMapType(gp.typ) {
+			return 0
+		}
+		if n, hasN := constContainerLen(gp, knownLenPlusOne); hasN && n > 0 {
+			if mask, ok := fullConstIndexMask(n); ok {
+				return mask
+			}
+		}
+		return 0
+	}
 	joinedAllNonNil := joinedAllElemsHard || joinedAllElemsSoft
 	aInit := a.initConstIndices
 	bInit := b.initConstIndices
 	if !joinedAllElemsHard {
 		if a.allElemsHardNonNil {
-			aInit = ^uint64(0)
+			aInit |= expandKnownLenMask(a.knownLenPlusOne)
 		}
 		if b.allElemsHardNonNil {
-			bInit = ^uint64(0)
+			bInit |= expandKnownLenMask(b.knownLenPlusOne)
 		}
 	}
 	joinedInitConst := aInit & bInit
@@ -3102,10 +3255,10 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 	bSoft := b.softInitConstIndices | b.initConstIndices
 	if !joinedAllNonNil {
 		if a.hasAllElemsNonNil() {
-			aSoft = ^uint64(0)
+			aSoft |= expandKnownLenMask(a.knownLenPlusOne)
 		}
 		if b.hasAllElemsNonNil() {
-			bSoft = ^uint64(0)
+			bSoft |= expandKnownLenMask(b.knownLenPlusOne)
 		}
 	}
 	joinedSoftInitConst := aSoft & bSoft

@@ -1268,3 +1268,39 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 		}
 	})
 }
+
+func TestGate5AcceptanceThresholdSingleSourceOfTruth(t *testing.T) {
+	wantRate := float64(gate5MinAcceptanceNum) / float64(gate5MinAcceptanceDen)
+	if Gate5MinAcceptanceRate != wantRate {
+		t.Fatalf("Gate5MinAcceptanceRate = %v, want %v (%d/%d)",
+			Gate5MinAcceptanceRate, wantRate, gate5MinAcceptanceNum, gate5MinAcceptanceDen)
+	}
+
+	makeLabels := func(total, accepted int) []AuditLabel {
+		out := make([]AuditLabel, total)
+		for i := range total {
+			if i < accepted {
+				out[i] = AuditAccepted
+			} else {
+				out[i] = AuditKnownLimitation
+			}
+		}
+		return out
+	}
+
+	passExact, err := ComputeGate5Summary(gate5MinAcceptanceDen, 100000, makeLabels(gate5MinAcceptanceDen, gate5MinAcceptanceNum))
+	if err != nil {
+		t.Fatalf("ComputeGate5Summary exact boundary: %v", err)
+	}
+	if !passExact.Gate5Pass {
+		t.Fatalf("exact %d/%d should pass Gate 5a, got %+v", gate5MinAcceptanceNum, gate5MinAcceptanceDen, passExact)
+	}
+
+	failBelow, err := ComputeGate5Summary(gate5MinAcceptanceDen, 100000, makeLabels(gate5MinAcceptanceDen, gate5MinAcceptanceNum-1))
+	if err != nil {
+		t.Fatalf("ComputeGate5Summary below boundary: %v", err)
+	}
+	if failBelow.Gate5Pass {
+		t.Fatalf("%d/%d should fail Gate 5a, got %+v", gate5MinAcceptanceNum-1, gate5MinAcceptanceDen, failBelow)
+	}
+}

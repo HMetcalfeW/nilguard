@@ -21,6 +21,10 @@ func invalidateAssignLHS(
 ) {
 	info := ctx.pkg.TypesInfo
 	lhs = unwrapParens(lhs)
+	if selfPath, ok := isDirectSelfAppend(info, lhs, rhsExpr); ok {
+		invalidateDirectSelfAppendFacts(ctx, facts, lhs, rhsExpr, selfPath, false)
+		return
+	}
 
 	switch l := lhs.(type) {
 	case *ast.Ident:
@@ -75,6 +79,120 @@ func invalidateAssignLHS(
 
 	case *ast.StarExpr:
 		invalidateStarWritePaths(ctx, facts, l, rhsExpr, rhsNonNil, rhsExplicitNil)
+	}
+}
+
+func isDirectSelfAppend(info *types.Info, lhs, rhs ast.Expr) (guardPath, bool) {
+	if info == nil || lhs == nil || rhs == nil || isBlankIdent(unwrapParens(lhs)) {
+		return guardPath{}, false
+	}
+	call, ok := unwrapParens(rhs).(*ast.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return guardPath{}, false
+	}
+	bName, isBuiltin := resolveBuiltinCallName(info, call)
+	if !isBuiltin || bName != "append" {
+		return guardPath{}, false
+	}
+	lhsPath, st := decomposePath(info, lhs)
+	if st != pathOK || !isSliceType(lhsPath.typ) {
+		return guardPath{}, false
+	}
+	argPath, ast := decomposePath(info, call.Args[0])
+	if ast != pathOK || !lhsPath.equal(argPath) {
+		return guardPath{}, false
+	}
+	return lhsPath, true
+}
+
+func lhsOrWriteTargetsInvalidateForAssign(
+	info *types.Info,
+	lhs, rhsExpr ast.Expr,
+	writeTargets []guardPath,
+	gp guardPath,
+) bool {
+	if selfPath, ok := isDirectSelfAppend(info, lhs, rhsExpr); ok {
+		return gp.equal(selfPath) || containsGuardPath(writeTargets, gp)
+	}
+	return lhsInvalidatesPath(info, lhs, gp) || pathInvalidatedByWriteTargets(gp, writeTargets)
+}
+
+func invalidateDirectSelfAppendFacts(
+	ctx *fileGuardCtx,
+	facts map[pathID]ptrFacts,
+	lhs, rhsExpr ast.Expr,
+	selfPath guardPath,
+	preserveDirectContainer bool,
+) {
+	info := ctx.pkg.TypesInfo
+	preEq := eqPartitionFromFacts(facts)
+	preSliceBases := sliceBasesFromFacts(facts)
+	recordValueStructDivergenceInFacts(ctx.paths, facts, selfPath)
+	writeTargets := expandStorageWriteTargets(ctx.paths, preEq, selfPath)
+	call, _ := unwrapParens(rhsExpr).(*ast.CallExpr)
+	allHard, allSoft, hasExplicitNil, hasNilEvidence := classifyAppendArgsInFacts(ctx, facts, call)
+	demoteHeader := func(id pathID, gp guardPath) {
+		unlinkEqAlias(facts, id)
+		pf, exists := facts[id]
+		if !exists && !hasExplicitNil && !hasNilEvidence {
+			return
+		}
+		if n, hasN := constContainerLen(gp, pf.knownLenPlusOne); hasN && n > 0 {
+			if fullMask, mok := fullConstIndexMask(n); mok {
+				if pf.allElemsHardNonNil {
+					pf.initConstIndices |= fullMask
+					pf.softInitConstIndices |= fullMask
+				} else if pf.allElemsSoftNonNil {
+					pf.softInitConstIndices |= fullMask
+				}
+			}
+		}
+		if !allHard {
+			if allSoft && pf.allElemsHardNonNil {
+				pf.allElemsSoftNonNil = true
+			}
+			pf.allElemsHardNonNil = false
+			if !allSoft {
+				pf.allElemsSoftNonNil = false
+			}
+		}
+		if hasExplicitNil || hasNilEvidence {
+			pf.elemsOverflowWrittenNil = true
+			ctx.recordContainerNilWrite(id)
+		}
+		pf.knownLenPlusOne = 0
+		pf.overwrittenConstIndices = 0
+		pf.localFreshContainer = false
+		pf.hasZeroedSpareCap = false
+		pf.foldWrittenNilMaskToOverflow()
+		if pf.isEmpty() {
+			delete(facts, id)
+		} else {
+			facts[id] = pf
+		}
+	}
+
+	var mayHeaders []pathID
+	for id := range facts {
+		gp := ctx.paths.get(id)
+		if gp.equal(selfPath) || containsGuardPath(writeTargets, gp) {
+			continue
+		}
+		if isSliceType(gp.typ) && assignLHSMayInvalidateTargetWithEq(info, ctx.funcScope, ctx.paths, preEq, preSliceBases, lhs, rhsExpr, false, gp) {
+			mayHeaders = append(mayHeaders, id)
+		}
+	}
+	if preserveDirectContainer {
+		for _, wt := range writeTargets {
+			if wid := ctx.paths.intern(wt); wid != 0 && wt.depth <= maxTrackedPathDepth {
+				demoteHeader(wid, wt)
+			}
+		}
+	} else {
+		deleteFact(facts, ctx.paths.intern(selfPath))
+	}
+	for _, id := range mayHeaders {
+		demoteHeader(id, ctx.paths.get(id))
 	}
 }
 
@@ -907,7 +1025,7 @@ func invalidateIndexedSiblingsOpts(
 	isInlineSlice bool,
 	hardKillMayAlias bool,
 ) {
-	invalidateIndexedSiblingsOptsMode(ctx, facts, container, writtenConstKey, hasConstKey, writtenConstIdx, hasConstIdx, rhsHardNonNil, rhsNonNil, rhsExplicitNil, rhsLocalNilEvidence, isInlineSlice, hardKillMayAlias, false)
+	invalidateIndexedSiblingsOptsMode(ctx, facts, container, writtenConstKey, hasConstKey, writtenConstIdx, hasConstIdx, rhsHardNonNil, rhsNonNil, rhsExplicitNil, rhsLocalNilEvidence, isInlineSlice, hardKillMayAlias, false, false)
 }
 
 func invalidateIndexedSiblingsOptsMode(
@@ -925,6 +1043,7 @@ func invalidateIndexedSiblingsOptsMode(
 	isInlineSlice bool,
 	hardKillMayAlias bool,
 	skipContainerFacts bool,
+	isMapClear bool,
 ) {
 	exact, mayAlias := expandSliceStorageAliases(ctx.paths, eqPartitionFromFacts(facts), sliceBasesFromFacts(facts), container, isInlineSlice)
 
@@ -932,7 +1051,7 @@ func invalidateIndexedSiblingsOptsMode(
 	// initConstIndices / softInitConstIndices / overwrittenConstIndices /
 	// elemsWrittenNilMask / elemsOverflowWrittenNil.
 	if !skipContainerFacts && hardKillMayAlias {
-		if !isMapType(container.typ) {
+		if !isMapOrMapParamType(container.typ) {
 			clearContainerAllElemsNonNil(ctx, facts, container)
 			for _, c := range append(exact, mayAlias...) {
 				if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth {
@@ -942,9 +1061,36 @@ func invalidateIndexedSiblingsOptsMode(
 					ctx.recordContainerNilWrite(cid)
 				}
 			}
+		} else if isMapClear {
+			// Policy [R-COPY] clear(map): reset exact & undemoted map aliases to
+			// Empty-init (allElemsHard = true, knownLen = 0, element nil-evidence
+			// cleared, map base non-nil unchanged), leaving may-alias and demoted
+			// maps unchanged.
+			demotedPeers := expandDemotedContainerPeers(ctx.paths, eqPartitionFromFacts(facts), container)
+			severDemotedContainerPeersInFacts(ctx.paths, facts, container, demotedPeers)
+			for _, c := range exact {
+				if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth {
+					cpf := facts[cid]
+					cpf.allElemsHardNonNil = mapHasPtrOrMapElemType(c.typ)
+					cpf.allElemsSoftNonNil = false
+					cpf.knownLenPlusOne = 1
+					cpf.elemsZeroNilEvidence = false
+					cpf.elemsWrittenNilMask = 0
+					cpf.elemsOverflowWrittenNil = false
+					cpf.hasZeroedSpareCap = false
+					cpf.initConstIndices = 0
+					cpf.softInitConstIndices = 0
+					cpf.overwrittenConstIndices = 0
+					if cpf.isEmpty() {
+						delete(facts, cid)
+					} else {
+						facts[cid] = cpf
+					}
+				}
+			}
 		} else {
-			// delete(m, k) / clear(m) remove entries without inserting nil values,
-			// so existing map range elements retain allElems* while knownLen is cleared.
+			// delete(m, k) removes an entry without inserting nil values, so
+			// existing map range elements retain allElems* while knownLen is cleared.
 			for _, c := range append(exact, mayAlias...) {
 				if cid := ctx.paths.intern(c); cid != 0 && c.depth <= maxTrackedPathDepth {
 					if cpf, ok := facts[cid]; ok && cpf.knownLenPlusOne != 0 {
@@ -1713,6 +1859,22 @@ func constraintMatchesType(t types.Type, match func(types.Type) bool) bool {
 	}
 }
 
+func isMapWithPtrOrMapElem(t types.Type) bool {
+	mp, ok := t.Underlying().(*types.Map)
+	return ok && isPtrOrMapType(mp.Elem())
+}
+
+func mapHasPtrOrMapElemType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if isMapWithPtrOrMapElem(t) {
+		return true
+	}
+	tp, ok := types.Unalias(t).(*types.TypeParam)
+	return ok && constraintMatchesType(tp.Constraint(), isMapWithPtrOrMapElem)
+}
+
 func isMapOrMapParamType(t types.Type) bool {
 	if isMapType(t) {
 		return true
@@ -2193,7 +2355,8 @@ func invalidateMapMutationCall(ctx *fileGuardCtx, facts map[pathID]ptrFacts, exp
 		if op == "delete" && len(call.Args) >= 2 {
 			writtenKey, hasConstKey = constantIndexKey(ctx.pkg.TypesInfo, call.Args[1])
 		}
-		invalidateIndexedSiblingsOpts(ctx, facts, container, writtenKey, hasConstKey, -1, false, false, false, true, false, isInlineSlice, true)
+		isMapClear := op == "clear" && isMapOrMapParamType(container.typ)
+		invalidateIndexedSiblingsOptsMode(ctx, facts, container, writtenKey, hasConstKey, -1, false, false, false, true, false, isInlineSlice, true, false, isMapClear)
 		return
 	}
 	applySliceAppendOrCopyCall(ctx, facts, call)
@@ -2453,6 +2616,10 @@ func invalidateMutatedVars(ctx *fileGuardCtx, facts map[pathID]ptrFacts, node as
 						rhsExpr = x.Rhs[i]
 						if isEscapingAssignLHS(l) {
 							invalidateEscapingExprWithMode(rhsExpr, false)
+						}
+						if selfPath, ok := isDirectSelfAppend(info, l, rhsExpr); ok {
+							invalidateDirectSelfAppendFacts(ctx, facts, l, rhsExpr, selfPath, true)
+							continue
 						}
 					}
 					rhsNonNil := rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != ""
@@ -2926,6 +3093,12 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 					if gp, st := resolveGuardPath(info, l); st == pathOK && isCapturedVarForLit(gp.root, lit) {
 						recordWrite(gp, rhsNil, rhsNonNil)
 					}
+					if selfPath, ok := isDirectSelfAppend(info, l, rhsExpr); ok {
+						if isCapturedVarForLit(selfPath.root, lit) {
+							invalidateDirectSelfAppendFacts(ctx, enclosingFacts, l, rhsExpr, selfPath, true)
+						}
+						continue
+					}
 					switch ul := unwrapParens(l).(type) {
 					case *ast.Ident:
 						if ul.Name != "_" {
@@ -2961,7 +3134,7 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 								rhsLocalNilEv = !isProvenNonNil(snap) && snap.localNilEvidence
 							}
 							isAssignOp := x.Tok == token.ASSIGN || x.Tok == token.DEFINE
-							invalidateIndexedSiblingsOptsMode(ctx, enclosingFacts, base, writtenKey, hasConstKey, -1, false, rhsNonNil, rhsNonNil, rhsNil, rhsLocalNilEv, isInlineSlice, false, isAssignOp)
+							invalidateIndexedSiblingsOptsMode(ctx, enclosingFacts, base, writtenKey, hasConstKey, -1, false, rhsNonNil, rhsNonNil, rhsNil, rhsLocalNilEv, isInlineSlice, false, isAssignOp, false)
 							// Policy [R-COPY] trigger (e): record constant-index vs non-constant
 							// element writes inside stored/go closures for deterministic
 							// weak-update-only container updates:

@@ -476,9 +476,17 @@ func cfgNodeWritesPath(info *types.Info, scope *funcScopeInfo, node ast.Node, ta
 		case *ast.FuncLit:
 			return false
 		case *ast.AssignStmt:
-			for _, lhs := range x.Lhs {
+			isDirect := (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs)
+			for i, lhs := range x.Lhs {
+				var rhsExpr ast.Expr
+				if isDirect {
+					rhsExpr = x.Rhs[i]
+					if selfPath, ok := isDirectSelfAppend(info, lhs, rhsExpr); ok && target.hasStrictPrefix(selfPath) {
+						continue
+					}
+				}
 				if lhsInvalidatesPath(info, lhs, target) ||
-					assignLHSMayInvalidateTarget(info, scope, lhs, nil, false, target) {
+					assignLHSMayInvalidateTarget(info, scope, lhs, rhsExpr, false, target) {
 					written = true
 					return false
 				}
@@ -791,6 +799,11 @@ func filterUnreassignedPaths(
 		reassigned := false
 		var origin string
 		for i, l := range lhs {
+			if isDirect {
+				if selfPath, ok := isDirectSelfAppend(info, l, rhs[i]); ok && p.hasStrictPrefix(selfPath) {
+					continue
+				}
+			}
 			if lhsInvalidatesPath(info, l, p) {
 				reassigned = true
 				if isDirect && exprMatchesPath(info, l, p) {
@@ -939,6 +952,11 @@ func stmtReassignsPath(info *types.Info, stmt ast.Stmt, target guardPath) (origi
 	}
 	isDirectAssign := assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE
 	for i, lhs := range assign.Lhs {
+		if isDirectAssign && len(assign.Lhs) == len(assign.Rhs) {
+			if selfPath, ok := isDirectSelfAppend(info, lhs, assign.Rhs[i]); ok && target.hasStrictPrefix(selfPath) {
+				continue
+			}
+		}
 		if lhsInvalidatesPath(info, lhs, target) {
 			if isDirectAssign && exprMatchesPath(info, lhs, target) && len(assign.Lhs) == len(assign.Rhs) {
 				return guaranteedNonNilOrigin(info, assign.Rhs[i]), true
@@ -1346,6 +1364,28 @@ func assignLHSMayInvalidateTargetWithEq(
 	rhsNonNil bool,
 	target guardPath,
 ) bool {
+	if selfPath, ok := isDirectSelfAppend(info, lhs, rhsExpr); ok {
+		if target.hasStrictPrefix(selfPath) {
+			return false
+		}
+		switch ul := unwrapParens(lhs).(type) {
+		case *ast.SelectorExpr:
+			if sel, hasSel := info.Selections[ul]; hasSel && sel.Kind() == types.FieldVal {
+				if fld, isVar := sel.Obj().(*types.Var); isVar {
+					if len(target.segs) > 0 && target.segs[len(target.segs)-1].kind == segField && target.segs[len(target.segs)-1].field == fld {
+						return fieldWriteMayInvalidatePath(info, scope, ul, nil, false, target)
+					}
+					return false
+				}
+			}
+		case *ast.IndexExpr:
+			if isSliceType(target.typ) {
+				return indexWriteMayInvalidatePathWithEq(info, paths, preEq, sliceBases, ul, nil, false, target)
+			}
+			return false
+		}
+		return target.equal(selfPath)
+	}
 	rhsIsNonNil := rhsNonNil || (rhsExpr != nil && guaranteedNonNilOrigin(info, rhsExpr) != "")
 	switch ul := unwrapParens(lhs).(type) {
 	case *ast.SelectorExpr:

@@ -462,9 +462,8 @@ func updateKnownNilPathsForAssignLHSWithEq(
 	}
 	for id := range knownNilPaths {
 		gp := paths.get(id)
-		if lhsInvalidatesPath(info, lhs, gp) ||
-			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) ||
-			pathInvalidatedByWriteTargets(gp, writeTargets) {
+		if lhsOrWriteTargetsInvalidateForAssign(info, lhs, rhsExpr, writeTargets, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) {
 			delete(knownNilPaths, id)
 			continue
 		}
@@ -814,6 +813,7 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 			}
 		}
 
+		_, isSelfAppend := isDirectSelfAppend(info, l, rhs[i])
 		var writeTargets []guardPath
 		if _, isStar := unwrapParens(l).(*ast.StarExpr); !isStar && !isBlankIdent(unwrapParens(l)) {
 			if lp, st := decomposePath(info, l); st == pathOK {
@@ -822,7 +822,11 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 		}
 		for idxWT, wt := range writeTargets {
 			if idxWT > 0 {
-				invalidateSubPaths(ctx, facts, wt, false)
+				if isSelfAppend {
+					deleteFact(facts, ctx.paths.intern(wt))
+				} else {
+					invalidateSubPaths(ctx, facts, wt, false)
+				}
 			}
 			if isPtrOrMapType(wt.typ) && wt.depth <= maxTrackedPathDepth {
 				snap := rhsSnapshots[i]
@@ -895,6 +899,10 @@ func applyAssignFacts(ctx *fileGuardCtx, facts map[pathID]ptrFacts, lhs, rhs []a
 		} else if st := newStructElemType(info, rhs[i]); st != nil {
 			for _, basePath := range structBaseTargets {
 				markZeroStructFieldsNilEvidence(ctx, facts, basePath, st)
+			}
+		} else if arr := newArrayElemType(info, rhs[i]); arr != nil {
+			for _, basePath := range structBaseTargets {
+				markZeroArrayElemsNilEvidence(ctx, facts, basePath, arr)
 			}
 		} else if elemType, ok := makeSliceZeroElemType(info, rhs[i]); ok && typeContainsPtrOrMap(elemType) {
 			for _, basePath := range structBaseTargets {
@@ -1769,6 +1777,27 @@ func evalCompositeElemFact(
 		return ptrFacts{nonNilOrigin: "composite literal element (&...)"}
 	}
 	return evalAssignRHSFact(ctx, preFacts, valExpr)
+}
+
+func newArrayElemType(info *types.Info, expr ast.Expr) *types.Array {
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || !isBuiltinNewCall(info, call) {
+		return nil
+	}
+	tv, ok := info.Types[call.Args[0]]
+	if !ok || !tv.IsType() {
+		return nil
+	}
+	t := info.TypeOf(call)
+	if t == nil {
+		return nil
+	}
+	ptr, ok := t.Underlying().(*types.Pointer)
+	if !ok {
+		return nil
+	}
+	arr, _ := ptr.Elem().Underlying().(*types.Array)
+	return arr
 }
 
 func newStructElemType(info *types.Info, expr ast.Expr) *types.Struct {
@@ -2792,6 +2821,20 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 	if call, ok := e.(*ast.CallExpr); ok {
 		if bName, isBuiltin := resolveBuiltinCallName(env.info, call); isBuiltin {
 			switch bName {
+			case "new":
+				if arr := newArrayElemType(env.info, call); arr != nil && arr.Len() >= 0 {
+					isPtrElem := isPtrOrMapType(arr.Elem())
+					if arr.Len() == 0 {
+						return containerElemsInfo{
+							allElemsHardNonNil: isPtrElem,
+							knownLenPlusOne:    1,
+						}
+					}
+					return containerElemsInfo{
+						elemsZeroNilEvidence: isPtrElem,
+						knownLenPlusOne:      int(arr.Len()) + 1,
+					}
+				}
 			case "make":
 				ct := env.info.TypeOf(call)
 				if ct == nil {

@@ -409,7 +409,7 @@ func boolGuardLinkInvalidatedByAssignLHSWithEq(
 	star, isStar := unwrapParens(lhs).(*ast.StarExpr)
 	for _, id := range link.referencedPaths {
 		gp := paths.get(id)
-		if lhsInvalidatesPath(info, lhs, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) {
+		if lhsOrWriteTargetsInvalidateForAssign(info, lhs, rhsExpr, nil, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) {
 			return true
 		}
 	}
@@ -572,7 +572,7 @@ func killErrLinksForAssignLHSWithEq(
 	star, isStar := unwrapParens(lhs).(*ast.StarExpr)
 	for id, ev := range errLinks {
 		gp := paths.get(id)
-		if lhsInvalidatesPath(info, lhs, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, nil, false, gp) {
+		if lhsOrWriteTargetsInvalidateForAssign(info, lhs, rhsExpr, nil, gp) || assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) {
 			delete(errLinks, id)
 			continue
 		}
@@ -797,9 +797,8 @@ func updateNonNilPathsForAssignLHSWithEq(
 	}
 	for id := range nonNilPaths {
 		gp := paths.get(id)
-		if lhsInvalidatesPath(info, lhs, gp) ||
-			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, rhsNonNil, gp) ||
-			pathInvalidatedByWriteTargets(gp, writeTargets) {
+		if lhsOrWriteTargetsInvalidateForAssign(info, lhs, rhsExpr, writeTargets, gp) ||
+			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, rhsNonNil, gp) {
 			delete(nonNilPaths, id)
 			continue
 		}
@@ -838,7 +837,7 @@ func killAllElemsNonNilForAssignLHSWithEq(
 	paths *pathTable,
 	preEq eqPartition,
 	sliceBases map[pathID][]pathID,
-	lhs ast.Expr,
+	lhs, rhsExpr ast.Expr,
 	writeTargets []guardPath,
 	starBases []guardPath,
 	allElemsNonNil map[pathID]bool,
@@ -846,6 +845,53 @@ func killAllElemsNonNilForAssignLHSWithEq(
 	constInitElems map[pathID]uint64,
 ) {
 	if len(allElemsNonNil) == 0 && len(knownSliceLen) == 0 && len(constInitElems) == 0 {
+		return
+	}
+	if selfPath, isSelfAppend := isDirectSelfAppend(info, lhs, rhsExpr); isSelfAppend {
+		targets := writeTargets
+		if len(targets) == 0 {
+			targets = expandStorageWriteTargets(paths, preEq, selfPath)
+		}
+		for _, wt := range targets {
+			wid := paths.intern(wt)
+			delete(allElemsNonNil, wid)
+			delete(constInitElems, wid)
+			delete(knownSliceLen, wid)
+		}
+		var mayHeaders []pathID
+		for id := range allElemsNonNil {
+			gp := paths.get(id)
+			if !containsGuardPath(targets, gp) && isSliceType(gp.typ) &&
+				assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) {
+				mayHeaders = append(mayHeaders, id)
+			}
+		}
+		for id := range knownSliceLen {
+			gp := paths.get(id)
+			if !containsGuardPath(targets, gp) && isSliceType(gp.typ) &&
+				assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, false, gp) &&
+				!slices.Contains(mayHeaders, id) {
+				mayHeaders = append(mayHeaders, id)
+			}
+		}
+		for _, id := range mayHeaders {
+			gp := paths.get(id)
+			if allElemsNonNil[id] && constInitElems != nil {
+				kl := 0
+				if knownSliceLen != nil {
+					if n, ok := knownSliceLen[id]; ok {
+						kl = n + 1
+					}
+				}
+				if n, hasN := constContainerLen(gp, kl); hasN && n > 0 {
+					if fullMask, mok := fullConstIndexMask(n); mok {
+						constInitElems[id] |= fullMask
+					}
+				}
+			}
+			delete(allElemsNonNil, id)
+			delete(knownSliceLen, id)
+		}
 		return
 	}
 	ul := unwrapParens(lhs)
@@ -1160,7 +1206,7 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 							}
 						}
 					}
-					killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
+					killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
 					bit := uint64(1) << uint(cVal)
 					for _, c := range exact {
 						cid := paths.intern(c)
@@ -1222,7 +1268,7 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 						}
 					}
 				}
-				killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
+				killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
 				if allElemsNonNil != nil {
 					for cid := range savedAll {
 						allElemsNonNil[cid] = true
@@ -1237,7 +1283,7 @@ func updateAllElemsNonNilForAssignLHSWithEq(
 			}
 		}
 	}
-	killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
+	killAllElemsNonNilForAssignLHSWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, writeTargets, starBases, allElemsNonNil, knownSliceLen, constInitElems)
 applyRHSContainer:
 	if lit := extractCompositeLit(info, rhsExpr); lit != nil {
 		var bases []guardPath

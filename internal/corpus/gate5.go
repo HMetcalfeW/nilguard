@@ -25,9 +25,12 @@ const (
 	// docs/policy.md §7.
 	Gate5bSampleSize = 50
 
+	gate5MinAcceptanceNum = 7
+	gate5MinAcceptanceDen = 10
+
 	// Gate5MinAcceptanceRate is the minimum required acceptance rate (70%) for
 	// Gate 5a (docs/policy.md §7).
-	Gate5MinAcceptanceRate = 0.70
+	Gate5MinAcceptanceRate = float64(gate5MinAcceptanceNum) / float64(gate5MinAcceptanceDen)
 
 	// Gate5MaxSuppressionsPerKLOC is the maximum allowed estimated suppression
 	// density (2.0 per KLOC) for Gate 5a (docs/policy.md §7).
@@ -547,9 +550,9 @@ func ComputeGate5Summary(totalFindings int, nonEmptyLOC int, labels []AuditLabel
 			(float64(sampleSize) * float64(nonEmptyLOC))
 	}
 
-	// Exact rational >= 7/10 check avoids binary floating-point rounding drift
-	// on exact 70% ratios such as 203/290.
-	acceptancePass := int64(accepted)*10 >= int64(sampleSize)*7
+	// Exact rational >= gate5MinAcceptanceNum/gate5MinAcceptanceDen check avoids
+	// binary floating-point rounding drift on exact 70% ratios such as 203/290.
+	acceptancePass := int64(accepted)*gate5MinAcceptanceDen >= int64(sampleSize)*gate5MinAcceptanceNum
 	factuallyWrongZero := factuallyWrong == 0
 	gate5Pass := acceptancePass && estSuppressionsPerKLOC <= Gate5MaxSuppressionsPerKLOC
 

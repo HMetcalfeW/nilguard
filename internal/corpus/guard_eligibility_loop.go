@@ -652,7 +652,7 @@ func (d *loopDirtyState) mergeOr(paths *pathTable, other *loopDirtyState) {
 	d.nonNilPaths = intersectNonNilPaths(d.nonNilPaths, other.nonNilPaths)
 	d.indepNonNil = intersectNonNilPaths(d.indepNonNil, other.indepNonNil)
 	d.knownNilPaths = intersectNonNilPaths(d.knownNilPaths, other.knownNilPaths)
-	d.constInitElems = intersectConstInitElems(d.allElemsNonNil, other.allElemsNonNil, d.constInitElems, other.constInitElems)
+	d.constInitElems = intersectConstInitElems(paths, d.allElemsNonNil, other.allElemsNonNil, d.knownSliceLen, other.knownSliceLen, d.constInitElems, other.constInitElems)
 	d.allElemsNonNil = intersectNonNilPaths(d.allElemsNonNil, other.allElemsNonNil)
 	d.localFreshContainer = intersectNonNilPaths(d.localFreshContainer, other.localFreshContainer)
 	d.sliceBases, d.knownSliceLen = joinContainerTrackingMaps(
@@ -1048,6 +1048,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 					})
 				}
 			}
+			_, isSelfAppend := isDirectSelfAppend(info, lhs, rhsExpr)
 			var writeTargets []guardPath
 			var starBases []guardPath
 			if star, isStar := unwrapParens(lhs).(*ast.StarExpr); isStar {
@@ -1059,7 +1060,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 					}
 				}
 			} else if lp, st := decomposePath(info, lhs); st == pathOK {
-				if isTrackedContainerBaseType(lp.typ) {
+				if !isSelfAppend && isTrackedContainerBaseType(lp.typ) {
 					removeSliceBaseInMap(d.sliceBases, sim.c.ctx.paths.intern(lp))
 				}
 				writeTargets = expandStorageWriteTargets(sim.c.ctx.paths, preEq, lp)
@@ -1091,7 +1092,10 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			updateKnownNilPathsForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, rhsNil && !rhsNonNil, writeTargets, starBases, d.knownNilPaths)
 			killBoolNilLinksForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, d.boolNilLinks)
 			killErrLinksForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, d.errLinks)
-			killEqPartitionForAssignLHS(info, scope, sim.c.ctx.paths, lhs, &d.eqAliases, preSliceBases)
+			killEqPartitionForAssignLHS(info, scope, sim.c.ctx.paths, lhs, rhsExpr, &d.eqAliases, preSliceBases)
+			if isSelfAppend {
+				continue
+			}
 			for k, a := range sim.base.aliases {
 				if a.stopped && !a.isLiveStoppedForJoin() {
 					continue
@@ -2257,8 +2261,9 @@ func applyPopulationLoopExitClears(
 	for cid := range candidates {
 		gp := ctx.paths.get(cid)
 		exact, mayAlias := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, gp, false)
+		_, derivedBacking := expandDerivedBackingAliases(ctx.paths, preEq, preSliceBases, gp)
 		allAliases := append(slices.Clone(exact), mayAlias...)
-		if !loopPopulatesContainerOnAllBackEdges(info, exact, allAliases, loopNode, loopLabel) {
+		if !loopPopulatesContainerOnAllBackEdges(info, exact, derivedBacking, allAliases, loopNode, loopLabel) {
 			continue
 		}
 		wroteNilInLoop := false
@@ -2441,9 +2446,56 @@ func (c *popBreakCollector) record(pop bool) {
 	c.allPop = c.allPop && pop
 }
 
+func loopNodeReassignsContainerOrPrefix(info *types.Info, body *ast.BlockStmt, post ast.Stmt, target guardPath) bool {
+	if target.root == nil {
+		return false
+	}
+	reassigned := false
+	scan := func(node ast.Node) {
+		if node == nil || reassigned {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if n == nil || reassigned {
+				return false
+			}
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					if lp, st := decomposePath(info, lhs); st == pathOK && target.hasPrefix(lp) {
+						reassigned = true
+						return false
+					}
+					if lhsInvalidatesPath(info, lhs, target) {
+						reassigned = true
+						return false
+					}
+				}
+			case *ast.IncDecStmt:
+				if lhsInvalidatesPath(info, x.X, target) {
+					reassigned = true
+					return false
+				}
+			case *ast.RangeStmt:
+				for _, l := range []ast.Expr{x.Key, x.Value} {
+					if l != nil && lhsInvalidatesPath(info, l, target) {
+						reassigned = true
+						return false
+					}
+				}
+			}
+			return true
+		})
+	}
+	scan(body)
+	scan(post)
+	return reassigned
+}
+
 func loopPopulatesContainerOnAllBackEdges(
 	info *types.Info,
 	exact []guardPath,
+	derivedBacking []guardPath,
 	allAliases []guardPath,
 	loopNode ast.Node,
 	loopLabel string,
@@ -2459,6 +2511,12 @@ func loopPopulatesContainerOnAllBackEdges(
 	}
 	if body == nil || len(exact) == 0 {
 		return false
+	}
+	indexedTargets := slices.Clone(exact)
+	for _, db := range derivedBacking {
+		if !containsGuardPath(indexedTargets, db) && !loopNodeReassignsContainerOrPrefix(info, body, post, db) {
+			indexedTargets = append(indexedTargets, db)
+		}
 	}
 	validIndexVars := collectLoopPopulationIndexVars(info, loopNode)
 	// Reject if any literal-nil element write or clear(xs) occurs anywhere in
@@ -2550,11 +2608,8 @@ func loopPopulatesContainerOnAllBackEdges(
 				if !isIdx || !isValidLoopPopulationIndexExpr(info, idx.Index, litIndexVars) {
 					continue
 				}
-				baseExpr, isInline := unwrapSliceBaseExpr(info, idx.X)
-				if isInline {
-					continue
-				}
-				if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
+				baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+				if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(indexedTargets, base) {
 					if !isDirect || !isExplicitNilExpr(info, assign.Rhs[i]) {
 						pop = true
 						return false
@@ -2633,7 +2688,7 @@ func loopPopulatesContainerOnAllBackEdges(
 								}
 								if idx, isIdx := recvExpr.(*ast.IndexExpr); isIdx && isValidLoopPopulationIndexExpr(info, idx.Index, validIndexVars) {
 									baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
-									if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
+									if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(indexedTargets, base) {
 										populated = true
 										return false
 									}
@@ -2661,7 +2716,7 @@ func loopPopulatesContainerOnAllBackEdges(
 					if idx, isIdx := unwrapParens(u.X).(*ast.IndexExpr); isIdx {
 						if isValidLoopPopulationIndexExpr(info, idx.Index, validIndexVars) {
 							baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
-							if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
+							if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(indexedTargets, base) {
 								populated = true
 								return false
 							}
@@ -2698,12 +2753,10 @@ func loopPopulatesContainerOnAllBackEdges(
 					continue
 				}
 				if idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr); isIdx && isValidLoopPopulationIndexExpr(info, idx.Index, validIndexVars) {
-					baseExpr, isInline := unwrapSliceBaseExpr(info, idx.X)
-					if !isInline {
-						if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
-							if !isDirect || !isExplicitNilExpr(info, s.Rhs[i]) {
-								pop = true
-							}
+					baseExpr, _ := unwrapSliceBaseExpr(info, idx.X)
+					if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(indexedTargets, base) {
+						if !isDirect || !isExplicitNilExpr(info, s.Rhs[i]) {
+							pop = true
 						}
 					}
 				}

@@ -199,22 +199,42 @@ func intersectKnownSliceLen(a, b map[pathID]int) map[pathID]int {
 	return out
 }
 
-func intersectConstInitElems(aAll, bAll map[pathID]bool, aMask, bMask map[pathID]uint64) map[pathID]uint64 {
+func intersectConstInitElems(
+	paths *pathTable,
+	aAll, bAll map[pathID]bool,
+	aLen, bLen map[pathID]int,
+	aMask, bMask map[pathID]uint64,
+) map[pathID]uint64 {
 	out := make(map[pathID]uint64)
 	if (len(aAll) == 0 && len(aMask) == 0) || (len(bAll) == 0 && len(bMask) == 0) {
 		return out
 	}
-	maskOf := func(all map[pathID]bool, m map[pathID]uint64, id pathID) uint64 {
+	maskOf := func(all map[pathID]bool, knownLen map[pathID]int, m map[pathID]uint64, id pathID) uint64 {
+		mask := m[id]
 		if all[id] {
-			return ^uint64(0)
+			kl := 0
+			if n, ok := knownLen[id]; ok {
+				kl = n + 1
+			}
+			var gp guardPath
+			if paths != nil {
+				gp = paths.get(id)
+			}
+			if !isMapType(gp.typ) {
+				if n, hasN := constContainerLen(gp, kl); hasN && n > 0 {
+					if full, ok := fullConstIndexMask(n); ok {
+						mask |= full
+					}
+				}
+			}
 		}
-		return m[id]
+		return mask
 	}
 	joinID := func(id pathID) uint64 {
 		if aAll[id] && bAll[id] {
 			return aMask[id] & bMask[id]
 		}
-		return maskOf(aAll, aMask, id) & maskOf(bAll, bMask, id)
+		return maskOf(aAll, aLen, aMask, id) & maskOf(bAll, bLen, bMask, id)
 	}
 	for id := range aMask {
 		if joined := joinID(id); joined != 0 {
@@ -247,7 +267,7 @@ func joinPostFlowState(paths *pathTable, a, b *postFlowState) *postFlowState {
 		allElemsNonNil:      intersectNonNilPaths(a.allElemsNonNil, b.allElemsNonNil),
 		localFreshContainer: intersectNonNilPaths(a.localFreshContainer, b.localFreshContainer),
 		knownSliceLen:       joinedKnownLen,
-		constInitElems:      intersectConstInitElems(a.allElemsNonNil, b.allElemsNonNil, a.constInitElems, b.constInitElems),
+		constInitElems:      intersectConstInitElems(paths, a.allElemsNonNil, b.allElemsNonNil, a.knownSliceLen, b.knownSliceLen, a.constInitElems, b.constInitElems),
 		boolNilLinks:        joinBoolNilLinkMaps(paths, a.boolNilLinks, b.boolNilLinks, a.nonNilPaths, b.nonNilPaths),
 		errLinks:            joinErrLinks(a.errLinks, b.errLinks, a.nonNilPaths, b.nonNilPaths),
 		eqAliases:           intersectEqPartitions(a.eqAliases, b.eqAliases),
@@ -2338,24 +2358,27 @@ func (c *postUseCollector) applyPostAssignLHS(
 ) {
 	info := c.ctx.pkg.TypesInfo
 	scope := c.curScope
-	if id, ok := unwrapParens(lhs).(*ast.Ident); ok && id.Name != "_" {
-		if v, isVar := info.ObjectOf(id).(*types.Var); isVar {
-			if isTrackedContainerBaseType(v.Type()) {
-				removeSliceBaseInMap(state.sliceBases, c.ctx.paths.bareVar(v))
-			}
-			for cid := range state.closures {
-				if c.ctx.paths.get(cid).root == v {
-					delete(state.closures, cid)
+	_, isSelfAppend := isDirectSelfAppend(info, lhs, rhsExpr)
+	if !isSelfAppend {
+		if id, ok := unwrapParens(lhs).(*ast.Ident); ok && id.Name != "_" {
+			if v, isVar := info.ObjectOf(id).(*types.Var); isVar {
+				if isTrackedContainerBaseType(v.Type()) {
+					removeSliceBaseInMap(state.sliceBases, c.ctx.paths.bareVar(v))
 				}
-			}
-			for aid := range state.addrAliases {
-				if c.ctx.paths.get(aid).root == v {
-					delete(state.addrAliases, aid)
+				for cid := range state.closures {
+					if c.ctx.paths.get(cid).root == v {
+						delete(state.closures, cid)
+					}
 				}
-			}
-			for sid := range state.sliceBases {
-				if c.ctx.paths.get(sid).root == v {
-					delete(state.sliceBases, sid)
+				for aid := range state.addrAliases {
+					if c.ctx.paths.get(aid).root == v {
+						delete(state.addrAliases, aid)
+					}
+				}
+				for sid := range state.sliceBases {
+					if c.ctx.paths.get(sid).root == v {
+						delete(state.sliceBases, sid)
+					}
 				}
 			}
 		}
@@ -2371,7 +2394,7 @@ func (c *postUseCollector) applyPostAssignLHS(
 			}
 		}
 	} else if lp, st := decomposePath(info, lhs); st == pathOK {
-		if isTrackedContainerBaseType(lp.typ) {
+		if !isSelfAppend && isTrackedContainerBaseType(lp.typ) {
 			removeSliceBaseInMap(state.sliceBases, c.ctx.paths.intern(lp))
 		}
 		writeTargets = expandStorageWriteTargets(c.ctx.paths, preEq, lp)
@@ -2405,7 +2428,10 @@ func (c *postUseCollector) applyPostAssignLHS(
 	updateKnownNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, rhsKnownNil && !rhsProvenNonNil, writeTargets, starBases, state.knownNilPaths)
 	killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, state.boolNilLinks)
 	killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, state.errLinks)
-	killEqPartitionForAssignLHS(info, scope, c.ctx.paths, lhs, &state.eqAliases, preSliceBases)
+	killEqPartitionForAssignLHS(info, scope, c.ctx.paths, lhs, rhsExpr, &state.eqAliases, preSliceBases)
+	if isSelfAppend {
+		return
+	}
 	rhsLit := extractCompositeLit(info, rhsExpr)
 	for i := range state.aliases {
 		a := &state.aliases[i]
@@ -3712,13 +3738,31 @@ func (c *postUseCollector) applyCallInvalidation(
 			delete(state.knownNilPaths, id)
 		}
 	}
-	if _, container, ok := resolveContainerMutationCall(info, call); ok {
-		if !isMapType(container.typ) {
+	if op, container, ok := resolveContainerMutationCall(info, call); ok {
+		if !isMapOrMapParamType(container.typ) {
 			clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, preEq, preSliceBases, container, state.allElemsNonNil, state.constInitElems)
 		} else {
 			exact, mayAlias := expandSliceStorageAliases(c.ctx.paths, preEq, preSliceBases, container, false)
-			for _, ct := range append(exact, mayAlias...) {
-				delete(state.knownSliceLen, c.ctx.paths.intern(ct))
+			if op == "clear" {
+				demotedPeers := expandDemotedContainerPeers(c.ctx.paths, preEq, container)
+				severDemotedContainerPeersInPartition(c.ctx.paths, &state.eqAliases, &state.sliceBases, container, demotedPeers)
+				for _, ct := range exact {
+					cid := c.ctx.paths.intern(ct)
+					if cid == 0 || ct.depth > maxTrackedPathDepth {
+						continue
+					}
+					if mapHasPtrOrMapElemType(ct.typ) && state.allElemsNonNil != nil {
+						state.allElemsNonNil[cid] = true
+					}
+					if state.knownSliceLen != nil {
+						state.knownSliceLen[cid] = 0
+					}
+					delete(state.constInitElems, cid)
+				}
+			} else {
+				for _, ct := range append(exact, mayAlias...) {
+					delete(state.knownSliceLen, c.ctx.paths.intern(ct))
+				}
 			}
 		}
 	}
@@ -4653,10 +4697,10 @@ func (c *postUseCollector) applyRangeHeaderInvalidation(rs *ast.RangeStmt, state
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, rhsNonNil, state.nonNilPaths)
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, rhsNonNil, state.indepNonNil)
 		killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, false, state.knownNilPaths)
-		killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
+		killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
 		killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, state.boolNilLinks)
 		killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, state.errLinks)
-		killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, &state.eqAliases, preSliceBases)
+		killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, nil, &state.eqAliases, preSliceBases)
 		for i := range state.aliases {
 			a := &state.aliases[i]
 			if a.stopped {
@@ -4717,8 +4761,7 @@ func killNonNilPathsForAssignLHSWithEq(
 		if rhsNonNil && (exprMatchesPath(info, lhs, gp) || containsGuardPath(writeTargets, gp)) {
 			continue
 		}
-		if lhsInvalidatesPath(info, lhs, gp) ||
-			pathInvalidatedByWriteTargets(gp, writeTargets) ||
+		if lhsOrWriteTargetsInvalidateForAssign(info, lhs, rhsExpr, writeTargets, gp) ||
 			assignLHSMayInvalidateTargetWithEq(info, scope, paths, preEq, sliceBases, lhs, rhsExpr, rhsNonNil, gp) {
 			delete(nonNilPaths, id)
 		}
@@ -4790,7 +4833,7 @@ func (c *postUseCollector) applyNodeInvalidationToState(
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, isDirect && rhsNonNil, state.nonNilPaths)
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, isDirect && rhsNonNil, state.indepNonNil)
 				killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, false, state.knownNilPaths)
-				killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
+				killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
 				if hasLHSDecomp && (prevAllElems || prevConstMask != 0) {
 					id := c.ctx.paths.intern(lhsDecomp)
 					seededMask := prevConstMask
@@ -4837,7 +4880,7 @@ func (c *postUseCollector) applyNodeInvalidationToState(
 				}
 				killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, state.boolNilLinks)
 				killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, l, rhsExpr, state.errLinks)
-				killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, &state.eqAliases, preSliceBases)
+				killEqPartitionForAssignLHS(info, scope, c.ctx.paths, l, rhsExpr, &state.eqAliases, preSliceBases)
 				if isDirect {
 					if sb := evalSliceBasesForRHS(info, c.ctx.paths, preEq, preSliceBases, rhsExpr); len(sb) > 0 {
 						if lp, st := decomposePath(info, l); st == pathOK {
@@ -4882,10 +4925,10 @@ func (c *postUseCollector) applyNodeInvalidationToState(
 			killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, false, state.nonNilPaths)
 			killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, false, state.indepNonNil)
 			killNonNilPathsForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, false, state.knownNilPaths)
-			killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
+			killAllElemsNonNilForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, nil, nil, state.allElemsNonNil, state.knownSliceLen, state.constInitElems)
 			killBoolNilLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, state.boolNilLinks)
 			killErrLinksForAssignLHSWithEq(info, scope, c.ctx.paths, preEq, preSliceBases, x.X, nil, state.errLinks)
-			killEqPartitionForAssignLHS(info, scope, c.ctx.paths, x.X, &state.eqAliases, preSliceBases)
+			killEqPartitionForAssignLHS(info, scope, c.ctx.paths, x.X, nil, &state.eqAliases, preSliceBases)
 			for k := range state.aliases {
 				a := &state.aliases[k]
 				if a.stopped && !a.isLiveStoppedForJoin() {
@@ -5732,12 +5775,13 @@ func (c *postUseCollector) mergeStateWithSiblingFacts(state *postFlowState, sibl
 		state.nonNilPaths = intersectNonNilPaths(state.nonNilPaths, sfNonNil)
 		state.indepNonNil = intersectNonNilPaths(state.indepNonNil, sfIndep)
 		state.knownNilPaths = intersectNonNilPaths(state.knownNilPaths, sfKnownNil)
-		state.constInitElems = intersectConstInitElems(state.allElemsNonNil, sfAllElems, state.constInitElems, sfConstInit)
+		sfKnownLen := knownSliceLenFromFacts(sf)
+		state.constInitElems = intersectConstInitElems(ctx.paths, state.allElemsNonNil, sfAllElems, state.knownSliceLen, sfKnownLen, state.constInitElems, sfConstInit)
 		state.allElemsNonNil = intersectNonNilPaths(state.allElemsNonNil, sfAllElems)
 		state.localFreshContainer = intersectNonNilPaths(state.localFreshContainer, sfLocalFresh)
 		state.sliceBases, state.knownSliceLen = joinContainerTrackingMaps(
 			state.sliceBases, sliceBasesFromFacts(sf),
-			state.knownSliceLen, knownSliceLenFromFacts(sf),
+			state.knownSliceLen, sfKnownLen,
 		)
 		state.eqAliases = intersectEqPartitions(state.eqAliases, eqPartitionFromFacts(sf))
 	}
