@@ -1916,7 +1916,8 @@ func remapErrorsAsRestores(src map[types.Object]errorsAsRestore, srcTable, dstTa
 }
 
 func isFlowTrackedMutObj(obj types.Object) bool {
-	return obj != nil && isFlowTrackedMutType(obj.Type())
+	v, ok := obj.(*types.Var)
+	return ok && !v.IsField() && isFlowTrackedMutType(v.Type())
 }
 
 func isFlowTrackedMutType(t types.Type) bool {

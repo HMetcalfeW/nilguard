@@ -40,12 +40,14 @@ func isPointerType(t types.Type) bool {
 }
 
 // isPointerIdent reports whether id refers to a pointer-typed variable value
-// according to info. Type names (such as `*SPtr` in `var pp *SPtr`) return false.
+// (excluding struct fields and type names such as `*SPtr` in `var pp *SPtr`)
+// according to info.
 func isPointerIdent(info *types.Info, id *ast.Ident) bool {
 	if info == nil || id == nil {
 		return false
 	}
-	if _, ok := info.ObjectOf(id).(*types.Var); !ok {
+	v, ok := info.ObjectOf(id).(*types.Var)
+	if !ok || v.IsField() {
 		return false
 	}
 	if tv, ok := info.Types[id]; ok && !tv.IsValue() {

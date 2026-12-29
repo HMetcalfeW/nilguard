@@ -1,6 +1,8 @@
 package analyzer
 
 import (
+	"go/ast"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"reflect"
@@ -1988,4 +1990,507 @@ func genericSeqUnescapedLocalControl[Seq ~func(func() bool)](seq Seq, other *S) 
 `,
 	}
 	runFlowPackageBothModes(t, files, "review9")
+}
+
+func TestFlowVacuousBoolLinksAndPtrAssignMonotonicityDeterminism(t *testing.T) {
+	files := map[string]string{
+		"vacuouslinks/vacuouslinks.go": `package vacuouslinks
+
+import "log"
+
+type S struct{ X int }
+
+func open() (*S, error) { return &S{}, nil }
+func lookup() *S        { return nil }
+
+// Loop monotonicity: res starts hard-proven on iter 1, becomes policy-trusted
+// on iter 2; vacuous trueNil[missing] preserves link across the if-c diamond.
+func loopMissingWithDiamondRevokesPolicyTrust(cond func() bool, c bool) {
+	res := &S{}
+	for cond() {
+		missing := res == nil
+		if c {
+			log.Print()
+		}
+		if missing {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+		r, err := open()
+		if err != nil {
+			return
+		}
+		res = r
+	}
+}
+
+// Same loop without the intervening if-c diamond must also report NG004.
+func loopMissingWithoutDiamondRevokesPolicyTrust(cond func() bool) {
+	res := &S{}
+	for cond() {
+		missing := res == nil
+		if missing {
+			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+		}
+		r, err := open()
+		if err != nil {
+			return
+		}
+		res = r
+	}
+}
+
+// True-infeasible vacuous links prune dead branches cleanly.
+func trueInfeasibleHardProvenPrunesDeadBranch(other *S) {
+	p := &S{}
+	missing := p == nil
+	if missing {
+		p = lookup()
+	}
+	_ = p.X
+
+	p2 := &S{}
+	missing2 := p2 == nil
+	if missing2 {
+		_ = other.X
+	}
+}
+
+func trueInfeasibleKnownNilPrunesDeadBranch(other *S) {
+	var p *S
+	ok := p != nil
+	if ok {
+		_ = p.X
+	}
+
+	var p2 *S
+	ok2 := p2 != nil
+	if ok2 {
+		_ = other.X
+	}
+}
+
+// Mirror false-infeasible vacuous links prune dead negated branches cleanly.
+func falseInfeasibleMirrorsPruneDeadBranch(other *S) {
+	p := &S{}
+	ok := p != nil
+	if !ok {
+		p = lookup()
+	}
+	_ = p.X
+
+	p2 := &S{}
+	ok2 := p2 != nil
+	if !ok2 {
+		_ = other.X
+	}
+
+	var p3 *S
+	missing := p3 == nil
+	if !missing {
+		_ = p3.X
+	}
+
+	var p4 *S
+	missing2 := p4 == nil
+	if !missing2 {
+		_ = other.X
+	}
+}
+
+// Loop monotonicity for applyPointerAssign: q := p copies trueNilLinks even
+// when p is hard-proven on iter 1, so the if-c diamond preserves q's link into
+// iter 2 where q is policy-trusted.
+func loopPtrAssignHardSourceMonotonicityWithDiamond(cond func() bool, c bool) {
+	p := &S{}
+	for cond() {
+		missing := p == nil
+		q := p
+		if c {
+			log.Print()
+		}
+		if missing {
+			_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+		}
+		r, err := open()
+		if err != nil {
+			return
+		}
+		p = r
+	}
+}
+
+func loopPtrAssignHardSourceMonotonicityWithoutDiamond(cond func() bool) {
+	p := &S{}
+	for cond() {
+		missing := p == nil
+		q := p
+		if missing {
+			_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+		}
+		r, err := open()
+		if err != nil {
+			return
+		}
+		p = r
+	}
+}
+
+// Loop monotonicity for applyPointerAssign when p starts knownNil on iter 1
+// and becomes unknown on iter 2: q := p preserves vacuous okProven[ok].
+func loopPtrAssignKnownNilMonotonicity(cond func() bool, c bool) {
+	var p *S
+	for cond() {
+		ok := p != nil
+		q := p
+		if c {
+			log.Print()
+		}
+		if ok {
+			_ = q.X
+		}
+		p = lookup()
+	}
+}
+
+// Copying a hard-proven pointer preserves its vacuous nil link on the copy
+// even after the original pointer is overwritten.
+func hardSourceCopyPreservesVacuousNilLinkAfterOriginalMutation() {
+	p := &S{}
+	missing := p == nil
+	q := p
+	p = lookup()
+	if missing {
+		q = lookup()
+	}
+	_ = q.X
+}
+
+// Positive controls: mutating the sole linked pointer kills its vacuous link
+// so the branch is NOT spuriously pruned or promoted.
+func positiveControlsMutationKillsVacuousLinks() {
+	p := &S{}
+	missing := p == nil
+	p = lookup()
+	if missing {
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	}
+
+	var q *S
+	ok := q != nil
+	q = lookup()
+	if ok {
+		_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "vacuouslinks")
+}
+
+func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
+	t.Run("diffBoolOutcomeFacts all reachability cases and monotonicity", func(t *testing.T) {
+		p0, p1, p2 := pathID(0), pathID(1), pathID(2)
+
+		var in flowState
+		in.reachable = true
+		in.setProvenNonNil(p0)
+		in.knownNil.set(p1)
+
+		// Case 1: t reachable, f unreachable -> normal t\in diffs + vacuous false links from t.
+		tOnly := in.clone()
+		tOnly.setProvenNonNil(p2)
+		fUnreach := flowState{}
+		factsT := diffBoolOutcomeFacts(in, tOnly, fUnreach)
+		if !factsT.okProven.has(p2) || !factsT.okNonNil.has(p2) {
+			t.Fatalf("t-only normal diff missing p2: %+v", factsT)
+		}
+		if !factsT.falseProven.has(p1) || !factsT.falseNonNil.has(p1) {
+			t.Fatalf("t-only vacuous falseProven/falseNonNil missing knownNil p1: %+v", factsT)
+		}
+		if !factsT.falseNil.has(p0) || !factsT.falseNil.has(p2) {
+			t.Fatalf("t-only vacuous falseNil missing provenNonNil {p0,p2}: %+v", factsT)
+		}
+
+		// Case 2: t unreachable, f reachable -> normal f\in diffs + vacuous true links from f.
+		fOnly := in.clone()
+		fOnly.knownNil.set(p2)
+		factsF := diffBoolOutcomeFacts(in, flowState{}, fOnly)
+		if !factsF.falseNil.has(p2) {
+			t.Fatalf("f-only normal diff missing p2: %+v", factsF)
+		}
+		if !factsF.okProven.has(p1) || !factsF.okProven.has(p2) || !factsF.okNonNil.has(p1) || !factsF.okNonNil.has(p2) {
+			t.Fatalf("f-only vacuous okProven/okNonNil missing knownNil {p1,p2}: %+v", factsF)
+		}
+		if !factsF.trueNil.has(p0) {
+			t.Fatalf("f-only vacuous trueNil missing provenNonNil p0: %+v", factsF)
+		}
+
+		// Case 3: both unreachable -> empty facts, no panic.
+		factsBothUnreach := diffBoolOutcomeFacts(in, flowState{}, flowState{})
+		if !factsBothUnreach.okNonNil.isEmpty() || !factsBothUnreach.okProven.isEmpty() ||
+			!factsBothUnreach.falseNonNil.isEmpty() || !factsBothUnreach.falseProven.isEmpty() ||
+			!factsBothUnreach.trueNil.isEmpty() || !factsBothUnreach.falseNil.isEmpty() {
+			t.Fatalf("both-unreachable facts should be empty, got %+v", factsBothUnreach)
+		}
+
+		// Case 4: monotonicity of `missing := p == nil` across strong (hardProven) vs weak (Unknown) inputs.
+		pkg := types.NewPackage("p", "p")
+		bObj := types.NewVar(token.NoPos, pkg, "missing", types.Typ[types.Bool])
+
+		strongIn := flowState{reachable: true}
+		strongIn.setProvenNonNil(p0)
+		strongFacts := diffBoolOutcomeFacts(strongIn, flowState{}, strongIn.clone())
+		strongOut := strongIn.clone()
+		strongOut.setProvenOkLinkSet(bObj, strongFacts.okProven)
+		strongOut.setProvenFalseOkLinkSet(bObj, strongFacts.falseProven)
+		strongOut.setTrueNilLinkSet(bObj, strongFacts.trueNil)
+		strongOut.setFalseNilLinkSet(bObj, strongFacts.falseNil)
+
+		weakIn := flowState{reachable: true}
+		weakT := flowState{reachable: true}
+		weakT.knownNil.set(p0)
+		weakF := flowState{reachable: true}
+		weakF.setProvenNonNil(p0)
+		weakFacts := diffBoolOutcomeFacts(weakIn, weakT, weakF)
+		weakOut := meetFlowState(weakT, weakF)
+		weakOut.setProvenOkLinkSet(bObj, weakFacts.okProven)
+		weakOut.setProvenFalseOkLinkSet(bObj, weakFacts.falseProven)
+		weakOut.setTrueNilLinkSet(bObj, weakFacts.trueNil)
+		weakOut.setFalseNilLinkSet(bObj, weakFacts.falseNil)
+
+		if joined := meetFlowState(strongOut, weakOut); !joined.equal(weakOut) {
+			t.Fatalf("diffBoolOutcomeFacts violated monotonicity: meet(strongOut, weakOut) = %+v, want %+v", joined, weakOut)
+		}
+	})
+
+	t.Run("applyPointerAssign hard-source and knownNil monotonicity", func(t *testing.T) {
+		const src = `package ptrassignmono
+
+type S struct{ X int }
+
+func copyPtr(p, q *S, b bool) {
+	q = p
+	_ = q
+	_ = b
+}
+`
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "ptrassignmono.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		info := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Implicits:  make(map[ast.Node]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+			Scopes:     make(map[ast.Node]*types.Scope),
+		}
+		conf := types.Config{}
+		if _, err := conf.Check("ptrassignmono", fset, []*ast.File{file}, info); err != nil {
+			t.Fatalf("typecheck failed: %v", err)
+		}
+		var fn *ast.FuncDecl
+		for _, d := range file.Decls {
+			if fdecl, ok := d.(*ast.FuncDecl); ok && fdecl.Name.Name == "copyPtr" {
+				fn = fdecl
+				break
+			}
+		}
+		assignStmt := fn.Body.List[0].(*ast.AssignStmt)
+		rhs := assignStmt.Rhs[0]
+
+		flow := newFuncFlow(nil, info, DefaultConfig(), nil, nil, false, nil)
+		flow.prescan(fn.Body)
+
+		pObj := info.Defs[fn.Type.Params.List[0].Names[0]]
+		qObj := info.Defs[fn.Type.Params.List[0].Names[1]]
+		bObj := info.Defs[fn.Type.Params.List[1].Names[0]]
+		pPID, okP := flow.paths.lookupVar(pObj)
+		qPID, okQ := flow.paths.lookupVar(qObj)
+		if !okP || !okQ {
+			t.Fatalf("expected p and q interned, got okP=%v okQ=%v", okP, okQ)
+		}
+
+		// Hard-proven source with trueNilLinks[b]={p} vs weaker Unknown source with trueNilLinks[b]={p}.
+		var pSet bitSet
+		pSet.set(pPID)
+		strongIn := flowState{reachable: true}
+		strongIn.setProvenNonNil(pPID)
+		strongIn.setTrueNilLinkSet(bObj, pSet)
+		strongIn.setFalseNilLinkSet(bObj, pSet)
+
+		weakIn := flowState{reachable: true}
+		weakIn.setTrueNilLinkSet(bObj, pSet)
+		weakIn.setFalseNilLinkSet(bObj, pSet)
+
+		for _, hardOnly := range []bool{true, false} {
+			ec := &evalCtx{hardOnly: hardOnly}
+			strongOut := strongIn.clone()
+			weakOut := weakIn.clone()
+			flow.applyPointerAssign(qPID, rhs, strongIn, map[types.Object]bool{qObj: true}, nil, &strongOut, ec)
+			flow.applyPointerAssign(qPID, rhs, weakIn, map[types.Object]bool{qObj: true}, nil, &weakOut, ec)
+
+			if !strongOut.trueNilLinks[bObj].has(qPID) || !strongOut.falseNilLinks[bObj].has(qPID) {
+				t.Fatalf("hardOnly=%v: hard-proven applyPointerAssign dropped nil links on q: %+v", hardOnly, strongOut)
+			}
+			if joined := meetFlowState(strongOut, weakOut); !joined.equal(weakOut) {
+				t.Fatalf("hardOnly=%v: applyPointerAssign violated monotonicity: meet=%+v want=%+v", hardOnly, joined, weakOut)
+			}
+		}
+
+		// KnownNil source with provenOkLinks[b]={p} vs weaker Unknown source with provenOkLinks[b]={p}.
+		knIn := flowState{reachable: true}
+		knIn.knownNil.set(pPID)
+		knIn.setProvenOkLinkSet(bObj, pSet)
+		knIn.setOkLinkSet(bObj, pSet)
+
+		unkOkIn := flowState{reachable: true}
+		unkOkIn.setProvenOkLinkSet(bObj, pSet)
+		unkOkIn.setOkLinkSet(bObj, pSet)
+
+		ec := &evalCtx{hardOnly: false}
+		knOut := knIn.clone()
+		unkOkOut := unkOkIn.clone()
+		flow.applyPointerAssign(qPID, rhs, knIn, map[types.Object]bool{qObj: true}, nil, &knOut, ec)
+		flow.applyPointerAssign(qPID, rhs, unkOkIn, map[types.Object]bool{qObj: true}, nil, &unkOkOut, ec)
+		if !knOut.provenOkLinks[bObj].has(qPID) || !knOut.okLinks[bObj].has(qPID) {
+			t.Fatalf("knownNil applyPointerAssign dropped ok links on q: %+v", knOut)
+		}
+		if joined := meetFlowState(knOut, unkOkOut); !joined.equal(unkOkOut) {
+			t.Fatalf("knownNil applyPointerAssign violated monotonicity: meet=%+v want=%+v", joined, unkOkOut)
+		}
+	})
+
+	t.Run("prescan and collectFuncLitTree skip struct fields", func(t *testing.T) {
+		const src = `package fieldtest
+
+type Elem struct{ V int }
+
+type Big struct {
+	F1  *Elem
+	F2  *Elem
+	F3  *Elem
+	F4  *Elem
+	F5  *Elem
+	F6  *Elem
+	F7  *Elem
+	F8  *Elem
+	F9  *Elem
+	F10 *Elem
+	F11 *Elem
+	F12 *Elem
+	Flag bool
+}
+
+func useManyFields(s *Big, p *Elem) {
+	type LocalStruct struct {
+		L1 *Elem
+		L2 *Elem
+	}
+	b := Big{
+		F1: p, F2: p, F3: p, F4: p,
+		F5: p, F6: p, F7: p, F8: p,
+		F9: p, F10: p, F11: p, F12: p,
+	}
+	_ = LocalStruct{L1: p, L2: s.F1}
+	_, _, _, _, _, _ = s.F1, s.F2, s.F3, s.F4, s.F5, s.F6
+	_, _, _, _, _, _ = b.F7, b.F8, b.F9, b.F10, b.F11, b.F12
+	_ = b.Flag
+	func() {
+		q := s.F1
+		_ = q
+		_ = Big{F1: p, F2: s.F2, F3: s.F3}
+		_ = s.F4
+		_ = s.Flag
+	}()
+	switch s.F1 {
+	case nil:
+	}
+}
+`
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "fieldtest.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		info := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Implicits:  make(map[ast.Node]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+			Scopes:     make(map[ast.Node]*types.Scope),
+		}
+		conf := types.Config{}
+		if _, err := conf.Check("fieldtest", fset, []*ast.File{file}, info); err != nil {
+			t.Fatalf("typecheck failed: %v", err)
+		}
+
+		var targetFn *ast.FuncDecl
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "useManyFields" {
+				targetFn = fn
+				break
+			}
+		}
+		if targetFn == nil {
+			t.Fatal("useManyFields not found")
+		}
+
+		flow := newFuncFlow(nil, info, DefaultConfig(), nil, nil, false, nil)
+		flow.prescan(targetFn.Body)
+
+		// Only the actual pointer variables `s` and `p` (outer scope) should be
+		// interned in flow.paths; none of F1..F12, L1..L2, or closure-local q!
+		if got := len(flow.paths.objs); got != 2 {
+			names := make([]string, 0, got)
+			for _, obj := range flow.paths.objs {
+				names = append(names, obj.Name())
+			}
+			t.Fatalf("len(flow.paths.objs) = %d (%v), want 2 ([s p])", got, names)
+		}
+		seen := make(map[string]bool, len(flow.paths.objs))
+		for _, obj := range flow.paths.objs {
+			v, ok := obj.(*types.Var)
+			if !ok {
+				t.Fatalf("interned non-var object %T (%v)", obj, obj)
+			}
+			if v.IsField() {
+				t.Fatalf("struct field %q was unexpectedly interned into flow.paths", v.Name())
+			}
+			seen[v.Name()] = true
+		}
+		if !seen["s"] || !seen["p"] {
+			t.Fatalf("flow.paths missing expected pointer vars s/p: %v", seen)
+		}
+		for obj := range flow.usedVars {
+			if v, ok := obj.(*types.Var); ok && v.IsField() {
+				t.Fatalf("struct field %q was unexpectedly added to flow.usedVars", v.Name())
+			}
+		}
+
+		// Verify isPointerIdent and isFlowTrackedMutObj directly reject struct fields.
+		checkedFieldIdents := 0
+		ast.Inspect(targetFn.Body, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if v, ok := info.ObjectOf(id).(*types.Var); ok && v.IsField() {
+				checkedFieldIdents++
+				if isPointerIdent(info, id) {
+					t.Errorf("isPointerIdent returned true for struct field %q", id.Name)
+				}
+				if isFlowTrackedMutObj(v) {
+					t.Errorf("isFlowTrackedMutObj returned true for struct field %q", v.Name())
+				}
+			}
+			return true
+		})
+		if checkedFieldIdents < 20 {
+			t.Fatalf("expected >=20 struct field idents checked, got %d", checkedFieldIdents)
+		}
+	})
 }

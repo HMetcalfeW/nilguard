@@ -121,7 +121,7 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 					tree.rootLocalDef[defObj] = true
 					subDefs[defObj] = true
 				}
-				if useVar, ok := f.info.Uses[x].(*types.Var); ok {
+				if useVar, ok := f.info.Uses[x].(*types.Var); ok && !useVar.IsField() {
 					f.usedVars[useVar] = true
 				}
 				if inSyncIIFE && isPointerIdent(f.info, x) && !f.isCgoSynthetic(x) {

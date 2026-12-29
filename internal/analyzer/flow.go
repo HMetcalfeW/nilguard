@@ -1871,6 +1871,13 @@ func diffBoolOutcomeFacts(in, t, fState flowState) boolOutcomeFacts {
 		out.okProven.andNot(in.provenNonNil())
 		out.trueNil = t.knownNil.clone()
 		out.trueNil.andNot(in.knownNil)
+
+		// False outcome is infeasible: record vacuous links from the surviving
+		// true state so Phase 1a/1b stay monotone when a stronger input prunes
+		// the false branch and later checks on !b prune the dead branch.
+		out.falseNonNil = t.knownNil.clone()
+		out.falseProven = t.knownNil.clone()
+		out.falseNil = tProven.clone()
 	case fState.reachable:
 		out.falseNonNil = fState.nonNil.clone()
 		out.falseNonNil.andNot(in.nonNil)
@@ -1878,6 +1885,13 @@ func diffBoolOutcomeFacts(in, t, fState flowState) boolOutcomeFacts {
 		out.falseProven.andNot(in.provenNonNil())
 		out.falseNil = fState.knownNil.clone()
 		out.falseNil.andNot(in.knownNil)
+
+		// True outcome is infeasible: record vacuous links from the surviving
+		// false state so Phase 1a/1b stay monotone when a stronger input prunes
+		// the true branch and later checks on b prune the dead branch.
+		out.okNonNil = fState.knownNil.clone()
+		out.okProven = fState.knownNil.clone()
+		out.trueNil = fProven.clone()
 	}
 	return out
 }
@@ -1944,19 +1958,18 @@ func (f *funcFlow) applyPointerAssign(lhsPID pathID, rhs ast.Expr, in flowState,
 	if !ok {
 		return
 	}
+	hardOnly := ec != nil && ec.hardOnly
 	if in.isHardProvenNonNil(srcPID) {
 		out.setProvenNonNil(lhsPID)
-		return
-	}
-	if !ec.hardOnly && in.nonNil.has(srcPID) {
+	} else if !hardOnly && in.nonNil.has(srcPID) {
 		out.setPolicyTrustedNonNil(lhsPID)
 	} else if in.knownNil.has(srcPID) {
 		out.knownNil.set(lhsPID)
 	}
-	if !ec.hardOnly && in.postReportNonNil.has(srcPID) {
+	if !hardOnly && in.postReportNonNil.has(srcPID) {
 		out.postReportNonNil.set(lhsPID)
 	}
-	if !ec.hardOnly {
+	if !hardOnly {
 		copyLinksForVar(in.errLinks, &out.errLinks, srcPID, lhsPID, lhsKilled, allEffects)
 		copyLinksForVar(in.okLinks, &out.okLinks, srcPID, lhsPID, lhsKilled, allEffects)
 		copyLinksForVar(in.falseOkLinks, &out.falseOkLinks, srcPID, lhsPID, lhsKilled, allEffects)

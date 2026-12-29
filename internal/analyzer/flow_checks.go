@@ -109,7 +109,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			if defObj := f.info.Defs[x]; defObj != nil {
 				f.localDefs[defObj] = true
 			}
-			if v, ok := f.info.Uses[x].(*types.Var); ok {
+			if v, ok := f.info.Uses[x].(*types.Var); ok && !v.IsField() {
 				f.usedVars[v] = true
 			}
 			if isPointerIdent(f.info, x) && !f.isCgoSynthetic(x) {
@@ -578,7 +578,7 @@ func (f *funcFlow) collectReferencedVars(expr ast.Expr) map[types.Object]bool {
 				return false
 			}
 		case *ast.Ident:
-			if v, ok := f.info.ObjectOf(x).(*types.Var); ok {
+			if v, ok := f.info.ObjectOf(x).(*types.Var); ok && !v.IsField() {
 				if vars == nil {
 					vars = make(map[types.Object]bool)
 				}
