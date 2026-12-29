@@ -1278,7 +1278,7 @@ func recordLitAliasesAndUnsafeFallback(b []byte, n int) {
 	}
 	var addr uintptr
 	clearUnsafe := func() {
-		*(*(*Config))(unsafe.Pointer(addr)) = nil
+		*(*(*Config))(unsafe.Pointer(addr)) = nil //nolint:nilguard
 	}
 	clearUnsafe()
 	_ = a6.Name // want "pointer \"a6\" has a nil check that may not cover this use"

@@ -559,7 +559,7 @@ func f218And219Bad(o, o2, o3 *Outer, vo ValOuter, ip *Inner, arrPtr *[2]int, ab 
 
 // --- F2-20, F2-21, F2-22: Non-IIFE closure failures & named-result defer bugs ---
 
-func f220And222ClosuresBad(req *Req, m map[string]*Item, k string, n int) {
+func f220And222ClosuresBad(req, req2 *Req, m map[string]*Item, k string, n int) {
 	// Post-creation literal-nil write disqualifies inheritance.
 	c := &Conn{}
 	go func() {
@@ -601,8 +601,7 @@ func f220And222ClosuresBad(req *Req, m map[string]*Item, k string, n int) {
 	_ = err
 
 	// Dropped compound copy-alias inside non-IIFE closure (separate req2 so req.User check above doesn't turn it into NG004).
-	if req != nil {
-		req2 := &Req{}
+	if req2 != nil {
 		u := req2.User
 		go func() {
 			if u == nil {

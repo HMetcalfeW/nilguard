@@ -125,82 +125,110 @@ func remapAliasMap(src aliasMap, srcTable, dstTable *pathTable, skipObjs map[typ
 	return out
 }
 
-// addAlias records dst == src with status mask and closes transitively over
-// src's existing alias neighborhood.
-func (s *flowState) addAlias(dst, src pathID, mask linkDemoteMask) {
+func composeAliasMask(m1, m2 linkDemoteMask) linkDemoteMask {
+	return (m1 & m2 & linkU) | ((m1 | m2) & (linkT | linkNT))
+}
+
+func addAliasInMap(m *aliasMap, dst, src pathID, mask linkDemoteMask) {
 	if dst == src || mask == 0 {
 		return
 	}
-	if s.aliases == nil {
-		s.aliases = make(aliasMap)
+	if *m == nil {
+		*m = make(aliasMap)
 	}
-	// Collect src's existing neighbors before mutating s.aliases.
 	type neighbor struct {
 		id   pathID
 		mask linkDemoteMask
 	}
-	var neighbors []neighbor
-	for pair, existing := range s.aliases {
+	var srcNeighbors, dstNeighbors []neighbor
+	for pair, existing := range *m {
+		if existing == 0 {
+			continue
+		}
 		if pair.a == src && pair.b != dst {
-			neighbors = append(neighbors, neighbor{id: pair.b, mask: existing})
+			srcNeighbors = append(srcNeighbors, neighbor{id: pair.b, mask: existing})
 		} else if pair.b == src && pair.a != dst {
-			neighbors = append(neighbors, neighbor{id: pair.a, mask: existing})
+			srcNeighbors = append(srcNeighbors, neighbor{id: pair.a, mask: existing})
+		}
+		if pair.a == dst && pair.b != src {
+			dstNeighbors = append(dstNeighbors, neighbor{id: pair.b, mask: existing})
+		} else if pair.b == dst && pair.a != src {
+			dstNeighbors = append(dstNeighbors, neighbor{id: pair.a, mask: existing})
 		}
 	}
-	s.aliases[makeAliasPair(dst, src)] = mask
-	for _, n := range neighbors {
-		combined := mask | n.mask
-		if (mask.isDemoted() || n.mask.isDemoted()) && combined == (linkU|linkT) {
-			combined = linkT
-		} else if (mask.isDemoted() || n.mask.isDemoted()) && combined == (linkU|linkNT) {
-			combined = linkNT
-		} else if mask.isDemoted() || n.mask.isDemoted() {
-			combined &^= linkU
+	directPair := makeAliasPair(dst, src)
+	if cur, exists := (*m)[directPair]; exists {
+		(*m)[directPair] = cur | mask
+	} else {
+		(*m)[directPair] = mask
+	}
+	mergeEdge := func(x, y pathID, comb linkDemoteMask) {
+		if x == y || comb == 0 {
+			return
 		}
-		p := makeAliasPair(dst, n.id)
-		if cur, exists := s.aliases[p]; exists {
-			s.aliases[p] = cur | combined
+		p := makeAliasPair(x, y)
+		if cur, exists := (*m)[p]; exists {
+			(*m)[p] = cur | comb
 		} else {
-			s.aliases[p] = combined
+			(*m)[p] = comb
+		}
+	}
+	for _, sn := range srcNeighbors {
+		mergeEdge(dst, sn.id, composeAliasMask(mask, sn.mask))
+	}
+	for _, dn := range dstNeighbors {
+		mergeEdge(dn.id, src, composeAliasMask(dn.mask, mask))
+	}
+	for _, dn := range dstNeighbors {
+		mid := composeAliasMask(dn.mask, mask)
+		for _, sn := range srcNeighbors {
+			if dn.id != sn.id {
+				mergeEdge(dn.id, sn.id, composeAliasMask(mid, sn.mask))
+			}
 		}
 	}
 }
 
-// removeAliases removes every alias pair involving any pathID in pids.
-func (s *flowState) removeAliases(pids bitSet) {
-	if len(s.aliases) == 0 || pids.isEmpty() {
+func removeAliasesInMap(m *aliasMap, pids bitSet) {
+	if len(*m) == 0 || pids.isEmpty() {
 		return
 	}
-	for pair := range s.aliases {
+	for pair := range *m {
 		if pids.has(pair.a) || pids.has(pair.b) {
-			delete(s.aliases, pair)
+			delete(*m, pair)
 		}
 	}
-	if len(s.aliases) == 0 {
-		s.aliases = nil
+	if len(*m) == 0 {
+		*m = nil
 	}
 }
 
-// demoteAliases transitions any live alias touching targets to include
-// demoteBit (linkT or linkNT), stripping pure-linkU status.
-func (s *flowState) demoteAliases(targets bitSet, demoteBit linkDemoteMask) {
-	if len(s.aliases) == 0 || targets.isEmpty() || demoteBit == 0 {
+func demoteAliasesInMap(m *aliasMap, targets bitSet, demoteBit linkDemoteMask) {
+	if len(*m) == 0 || targets.isEmpty() || demoteBit == 0 {
 		return
 	}
-	for pair, mask := range s.aliases {
-		if targets.has(pair.a) || targets.has(pair.b) {
-			s.aliases[pair] = (mask &^ linkU) | demoteBit
+	for pair, mask := range *m {
+		if !targets.has(pair.a) && !targets.has(pair.b) {
+			continue
+		}
+		switch demoteBit {
+		case linkT:
+			(*m)[pair] = linkT
+		case linkNT:
+			if mask&linkU != 0 {
+				(*m)[pair] = (mask &^ linkU) | linkNT
+			}
+		default:
+			(*m)[pair] = (mask &^ linkU) | demoteBit
 		}
 	}
 }
 
-// forEachAlias calls fn for every pathID aliased to pid along with its
-// {U, T, NT} demotion mask.
-func (s *flowState) forEachAlias(pid pathID, fn func(other pathID, mask linkDemoteMask)) {
-	if len(s.aliases) == 0 {
+func forEachAliasInMap(m aliasMap, pid pathID, fn func(other pathID, mask linkDemoteMask)) {
+	if len(m) == 0 {
 		return
 	}
-	for pair, mask := range s.aliases {
+	for pair, mask := range m {
 		if pair.a == pid {
 			fn(pair.b, mask)
 		} else if pair.b == pid {
@@ -209,18 +237,137 @@ func (s *flowState) forEachAlias(pid pathID, fn func(other pathID, mask linkDemo
 	}
 }
 
+// addAlias records dst == src with status mask and closes transitively and
+// monotonically over BOTH dst's and src's existing alias neighborhoods.
+func (s *flowState) addAlias(dst, src pathID, mask linkDemoteMask) {
+	addAliasInMap(&s.aliases, dst, src, mask)
+}
+
+// removeAliases removes every alias pair involving any pathID in pids.
+func (s *flowState) removeAliases(pids bitSet) {
+	removeAliasesInMap(&s.aliases, pids)
+}
+
+// demoteAliases transitions any live alias touching targets per [R-COND]:
+//   - linkT: sets mask = linkT;
+//   - linkNT: transitions linkU -> linkNT only when linkU is present.
+func (s *flowState) demoteAliases(targets bitSet, demoteBit linkDemoteMask) {
+	demoteAliasesInMap(&s.aliases, targets, demoteBit)
+}
+
+// forEachAlias calls fn for every pathID directly aliased to pid along with its
+// {U, T, NT} demotion mask.
+func (s *flowState) forEachAlias(pid pathID, fn func(other pathID, mask linkDemoteMask)) {
+	forEachAliasInMap(s.aliases, pid, fn)
+}
+
+// forEachEffectivePathAlias visits every pathID aliased to pid either directly
+// in s.aliases OR through an aliased strict prefix `a.<suffix> <-> b.<suffix>`
+// (via pointer/map aliases in s.aliases or slice-header aliases in s.sliceAliases).
+func (f *funcFlow) forEachEffectivePathAlias(s flowState, pid pathID, fn func(other pathID, mask linkDemoteMask)) {
+	if f == nil {
+		s.forEachAlias(pid, fn)
+		return
+	}
+	if len(s.aliases) == 0 && len(s.sliceAliases) == 0 {
+		return
+	}
+	var order []pathID
+	var masks map[pathID]linkDemoteMask
+	record := func(other pathID, mask linkDemoteMask) {
+		if other == pid || mask == 0 {
+			return
+		}
+		if masks == nil {
+			masks = make(map[pathID]linkDemoteMask)
+		}
+		if cur, seen := masks[other]; seen {
+			// If both a direct alias and a prefix alias exist, prefer undemoted if
+			// either is pure linkU, else combine demotion bits.
+			if cur == linkU || mask == linkU {
+				masks[other] = linkU
+			} else {
+				masks[other] = cur & mask
+				if masks[other] == 0 {
+					masks[other] = cur | mask
+				}
+			}
+			return
+		}
+		order = append(order, other)
+		masks[other] = mask
+	}
+
+	s.forEachAlias(pid, record)
+
+	p := f.paths.pathOf(pid)
+	if p.root != nil && len(p.segs) > 0 {
+		if len(s.aliases) > 0 {
+			for _, pref := range p.strictTrackedPrefixes() {
+				if !pref.isPtr && !pref.isMap {
+					continue
+				}
+				prefPID, ok := f.paths.lookupPath(pref)
+				if !ok {
+					continue
+				}
+				startSeg := len(pref.segs)
+				s.forEachAlias(prefPID, func(aliasBasePID pathID, mask linkDemoteMask) {
+					aliasBase := f.paths.pathOf(aliasBasePID)
+					if aliasBase.root == nil {
+						return
+					}
+					if rebased, okR := aliasBase.appendSuffix(p, startSeg); okR {
+						if otherPID, okO := f.paths.lookupPath(rebased); okO {
+							record(otherPID, mask)
+						}
+					}
+				})
+			}
+		}
+		if len(s.sliceAliases) > 0 {
+			for k := range len(p.segs) {
+				if p.segs[k].kind == pathSegField || p.segs[k].isMapIndex {
+					continue
+				}
+				pref := p.prefixAt(k)
+				if !isSliceType(pref.typ) {
+					continue
+				}
+				prefCID, okC := f.containers.lookup(pref)
+				if !okC {
+					continue
+				}
+				forEachAliasInMap(s.sliceAliases, prefCID, func(otherCID pathID, mask linkDemoteMask) {
+					otherSlice := f.containers.pathOf(otherCID)
+					if rebased, okR := otherSlice.appendSuffix(p, k); okR {
+						if otherPID, okO := f.paths.lookupPath(rebased); okO {
+							record(otherPID, mask)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	for _, other := range order {
+		fn(other, masks[other])
+	}
+}
+
 // propagateProvenNonNil sets hardProvenNonNil on pid and all undemoted live
-// aliases, and (in Phase 1b) sets policyTrusted soft non-nil on demoted live
-// aliases while respecting frozen knownNil dominance.
-func (s *flowState) propagateProvenNonNil(pid pathID, hardOnly bool) {
-	if !s.reachable {
+// aliases (including prefix extensions), and (in Phase 1b) sets policyTrusted
+// soft non-nil on demoted live aliases while respecting frozen knownNil dominance.
+func (f *funcFlow) propagateProvenNonNil(s *flowState, pid pathID, hardOnly bool) {
+	if s == nil || !s.reachable {
 		return
 	}
 	s.setProvenNonNil(pid)
-	if len(s.aliases) == 0 {
-		return
-	}
-	s.forEachAlias(pid, func(other pathID, mask linkDemoteMask) {
+	snap := *s
+	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
+		if !s.reachable {
+			return
+		}
 		if mask.isUndemoted() {
 			if s.knownNil.has(other) {
 				*s = flowState{}
@@ -235,17 +382,15 @@ func (s *flowState) propagateProvenNonNil(pid pathID, hardOnly bool) {
 
 // propagatePolicyTrusted sets policyTrusted on pid and all live aliases
 // (undemoted or demoted) where !knownNil holds.
-func (s *flowState) propagatePolicyTrusted(pid pathID) {
-	if !s.reachable {
+func (f *funcFlow) propagatePolicyTrusted(s *flowState, pid pathID) {
+	if s == nil || !s.reachable {
 		return
 	}
 	if !s.knownNil.has(pid) {
 		s.setPolicyTrustedNonNil(pid)
 	}
-	if len(s.aliases) == 0 {
-		return
-	}
-	s.forEachAlias(pid, func(other pathID, _ linkDemoteMask) {
+	snap := *s
+	f.forEachEffectivePathAlias(snap, pid, func(other pathID, _ linkDemoteMask) {
 		if !s.knownNil.has(other) {
 			s.setPolicyTrustedNonNil(other)
 		}
@@ -253,20 +398,40 @@ func (s *flowState) propagatePolicyTrusted(pid pathID) {
 }
 
 // propagateKnownNil marks pid and all undemoted live aliases as knownNil
-// (pruning the branch if any is hardProvenNonNil), and revokes policyTrusted
-// on demoted live aliases without setting knownNil or pruning.
-func (s *flowState) propagateKnownNil(pid pathID, hardOnly, suppressPrior bool) {
-	if !s.reachable {
+// (pruning the branch if any is hardProvenNonNil), revokes policyTrusted
+// on demoted live aliases without setting knownNil or pruning, and revokes
+// optimistic container allElemsSoft/softInitConst on every visited slice/array
+// element path (both undemoted and demoted).
+func (f *funcFlow) propagateKnownNil(s *flowState, pid pathID, hardOnly, suppressPrior bool) {
+	if s == nil || !s.reachable {
 		return
+	}
+	if f != nil {
+		p := f.paths.pathOf(pid)
+		if elemHard, _ := f.containerProvesElemNonNil(p, *s, hardOnly); elemHard {
+			*s = flowState{}
+			return
+		}
 	}
 	if s.isHardProvenNonNil(pid) {
 		*s = flowState{}
 		return
 	}
+	snap := *s
 	contradicted := false
-	s.forEachAlias(pid, func(other pathID, mask linkDemoteMask) {
-		if mask.isUndemoted() && s.isHardProvenNonNil(other) {
+	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
+		if !mask.isUndemoted() {
+			return
+		}
+		if s.isHardProvenNonNil(other) {
 			contradicted = true
+			return
+		}
+		if f != nil {
+			op := f.paths.pathOf(other)
+			if elemHard, _ := f.containerProvesElemNonNil(op, *s, hardOnly); elemHard {
+				contradicted = true
+			}
 		}
 	})
 	if contradicted {
@@ -277,7 +442,13 @@ func (s *flowState) propagateKnownNil(pid pathID, hardOnly, suppressPrior bool) 
 		s.priorNilCheck.set(pid)
 	}
 	s.revokeAndMarkKnownNil(pid)
-	s.forEachAlias(pid, func(other pathID, mask linkDemoteMask) {
+	if f != nil && !hardOnly {
+		f.revokeContainerSoftElemOnNilCheck(f.paths.pathOf(pid), s)
+	}
+	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
+		if !s.reachable {
+			return
+		}
 		if !hardOnly && !suppressPrior {
 			s.transferredPriorCheck.set(other)
 		}
@@ -285,23 +456,54 @@ func (s *flowState) propagateKnownNil(pid pathID, hardOnly, suppressPrior bool) 
 			s.revokeAndMarkKnownNil(other)
 		} else if !hardOnly {
 			// Demoted link: revoke optimistic non-nil without setting knownNil.
-			if s.policyTrusted.has(other) {
-				s.nonNil.clear(other)
-				s.policyTrusted.clear(other)
-			}
+			s.revokePolicyTrusted(other)
 			s.postReportNonNil.clear(other)
+		}
+		if f != nil && !hardOnly {
+			f.revokeContainerSoftElemOnNilCheck(f.paths.pathOf(other), s)
 		}
 	})
 }
 
-// propagatePostReport sets postReportNonNil on pid and all undemoted live
-// aliases per [R-EMIT].
-func (s *flowState) propagatePostReport(pid pathID) {
-	s.postReportNonNil.set(pid)
-	if len(s.aliases) == 0 {
+// applyDemotedNilLinks applies soft revocation for demoted bool-stored nil-check
+// links (e.g. `missing := s.conn == nil; s.mu.Lock(); if missing { ... }`) without
+// setting knownNil or pruning.
+func (f *funcFlow) applyDemotedNilLinks(s *flowState, links map[types.Object]bitSet, obj types.Object, suppressPrior bool) {
+	if s == nil || !s.reachable || len(links) == 0 {
 		return
 	}
-	s.forEachAlias(pid, func(other pathID, mask linkDemoteMask) {
+	bs, ok := links[obj]
+	if !ok || bs.isEmpty() {
+		return
+	}
+	revokeTarget := func(targetPID pathID) {
+		s.revokePolicyTrusted(targetPID)
+		s.postReportNonNil.clear(targetPID)
+		if !suppressPrior {
+			s.transferredPriorCheck.set(targetPID)
+		}
+		if f != nil {
+			f.revokeContainerSoftElemOnNilCheck(f.paths.pathOf(targetPID), s)
+		}
+	}
+	snap := *s
+	bs.forEach(func(pid pathID) {
+		revokeTarget(pid)
+		f.forEachEffectivePathAlias(snap, pid, func(other pathID, _ linkDemoteMask) {
+			revokeTarget(other)
+		})
+	})
+}
+
+// propagatePostReport sets postReportNonNil on pid and all undemoted live
+// aliases (including prefix extensions) per [R-EMIT].
+func (f *funcFlow) propagatePostReport(s *flowState, pid pathID) {
+	if s == nil || !s.reachable {
+		return
+	}
+	s.postReportNonNil.set(pid)
+	snap := *s
+	f.forEachEffectivePathAlias(snap, pid, func(other pathID, mask linkDemoteMask) {
 		if mask.isUndemoted() {
 			s.postReportNonNil.set(other)
 		}
@@ -309,13 +511,14 @@ func (s *flowState) propagatePostReport(pid pathID) {
 }
 
 // propagatePriorCheck records direct priorNilCheck on pid and
-// transferredPriorCheck on all live aliases of pid.
-func (s *flowState) propagatePriorCheck(pid pathID) {
-	s.priorNilCheck.set(pid)
-	if len(s.aliases) == 0 {
+// transferredPriorCheck on all live aliases (including prefix extensions) of pid.
+func (f *funcFlow) propagatePriorCheck(s *flowState, pid pathID) {
+	if s == nil || !s.reachable {
 		return
 	}
-	s.forEachAlias(pid, func(other pathID, _ linkDemoteMask) {
+	s.priorNilCheck.set(pid)
+	snap := *s
+	f.forEachEffectivePathAlias(snap, pid, func(other pathID, _ linkDemoteMask) {
 		s.transferredPriorCheck.set(other)
 	})
 }
@@ -411,13 +614,18 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 		}
 		if dstCID, found := f.containers.lookup(dp); found {
 			out.setContainerFact(dstCID, f.getContainerFact(in, pathID(srcCIDIdx)).clone())
+			if allowAlias && isSliceType(sp.typ) && isSliceType(dp.typ) && pathID(srcCIDIdx) != dstCID {
+				addAliasInMap(&out.sliceAliases, dstCID, pathID(srcCIDIdx), linkU)
+			}
 		}
 	}
 }
 
 // propagateSharedStorageWrite propagates a direct write `writtenPath = rhs`
-// through any live pointer/map alias of a strict prefix of writtenPath:
-//   - Undemoted (`linkU`): applies direct write update onto the aliased target.
+// (or an opaque Row-3 kill when rhs == nil) through any live pointer, map, or
+// slice-header alias of a strict prefix of writtenPath:
+//   - Undemoted (`linkU`): applies direct write update onto the aliased target
+//     and re-establishes `targetPID == writtenPID` (`linkU`).
 //   - Demoted (`linkT|linkNT`): applies may-alias invalidation (killing nonNil/
 //     knownNil/links while preserving transferredPriorCheck).
 func (f *funcFlow) propagateSharedStorageWrite(
@@ -428,52 +636,87 @@ func (f *funcFlow) propagateSharedStorageWrite(
 	out *flowState,
 	ec *evalCtx,
 ) {
-	if writtenPath.root == nil || len(writtenPath.segs) == 0 || len(preAssign.aliases) == 0 {
+	if writtenPath.root == nil || len(writtenPath.segs) == 0 {
 		return
 	}
-	prefixes := writtenPath.strictTrackedPrefixes()
-	for _, pref := range prefixes {
-		if !pref.isPtr && !pref.isMap {
-			continue
+	if len(preAssign.aliases) == 0 && len(preAssign.sliceAliases) == 0 {
+		return
+	}
+	writtenPID, hasWrittenPID := f.paths.lookupPath(writtenPath)
+
+	applyRebased := func(aliasBase canonPath, startSeg int, mask linkDemoteMask, isSliceAlias bool) {
+		if aliasBase.root == nil {
+			return
 		}
-		prefPID, ok := f.paths.lookupPath(pref)
-		if !ok {
-			continue
+		targetPath, ok := aliasBase.appendSuffix(writtenPath, startSeg)
+		if !ok || targetPath.equal(writtenPath) {
+			return
 		}
-		startSeg := len(pref.segs)
-		preAssign.forEachAlias(prefPID, func(aliasBasePID pathID, mask linkDemoteMask) {
-			aliasBase := f.paths.pathOf(aliasBasePID)
-			if aliasBase.root == nil {
-				return
-			}
-			// Rebase written suffix onto aliasBase.
-			targetPath, ok := aliasBase.appendSuffix(writtenPath, startSeg)
-			if !ok || targetPath.equal(writtenPath) {
-				return
-			}
-			if mask.isUndemoted() {
-				// Undemoted shared-storage alias: kill strict subpaths & update target.
-				f.killPathPrefix(out, targetPath, ec)
+		if mask.isUndemoted() {
+			// Undemoted shared-storage alias: kill strict subpaths & update target.
+			f.killPathPrefix(out, targetPath, ec)
+			if rhs != nil {
 				if targetPID, found := f.paths.lookupPath(targetPath); found {
-					if rhs != nil {
-						f.applyPointerAssignNoAliasWrite(targetPID, rhs, preAssign, lhsKilled, allEffects, out, ec)
+					f.applyPointerAssignNoAliasWrite(targetPID, rhs, preAssign, lhsKilled, allEffects, out, ec)
+					if hasWrittenPID && targetPID != writtenPID {
+						out.addAlias(targetPID, writtenPID, linkU)
 					}
 				}
-				return
+				f.applyRHSCompositeAndContainerInit(targetPath, rhs, preAssign, lhsKilled, allEffects, out, ec)
+				f.copySubPathsForAssign(targetPath, rhs, preAssign, lhsKilled, allEffects, out, ec)
 			}
-			// Demoted shared-storage alias: may-alias invalidation (keep transferredPriorCheck!).
-			if pref.isMap {
-				constKey := ""
-				if k, isConst := writtenPath.lastConstMapKey(); isConst && startSeg == len(writtenPath.segs)-1 {
-					constKey = k
-				}
-				affected := f.paths.pathsInContainerExcludingConstKey(aliasBase, constKey, true)
-				f.mayAliasInvalidatePaths(out, affected, rhs, ec)
-			} else {
-				affected := f.paths.pathsDependingOnPrefix(targetPath)
-				f.mayAliasInvalidatePaths(out, affected, rhs, ec)
+			return
+		}
+		// Demoted shared-storage alias: may-alias invalidation (keep transferredPriorCheck!).
+		if isSliceAlias {
+			// Demoted slice-header alias NEVER exempts distinct constant indices.
+			f.mayAliasInvalidatePaths(out, f.paths.pathsInContainer(aliasBase), rhs, ec)
+		} else if aliasBase.isMap {
+			constKey := ""
+			if k, isConst := writtenPath.lastConstMapKey(); isConst && startSeg == len(writtenPath.segs)-1 {
+				constKey = k
 			}
-		})
+			affected := f.paths.pathsInContainerExcludingConstKey(aliasBase, constKey, true)
+			f.mayAliasInvalidatePaths(out, affected, rhs, ec)
+		} else {
+			affected := f.paths.pathsDependingOnPrefix(targetPath)
+			f.mayAliasInvalidatePaths(out, affected, rhs, ec)
+		}
+	}
+
+	if len(preAssign.aliases) > 0 {
+		for _, pref := range writtenPath.strictTrackedPrefixes() {
+			if !pref.isPtr && !pref.isMap {
+				continue
+			}
+			prefPID, ok := f.paths.lookupPath(pref)
+			if !ok {
+				continue
+			}
+			startSeg := len(pref.segs)
+			preAssign.forEachAlias(prefPID, func(aliasBasePID pathID, mask linkDemoteMask) {
+				applyRebased(f.paths.pathOf(aliasBasePID), startSeg, mask, false)
+			})
+		}
+	}
+
+	if len(preAssign.sliceAliases) > 0 {
+		for k := range len(writtenPath.segs) {
+			if writtenPath.segs[k].kind == pathSegField || writtenPath.segs[k].isMapIndex {
+				continue
+			}
+			pref := writtenPath.prefixAt(k)
+			if !isSliceType(pref.typ) {
+				continue
+			}
+			prefCID, okC := f.containers.lookup(pref)
+			if !okC {
+				continue
+			}
+			forEachAliasInMap(preAssign.sliceAliases, prefCID, func(otherCID pathID, mask linkDemoteMask) {
+				applyRebased(f.containers.pathOf(otherCID), k, mask, true)
+			})
+		}
 	}
 }
 
@@ -494,6 +737,9 @@ func (f *funcFlow) mayAliasInvalidatePaths(state *flowState, affected bitSet, rh
 	}
 	if ec != nil && ec.phase1Killed != nil {
 		ec.phase1Killed.union(affected)
+	}
+	if ec != nil && ec.killedPaths != nil {
+		ec.killedPaths.union(affected)
 	}
 	state.nonNil.andNot(affected)
 	state.policyTrusted.andNot(affected)
@@ -547,13 +793,13 @@ func (f *funcFlow) applyRangeCopyAlias(rs *ast.RangeStmt, state *flowState, ec *
 		return
 	}
 	base, st := decomposePath(f.info, rs.X)
-	if st != pathOK || base.depth+1 > maxTrackedPathDepth {
+	if st != pathOK || base.typ == nil || base.depth+1 > maxTrackedPathDepth {
 		return
 	}
 	if f.targetWritesPath(rs.Key, base) || f.targetWritesPath(rs.Value, base) {
 		return
 	}
-	if f.stmtReassignsPrefix(rs.Body, base) {
+	if f.stmtSuppressesRangeTarget(rs.Body, base) {
 		return
 	}
 
@@ -571,9 +817,12 @@ func (f *funcFlow) applyRangeCopyAlias(rs *ast.RangeStmt, state *flowState, ec *
 		elemType = base.typ.Underlying().(*types.Pointer).Elem().Underlying().(*types.Array).Elem()
 	} else if _, ok := isArrayType(base.typ); ok {
 		// Producer (5): Go copies value arrays once at loop entry, so any
-		// element write in the body diverges from range's copy and suppresses
-		// v == arr[i].
-		if f.stmtMutatesContainerElements(rs.Body, base) {
+		// element/alias write in the body diverges from range's copy and
+		// suppresses v == arr[i].
+		if f.cMeta != nil && (f.cMeta.elementAliased[base.root] || f.cMeta.elemAddrTakenRoot[base.root] || f.cMeta.elemClosureMutated[base.root]) {
+			return
+		}
+		if f.stmtMutatesContainerOrAliases(rs.Body, base) {
 			return
 		}
 		elemType = base.typ.Underlying().(*types.Array).Elem()
@@ -585,13 +834,18 @@ func (f *funcFlow) applyRangeCopyAlias(rs *ast.RangeStmt, state *flowState, ec *
 	}
 	seg := pathSeg{kind: pathSegVarIdx, indexVar: kv, isMapIndex: isMapIdx}
 	elemPath := base.appendSeg(seg, "["+kID.Name+"]", "["+kID.Name+"]", elemType)
+	if !isMapIdx {
+		f.markSliceElemInBounds(elemPath, state)
+	}
 	elemPID, okEP := f.paths.lookupPath(elemPath)
 	if !okEP {
 		return
 	}
 	mask := linkU
-	if f.bodyHasDemotingOp(rs.Body) && !f.isUnescapedLocalBase(base) {
-		mask = linkNT
+	if f.bodyHasTargetingOpOnRangeElem(rs.Body, base, elemPath) {
+		mask = linkU | linkT
+	} else if f.bodyHasDemotingOp(rs.Body) && (!f.isUnescapedLocalStorageContainer(base) || f.isEscapedObj(kv)) {
+		mask = linkU | linkNT
 	}
 	state.addAlias(vPID, elemPID, mask)
 	// Also transfer any pre-existing non-nil proof from elemPID (e.g. map-range
@@ -607,8 +861,84 @@ func (f *funcFlow) applyRangeCopyAlias(rs *ast.RangeStmt, state *flowState, ec *
 	}
 }
 
-func (f *funcFlow) stmtMutatesContainerElements(body *ast.BlockStmt, base canonPath) bool {
+// stmtSuppressesRangeTarget reports whether body performs a non-TargetingOp
+// reassignment, address-take (`&prefix`), implicit pointer-receiver call
+// (`(&prefix).M()`), indirect `*q` write, or triggered closure write on base
+// or any prefix of base per [R-COPY] Range back-edge full suppression.
+func (f *funcFlow) stmtSuppressesRangeTarget(body *ast.BlockStmt, base canonPath) bool {
 	if body == nil || base.root == nil {
+		return false
+	}
+	if f.stmtReassignsPrefix(body, base) {
+		return true
+	}
+	suppressed := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || suppressed {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			if f.syncIIFELits[x] || (f.inCgoFile && isCgoSynthesizedFuncLit(x)) {
+				return true
+			}
+			return false
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
+				if p, st := decomposePath(f.info, x.X); st == pathOK && base.hasPrefix(p) {
+					suppressed = true
+					return false
+				}
+			}
+		case *ast.SelectorExpr:
+			if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal {
+				if fn, ok := sel.Obj().(*types.Func); ok {
+					if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isPointerType(sig.Recv().Type()) {
+						if finalP, finalT, okR := resolveMethodFinalReceiver(f.info, x); okR && !isPointerType(finalT) {
+							if base.hasPrefix(finalP) {
+								suppressed = true
+								return false
+							}
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			for _, l := range x.Lhs {
+				if star, isStar := unwrapParen(l).(*ast.StarExpr); isStar {
+					if f.addrTakenSet[base.root] && f.starWriteMayMutateObj(star, base.root) {
+						suppressed = true
+						return false
+					}
+				}
+			}
+		case *ast.CallExpr:
+			if !isUnsafeNoEvalCall(f.info, x) && !isUnevaluatedLenCapCall(f.info, x) {
+				if f.closureWrittenSet[base.root] && isRealCall(f.info, x) && f.callCanMutateObj(x, base.root) {
+					suppressed = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return suppressed
+}
+
+func (f *funcFlow) stmtMutatesContainerOrAliases(body *ast.BlockStmt, base canonPath) bool {
+	if body == nil || base.root == nil {
+		return false
+	}
+	baseCID, hasBaseCID := f.containers.lookup(base)
+	matchesBaseOrDerived := func(p canonPath) bool {
+		if p.equal(base) {
+			return true
+		}
+		if hasBaseCID {
+			if cid, ok := f.containers.lookup(p); ok && f.derivedBacking(baseCID, cid) {
+				return true
+			}
+		}
 		return false
 	}
 	mutated := false
@@ -620,7 +950,20 @@ func (f *funcFlow) stmtMutatesContainerElements(body *ast.BlockStmt, base canonP
 		case *ast.AssignStmt:
 			for _, l := range x.Lhs {
 				if idx, ok := unwrapParen(l).(*ast.IndexExpr); ok {
-					if lp, st := decomposePath(f.info, idx.X); st == pathOK && lp.equal(base) {
+					if lp, _, okS := unwrapSharedSliceTarget(f.info, idx.X); okS && matchesBaseOrDerived(lp) {
+						mutated = true
+						return false
+					}
+					if lp, st := decomposePath(f.info, idx.X); st == pathOK && matchesBaseOrDerived(lp) {
+						mutated = true
+						return false
+					}
+				}
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
+				if p, st := decomposePath(f.info, x.X); st == pathOK {
+					if parent, okP := p.parentPath(); okP && matchesBaseOrDerived(parent) {
 						mutated = true
 						return false
 					}
@@ -628,15 +971,60 @@ func (f *funcFlow) stmtMutatesContainerElements(body *ast.BlockStmt, base canonP
 			}
 		case *ast.CallExpr:
 			if isBuiltinCall(f.info, x, "clear") && len(x.Args) == 1 {
-				if lp, st := decomposePath(f.info, x.Args[0]); st == pathOK && lp.equal(base) {
+				if sp, _, okS := unwrapSharedSliceTarget(f.info, x.Args[0]); okS && matchesBaseOrDerived(sp) {
 					mutated = true
 					return false
+				}
+				if lp, st := decomposePath(f.info, x.Args[0]); st == pathOK && matchesBaseOrDerived(lp) {
+					mutated = true
+					return false
+				}
+			} else if isBuiltinCall(f.info, x, "copy") && len(x.Args) == 2 {
+				if sp, _, okS := unwrapSharedSliceTarget(f.info, x.Args[0]); okS && matchesBaseOrDerived(sp) {
+					mutated = true
+					return false
+				}
+			} else if isRealCall(f.info, x) {
+				for _, arg := range x.Args {
+					if sp, _, okS := unwrapSharedSliceTarget(f.info, arg); okS && matchesBaseOrDerived(sp) {
+						mutated = true
+						return false
+					}
 				}
 			}
 		}
 		return true
 	})
 	return mutated
+}
+
+func (f *funcFlow) bodyHasTargetingOpOnRangeElem(body *ast.BlockStmt, base, elemPath canonPath) bool {
+	if body == nil || base.root == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			if f.syncIIFELits[x] || (f.inCgoFile && isCgoSynthesizedFuncLit(x)) {
+				return true
+			}
+			return false
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
+				return false
+			}
+			if f.callTargetsCompoundPath(x, elemPath) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func (f *funcFlow) bodyHasDemotingOp(body *ast.BlockStmt) bool {
@@ -671,16 +1059,6 @@ func (f *funcFlow) bodyHasDemotingOp(body *ast.BlockStmt) bool {
 		return true
 	})
 	return found
-}
-
-func (f *funcFlow) isUnescapedLocalBase(p canonPath) bool {
-	if p.root == nil {
-		return false
-	}
-	if p.hasPointerOrMapHop() || f.isEscapedObj(p.root) {
-		return false
-	}
-	return true
 }
 
 // applyBuiltinDeleteOrClear handles builtin delete(m, k), clear(m), and
@@ -759,7 +1137,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					if !affected.isEmpty() {
 						state.demoteEscapedProven(affected, hardOnly)
 						affected.forEach(func(pid pathID) {
-							state.clearKnownNilForNonTargetingCall(pid)
+							state.clearKnownNilForNonTargetingCall(pid, hardOnly)
 						})
 					}
 				}
@@ -827,7 +1205,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 						if !affected.isEmpty() {
 							state.demoteEscapedProven(affected, hardOnly)
 							affected.forEach(func(pid pathID) {
-								state.clearKnownNilForNonTargetingCall(pid)
+								state.clearKnownNilForNonTargetingCall(pid, hardOnly)
 							})
 						}
 					}
@@ -840,50 +1218,82 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			return
 		}
 		if isSliceType(t) {
-			sp, st := decomposePath(f.info, arg)
-			if st != pathOK {
+			sp, partial, okS := unwrapSharedSliceTarget(f.info, arg)
+			if !okS {
 				return
 			}
-			clearSliceFact := func(cid pathID) {
-				fact := f.getContainerFact(*state, cid)
-				fact.allElemsHard = false
-				fact.allElemsSoft = false
-				fact.initConst = bitSet{}
-				fact.softInitConst = bitSet{}
-				fact.knownZeroInit = true
-				state.setContainerFact(cid, fact)
-			}
-			affected := f.paths.pathsInContainer(sp)
-			if !affected.isEmpty() {
-				f.killPaths(state, affected, ec)
-				// clear(slice) zeroes elements to nil in place!
-				affected.forEach(func(pid pathID) {
-					p := f.paths.pathOf(pid)
-					if len(p.segs) == len(sp.segs)+1 && (p.isPtr || p.isMap) {
-						state.knownNil.set(pid)
+			hardOnly := ec != nil && ec.hardOnly
+			applyClearOnSlice := func(targetP canonPath, directFull bool) {
+				preLen := -1
+				preAllKN := false
+				cid, hasCID := f.containers.lookup(targetP)
+				if hasCID {
+					pf := f.getContainerFact(*state, cid)
+					preLen = pf.knownLen
+					preAllKN = pf.allElemsKnownNil
+				}
+				affected := f.paths.pathsInContainer(targetP)
+				if !affected.isEmpty() {
+					if directFull {
+						savedIB := state.inBounds.clone()
+						savedIB.intersect(affected)
+						f.killPaths(state, affected, ec)
+						state.inBounds.union(savedIB)
+						if preLen > 0 {
+							affected.forEach(func(pid pathID) {
+								p := f.paths.pathOf(pid)
+								if len(p.segs) == len(targetP.segs)+1 && (p.isPtr || p.isMap) {
+									if cIdx, isConst := p.lastConstIndex(); isConst && cIdx < preLen {
+										state.knownNil.set(pid)
+									}
+								}
+							})
+						}
+					} else {
+						f.mayAliasInvalidatePaths(state, affected, nil, ec)
 					}
-				})
+				}
+				if hasCID {
+					fact := f.getContainerFact(*state, cid)
+					fact.allElemsHard = false
+					fact.allElemsSoft = false
+					fact.initConst = bitSet{}
+					fact.softInitConst = bitSet{}
+					fact.knownZeroInit = true
+					if directFull {
+						fact.allElemsKnownNil = preAllKN || preLen > 0
+					}
+					state.setContainerFact(cid, fact)
+				}
 			}
+
+			applyClearOnSlice(sp, !partial)
+
 			if sCID, okC := f.containers.lookup(sp); okC {
-				clearSliceFact(sCID)
+				var visited bitSet
+				visited.set(sCID)
+				if len(state.sliceAliases) > 0 {
+					forEachAliasInMap(state.sliceAliases, sCID, func(otherCID pathID, mask linkDemoteMask) {
+						visited.set(otherCID)
+						applyClearOnSlice(f.containers.pathOf(otherCID), !partial && mask.isUndemoted())
+					})
+				}
 				if f.cMeta != nil {
-					hardOnly := ec != nil && ec.hardOnly
 					for otherIdx := range len(f.containers.paths) {
 						otherCID := pathID(otherIdx)
-						if otherCID == sCID {
+						if visited.has(otherCID) {
 							continue
 						}
 						otherP := f.containers.pathOf(otherCID)
 						if f.derivedBacking(sCID, otherCID) {
-							clearSliceFact(otherCID)
-							f.mayAliasInvalidatePaths(state, f.paths.pathsInContainer(otherP), nil, ec)
+							applyClearOnSlice(otherP, false)
 						} else if f.speculativeExternalAlias(sCID, otherCID) {
 							f.demoteContainer(state, otherCID, hardOnly, true)
 							otherAffected := f.paths.pathsInContainer(otherP)
 							if !otherAffected.isEmpty() {
 								state.demoteEscapedProven(otherAffected, hardOnly)
 								otherAffected.forEach(func(pid pathID) {
-									state.clearKnownNilForNonTargetingCall(pid)
+									state.clearKnownNilForNonTargetingCall(pid, hardOnly)
 								})
 							}
 						}

@@ -740,12 +740,14 @@ func TestFlowStateLattice(t *testing.T) {
 					t.Fatalf("revokeAndMarkKnownNil not monotone on (%d<=%d): a=%+v b=%+v => ra=%+v rb=%+v meet=%+v",
 						i, j, a, b, ra, rb, got)
 				}
-				na, nb := a.clone(), b.clone()
-				na.clearKnownNilForNonTargetingCall(0)
-				nb.clearKnownNilForNonTargetingCall(0)
-				if got := meetFlowState(na, nb); !got.equal(nb) {
-					t.Fatalf("clearKnownNilForNonTargetingCall not monotone on (%d<=%d): a=%+v b=%+v => na=%+v nb=%+v meet=%+v",
-						i, j, a, b, na, nb, got)
+				for _, ho := range []bool{false, true} {
+					na, nb := a.clone(), b.clone()
+					na.clearKnownNilForNonTargetingCall(0, ho)
+					nb.clearKnownNilForNonTargetingCall(0, ho)
+					if got := meetFlowState(na, nb); !got.equal(nb) {
+						t.Fatalf("clearKnownNilForNonTargetingCall(hardOnly=%v) not monotone on (%d<=%d): a=%+v b=%+v => na=%+v nb=%+v meet=%+v",
+							ho, i, j, a, b, na, nb, got)
+					}
 				}
 			}
 			// Check non-nil / policy-trust monotonicity of promoteErrLink,
@@ -869,12 +871,14 @@ func TestFlowStateLattice(t *testing.T) {
 					t.Fatalf("clearKnownNilOnPossibleNonNilWrite not monotone on nilLinkStates (%d<=%d): ca=%+v cb=%+v meet=%+v",
 						i, j, ca, cb, got)
 				}
-				na, nb := a.clone(), b.clone()
-				na.clearKnownNilForNonTargetingCall(0)
-				nb.clearKnownNilForNonTargetingCall(0)
-				if got := meetFlowState(na, nb); !got.equal(nb) {
-					t.Fatalf("clearKnownNilForNonTargetingCall not monotone on nilLinkStates (%d<=%d): na=%+v nb=%+v meet=%+v",
-						i, j, na, nb, got)
+				for _, ho := range []bool{false, true} {
+					na, nb := a.clone(), b.clone()
+					na.clearKnownNilForNonTargetingCall(0, ho)
+					nb.clearKnownNilForNonTargetingCall(0, ho)
+					if got := meetFlowState(na, nb); !got.equal(nb) {
+						t.Fatalf("clearKnownNilForNonTargetingCall(hardOnly=%v) not monotone on nilLinkStates (%d<=%d): na=%+v nb=%+v meet=%+v",
+							ho, i, j, na, nb, got)
+					}
 				}
 			}
 			for k, c := range nilLinkStates {
@@ -941,8 +945,8 @@ func TestFlowStateLattice(t *testing.T) {
 					i, j, s1, s2, c1, c2, got)
 			}
 			n1, n2 := s1.clone(), s2.clone()
-			n1.clearKnownNilForNonTargetingCall(0)
-			n2.clearKnownNilForNonTargetingCall(0)
+			n1.clearKnownNilForNonTargetingCall(0, true)
+			n2.clearKnownNilForNonTargetingCall(0, true)
 			if got := meetFlowState(n1, n2); !got.equal(n2) {
 				t.Fatalf("clearKnownNilForNonTargetingCall not monotone on Phase-1a (%d<=%d): s1=%+v s2=%+v => n1=%+v n2=%+v meet=%+v",
 					i, j, s1, s2, n1, n2, got)
@@ -997,11 +1001,14 @@ func TestFlowStateLattice(t *testing.T) {
 	ntClear.setFalseNilCheckLinkSet(vOk, bit0)
 	ntClear.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, knownNil: true})
 	ntClear.setErrorsAsRestore(vErr, errorsAsRestore{target: 0, knownNil: true, policyTrusted: true, postReportNonNil: true})
-	ntClear.clearKnownNilForNonTargetingCall(0)
+	ntClear.clearKnownNilForNonTargetingCall(0, false)
 	if ntClear.knownNil.has(0) ||
 		len(ntClear.trueNilLinks) != 0 || len(ntClear.falseNilLinks) != 0 ||
 		len(ntClear.trueNilCheckLinks) != 0 || len(ntClear.falseNilCheckLinks) != 0 {
 		t.Fatalf("clearKnownNilForNonTargetingCall failed to clear knownNil/nil-links: %+v", ntClear)
+	}
+	if !ntClear.demotedTrueNilLinks[vOk].has(0) || !ntClear.demotedFalseNilLinks[vOk].has(0) {
+		t.Fatalf("clearKnownNilForNonTargetingCall(hardOnly=false) must move cleared nil-links to demoted*NilLinks: %+v", ntClear)
 	}
 	if !ntClear.errLinks[vErr].has(0) || !ntClear.okLinks[vOk].has(0) || !ntClear.falseOkLinks[vOk].has(0) ||
 		!ntClear.provenOkLinks[vOk].has(0) || !ntClear.provenFalseOkLinks[vOk].has(0) {
@@ -1016,7 +1023,7 @@ func TestFlowStateLattice(t *testing.T) {
 	ntNilMap := flowState{reachable: true}
 	ntNilMap.knownNil.set(0)
 	ntNilMap.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, knownNil: true})
-	ntNilMap.clearKnownNilForNonTargetingCall(0)
+	ntNilMap.clearKnownNilForNonTargetingCall(0, true)
 	if ntNilMap.errorsAsRestores != nil {
 		t.Fatalf("clearKnownNilForNonTargetingCall did not nil out empty errorsAsRestores: %+v", ntNilMap.errorsAsRestores)
 	}
@@ -1466,8 +1473,8 @@ func TestFlowStateLattice(t *testing.T) {
 			c2.clearKnownNilOnPossibleNonNilWrite(p0)
 			checkMono("clearKnownNil(p0)", i, j, c1, c2)
 			n1, n2 := s1.clone(), s2.clone()
-			n1.clearKnownNilForNonTargetingCall(p0)
-			n2.clearKnownNilForNonTargetingCall(p0)
+			n1.clearKnownNilForNonTargetingCall(p0, true)
+			n2.clearKnownNilForNonTargetingCall(p0, true)
 			checkMono("clearKnownNilForNonTargetingCall(p0)", i, j, n1, n2)
 		}
 	}
@@ -1500,6 +1507,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"policyTrusted":         "per-path policy-trusted bitSet, not a companion/bool link map",
 		"postReportNonNil":      "per-path deduplication bitSet, not a companion/bool link map",
 		"knownNil":              "per-path known-nil bitSet, not a companion/bool link map",
+		"inBounds":              "per-path must-in-bounds bitSet, not a companion/bool link map",
 		"priorNilCheck":         "per-path check history bitSet, not a companion/bool link map",
 		"transferredPriorCheck": "per-path transferred check history bitSet, not a companion/bool link map",
 		"maskedPriorCheck":      "per-path loop-masked check history bitSet, not a companion/bool link map",
@@ -1507,6 +1515,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"nonStableCovered":      "non-stable coverage bitSet, not a companion/bool link map",
 		"nonStableChecked":      "non-stable check history bitSet, not a companion/bool link map",
 		"aliases":               "must-equal copy-alias partition map, cleared by killPaths/removeAliases, not keyed by companion bool/err",
+		"sliceAliases":          "must-equal slice-header copy-alias map, cleared by killPathPrefix/killVar, not keyed by companion bool/err",
 		"containers":            "per-container element non-nil summary map, not keyed by companion bool/err",
 		"holderState":           "closure/address-holder taint state, not a companion/bool link map",
 	}
@@ -1525,11 +1534,20 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 	}
 
 	// Explicitly documented fields intentionally omitted by remapStateToSub.
-	remapOmittedFields := map[string]string{}
+	remapOmittedFields := map[string]string{
+		"inBounds":             "IIFE inline remapping lives in flow_iife.go (owned by parallel closure workstream); inBounds is re-derived per CFG",
+		"sliceAliases":         "IIFE inline remapping lives in flow_iife.go (owned by parallel closure workstream); sliceAliases is scoped per CFG",
+		"demotedTrueNilLinks":  "IIFE inline remapping lives in flow_iife.go (owned by parallel closure workstream); demoted nil-links are scoped per CFG",
+		"demotedFalseNilLinks": "IIFE inline remapping lives in flow_iife.go (owned by parallel closure workstream); demoted nil-links are scoped per CFG",
+	}
 
 	// Explicitly documented fields intentionally omitted by adoptIIFEExitState.
 	adoptOmittedFields := map[string]string{
-		"reachable": "callers handle unreachable IIFE exits before calling adoptIIFEExitState; adoptIIFEExitState leaves outer reachability untouched",
+		"reachable":            "callers handle unreachable IIFE exits before calling adoptIIFEExitState; adoptIIFEExitState leaves outer reachability untouched",
+		"inBounds":             "IIFE exit projection lives in flow_iife.go (owned by parallel closure workstream); inBounds is re-derived per CFG",
+		"sliceAliases":         "IIFE exit projection lives in flow_iife.go (owned by parallel closure workstream); sliceAliases is scoped per CFG",
+		"demotedTrueNilLinks":  "IIFE exit projection lives in flow_iife.go (owned by parallel closure workstream); demoted nil-links are scoped per CFG",
+		"demotedFalseNilLinks": "IIFE exit projection lives in flow_iife.go (owned by parallel closure workstream); demoted nil-links are scoped per CFG",
 	}
 
 	// Explicitly documented non-holder flow/guard/link fields never seeded by seedEnclosingKills.
@@ -1539,6 +1557,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"policyTrusted":         "enclosingKillSummary never carries policy-trusted proofs into nested FuncLits",
 		"postReportNonNil":      "enclosingKillSummary never carries post-report deduplication bits into non-IIFE FuncLits",
 		"knownNil":              "enclosingKillSummary never carries known-nil facts into nested FuncLits",
+		"inBounds":              "enclosingKillSummary never carries inBounds facts into nested FuncLits",
 		"priorNilCheck":         "nested FuncLits track their own priorNilCheck independently",
 		"transferredPriorCheck": "nested FuncLits track their own transferredPriorCheck independently",
 		"maskedPriorCheck":      "nested FuncLits track their own loop-masked priorNilCheck independently",
@@ -1546,6 +1565,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"nonStableCovered":      "enclosingKillSummary never carries non-stable coverage into nested FuncLits",
 		"nonStableChecked":      "enclosingKillSummary never carries non-stable check history into nested FuncLits",
 		"aliases":               "enclosingKillSummary never carries copy-alias partitions into nested FuncLits",
+		"sliceAliases":          "enclosingKillSummary never carries slice-header copy-alias partitions into nested FuncLits",
 		"containers":            "enclosingKillSummary never carries container element summaries into nested FuncLits",
 		"errLinks":              "enclosingKillSummary never carries errLinks into nested FuncLits",
 		"errNotNilLinks":        "enclosingKillSummary never carries errNotNilLinks into nested FuncLits",
@@ -1557,6 +1577,8 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"falseNilLinks":         "enclosingKillSummary never carries falseNilLinks into nested FuncLits",
 		"trueNilCheckLinks":     "enclosingKillSummary never carries trueNilCheckLinks into nested FuncLits",
 		"falseNilCheckLinks":    "enclosingKillSummary never carries falseNilCheckLinks into nested FuncLits",
+		"demotedTrueNilLinks":   "enclosingKillSummary never carries demotedTrueNilLinks into nested FuncLits",
+		"demotedFalseNilLinks":  "enclosingKillSummary never carries demotedFalseNilLinks into nested FuncLits",
 		"infeasibleTrueBools":   "enclosingKillSummary never carries infeasibleTrueBools into nested FuncLits",
 		"infeasibleFalseBools":  "enclosingKillSummary never carries infeasibleFalseBools into nested FuncLits",
 		"errorsAsRestores":      "enclosingKillSummary never carries errors.As restore links into nested FuncLits",
@@ -1730,6 +1752,20 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 		},
+		"inBounds": {
+			base:   defaultBase,
+			set:    func(s *flowState) { s.inBounds = makeHiSet(hiBitA) },
+			mutate: func(s *flowState) { s.inBounds.set(hiBitB) },
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, inBounds: makeHiSet(0, 1)}
+				b := flowState{reachable: true, inBounds: makeHiSet(1, 2)}
+				m := meetFlowState(a, b)
+				if m.inBounds.has(0) || !m.inBounds.has(1) || m.inBounds.has(2) {
+					t.Fatalf("meetFlowState inBounds = %+v, want {1}", m.inBounds)
+				}
+			},
+			setForRemap: func(s *flowState) { s.inBounds = makeZeroSet() },
+		},
 		"priorNilCheck": {
 			base:   defaultBase,
 			set:    func(s *flowState) { s.priorNilCheck = makeHiSet(hiBitA) },
@@ -1811,6 +1847,27 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				if !ok1 || !ok2 || got.aliases[makeAliasPair(id1, id2)] != linkU {
 					t.Fatalf("adoptIIFEExitState aliases = %+v, want (%d,%d)=U", got.aliases, id1, id2)
 				}
+			},
+		},
+		"sliceAliases": {
+			base: defaultBase,
+			set: func(s *flowState) {
+				s.sliceAliases = aliasMap{makeAliasPair(hiBitA, hiBitB): linkU}
+			},
+			mutate: func(s *flowState) {
+				s.sliceAliases[makeAliasPair(hiBitA, hiBitB)] = linkNT
+			},
+			checkMeet: func(t *testing.T) {
+				p := makeAliasPair(0, 1)
+				a := flowState{reachable: true, sliceAliases: aliasMap{p: linkU, makeAliasPair(0, 2): linkU}}
+				b := flowState{reachable: true, sliceAliases: aliasMap{p: linkNT}}
+				m := meetFlowState(a, b)
+				if len(m.sliceAliases) != 1 || m.sliceAliases[p] != (linkU|linkNT) {
+					t.Fatalf("meetFlowState sliceAliases = %+v, want {%v: U|NT}", m.sliceAliases, p)
+				}
+			},
+			setForRemap: func(s *flowState) {
+				s.sliceAliases = aliasMap{makeAliasPair(0, 1): linkU}
 			},
 		},
 		"containers": {
@@ -2220,6 +2277,42 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 					t.Fatalf("adoptIIFEExitState falseNilCheckLinks = %+v, want bit %d only", got.falseNilCheckLinks, id)
 				}
 			},
+		},
+		"demotedTrueNilLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.demotedTrueNilLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.demotedTrueNilLinks[vOk]
+				bs.set(hiBitB)
+				s.demotedTrueNilLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, demotedTrueNilLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				b := flowState{reachable: true, demotedTrueNilLinks: map[types.Object]bitSet{vOk: makeHiSet(1)}}
+				m := meetFlowState(a, b)
+				if !m.demotedTrueNilLinks[vOk].has(0) || !m.demotedTrueNilLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState demotedTrueNilLinks = %+v, want {0,1}", m.demotedTrueNilLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.demotedTrueNilLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+		},
+		"demotedFalseNilLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.demotedFalseNilLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.demotedFalseNilLinks[vOk]
+				bs.set(hiBitB)
+				s.demotedFalseNilLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, demotedFalseNilLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				b := flowState{reachable: true, demotedFalseNilLinks: map[types.Object]bitSet{vOk: makeHiSet(1)}}
+				m := meetFlowState(a, b)
+				if !m.demotedFalseNilLinks[vOk].has(0) || !m.demotedFalseNilLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState demotedFalseNilLinks = %+v, want {0,1}", m.demotedFalseNilLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.demotedFalseNilLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
 		},
 		"infeasibleTrueBools": {
 			base: defaultBase,
@@ -4419,4 +4512,266 @@ func iifeThreeLevelLocalChainDeterministic(p *S) {
 }
 `
 	runFlowPackageBothModesDeterministic(t, map[string]string{"selfwrite/selfwrite.go": src}, "selfwrite", 5)
+}
+
+func TestCarbonSlice1And2LatticeRegressions(t *testing.T) {
+	// Item 1: meetContainerFacts never expands vacuous knownLen <= 0 allElemsHard/Soft
+	// into initConst / softInitConst.
+	emptyHard := containerFact{allElemsHard: true, knownLen: 0}
+	partialTwo := containerFact{knownLen: 2, initConst: singleBit(0), knownZeroInit: true}
+	gotEmptyMeet := meetContainerFacts(emptyHard, partialTwo)
+	if gotEmptyMeet.allElemsHard || gotEmptyMeet.allElemsSoft || gotEmptyMeet.initConst.has(0) || gotEmptyMeet.softInitConst.has(0) {
+		t.Fatalf("meetContainerFacts(knownLen=0 allElemsHard, [nonNil, nil]) leaked slot 0: %+v", gotEmptyMeet)
+	}
+	if !gotEmptyMeet.knownZeroInit || gotEmptyMeet.knownLen != -1 {
+		t.Fatalf("meetContainerFacts expected knownZeroInit=true, knownLen=-1; got %+v", gotEmptyMeet)
+	}
+
+	unknownHard := containerFact{allElemsHard: true, knownLen: -1}
+	gotUnknownMeet := meetContainerFacts(unknownHard, partialTwo)
+	if gotUnknownMeet.initConst.has(0) || gotUnknownMeet.softInitConst.has(0) {
+		t.Fatalf("meetContainerFacts(knownLen=-1 allElemsHard, [nonNil, nil]) leaked slot 0: %+v", gotUnknownMeet)
+	}
+
+	emptySoft := containerFact{allElemsSoft: true, knownLen: 0}
+	partialSoft := containerFact{knownLen: 2, softInitConst: singleBit(0), knownZeroInit: true}
+	gotEmptySoftMeet := meetContainerFacts(emptySoft, partialSoft)
+	if gotEmptySoftMeet.softInitConst.has(0) || gotEmptySoftMeet.initConst.has(0) {
+		t.Fatalf("meetContainerFacts(knownLen=0 allElemsSoft, soft[0]) leaked slot 0: %+v", gotEmptySoftMeet)
+	}
+
+	nonEmptyHard := containerFact{allElemsHard: true, knownLen: 2}
+	nonEmptyHard.normalize()
+	var init01 bitSet
+	init01.set(0)
+	init01.set(1)
+	partialThree := containerFact{knownLen: 3, initConst: init01.clone(), knownZeroInit: true}
+	gotNonEmptyMeet := meetContainerFacts(nonEmptyHard, partialThree)
+	if !gotNonEmptyMeet.initConst.equal(init01) || gotNonEmptyMeet.allElemsHard {
+		t.Fatalf("meetContainerFacts(knownLen=2 allElemsHard, [nonNil, nonNil, nil]) = %+v, want initConst={0,1}", gotNonEmptyMeet)
+	}
+
+	// Item 11: monotone two-sided addAlias neighborhood closure, distributive
+	// demoteAliases (linkT vs linkNT), and applyErrorsAsRestore addAlias closure.
+	sAlias := flowState{reachable: true}
+	sAlias.addAlias(0, 1, linkU)
+	sAlias.addAlias(2, 3, linkU|linkNT)
+	sAlias.addAlias(1, 2, linkU)
+	if got := sAlias.aliases[makeAliasPair(0, 3)]; got != (linkU | linkNT) {
+		t.Fatalf("two-sided addAlias closure on (0~3) = %v, want linkU|linkNT (%v)", got, linkU|linkNT)
+	}
+	if got := sAlias.aliases[makeAliasPair(0, 2)]; got != linkU {
+		t.Fatalf("two-sided addAlias closure on (0~2) = %v, want linkU (%v)", got, linkU)
+	}
+
+	sDemNT := sAlias.clone()
+	sDemNT.demoteAliases(singleBit(0), linkNT)
+	if got := sDemNT.aliases[makeAliasPair(0, 2)]; got != linkNT {
+		t.Fatalf("demoteAliases(linkNT) on (0~2) = %v, want linkNT (%v)", got, linkNT)
+	}
+	sDemT := sAlias.clone()
+	sDemT.demoteAliases(singleBit(0), linkT)
+	if got := sDemT.aliases[makeAliasPair(0, 3)]; got != linkT {
+		t.Fatalf("demoteAliases(linkT) on (0~3) = %v, want linkT (%v)", got, linkT)
+	}
+	// Once demoted to linkT (linkU cleared), a subsequent linkNT demotion must NOT
+	// overwrite linkT or resurrect linkNT on non-undemoted pairs.
+	sDemT.demoteAliases(singleBit(0), linkNT)
+	if got := sDemT.aliases[makeAliasPair(0, 3)]; got != linkT {
+		t.Fatalf("demoteAliases(linkNT) after linkT mutated pair (0~3) = %v, want linkT (%v)", got, linkT)
+	}
+
+	// applyErrorsAsRestore must call addAlias to close transitively with existing aliases.
+	sEA := flowState{reachable: true}
+	sEA.addAlias(1, 2, linkU)
+	sEA.applyErrorsAsRestore(errorsAsRestore{
+		target:           0,
+		hardProvenNonNil: true,
+		savedAliases:     aliasMap{makeAliasPair(0, 1): linkU},
+	}, false)
+	if got := sEA.aliases[makeAliasPair(0, 2)]; got != linkU {
+		t.Fatalf("applyErrorsAsRestore did not transitively close savedAliases via addAlias: got (0~2)=%v, want linkU", got)
+	}
+
+	// Item 14: demoteEscapedBoolLinkKeys demotes subPaths (hardProvenNonNil -> policyTrusted,
+	// knownNil = false) and savedAliases (linkU -> linkNT).
+	vEscBool := types.NewVar(token.NoPos, nil, "escOk", types.Typ[types.Bool])
+	sEsc := flowState{reachable: true}
+	sEsc.setErrorsAsRestore(vEscBool, errorsAsRestore{
+		target:           0,
+		hardProvenNonNil: true,
+		knownNil:         true,
+		subPaths: map[pathID]errorsAsSubRestore{
+			1: {hardProvenNonNil: true, knownNil: true},
+			2: {knownNil: true},
+		},
+		savedAliases: aliasMap{
+			makeAliasPair(0, 1): linkU,
+			makeAliasPair(0, 3): linkT,
+		},
+	})
+	sEsc.demoteEscapedBoolLinkKeys(map[types.Object]bool{vEscBool: true}, false)
+	restored, exists := sEsc.errorsAsRestores[vEscBool]
+	if !exists {
+		t.Fatal("demoteEscapedBoolLinkKeys unexpectedly deleted restore with demoted policyTrusted facts")
+	}
+	if restored.hardProvenNonNil || !restored.policyTrusted || restored.knownNil {
+		t.Fatalf("demoteEscapedBoolLinkKeys target flags = %+v, want policyTrusted only", restored)
+	}
+	sub1, okSub1 := restored.subPaths[1]
+	if !okSub1 || sub1.hardProvenNonNil || !sub1.policyTrusted || sub1.knownNil {
+		t.Fatalf("demoteEscapedBoolLinkKeys subPaths[1] = %+v (ok=%v), want policyTrusted only", sub1, okSub1)
+	}
+	if _, okSub2 := restored.subPaths[2]; okSub2 {
+		t.Fatalf("demoteEscapedBoolLinkKeys did not prune knownNil-only subPath 2: %+v", restored.subPaths)
+	}
+	if got := restored.savedAliases[makeAliasPair(0, 1)]; got != linkNT {
+		t.Fatalf("demoteEscapedBoolLinkKeys savedAliases[0~1] = %v, want linkNT (%v)", got, linkNT)
+	}
+	if got := restored.savedAliases[makeAliasPair(0, 3)]; got != linkT {
+		t.Fatalf("demoteEscapedBoolLinkKeys savedAliases[0~3] = %v, want linkT (%v)", got, linkT)
+	}
+
+	// Additional unit coverage for clampErrorsAsRestores, meetErrorsAsRestores,
+	// remapErrorsAsRestores, rebuildMutPathCanon, usesStrictIndexKeyPrefix, and mayEqualContainerPath.
+	ptrT := types.NewPointer(types.Typ[types.Int])
+	vX := types.NewVar(token.NoPos, nil, "x", ptrT)
+	vY := types.NewVar(token.NoPos, nil, "y", ptrT)
+	vK := types.NewVar(token.NoPos, nil, "k", types.Typ[types.Int])
+	vFldA := types.NewField(token.NoPos, nil, "A", ptrT, false)
+	vFldB := types.NewField(token.NoPos, nil, "B", ptrT, false)
+	vBool1 := types.NewVar(token.NoPos, nil, "b1", types.Typ[types.Bool])
+	vBool2 := types.NewVar(token.NoPos, nil, "b2", types.Typ[types.Bool])
+
+	// rebuildMutPathCanon across all 4 pathSeg kinds (field, constIdx, varIdx named & wildcard, selKey).
+	var pMut canonPath
+	pMut.root = vX
+	pMut.segs = []pathSeg{
+		{kind: pathSegField, field: vFldA},
+		{kind: pathSegConstIdx, indexKey: "0"},
+		{kind: pathSegVarIdx, indexVar: vK},
+		{kind: pathSegVarIdx},
+		{kind: pathSegSelKey, indexKey: "h.key"},
+	}
+	if gotCanon := rebuildMutPathCanon(pMut); gotCanon != "x.A[0][k][*][h.key]" {
+		t.Fatalf("rebuildMutPathCanon = %q, want %q", gotCanon, "x.A[0][k][*][h.key]")
+	}
+
+	// usesStrictIndexKeyPrefix: pKey uses x.A as selector key; strict prefix x matches, x.A itself does not.
+	pBaseX := bareVarPath(vX)
+	pXA := pBaseX.appendField(vFldA)
+	pUsingXA := bareVarPath(vY).appendSeg(
+		pathSeg{kind: pathSegSelKey, indexVar: vX, indexFields: []*types.Var{vFldA}, indexKey: "x.A"},
+		"[x.A]", "[x.A]", ptrT,
+	)
+	if !pUsingXA.usesStrictIndexKeyPrefix(pBaseX) {
+		t.Fatal("expected pUsingXA.usesStrictIndexKeyPrefix(x) == true")
+	}
+	if pUsingXA.usesStrictIndexKeyPrefix(pXA) {
+		t.Fatal("expected pUsingXA.usesStrictIndexKeyPrefix(x.A) == false (not strict)")
+	}
+
+	// clampErrorsAsRestores & remapErrorsAsRestores with subPaths and skipKeys.
+	frozenEA := map[types.Object]errorsAsRestore{
+		vBool1: {
+			target: 0,
+			onTrue: true,
+			subPaths: map[pathID]errorsAsSubRestore{
+				1: {hardProvenNonNil: true},
+			},
+		},
+	}
+	dstEA := map[types.Object]errorsAsRestore{
+		vBool1: {
+			target:           0,
+			onTrue:           true,
+			policyTrusted:    true,
+			postReportNonNil: true,
+			subPaths: map[pathID]errorsAsSubRestore{
+				1: {postReportNonNil: true, priorNilCheck: true},
+				2: {hardProvenNonNil: true, transferredPriorCheck: true},
+			},
+		},
+		vBool2: {
+			target:           0,
+			hardProvenNonNil: true,
+			knownNil:         true,
+			subPaths: map[pathID]errorsAsSubRestore{
+				1: {hardProvenNonNil: true, knownNil: true},
+				2: {knownNil: true},
+			},
+			savedAliases: aliasMap{makeAliasPair(0, 1): linkU},
+		},
+	}
+	clampErrorsAsRestores(&dstEA, frozenEA)
+	if !dstEA[vBool1].policyTrusted || !dstEA[vBool1].subPaths[2].policyTrusted {
+		t.Fatalf("clampErrorsAsRestores failed on vBool1: %+v", dstEA[vBool1])
+	}
+	if dstEA[vBool2].hardProvenNonNil || !dstEA[vBool2].policyTrusted || len(dstEA[vBool2].savedAliases) != 0 || !dstEA[vBool2].subPaths[1].policyTrusted {
+		t.Fatalf("clampErrorsAsRestores failed on soft-only vBool2: %+v", dstEA[vBool2])
+	}
+
+	srcPT := newPathTable()
+	idX := srcPT.internPath(pBaseX)
+	idXA := srcPT.internPath(pXA)
+	idY := srcPT.internPath(bareVarPath(vY))
+	dstPT := newPathTable()
+	toRemap := map[types.Object]errorsAsRestore{
+		vBool1: {
+			target:           idX,
+			hardProvenNonNil: true,
+			subPaths: map[pathID]errorsAsSubRestore{
+				idXA: {policyTrusted: true},
+				idY:  {knownNil: true},
+			},
+			savedAliases: aliasMap{makeAliasPair(idX, idXA): linkU},
+		},
+		vBool2: {
+			target:   idY,
+			knownNil: true,
+		},
+	}
+	remappedEA := remapErrorsAsRestores(toRemap, srcPT, dstPT, map[types.Object]bool{vY: true}, true)
+	if len(remappedEA) != 1 || len(remappedEA[vBool1].subPaths) != 1 {
+		t.Fatalf("remapErrorsAsRestores with skipKeys(vY) = %+v, want only vBool1 with subPath x.A", remappedEA)
+	}
+
+	// mayEqualContainerPath same-root and derivedBacking multi-segment branches.
+	sliceT := types.NewSlice(ptrT)
+	mapT := types.NewMap(types.Typ[types.String], sliceT)
+	vM1 := types.NewVar(token.NoPos, nil, "m1", mapT)
+	vM2 := types.NewVar(token.NoPos, nil, "m2", mapT)
+	pM1 := bareVarPath(vM1)
+	pM2 := bareVarPath(vM2)
+	ff := &funcFlow{
+		containers: newContainerTable(),
+		cMeta: &containerMeta{
+			backingAncestors: make(map[pathID]bitSet),
+		},
+	}
+	cM1 := ff.containers.intern(pM1)
+	cM2 := ff.containers.intern(pM2)
+	ff.cMeta.backingAncestors[cM2] = singleBit(cM1)
+
+	pM1A := pM1.appendSeg(pathSeg{kind: pathSegConstIdx, isMapIndex: true, indexKey: "string:\"a\""}, "[\"a\"]", "[\"a\"]", sliceT)
+	pM1K := pM1.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: true, indexVar: vK}, "[k]", "[k]", sliceT)
+	pM2A := pM2.appendSeg(pathSeg{kind: pathSegConstIdx, isMapIndex: true, indexKey: "string:\"a\""}, "[\"a\"]", "[\"a\"]", sliceT)
+	pM2B := pM2.appendSeg(pathSeg{kind: pathSegConstIdx, isMapIndex: true, indexKey: "string:\"b\""}, "[\"b\"]", "[\"b\"]", sliceT)
+	if !ff.mayEqualContainerPath(pM1A, pM1K) {
+		t.Fatal("same-root map const vs var key must mayEqualContainerPath")
+	}
+	if !ff.mayEqualContainerPath(pM1A, pM2A) {
+		t.Fatal("derivedBacking map same const key must mayEqualContainerPath")
+	}
+	if ff.mayEqualContainerPath(pM1A, pM2B) {
+		t.Fatal("derivedBacking map distinct const keys must NOT mayEqualContainerPath")
+	}
+	if ff.mayEqualContainerPath(pBaseX.appendField(vFldA), pBaseX.appendField(vFldB)) {
+		t.Fatal("distinct fields on same root must NOT mayEqualContainerPath")
+	}
+	pM1A0 := pM1A.appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "0"}, "[0]", "[0]", ptrT)
+	pM2A1 := pM2A.appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "1"}, "[1]", "[1]", ptrT)
+	if ff.mayEqualContainerPath(pM1A0, pM2A1) {
+		t.Fatal("distinct tail const indices under same map key must NOT mayEqualContainerPath")
+	}
 }

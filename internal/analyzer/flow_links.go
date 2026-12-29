@@ -27,8 +27,8 @@ type boolLinkPair struct {
 // linkMaps returns the authoritative list of companion/bool link maps on s.
 // Every clearing, masking, demoting, copying, and forwarding path routes
 // through this registry so adding a new link map cannot silently drift.
-func (s *flowState) linkMaps() [10]linkMapEntry {
-	return [10]linkMapEntry{
+func (s *flowState) linkMaps() [12]linkMapEntry {
+	return [12]linkMapEntry{
 		{m: &s.errLinks, flags: linkMapNonNil},
 		{m: &s.errNotNilLinks, flags: linkMapNonNil},
 		{m: &s.okLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapPosBool},
@@ -39,17 +39,20 @@ func (s *flowState) linkMaps() [10]linkMapEntry {
 		{m: &s.falseNilLinks, flags: linkMapHard | linkMapNil | linkMapBoolKey | linkMapNegBool},
 		{m: &s.trueNilCheckLinks, flags: linkMapNil | linkMapBoolKey | linkMapPosBool},
 		{m: &s.falseNilCheckLinks, flags: linkMapNil | linkMapBoolKey | linkMapNegBool},
+		{m: &s.demotedTrueNilLinks, flags: linkMapNil | linkMapBoolKey | linkMapPosBool},
+		{m: &s.demotedFalseNilLinks, flags: linkMapNil | linkMapBoolKey | linkMapNegBool},
 	}
 }
 
-// boolLinkPairs returns the four (positive, negative) bool-keyed link-map pairs
+// boolLinkPairs returns the five (positive, negative) bool-keyed link-map pairs
 // on s in lockstep order for polarity-aware forwarding and remapping.
-func (s *flowState) boolLinkPairs() [4]boolLinkPair {
-	return [4]boolLinkPair{
+func (s *flowState) boolLinkPairs() [5]boolLinkPair {
+	return [5]boolLinkPair{
 		{pos: &s.provenOkLinks, neg: &s.provenFalseOkLinks, hard: true},
 		{pos: &s.trueNilLinks, neg: &s.falseNilLinks, hard: true},
 		{pos: &s.okLinks, neg: &s.falseOkLinks, hard: false},
 		{pos: &s.trueNilCheckLinks, neg: &s.falseNilCheckLinks, hard: false},
+		{pos: &s.demotedTrueNilLinks, neg: &s.demotedFalseNilLinks, hard: false},
 	}
 }
 

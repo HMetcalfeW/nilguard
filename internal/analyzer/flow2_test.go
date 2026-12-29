@@ -13,6 +13,7 @@ import (
 	"golang.org/x/tools/go/analysis/analysistest"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/go/cfg"
 )
 
 func expectedDiagCategory(msg string) string {
@@ -618,4 +619,1101 @@ func namedDeferErrStatusAndDirectArgsEdge(mode int, ro []*Item, p *Item, cond bo
 `,
 	}
 	runFlowPackageBothModes(t, files, "flow2edge")
+}
+
+func TestCarbonSlice1And2BothModesRegressions(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func True(_ TestingT, _ bool, _ ...any) bool  { return true }
+func NotNil(_ TestingT, _ any, _ ...any) bool { return true }
+`,
+		"carbonboth/carbonboth.go": `package carbonboth
+
+import (
+	"log"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+type T struct{ X int }
+type DB struct{ Host string }
+type Inner struct{ DB *DB }
+type Config struct{ Inner Inner }
+type Resp struct {
+	User  *T
+	Items []*T
+}
+type Box struct {
+	Ptr   *T
+	Items []*T
+}
+type MyMap map[string]*T
+
+func (*MyMap) Reset() {}
+
+type Client struct {
+	sync.Mutex
+	items []*T
+}
+
+type S struct{ F *int }
+type SPtr *S
+
+type AliasPtr = *T
+type AliasMap = map[string]*T
+type AliasSlice = []*T
+type AliasErr = error
+type AliasBool = bool
+
+type Holder struct {
+	mu    sync.Mutex
+	conn  *T
+	ptr   *MapHolder
+	items []*T
+}
+
+type MapHolder struct {
+	m map[string]int
+}
+
+func (*Holder) reset()          {}
+func (*Holder) resetBool() bool { return true }
+
+type Registry struct{ fn func() }
+
+func (r *Registry) Register(fn func()) {
+	if r != nil {
+		r.fn = fn
+	}
+}
+
+func (r *Registry) Trigger() {
+	if r != nil && r.fn != nil {
+		r.fn()
+	}
+}
+
+func fill(_ []*T)                         {}
+func lookupT() *T                         { return nil }
+func dial() (*T, error)                   { return &T{}, nil }
+func dialAlias() (AliasPtr, AliasErr)     { return &T{}, nil }
+func mutatePtr(_ **T)                     {}
+func mutateBool(_ **T) bool               { return true }
+func killMapHolderRetInt(_ **MapHolder) int { return 1 }
+func useInt(_ int) bool                   { return true }
+func sideEffectInt() int                  { return 1 }
+
+// Item 1: meetContainerFacts vacuous knownLen == 0 join + append.
+func item1MeetEmptyAndPartialSlice(c bool) int {
+	var xs []*T
+	if c {
+		xs = []*T{&T{}, nil}
+	}
+	xs = append(xs, nil)
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+
+// Item 2: clear(xs[:1]), clear(empty)+append, and direct self-append inBounds.
+func item2ClearAndDirectSelfAppendInBounds(h *Holder, other *T, i int) {
+	xs1 := []*T{&T{}}
+	clear(xs1[:1])
+	_ = xs1[0].X // want "path \"xs1\\[0\\]\" is used in this function but never nil-checked"
+
+	var xs2 []*T
+	clear(xs2)
+	xs2 = append(xs2, &T{})
+	if xs2[0] != nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+
+	// Positive inBounds: unescaped local xs3[i] guarded before log.Print() + direct self-append preserves nonNil.
+	xs3 := []*T{&T{}}
+	if xs3[i] != nil {
+		log.Print()
+		xs3 = append(xs3, nil)
+		_ = xs3[i].X
+	}
+
+	// Negative !inBounds: non-unescaped header h.items loses inBounds across NonTargetingOp,
+	// so subsequent direct self-append(..., nil) weak-updates h.items[i]!
+	if h != nil && h.items[i] != nil {
+		h.mu.Lock()
+		h.items = append(h.items, nil)
+		_ = h.items[i].X // want "path \"h\\.items\\[i\\]\" has a nil check that may not cover this use"
+	}
+}
+
+// Item 3 (both-modes part): *(*int)(nil) and (map[string]int)(nil)["a"] = 1.
+func item3TypedNilPtrAndMapConv() {
+	_ = *(*int)(nil) // want "pointer \"\\(\\*int\\)\\(nil\\)\" is used in this function but never nil-checked"
+	(map[string]int)(nil)["a"] = 1 // want "map \"\\(map\\[string\\]int\\)\\(nil\\)\" is written to in this function without a nil check"
+}
+
+// Item 4 (both-modes part): promoted c.Lock() does NOT target sibling c.items.
+func item4PromotedMutexLockPreservesItems() int {
+	c := &Client{items: []*T{&T{}}}
+	c.Lock()
+	defer c.Unlock()
+	return c.items[0].X
+}
+
+// Item 5: copy(xs[:1], []*T{nil}), copy clearing knownNil, and derivedBacking copy.
+func item5BuiltinCopyPartialKnownNilAndBacking(other *T) {
+	xs := []*T{&T{}, &T{}}
+	copy(xs[:1], []*T{nil})
+	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+
+	kn := []*T{nil}
+	good := []*T{&T{}}
+	copy(kn, good)
+	if kn[0] != nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+
+	orig := []*T{&T{}}
+	sub := orig[:]
+	copy(sub, []*T{nil})
+	_ = orig[0].X // want "path \"orig\\[0\\]\" is used in this function but never nil-checked"
+}
+
+// Item 6: Phase-0 [R-ADDR] range box rebasing, 2D subslice derivedBacking, (*[N]*T)(s), var b = a.
+func item6Phase0BackingAndRebase() {
+	boxes := []Box{{Items: []*T{&T{}}}}
+	for _, b := range boxes {
+		b.Items[0] = nil
+	}
+	_ = boxes[0].Items[0].X // want "path \"boxes\\[0\\]\\.Items\\[0\\]\" is used in this function but never nil-checked"
+
+	boxes2 := []Box{{Items: []*T{&T{}}}}
+	subBoxes := boxes2[:]
+	for _, b := range subBoxes {
+		b.Items[0] = nil
+	}
+	_ = boxes2[0].Items[0].X // want "path \"boxes2\\[0\\]\\.Items\\[0\\]\" is used in this function but never nil-checked"
+
+	grid := [][]*T{{&T{}}, {&T{}}}
+	sub := grid[1:]
+	sub[0][0] = nil
+	_ = grid[1][0].X // want "path \"grid\\[1\\]\\[0\\]\" is used in this function but never nil-checked"
+
+	s := []*T{&T{}, &T{}}
+	ap := (*[2]*T)(s)
+	ap[0] = nil
+	_ = s[0].X // want "path \"s\\[0\\]\" is used in this function but never nil-checked"
+
+	a := []*T{&T{}}
+	var b = a
+	b[0] = nil
+	_ = a[0].X // want "path \"a\\[0\\]\" is used in this function but never nil-checked"
+
+	// Row 4a unwrap of arr[:] demotes allElemsHard -> allElemsSoft so nil check is reachable.
+	arr := [2]*T{&T{}, &T{}}
+	fill(arr[:])
+	if arr[0] == nil {
+		log.Print()
+		_ = arr[0].X // want "path \"arr\\[0\\]\" has a nil check that may not cover this use"
+	}
+}
+
+// Item 7: applyFieldAliasingInvalidation with address-taken intermediate value struct (F2-15).
+func item7FieldAliasingInvalidation() string {
+	var c1, c2 Config
+	c1.Inner.DB = &DB{}
+	c2.Inner.DB = nil
+	_ = c1.Inner.DB.Host
+
+	var good Config
+	good.Inner.DB = &DB{}
+	q := &good.Inner
+	q.DB = nil
+	return good.Inner.DB.Host // want "path \"good\\.Inner\\.DB\" is used in this function but never nil-checked"
+}
+
+// Item 8: applyRangeCopyAlias suppression on (&m).Reset() and aliased value-array mutation.
+func item8RangeCopyAliasSuppression() {
+	m := MyMap{"a": &T{}}
+	for k, v := range m {
+		if v == nil {
+			continue
+		}
+		m.Reset()
+		_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+	}
+
+	arr := [2]*T{&T{}, &T{}}
+	sub := arr[:]
+	for i, v := range arr {
+		if v == nil {
+			continue
+		}
+		sub[i] = nil
+		_ = arr[i].X // want "path \"arr\\[i\\]\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 9: derefType defined pointer type (*x = S{}; return *x.F) and Go type aliases.
+func item9DefinedPtrDerefAndTypeAliases(x SPtr, am AliasMap) int {
+	p, err := dialAlias()
+	var ok AliasBool = err == nil
+	if ok {
+		_ = p.X
+	}
+	var xs AliasSlice = AliasSlice{&T{}}
+	_ = xs[0].X
+	if am != nil && am["k"] != nil {
+		_ = am["k"].X
+	}
+	if x != nil {
+		*x = S{}
+		return *x.F // want "path \"x\\.F\" is used in this function but never nil-checked"
+	}
+	return 0
+}
+
+// Item 10: (*[N]*T)(nil) is NOT vacuously allElemsHard; [N]*T(slice) convertContainerFact.
+func item10ArrayPtrNilAndArrayConv() {
+	arr := [2]*T([]*T{&T{}, &T{}})
+	_ = arr[0].X
+	_ = arr[1].X
+
+	apNil := (*[2]*T)(nil)
+	for _, v := range apNil { // want "pointer \"apNil\" is used in this function but never nil-checked"
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 11: shared-storage write re-adds alias & slice-header alias propagation / break on append.
+func item11PrefixAndSliceHeaderAliases(req *Resp, items []*T) {
+	if req != nil {
+		r := req
+		r.User = lookupT()
+		if r.User != nil {
+			_ = req.User.X
+		}
+	}
+
+	ys := items
+	if ys[0] != nil {
+		_ = items[0].X
+	}
+	ys = append(ys, &T{})
+	if ys[1] != nil {
+		_ = items[1].X // want "path \"items\\[1\\]\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 12: (*x).F / (*arrPtr)[0] in decomposePath, typed map[any]*T const keys, generic underlyingMapType.
+type MapBaseConstraint interface{ ~map[string]*T }
+type MapEmbedConstraint interface{ MapBaseConstraint }
+type MapMixedConstraint interface {
+	~map[string]*T | ~map[int]*T
+}
+type MapFloatConstraint interface{ ~map[float64]*T }
+
+func item12GenericEmbedMap[M MapEmbedConstraint](m M, k string) {
+	if m != nil && m[k] != nil {
+		_ = m[k].X
+	}
+}
+
+func item12GenericMixedAndFloat[M1 MapMixedConstraint, M2 MapFloatConstraint](m1 M1, m2 M2) {
+	_ = m1
+	if m2 != nil {
+		_ = m2[1.5].X // want "path \"m2\\[3/2\\]\" is used in this function but never nil-checked"
+	}
+}
+
+func item12StarDecomposeAndAnyMapConstKeys(x *S, arrPtr *[2]*T) {
+	if x != nil {
+		v := 7
+		(*x).F = &v
+		_ = *x.F
+	}
+	if arrPtr != nil {
+		(*arrPtr)[0] = &T{X: 1}
+		_ = arrPtr[0].X
+	}
+
+	m := map[any]*T{1: &T{X: 9}}
+	delete(m, int64(1))
+	_ = m[1].X
+	delete(m, 1)
+	_ = m[1].X // want "path \"m\\[1\\]\" is used in this function but never nil-checked"
+}
+
+// Item 13: seedZeroValueSubPaths on &Resp{} and new(Resp).
+func item13NewStructAndOmittedSliceField(c bool) int {
+	r1 := &Resp{}
+	r1.Items = append(r1.Items, &T{X: 1})
+	_ = r1.Items[0].X
+
+	r2 := new(Resp)
+	r2.Items = append(r2.Items, &T{X: 2})
+	if c {
+		return r2.User.X // want "path \"r2\\.User\" is used in this function but never nil-checked"
+	}
+	return r2.Items[0].X
+}
+
+// Item 15: non-IIFE closure compound/container/map/error writes & [R-COPY] Trigger (e).
+func item15ClosureCompoundAndContainerWrites(idx int) {
+	h := &Holder{conn: &T{}}
+	killConn := func() { h.conn = nil }
+	killConn()
+	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+
+	var box Box
+	box.Ptr = &T{}
+	reg := &Registry{}
+	reg.Register(func() { box.Ptr = nil })
+	reg.Trigger()
+	_ = box.Ptr.X // want "path \"box\\.Ptr\" is used in this function but never nil-checked"
+
+	m := map[string]*T{"a": &T{}}
+	killMap := func() { m["a"] = nil }
+	killMap()
+	_ = m["a"].X // want "path \"m\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+
+	// Trigger (e): constant index write in closure invalidates slot 0 ONLY, preserving slot 1!
+	xs := []*T{&T{}, &T{}}
+	writeSlot0 := func() { xs[0] = nil }
+	writeSlot0()
+	_ = xs[1].X
+	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+
+	// Non-constant index write in closure invalidates all slots.
+	xs2 := []*T{&T{}, &T{}}
+	writeVar := func() { xs2[idx] = nil }
+	writeVar()
+	_ = xs2[1].X // want "path \"xs2\\[1\\]\" is used in this function but never nil-checked"
+}
+
+// Item 16: restoreUnmutatedPolicyTrusted & restoreUnmutatedPostReportNonNil honor killedPaths
+// across &&/||, bool assignment RHS, and testify assert.True / assert.NotNil calls.
+func item16KilledPathsNotRestored(tb *testing.T, h *Holder, cond bool) {
+	if h == nil {
+		return
+	}
+	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	_ = cond && mutateBool(&h.conn)
+	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	_ = assert.True(tb, cond, mutateBool(&h.conn))
+	_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+
+	c, err := dial()
+	if err == nil {
+		h.conn = c
+		ok := cond && mutateBool(&h.conn)
+		_ = ok
+		_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	}
+	c2, err2 := dial()
+	if err2 == nil {
+		h.conn = c2
+		_ = assert.NotNil(tb, c2, mutateBool(&h.conn))
+		_ = h.conn.X // want "path \"h\\.conn\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 17: callTargetsCompoundPath breaks [R-CHECK] kinds (b) and (c) (emits NG002, NOT NG004!).
+func item17InterveningTargetingCallBreaksForwardAndSameExprCheck(h1, h2, h3 *Holder) {
+	if h1 != nil {
+		_ = h1.conn.X // want "path \"h1\\.conn\" is used in this function but never nil-checked"
+		h1.reset()
+		if h1.conn == nil {
+			return
+		}
+	}
+	if h2 != nil {
+		_ = h2.conn.X // want "path \"h2\\.conn\" is used in this function but never nil-checked"
+		mutatePtr(&h2.conn)
+		if h2.conn == nil {
+			return
+		}
+	}
+	if h3 != nil {
+		if useInt(h3.conn.X) && h3.resetBool() && h3.conn != nil { // want "path \"h3\\.conn\" is used in this function but never nil-checked"
+			log.Print()
+		}
+	}
+}
+
+// Item 18: demoted bool-stored nil-check links & aliased allElemsSoft revocation.
+func item18DemotedBoolNilCheckLinksAndAliasedSoftRevoke(h *Holder, other *T) {
+	if h != nil {
+		c, err := dial()
+		if err == nil {
+			h.conn = c
+			missing := h.conn == nil
+			h.mu.Lock()
+			stillMissing := missing
+			if stillMissing {
+				_ = h.conn.X // want "path \"h\\.conn\" has a nil check that may not cover this use"
+				if h.conn != nil {
+					_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+				}
+			}
+		}
+	}
+
+	xs := []*T{&T{}}
+	fill(xs)
+	p := xs[0]
+	if p == nil {
+		log.Print()
+		_ = xs[0].X // want "path \"xs\\[0\\]\" has a nil check that may not cover this use"
+	}
+}
+
+// Item 19: container element copy (p := xs[0], p := ys[i+1], knownNil), v, ok := m[k] on all-non-nil map, err = dErr.
+func item19ContainerElemCopyAllNonNilMapOkAndErrCopy(i int, k string, other *T) {
+	xs := []*T{&T{}}
+	p1 := xs[0]
+	_ = p1.X
+
+	ys := []*T{&T{}, &T{}}
+	p2 := ys[i+1]
+	_ = p2.X
+
+	zs := make([]*T, 2)
+	pNil := zs[0]
+	if pNil != nil {
+		// Dead branch because zs is allElemsKnownNil!
+		_ = other.X
+	}
+	_ = pNil.X // want "pointer \"pNil\" has a nil check that may not cover this use"
+
+	m := map[string]*T{"a": &T{}}
+	if v, ok := m[k]; ok {
+		_ = v.X
+		_ = m[k].X
+	}
+
+	conn, dErr := dial()
+	var err error
+	err = dErr
+	if err == nil {
+		_ = conn.X
+	}
+}
+
+// Item 20: applyRangeMapBodyProofs suppression & map proof alias propagation.
+func item20MapProofAliasesAndRangeMapBodyWrites(m1, m2, m3, m4 map[string]int, mp map[string]*T, k string) {
+	a1 := m1
+	if len(m1) > 0 {
+		a1[k] = 1
+	}
+
+	a2 := mp
+	if mp[k] != nil {
+		a2["other"] = &T{}
+	}
+
+	a3 := m2
+	for range m2 {
+		a3[k] = 1
+	}
+
+	for rk := range m3 {
+		m3 = nil
+		m3[rk] = 1 // want "map \"m3\" is written to in this function without a nil check"
+	}
+
+	for rk := range mp {
+		mp["x"] = nil
+		_ = mp[rk].X // want "path \"mp\\[rk\\]\" is used in this function but never nil-checked"
+	}
+	_ = m4
+}
+
+// Item 21: phased compound map assignment s.ptr.m[k] += f() suppresses cascade NG003
+// and honors Phase-1 kills on LHS dereference in Phase 2.
+func item21PhasedCompoundMapAssignCascade(h1, h2 *Holder) {
+	if h1 != nil {
+		h1.ptr.m["a"] += sideEffectInt() // want "path \"h1\\.ptr\" is used in this function but never nil-checked"
+	}
+	if h2 != nil && h2.ptr != nil && h2.ptr.m != nil {
+		h2.ptr.m["a"] += killMapHolderRetInt(&h2.ptr) // want "path \"h2\\.ptr\" has a nil check that may not cover this use"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "carbonboth")
+}
+
+func TestCarbonSlice1And2StrictModeRegressions(t *testing.T) {
+	files := map[string]string{
+		"carbonstrict/carbonstrict.go": `package carbonstrict
+
+import (
+	"log"
+	"unsafe"
+)
+
+type T struct{ X int }
+type DB struct{ Host string }
+type Cfg struct{ DB *DB }
+
+func (*Cfg) Reset() {}
+
+type MyMap map[string]int
+
+func (*MyMap) Reset() {}
+
+type Srv struct {
+	m   MyMap
+	cfg Cfg
+}
+
+type LocalPair struct {
+	A *T
+	B *T
+}
+
+func lookupT() *T     { return &T{} }
+func mutatePtr(_ **T) {}
+
+// Item 3 (strict-only non-stable conversions): *(*[0]byte)(s) and (*T)(unsafe.Pointer(p)).X.
+func item3StrictNonStableConvs(s []byte, p *int) {
+	_ = *(*[0]byte)(s) // want "pointer \"\\(\\*\\[0\\]byte\\)\\(s\\)\" is used in this function but never nil-checked"
+	if p != nil {
+		_ = (*T)(unsafe.Pointer(p)).X // want "pointer \"\\(\\*T\\)\\(unsafe.Pointer\\(p\\)\\)\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 4: mutate(&xs[0]), s.m.Reset(), s.cfg.Reset(), and items[0].Reset().
+func item4AddrElemAndImplicitPtrRecv(s *Srv) {
+	xs := []*T{&T{}, &T{}}
+	sub := xs[:]
+	mutatePtr(&xs[0])
+	_ = xs[1].X
+	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	_ = sub[0].X // want "path \"sub\\[0\\]\" is used in this function but never nil-checked"
+
+	items := []Cfg{{DB: &DB{}}}
+	items[0].Reset()
+	_ = items[0].DB.Host // want "path \"items\\[0\\]\\.DB\" is used in this function but never nil-checked"
+
+	if s != nil {
+		s.m = MyMap{}
+		s.m.Reset()
+		s.m["a"] = 1 // want "map \"s\\.m\" is written to in this function without a nil check"
+
+		s.cfg.DB = &DB{}
+		s.cfg.Reset()
+		_ = s.cfg.DB.Host // want "path \"s\\.cfg\\.DB\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 6e & 15: closureMutatedFields field granularity & Trigger (e) constant slot soft write.
+func item6eAnd15ClosureFieldGranularity(other, deadOther *T) {
+	var lp1 LocalPair
+	lp1.A = &T{}
+	lp1.B = &T{}
+	uninvoked := func() { lp1.A = lookupT() }
+	_ = uninvoked
+	log.Print()
+	if lp1.A == nil {
+		_ = other.X // want "pointer \"other\" is used in this function but never nil-checked"
+	}
+	if lp1.B == nil {
+		// Dead branch: lp1.B is NOT closure-mutated so hardProvenNonNil survives log.Print()!
+		_ = deadOther.X
+	}
+
+	var lp2 LocalPair
+	lp2.A = &T{}
+	lp2.B = &T{}
+	fn := func() { lp2.A = lookupT() }
+	go fn()
+	log.Print()
+	_ = lp2.B.X
+	_ = lp2.A.X // want "path \"lp2\\.A\" is used in this function but never nil-checked"
+
+	xs := []*T{&T{}, &T{}}
+	writeSoft0 := func() { xs[0] = lookupT() }
+	writeSoft0()
+	_ = xs[1].X
+	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+`,
+	}
+	runFlowPackage(t, files, "carbonstrict", Config{Strict: true})
+}
+
+func TestCarbonItem22NilSwitchAndSelectionGuards(t *testing.T) {
+	// CaseClause mapped to nil *ast.SwitchStmt (sw == nil) in dispatchEdges and nodeHasNilCheck.
+	vP := types.NewVar(token.NoPos, nil, "p", types.NewPointer(types.Typ[types.Int]))
+	pPath := bareVarPath(vP)
+	cc := &ast.CaseClause{List: []ast.Expr{ast.NewIdent("true")}}
+	f := &funcFlow{
+		info: &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		},
+		paths:            newPathTable(),
+		containers:       newContainerTable(),
+		mutVars:          newPathTable(),
+		caseToSwitch:     map[*ast.CaseClause]*ast.SwitchStmt{cc: nil},
+		caseToTypeSwitch: make(map[*ast.CaseClause]*ast.TypeSwitchStmt),
+	}
+	f.paths.internPath(pPath)
+	blk := &cfg.Block{
+		Live:  true,
+		Nodes: []ast.Node{ast.NewIdent("true")},
+		Succs: []*cfg.Block{
+			{Live: true, Kind: cfg.KindSwitchCaseBody, Stmt: cc},
+			{Live: true, Kind: cfg.KindSwitchNextCase},
+		},
+	}
+	edges := f.dispatchEdges(blk, branchSwitch, flowState{reachable: true}, nil)
+	if edges[0].reachable || edges[1].reachable {
+		t.Fatalf("expected unreachable zero edges when sw == nil, got %+v", edges)
+	}
+	if f.nodeHasNilCheck(blk, 0, pPath) {
+		t.Fatal("expected false for CaseClause with sw == nil in nodeHasNilCheck")
+	}
+
+	// Missing/nil *types.Selection entries in paths.go helpers must never panic.
+	idX := ast.NewIdent("p")
+	f.info.Uses[idX] = vP
+	sel := &ast.SelectorExpr{X: idX, Sel: ast.NewIdent("F")}
+	f.info.Selections[sel] = nil
+
+	if _, st := decomposePath(f.info, sel); st != pathNonStable {
+		t.Fatalf("decomposePath with nil selection = %v, want pathNonStable", st)
+	}
+	if _, _, _, _, ok := resolveSelectorKeyChain(f.info, sel); ok {
+		t.Fatal("resolveSelectorKeyChain with nil selection should return false")
+	}
+	if d := exprSegmentDepth(f.info, sel); d != 0 {
+		t.Fatalf("exprSegmentDepth with nil selection = %d, want 0", d)
+	}
+	if _, ok := selectorDerefSteps(f.info, sel, false); ok {
+		t.Fatal("selectorDerefSteps with nil selection should return false")
+	}
+	if isDirectPtrMethodVal(f.info, sel) {
+		t.Fatal("isDirectPtrMethodVal with nil selection should return false")
+	}
+}
+
+func TestCarbonAdditionalBranchCoverage(t *testing.T) {
+	files := map[string]string{
+		"carboncov/carboncov.go": `package carboncov
+
+import (
+	"errors"
+	"log"
+	"sync"
+)
+
+type T struct{ X int }
+type MyErr struct{ Msg string }
+
+func (e *MyErr) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+type ValMap map[string]*T
+
+func (ValMap) Load() {}
+
+type ValSlice []*T
+
+func (ValSlice) Mut() {}
+
+type SubHolder struct {
+	Ptr   *T
+	Items []*T
+}
+
+type Holder struct {
+	mu    sync.Mutex
+	sub   *SubHolder
+	errP  *MyErr
+	items []*T
+	m     ValMap
+	key   string
+}
+
+func (*SubHolder) Reset() {}
+
+type Box struct {
+	Ptr   *T
+	Items []*T
+}
+
+func fill(_ []*T)         {}
+func populate(_ ValMap)   {}
+func mutatePtr(_ **T)     {}
+func lookupT() *T         { return nil }
+
+// 1. Closure compound mutations: local index sanitization, delete/clear map,
+// slice aliases, derivedBacking, speculativeExternalAlias, *deref, errors.As,
+// guaranteedNonNil writes.
+func closureCompoundBranches(
+	extS1, extS2 []*T,
+	extM1, extM2 map[string]*T,
+	h *Holder,
+	err error,
+	dynKey string,
+	idx int,
+) {
+	// Closure with local index variable sanitizing compound path + rebuildMutPathCanon.
+	boxes := []Box{{Ptr: &T{}}}
+	fnLocalIdx := func() {
+		localK := 0
+		boxes[localK].Ptr = nil
+		if h != nil {
+			boxes[0].Items = nil
+			_ = h.key
+		}
+	}
+	fnLocalIdx()
+	_ = boxes[0].Ptr.X // want "path \"boxes\\[0\\]\\.Ptr\" is used in this function but never nil-checked"
+
+	// Closure delete(m, "a"), delete(m, dynKey), clear(m) with map alias & external speculative alias.
+	m := map[string]*T{"a": &T{}, "b": &T{}}
+	mAlias := m
+	delConst := func() { delete(m, "a") }
+	delConst()
+	_ = m["b"].X
+	_ = mAlias["a"].X // want "path \"mAlias\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+
+	delDyn := func() { delete(m, dynKey) }
+	delDyn()
+	_ = m["b"].X // want "path \"m\\[\\\\\"b\\\\\"\\]\" is used in this function but never nil-checked"
+
+	m["b"] = &T{}
+	clrMap := func() { clear(m) }
+	clrMap()
+	_ = m["b"].X // want "path \"m\\[\\\\\"b\\\\\"\\]\" is used in this function but never nil-checked"
+
+	if extM1["a"] != nil && extM2["a"] != nil {
+		fnExtMap := func() {
+			extM1["a"] = &T{}
+			delete(extM1, "a")
+		}
+		fnExtMap()
+		_ = extM2["a"].X
+		delete(extM1, "a")
+		clear(extM1)
+		_ = extM2["a"].X
+	}
+
+	// Closure guaranteed-non-nil slice/map writes with sliceAliases, derivedBacking, speculativeExternalAlias.
+	xs := []*T{&T{}, &T{}}
+	ys := xs
+	sub := xs[:]
+	fnNonNil := func() {
+		xs[0] = &T{}
+		xs[idx] = &T{}
+	}
+	fnNonNil()
+	_ = ys[0].X
+	_ = sub[0].X
+
+	if len(extS1) > 0 && len(extS2) > 0 && extS1[0] != nil && extS2[0] != nil {
+		fnExtSlice := func() {
+			extS1[0] = &T{}
+			_ = append(extS1[:0], &T{})
+			copy(extS1, xs)
+		}
+		fnExtSlice()
+		if extS2[0] == nil {
+			log.Print()
+			_ = extS2[0].X // want "path \"extS2\\[0\\]\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Closure *deref sentinel (h.sub.Reset()) and errors.As(&h.errP).
+	if h != nil && h.sub != nil {
+		h.sub.Ptr = &T{}
+		h.sub.Items = []*T{&T{}}
+		h.errP = &MyErr{Msg: "ok"}
+		fnDerefAndEA := func() {
+			if h != nil && h.sub != nil {
+				h.sub.Reset()
+				_ = errors.As(err, &h.errP)
+			}
+		}
+		fnDerefAndEA()
+		_ = h.errP.Msg // want "path \"h\\.errP\" is used in this function but never nil-checked"
+		_ = h.sub.Ptr.X // want "path \"h\\.sub\\.Ptr\" is used in this function but never nil-checked"
+	}
+}
+
+// 2. callTargetsCompoundPath branches: delete, clear, copy, non-fresh append,
+// map value receiver, slice value receiver, errors.As(&sub), &xs[0].
+func interveningTargetingCallsBreakChecks(h *Holder, err error, k string) {
+	m1 := ValMap{"a": &T{}}
+	_ = m1[k].X // want "path \"m1\\[k\\]\" is used in this function but never nil-checked"
+	delete(m1, "a")
+	if m1[k] == nil {
+		log.Print()
+	}
+
+	m2 := ValMap{"a": &T{}}
+	_ = m2[k].X // want "path \"m2\\[k\\]\" is used in this function but never nil-checked"
+	clear(m2)
+	if m2[k] == nil {
+		log.Print()
+	}
+
+	m3 := ValMap{"a": &T{}}
+	_ = m3[k].X // want "path \"m3\\[k\\]\" is used in this function but never nil-checked"
+	m3.Load()
+	if m3[k] == nil {
+		log.Print()
+	}
+
+	xs1 := make(ValSlice, 1)
+	_ = xs1[0].X // want "path \"xs1\\[0\\]\" is used in this function but never nil-checked"
+	clear(xs1)
+	if xs1[0] == nil {
+		log.Print()
+	}
+
+	xs2 := make(ValSlice, 1)
+	_ = xs2[0].X // want "path \"xs2\\[0\\]\" is used in this function but never nil-checked"
+	copy(xs2, []*T{nil})
+	if xs2[0] == nil {
+		log.Print()
+	}
+
+	xs3 := make(ValSlice, 1)
+	sub3 := xs3[:]
+	_ = sub3[0].X // want "path \"sub3\\[0\\]\" is used in this function but never nil-checked"
+	_ = append(xs3[:0], nil)
+	if sub3[0] == nil {
+		log.Print()
+	}
+
+	xs4 := make(ValSlice, 1)
+	_ = xs4[0].X // want "path \"xs4\\[0\\]\" is used in this function but never nil-checked"
+	xs4.Mut()
+	if xs4[0] == nil {
+		log.Print()
+	}
+
+	xs5 := make([]*T, 1)
+	_ = xs5[0].X // want "path \"xs5\\[0\\]\" is used in this function but never nil-checked"
+	ValSlice(xs5).Mut()
+	if xs5[0] == nil {
+		log.Print()
+	}
+
+	xs6 := make([]*T, 1)
+	_ = xs6[0].X // want "path \"xs6\\[0\\]\" is used in this function but never nil-checked"
+	mutatePtr(&xs6[0])
+	if xs6[0] == nil {
+		log.Print()
+	}
+
+	if h != nil {
+		_ = h.errP.Msg // want "path \"h\\.errP\" is used in this function but never nil-checked"
+		_ = errors.As(err, &h.errP)
+		if h.errP == nil {
+			log.Print()
+		}
+	}
+}
+
+// 3. Container literals, fresh append bases, demoted sliceAliases, map range body mutations,
+// and value-array range mutations.
+func containerFreshAppendAndRangeBranches(
+	h *Holder,
+	chMap chan ValMap,
+	m1, m2, m3 ValMap,
+	mInt map[string]int,
+	n int,
+) {
+	// Keyed composite literal, partial array literal, &CompositeLit, fresh append bases.
+	keyed := []*T{1: &T{}, 0: &T{}}
+	_ = keyed[0].X
+	partialArr := [2]*T{0: &T{}}
+	_ = partialArr[0].X
+	_ = partialArr[1].X // want "path \"partialArr\\[1\\]\" is used in this function but never nil-checked"
+
+	ptrArrLit := &[2]*T{&T{}, &T{}}
+	_ = ptrArrLit[0].X
+
+	// Provably fresh append bases do NOT invalidate backing containers!
+	base := []*T{&T{}, &T{}}
+	_ = append(([]*T)(nil), nil)
+	_ = append([]*T{&T{}}, nil)
+	_ = append(make([]*T, 1), nil)
+	_ = append(make([]*T, 1, 1), nil)
+	_ = append(base[:1:1], nil)
+	if n == 1 {
+		_ = append(base[:n:n], nil)
+	}
+	_ = base[0].X
+
+	// Demoted sliceAliases (isDemoted()): write and &elem through demoted slice header alias.
+	if h != nil && len(h.items) > 1 && h.items[0] != nil && h.items[1] != nil {
+		aliasItems := h.items
+		h.mu.Lock()
+		aliasItems[0] = nil
+		mutatePtr(&aliasItems[1])
+		_ = h.items[0].X // want "path \"h\\.items\\[0\\]\" has a nil check that may not cover this use"
+		_ = h.items[1].X // want "path \"h\\.items\\[1\\]\" has a nil check that may not cover this use"
+	}
+
+	// Map range body mutations: select comm, *pm = nil, populate(m), m.Load(), mInt[k]++.
+	for rk := range m1 {
+		select {
+		case m1 = <-chMap:
+		default:
+		}
+		m1[rk] = &T{} // want "map \"m1\" is written to in this function without a nil check"
+	}
+	pm2 := &m2
+	for rk := range m2 {
+		*pm2 = nil
+		m2[rk] = &T{} // want "map \"m2\" is written to in this function without a nil check"
+	}
+	for rk := range m3 {
+		populate(m3)
+		_ = m3[rk].X // want "path \"m3\\[rk\\]\" is used in this function but never nil-checked"
+	}
+	for rk := range mInt {
+		mInt[rk]++
+	}
+
+	// Value-array range body mutations: &arr[0], clear(arr[:]), copy(arr[:], ...), fill(arr[:]).
+	arr1 := [2]*T{&T{}, &T{}}
+	for i, v := range arr1 {
+		if v == nil {
+			continue
+		}
+		mutatePtr(&arr1[0])
+		_ = arr1[i].X // want "path \"arr1\\[i\\]\" is used in this function but never nil-checked"
+	}
+	arr2 := [2]*T{&T{}, &T{}}
+	for i, v := range arr2 {
+		if v == nil {
+			continue
+		}
+		clear(arr2[:])
+		_ = arr2[i].X // want "path \"arr2\\[i\\]\" is used in this function but never nil-checked"
+	}
+	arr3 := [2]*T{&T{}, &T{}}
+	for i, v := range arr3 {
+		if v == nil {
+			continue
+		}
+		copy(arr3[:], []*T{nil})
+		_ = arr3[i].X // want "path \"arr3\\[i\\]\" is used in this function but never nil-checked"
+	}
+	arr4 := [2]*T{&T{}, &T{}}
+	for i, v := range arr4 {
+		if v == nil {
+			continue
+		}
+		fill(arr4[:])
+		log.Print()
+		_ = arr4[i].X
+	}
+
+	// 4. Closure map writes with derivedBacking, live map aliases, speculativeExternalAlias,
+	// and closure compound field writes with aliased struct pointer prefixes.
+	mBase := ValMap{"a": &T{}}
+	var mDerived ValMap
+	mDerived = mBase
+	if n > 0 {
+		mDerived = ValMap{"a": &T{}}
+	}
+	mLive := mBase
+	if mDerived["a"] != nil && mLive["a"] != nil {
+		writeMapNonNil := func() {
+			mBase["a"] = &T{}
+		}
+		writeMapNonNil()
+		_ = mDerived["a"].X
+		_ = mLive["a"].X
+	}
+
+	if h != nil {
+		hAlias := h
+		h.sub = &SubHolder{Ptr: &T{}, Items: []*T{&T{}}}
+		writeSub := func() {
+			if h != nil {
+				h.sub = &SubHolder{}
+			}
+		}
+		writeSub()
+		_ = hAlias.sub.Items
+		_ = hAlias.sub.Ptr.X // want "path \"hAlias\\.sub\\.Ptr\" is used in this function but never nil-checked"
+	}
+
+	// 5. Direct clear/delete/populate with map aliases, derivedBacking, and evalContainerExprFact literals.
+	mClr := ValMap{"a": &T{}}
+	mClrAlias := mClr
+	var mClrDerived ValMap
+	mClrDerived = mClr
+	populate(mClr)
+	_ = mClrDerived
+	clear(mClr)
+	_ = mClrAlias["a"].X // want "path \"mClrAlias\\[\\\\\"a\\\\\"\\]\" is used in this function but never nil-checked"
+
+	// evalContainerExprFact on keyed slice literal in copy/append & map composite lit in comma-ok.
+	dst := make([]*T, 2)
+	copy(dst, []*T{1: &T{}, 0: lookupT()})
+	_ = append(dst, []*T{0: &T{}}...)
+	if v, ok := (map[string]*T{"a": &T{}})["a"]; ok {
+		_ = v.X
+	}
+
+	// Range over map where body rebinds map via nested range over channel or calls m.Load() / writes via alias.
+	var mRangeRebind ValMap
+	for rk := range mRangeRebind {
+		for mRangeRebind = range chMap {
+		}
+		mRangeRebind[rk] = &T{} // want "map \"mRangeRebind\" is written to in this function without a nil check"
+	}
+	mRangeLoad := ValMap{"a": &T{}}
+	for rk := range mRangeLoad {
+		mRangeLoad.Load()
+		_ = mRangeLoad[rk].X // want "path \"mRangeLoad\\[rk\\]\" is used in this function but never nil-checked"
+	}
+	mRangeAlias := ValMap{"a": &T{}}
+	mRangeAlias2 := mRangeAlias
+	for rk := range mRangeAlias {
+		mRangeAlias2["x"] = nil
+		_ = mRangeAlias[rk].X // want "path \"mRangeAlias\\[rk\\]\" is used in this function but never nil-checked"
+	}
+
+	// Whole-array assignment through pointer (*arrPtr = ...), shared-storage conversion
+	// element writes (ValSlice(xs)[0] = nil, ValSlice(xs)[n+1] = nil), and non-stable soft/knownNil elem copy.
+	arrBox := &[2]*T{nil, nil}
+	*arrBox = [2]*T{&T{}, &T{}}
+	_ = arrBox[0].X
+
+	convS := []*T{&T{}, &T{}}
+	ValSlice(convS)[0] = nil
+	_ = convS[1].X
+	ValSlice(convS)[n+1] = nil
+	_ = convS[1].X // want "path \"convS\\[1\\]\" is used in this function but never nil-checked"
+
+	softS := []*T{&T{}, &T{}}
+	fill(softS)
+	pSoft := softS[n+1]
+	_ = pSoft.X
+
+	zeroS := make([]*T, 2)
+	pZero := zeroS[n+1]
+	_ = pZero.X // want "pointer \"pZero\" is used in this function but never nil-checked"
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "carboncov")
 }

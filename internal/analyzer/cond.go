@@ -82,7 +82,7 @@ func (f *funcFlow) condBinary(e *ast.BinaryExpr, in flowState, ec *evalCtx, reco
 		base := in.clone()
 		f.evalUnsequencedExprs([]ast.Expr{e.X, e.Y}, &base, ec, recorded)
 		whenTrue, whenFalse := base.clone(), base.clone()
-		f.applyLenCompare(e.X, e.Y, e.Op, &whenTrue, &whenFalse)
+		f.applyLenCompare(e.X, e.Y, e.Op, &whenTrue, &whenFalse, ec != nil && ec.hardOnly)
 		return whenTrue, whenFalse
 
 	default:
@@ -103,7 +103,7 @@ func extractLenArg(info *types.Info, expr ast.Expr) (ast.Expr, bool) {
 // applyLenCompare refines tracked map non-nil facts from length comparisons
 // against compile-time integer constants (e.g. len(m) > 0, len(m) != 0,
 // len(m) >= 1, len(m) == 0, len(m) <= 0, len(m) < 1, both operand orders).
-func (f *funcFlow) applyLenCompare(lhs, rhs ast.Expr, op token.Token, whenTrue, whenFalse *flowState) {
+func (f *funcFlow) applyLenCompare(lhs, rhs ast.Expr, op token.Token, whenTrue, whenFalse *flowState, hardOnly bool) {
 	var mExpr ast.Expr
 	var cVal constant.Value
 	var normOp token.Token
@@ -151,7 +151,7 @@ func (f *funcFlow) applyLenCompare(lhs, rhs ast.Expr, op token.Token, whenTrue, 
 			*branch = flowState{}
 			return
 		}
-		branch.setProvenNonNil(pid)
+		f.propagateProvenNonNil(branch, pid, hardOnly)
 	}
 	switch normOp {
 	case token.GTR:
@@ -223,11 +223,11 @@ func (f *funcFlow) condEq(lhs, rhs ast.Expr, op token.Token, in flowState, ec *e
 	}
 
 	if _, ok := extractLenArg(f.info, lhs); ok {
-		f.applyLenCompare(lhs, rhs, op, &whenTrue, &whenFalse)
+		f.applyLenCompare(lhs, rhs, op, &whenTrue, &whenFalse, ec != nil && ec.hardOnly)
 		return whenTrue, whenFalse
 	}
 	if _, ok := extractLenArg(f.info, rhs); ok {
-		f.applyLenCompare(lhs, rhs, op, &whenTrue, &whenFalse)
+		f.applyLenCompare(lhs, rhs, op, &whenTrue, &whenFalse, ec != nil && ec.hardOnly)
 		return whenTrue, whenFalse
 	}
 
@@ -278,13 +278,13 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 		}
 		if p.isBare() && !hardOnly {
 			if eqBranch.reachable {
-				eqBranch.promoteErrLink(p.root)
+				f.promoteErrLink(eqBranch, p.root)
 			}
 			if neqBranch.reachable {
-				neqBranch.promoteErrNotNilLink(p.root)
+				f.promoteErrNotNilLink(neqBranch, p.root)
 			}
 		}
-		f.proveMapBaseFromElemNotNil(target, neqBranch)
+		f.proveMapBaseFromElemNotNil(target, neqBranch, hardOnly)
 		return true
 	}
 
@@ -293,10 +293,10 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 		if obj, ok := f.info.ObjectOf(id).(*types.Var); ok {
 			if !hardOnly {
 				if eqBranch.reachable {
-					eqBranch.promoteErrLink(obj)
+					f.promoteErrLink(eqBranch, obj)
 				}
 				if neqBranch.reachable {
-					neqBranch.promoteErrNotNilLink(obj)
+					f.promoteErrNotNilLink(neqBranch, obj)
 				}
 			}
 		}
@@ -307,7 +307,7 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 	// items[i+1] != nil) and map-element non-nil proving map base m != nil.
 	t := f.info.TypeOf(target)
 	if isNillableType(t) && isNilForCompareType(f.info, t, nilCand) {
-		f.proveMapBaseFromElemNotNil(target, neqBranch)
+		f.proveMapBaseFromElemNotNil(target, neqBranch, hardOnly)
 		if isPtrOrMapType(t) {
 			if nsID, _, ok := f.nonStable.lookup(f.info, f.fset(), target); ok {
 				if !hardOnly {
@@ -327,12 +327,17 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 
 func (f *funcFlow) applyNilComparePID(pid pathID, eqBranch, neqBranch *flowState, hardOnly, suppressPrior bool) {
 	p := f.paths.pathOf(pid)
+	if p.isSliceOrArrayIndex() {
+		f.markSliceElemInBounds(p, eqBranch)
+		f.markSliceElemInBounds(p, neqBranch)
+	}
 	elemHard, elemSoft := f.containerProvesElemNonNil(p, *eqBranch, hardOnly)
-	wasKN := eqBranch.knownNil.has(pid)
+	elemAllKN := f.containerProvesElemKnownNil(p, *eqBranch)
+	wasKN := eqBranch.knownNil.has(pid) || (elemAllKN && !eqBranch.nonNil.has(pid))
 	if elemHard {
 		*eqBranch = flowState{}
 	} else {
-		eqBranch.propagateKnownNil(pid, hardOnly, suppressPrior)
+		f.propagateKnownNil(eqBranch, pid, hardOnly, suppressPrior)
 		if elemSoft {
 			f.revokeContainerSoftElemOnNilCheck(p, eqBranch)
 		}
@@ -341,15 +346,15 @@ func (f *funcFlow) applyNilComparePID(pid pathID, eqBranch, neqBranch *flowState
 		*neqBranch = flowState{}
 	} else {
 		if !hardOnly && !suppressPrior {
-			neqBranch.propagatePriorCheck(pid)
+			f.propagatePriorCheck(neqBranch, pid)
 		}
-		neqBranch.propagateProvenNonNil(pid, hardOnly)
+		f.propagateProvenNonNil(neqBranch, pid, hardOnly)
 	}
 }
 
 // proveMapBaseFromElemNotNil implements [R-JOIN] map-base proof #3:
 // `m[k] != nil` (for any nillable element type and any key k) proves `m != nil`.
-func (f *funcFlow) proveMapBaseFromElemNotNil(target ast.Expr, neqBranch *flowState) {
+func (f *funcFlow) proveMapBaseFromElemNotNil(target ast.Expr, neqBranch *flowState, hardOnly bool) {
 	if neqBranch == nil || !neqBranch.reachable {
 		return
 	}
@@ -366,7 +371,7 @@ func (f *funcFlow) proveMapBaseFromElemNotNil(target ast.Expr, neqBranch *flowSt
 			*neqBranch = flowState{}
 			return
 		}
-		neqBranch.setProvenNonNil(mPID)
+		f.propagateProvenNonNil(neqBranch, mPID, hardOnly)
 	}
 }
 
@@ -397,32 +402,32 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenEq, whenNeq *
 	//   and proves the other operand non-nil on the unequal edge.
 	if lhsKN && rhsKN {
 		*whenNeq = flowState{}
-		whenEq.propagateKnownNil(lhsPID, hardOnly, suppressPrior)
-		whenEq.propagateKnownNil(rhsPID, hardOnly, suppressPrior)
+		f.propagateKnownNil(whenEq, lhsPID, hardOnly, suppressPrior)
+		f.propagateKnownNil(whenEq, rhsPID, hardOnly, suppressPrior)
 		return
 	}
 	if rhsKN {
-		whenEq.propagateKnownNil(lhsPID, hardOnly, suppressPrior)
-		whenNeq.propagateProvenNonNil(lhsPID, hardOnly)
+		f.propagateKnownNil(whenEq, lhsPID, hardOnly, suppressPrior)
+		f.propagateProvenNonNil(whenNeq, lhsPID, hardOnly)
 		return
 	}
 	if lhsKN {
-		whenEq.propagateKnownNil(rhsPID, hardOnly, suppressPrior)
-		whenNeq.propagateProvenNonNil(rhsPID, hardOnly)
+		f.propagateKnownNil(whenEq, rhsPID, hardOnly, suppressPrior)
+		f.propagateProvenNonNil(whenNeq, rhsPID, hardOnly)
 		return
 	}
 
 	// Neither operand is knownNil: transfer nonNil across the equal edge,
 	// preserving hardProvenNonNil vs policyTrusted (and never transferring postReportNonNil).
 	if rhsHard {
-		whenEq.propagateProvenNonNil(lhsPID, hardOnly)
+		f.propagateProvenNonNil(whenEq, lhsPID, hardOnly)
 	} else if !hardOnly && in.nonNil.has(rhsPID) {
-		whenEq.propagatePolicyTrusted(lhsPID)
+		f.propagatePolicyTrusted(whenEq, lhsPID)
 	}
 	if lhsHard {
-		whenEq.propagateProvenNonNil(rhsPID, hardOnly)
+		f.propagateProvenNonNil(whenEq, rhsPID, hardOnly)
 	} else if !hardOnly && in.nonNil.has(lhsPID) {
-		whenEq.propagatePolicyTrusted(rhsPID)
+		f.propagatePolicyTrusted(whenEq, rhsPID)
 	}
 }
 
@@ -445,14 +450,20 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState, ec *evalCtx) (flowStat
 		if _, infeasible := in.infeasibleTrueBools[obj]; infeasible {
 			whenTrue = flowState{}
 		} else {
-			whenTrue.applyNilLinks(whenTrue.trueNilLinks, whenTrue.trueNilCheckLinks, obj, hardOnly, suppressPrior)
-			whenTrue.promoteOkLink(obj, hardOnly)
+			f.applyNilLinks(&whenTrue, whenTrue.trueNilLinks, whenTrue.trueNilCheckLinks, obj, hardOnly, suppressPrior)
+			if !hardOnly && whenTrue.reachable {
+				f.applyDemotedNilLinks(&whenTrue, whenTrue.demotedTrueNilLinks, obj, suppressPrior)
+			}
+			f.promoteOkLink(&whenTrue, obj, hardOnly)
 		}
 		if _, infeasible := in.infeasibleFalseBools[obj]; infeasible {
 			whenFalse = flowState{}
 		} else {
-			whenFalse.applyNilLinks(whenFalse.falseNilLinks, whenFalse.falseNilCheckLinks, obj, hardOnly, suppressPrior)
-			whenFalse.promoteFalseOkLink(obj, hardOnly)
+			f.applyNilLinks(&whenFalse, whenFalse.falseNilLinks, whenFalse.falseNilCheckLinks, obj, hardOnly, suppressPrior)
+			if !hardOnly && whenFalse.reachable {
+				f.applyDemotedNilLinks(&whenFalse, whenFalse.demotedFalseNilLinks, obj, suppressPrior)
+			}
+			f.promoteFalseOkLink(&whenFalse, obj, hardOnly)
 		}
 		if r, ok := in.errorsAsRestores[obj]; ok {
 			if r.onTrue {
@@ -639,20 +650,27 @@ func (f *funcFlow) evalExprChain(expr ast.Expr, state *flowState, ec *evalCtx, r
 			pre := state.clone()
 			rec := recorded
 			var localMut map[types.Object]bool
-			if !pre.policyTrusted.isEmpty() || !pre.postReportNonNil.isEmpty() {
+			var localKilled bitSet
+			trackRestore := !pre.policyTrusted.isEmpty() || !pre.postReportNonNil.isEmpty()
+			var t, fl flowState
+			if trackRestore {
 				localMut = make(map[types.Object]bool)
 				rec = localMut
+				localKilled = f.withKilledPaths(ec, func(subEC *evalCtx) {
+					t, fl = f.cond(e, *state, subEC, rec)
+				})
+			} else {
+				t, fl = f.cond(e, *state, ec, rec)
 			}
-			t, fl := f.cond(e, *state, ec, rec)
 			if recorded != nil && localMut != nil {
 				for obj := range localMut {
 					recorded[obj] = true
 				}
 			}
 			*state = meetFlowState(t, fl)
-			if localMut != nil {
-				f.restoreUnmutatedPolicyTrusted(pre, state, localMut)
-				f.restoreUnmutatedPostReportNonNil(pre, state, localMut)
+			if trackRestore {
+				f.restoreUnmutatedPolicyTrusted(pre, state, localMut, localKilled)
+				f.restoreUnmutatedPostReportNonNil(pre, state, localMut, localKilled)
 			}
 			return true
 		}
@@ -688,6 +706,11 @@ func (f *funcFlow) evalExprChain(expr ast.Expr, state *flowState, ec *evalCtx, r
 			}
 		}
 		if chainOK && state.reachable {
+			if !isMapType(f.info.TypeOf(e.X)) {
+				if ep, st := decomposePath(f.info, e); st == pathOK && ep.isSliceOrArrayIndex() {
+					f.markSliceElemInBounds(ep, state)
+				}
+			}
 			if _, isArrPtr := isArrayPtrType(f.info.TypeOf(e.X)); isArrPtr {
 				return f.checkDerefTarget(e.X, e.Pos(), state, ec, true)
 			}
@@ -713,6 +736,11 @@ func (f *funcFlow) evalExprChain(expr ast.Expr, state *flowState, ec *evalCtx, r
 			}
 		}
 		if chainOK && state.reachable {
+			if !isMapType(f.info.TypeOf(e.X)) {
+				if ep, st := decomposePath(f.info, e); st == pathOK && ep.isSliceOrArrayIndex() {
+					f.markSliceElemInBounds(ep, state)
+				}
+			}
 			if _, isArrPtr := isArrayPtrType(f.info.TypeOf(e.X)); isArrPtr {
 				return f.checkDerefTarget(e.X, e.Pos(), state, ec, true)
 			}
@@ -944,7 +972,7 @@ func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState, ec
 		}
 		if p, st := resolveNilComparePath(f.info, target); st == pathOK && isNilForCompareType(f.info, p.typ, nilCand) {
 			if pid, ok := f.paths.lookupPath(p); ok {
-				state.propagatePriorCheck(pid)
+				f.propagatePriorCheck(state, pid)
 			}
 			return true
 		}

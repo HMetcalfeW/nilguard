@@ -514,6 +514,7 @@ type flowState struct {
 	policyTrusted         bitSet
 	postReportNonNil      bitSet
 	knownNil              bitSet
+	inBounds              bitSet
 	priorNilCheck         bitSet
 	transferredPriorCheck bitSet
 	maskedPriorCheck      bitSet
@@ -521,6 +522,7 @@ type flowState struct {
 	nonStableCovered      bitSet
 	nonStableChecked      bitSet
 	aliases               aliasMap
+	sliceAliases          aliasMap
 	containers            containerStateMap
 	errLinks              map[types.Object]bitSet
 	errNotNilLinks        map[types.Object]bitSet
@@ -532,6 +534,8 @@ type flowState struct {
 	falseNilLinks         map[types.Object]bitSet
 	trueNilCheckLinks     map[types.Object]bitSet
 	falseNilCheckLinks    map[types.Object]bitSet
+	demotedTrueNilLinks   map[types.Object]bitSet
+	demotedFalseNilLinks  map[types.Object]bitSet
 	infeasibleTrueBools   map[types.Object]struct{}
 	infeasibleFalseBools  map[types.Object]struct{}
 	errorsAsRestores      map[types.Object]errorsAsRestore
@@ -825,6 +829,7 @@ func (s flowState) clone() flowState {
 		policyTrusted:         s.policyTrusted.clone(),
 		postReportNonNil:      s.postReportNonNil.clone(),
 		knownNil:              s.knownNil.clone(),
+		inBounds:              s.inBounds.clone(),
 		priorNilCheck:         s.priorNilCheck.clone(),
 		transferredPriorCheck: s.transferredPriorCheck.clone(),
 		maskedPriorCheck:      s.maskedPriorCheck.clone(),
@@ -832,6 +837,7 @@ func (s flowState) clone() flowState {
 		nonStableCovered:      s.nonStableCovered.clone(),
 		nonStableChecked:      s.nonStableChecked.clone(),
 		aliases:               cloneAliasMap(s.aliases),
+		sliceAliases:          cloneAliasMap(s.sliceAliases),
 		containers:            cloneContainerMap(s.containers),
 		errLinks:              cloneLinkMap(s.errLinks),
 		errNotNilLinks:        cloneLinkMap(s.errNotNilLinks),
@@ -843,6 +849,8 @@ func (s flowState) clone() flowState {
 		falseNilLinks:         cloneLinkMap(s.falseNilLinks),
 		trueNilCheckLinks:     cloneLinkMap(s.trueNilCheckLinks),
 		falseNilCheckLinks:    cloneLinkMap(s.falseNilCheckLinks),
+		demotedTrueNilLinks:   cloneLinkMap(s.demotedTrueNilLinks),
+		demotedFalseNilLinks:  cloneLinkMap(s.demotedFalseNilLinks),
 		infeasibleTrueBools:   cloneObjSet(s.infeasibleTrueBools),
 		infeasibleFalseBools:  cloneObjSet(s.infeasibleFalseBools),
 		errorsAsRestores:      cloneErrorsAsRestores(s.errorsAsRestores),
@@ -861,6 +869,7 @@ func (s flowState) equal(other flowState) bool {
 		s.policyTrusted.equal(other.policyTrusted) &&
 		s.postReportNonNil.equal(other.postReportNonNil) &&
 		s.knownNil.equal(other.knownNil) &&
+		s.inBounds.equal(other.inBounds) &&
 		s.priorNilCheck.equal(other.priorNilCheck) &&
 		s.transferredPriorCheck.equal(other.transferredPriorCheck) &&
 		s.maskedPriorCheck.equal(other.maskedPriorCheck) &&
@@ -868,6 +877,7 @@ func (s flowState) equal(other flowState) bool {
 		s.nonStableCovered.equal(other.nonStableCovered) &&
 		s.nonStableChecked.equal(other.nonStableChecked) &&
 		aliasMapsEqual(s.aliases, other.aliases) &&
+		aliasMapsEqual(s.sliceAliases, other.sliceAliases) &&
 		containerMapsEqual(s.containers, other.containers) &&
 		linkMapsEqual(s.errLinks, other.errLinks) &&
 		linkMapsEqual(s.errNotNilLinks, other.errNotNilLinks) &&
@@ -879,6 +889,8 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.falseNilLinks, other.falseNilLinks) &&
 		linkMapsEqual(s.trueNilCheckLinks, other.trueNilCheckLinks) &&
 		linkMapsEqual(s.falseNilCheckLinks, other.falseNilCheckLinks) &&
+		linkMapsEqual(s.demotedTrueNilLinks, other.demotedTrueNilLinks) &&
+		linkMapsEqual(s.demotedFalseNilLinks, other.demotedFalseNilLinks) &&
 		objSetsEqual(s.infeasibleTrueBools, other.infeasibleTrueBools) &&
 		objSetsEqual(s.infeasibleFalseBools, other.infeasibleFalseBools) &&
 		errorsAsRestoresEqual(s.errorsAsRestores, other.errorsAsRestores) &&
@@ -921,8 +933,10 @@ func (s flowState) hardProjection() flowState {
 		reachable:            true,
 		nonNil:               s.provenNonNil(),
 		knownNil:             s.knownNil.clone(),
+		inBounds:             s.inBounds.clone(),
 		nonStableLitNil:      s.nonStableLitNil.clone(),
 		aliases:              cloneAliasMap(s.aliases),
+		sliceAliases:         cloneAliasMap(s.sliceAliases),
 		containers:           hardProjectContainers(s.containers),
 		provenOkLinks:        cloneLinkMap(s.provenOkLinks),
 		provenFalseOkLinks:   cloneLinkMap(s.provenFalseOkLinks),
@@ -952,11 +966,13 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.policyTrusted.andNot(frozen1a.nonNil)
 
 	s.knownNil = frozen1a.knownNil.clone()
+	s.inBounds = frozen1a.inBounds.clone()
 	s.nonNil.andNot(s.knownNil)
 	s.policyTrusted.andNot(s.knownNil)
 	s.nonStableLitNil = frozen1a.nonStableLitNil.clone()
 	s.nonStableCovered.andNot(s.nonStableLitNil)
 	s.aliases = cloneAliasMap(frozen1a.aliases)
+	s.sliceAliases = cloneAliasMap(frozen1a.sliceAliases)
 	clampContainers(&s.containers, frozen1a.containers)
 
 	s.provenOkLinks = cloneLinkMap(frozen1a.provenOkLinks)
@@ -969,9 +985,11 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.infeasibleFalseBools = cloneObjSet(frozen1a.infeasibleFalseBools)
 	for obj := range s.infeasibleTrueBools {
 		delete(s.okLinks, obj)
+		delete(s.demotedTrueNilLinks, obj)
 	}
 	for obj := range s.infeasibleFalseBools {
 		delete(s.falseOkLinks, obj)
+		delete(s.demotedFalseNilLinks, obj)
 	}
 	clampErrorsAsRestores(&s.errorsAsRestores, frozen1a.errorsAsRestores)
 	s.holderState = frozen1a.holderState.clone()
@@ -1024,8 +1042,8 @@ func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
 	s.knownNil.set(pid)
 }
 
-func (s *flowState) applyNilLinks(links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
-	if !s.reachable {
+func (f *funcFlow) applyNilLinks(s *flowState, links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
+	if s == nil || !s.reachable {
 		return
 	}
 	if bs, ok := links[obj]; ok {
@@ -1041,9 +1059,13 @@ func (s *flowState) applyNilLinks(links, checkLinks map[types.Object]bitSet, obj
 			if !s.reachable {
 				return
 			}
-			s.propagateKnownNil(pid, hardOnly, suppressPriorNilCheck || !checkBS.has(pid))
+			f.propagateKnownNil(s, pid, hardOnly, suppressPriorNilCheck || !checkBS.has(pid))
 		})
 	}
+}
+
+func (s *flowState) applyNilLinks(links, checkLinks map[types.Object]bitSet, obj types.Object, hardOnly, suppressPriorNilCheck bool) {
+	(*funcFlow)(nil).applyNilLinks(s, links, checkLinks, obj, hardOnly, suppressPriorNilCheck)
 }
 
 // demoteEscapedProven demotes proven non-nil bits (and proven ok/falseOk
@@ -1155,6 +1177,26 @@ func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool
 					r.policyTrusted = true
 				}
 				r.knownNil = false
+				for pid, sub := range r.subPaths {
+					if sub.hardProvenNonNil {
+						sub.hardProvenNonNil = false
+						sub.policyTrusted = true
+					}
+					sub.knownNil = false
+					if sub.isEmpty() {
+						delete(r.subPaths, pid)
+					} else {
+						r.subPaths[pid] = sub
+					}
+				}
+				if len(r.subPaths) == 0 {
+					r.subPaths = nil
+				}
+				for pair, mask := range r.savedAliases {
+					if mask&linkU != 0 {
+						r.savedAliases[pair] = (mask &^ linkU) | linkNT
+					}
+				}
 				if r.isEmpty() {
 					delete(s.errorsAsRestores, obj)
 				} else {
@@ -1185,10 +1227,31 @@ func (s *flowState) demoteOnErrorsAs(pid pathID, hardOnly bool) {
 // provenOkLinks, provenFalseOkLinks) and non-knownNil errorsAsRestores are
 // preserved so escaped pointers keep the same err/ok-link behavior as
 // unescaped locals across opaque calls (e.g. logging inside `if shared == nil`).
-func (s *flowState) clearKnownNilForNonTargetingCall(pid pathID) {
+func (s *flowState) clearKnownNilForNonTargetingCall(pid pathID, hardOnly bool) {
 	s.knownNil.clear(pid)
-	s.clearLinksMatching(linkMapNil, linkMapNil, pid)
+	if !hardOnly {
+		moveBitToLinkMap(s.trueNilCheckLinks, &s.demotedTrueNilLinks, pid)
+		moveBitToLinkMap(s.falseNilCheckLinks, &s.demotedFalseNilLinks, pid)
+	}
+	clearBitInLinkMap(s.trueNilLinks, pid)
+	clearBitInLinkMap(s.falseNilLinks, pid)
+	clearBitInLinkMap(s.trueNilCheckLinks, pid)
+	clearBitInLinkMap(s.falseNilCheckLinks, pid)
 	clearKnownNilInErrorsAsRestores(&s.errorsAsRestores, pid)
+}
+
+func moveBitToLinkMap(src map[types.Object]bitSet, dst *map[types.Object]bitSet, pid pathID) {
+	for k, bs := range src {
+		if !bs.has(pid) {
+			continue
+		}
+		if *dst == nil {
+			*dst = make(map[types.Object]bitSet)
+		}
+		cur := (*dst)[k]
+		cur.set(pid)
+		(*dst)[k] = cur
+	}
 }
 
 // clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links, knownNil,
@@ -1217,34 +1280,38 @@ func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 // over hardProvenNonNil with zero subtraction, subtracting knownNil is
 // strictly monotone in Phase 1b while preserving idiomatic diamond joins such
 // as `if res != nil { defer res.Close() }; if err != nil`.
-func (s *flowState) promoteErrLink(obj types.Object) {
-	if !s.reachable || s.errLinks == nil {
+func (f *funcFlow) promoteErrLink(s *flowState, obj types.Object) {
+	if s == nil || !s.reachable || s.errLinks == nil {
 		return
 	}
 	if bs, ok := s.errLinks[obj]; ok {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			s.propagatePolicyTrusted(pid)
+			f.propagatePolicyTrusted(s, pid)
 		})
 	}
 }
 
-func (s *flowState) promoteErrNotNilLink(obj types.Object) {
-	if !s.reachable || s.errNotNilLinks == nil {
+func (s *flowState) promoteErrLink(obj types.Object) {
+	(*funcFlow)(nil).promoteErrLink(s, obj)
+}
+
+func (f *funcFlow) promoteErrNotNilLink(s *flowState, obj types.Object) {
+	if s == nil || !s.reachable || s.errNotNilLinks == nil {
 		return
 	}
 	if bs, ok := s.errNotNilLinks[obj]; ok {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			s.propagatePolicyTrusted(pid)
+			f.propagatePolicyTrusted(s, pid)
 		})
 	}
 }
 
-func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
-	if !s.reachable {
+func (f *funcFlow) promoteOkLink(s *flowState, obj types.Object, hardOnly bool) {
+	if s == nil || !s.reachable {
 		return
 	}
 	if bs, ok := s.provenOkLinks[obj]; ok {
@@ -1254,7 +1321,7 @@ func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
 		}
 		bs.forEach(func(pid pathID) {
 			if s.reachable {
-				s.propagateProvenNonNil(pid, hardOnly)
+				f.propagateProvenNonNil(s, pid, hardOnly)
 			}
 		})
 		if !s.reachable {
@@ -1268,13 +1335,17 @@ func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			s.propagatePolicyTrusted(pid)
+			f.propagatePolicyTrusted(s, pid)
 		})
 	}
 }
 
-func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
-	if !s.reachable {
+func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
+	(*funcFlow)(nil).promoteOkLink(s, obj, hardOnly)
+}
+
+func (f *funcFlow) promoteFalseOkLink(s *flowState, obj types.Object, hardOnly bool) {
+	if s == nil || !s.reachable {
 		return
 	}
 	if bs, ok := s.provenFalseOkLinks[obj]; ok {
@@ -1284,7 +1355,7 @@ func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
 		}
 		bs.forEach(func(pid pathID) {
 			if s.reachable {
-				s.propagateProvenNonNil(pid, hardOnly)
+				f.propagateProvenNonNil(s, pid, hardOnly)
 			}
 		})
 		if !s.reachable {
@@ -1298,9 +1369,13 @@ func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
 		targets := bs.clone()
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
-			s.propagatePolicyTrusted(pid)
+			f.propagatePolicyTrusted(s, pid)
 		})
 	}
+}
+
+func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
+	(*funcFlow)(nil).promoteFalseOkLink(s, obj, hardOnly)
 }
 
 func (s *flowState) addErrLink(errObj types.Object, pid pathID) {
@@ -1469,10 +1544,7 @@ func (s *flowState) applyErrorsAsRestore(r errorsAsRestore, hardOnly bool) {
 		if mask == 0 {
 			continue
 		}
-		if s.aliases == nil {
-			s.aliases = make(aliasMap)
-		}
-		s.aliases[pair] = mask
+		s.addAlias(pair.a, pair.b, mask)
 	}
 }
 
@@ -1662,6 +1734,8 @@ func meetFlowState(a, b flowState) flowState {
 	pr.intersect(b.postReportNonNil)
 	kn := a.knownNil.clone()
 	kn.intersect(b.knownNil)
+	ib := a.inBounds.clone()
+	ib.intersect(b.inBounds)
 	aProven := a.provenNonNil()
 	bProven := b.provenNonNil()
 	prior := a.priorNilCheck.clone()
@@ -1683,6 +1757,7 @@ func meetFlowState(a, b flowState) flowState {
 		policyTrusted:         pt,
 		postReportNonNil:      pr,
 		knownNil:              kn,
+		inBounds:              ib,
 		priorNilCheck:         prior,
 		transferredPriorCheck: transPrior,
 		maskedPriorCheck:      maskedPrior,
@@ -1690,6 +1765,7 @@ func meetFlowState(a, b flowState) flowState {
 		nonStableCovered:      nsCov,
 		nonStableChecked:      nsChk,
 		aliases:               meetAliasMaps(a.aliases, b.aliases),
+		sliceAliases:          meetAliasMaps(a.sliceAliases, b.sliceAliases),
 		containers:            meetContainerMaps(a.containers, b.containers),
 		errLinks:              meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven, nil, nil),
 		errNotNilLinks:        meetLinkMaps(a.errNotNilLinks, b.errNotNilLinks, aProven, bProven, nil, nil),
@@ -1701,6 +1777,8 @@ func meetFlowState(a, b flowState) flowState {
 		falseNilLinks:         meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil, a.infeasibleFalseBools, b.infeasibleFalseBools),
 		trueNilCheckLinks:     unionLinkMaps(a.trueNilCheckLinks, b.trueNilCheckLinks),
 		falseNilCheckLinks:    unionLinkMaps(a.falseNilCheckLinks, b.falseNilCheckLinks),
+		demotedTrueNilLinks:   unionLinkMaps(a.demotedTrueNilLinks, b.demotedTrueNilLinks),
+		demotedFalseNilLinks:  unionLinkMaps(a.demotedFalseNilLinks, b.demotedFalseNilLinks),
 		infeasibleTrueBools:   intersectObjSets(a.infeasibleTrueBools, b.infeasibleTrueBools),
 		infeasibleFalseBools:  intersectObjSets(a.infeasibleFalseBools, b.infeasibleFalseBools),
 		errorsAsRestores:      meetErrorsAsRestores(a.errorsAsRestores, b.errorsAsRestores),
@@ -2496,7 +2574,7 @@ func isFlowTrackedMutObj(obj types.Object) bool {
 }
 
 func isFlowTrackedMutType(t types.Type) bool {
-	return isPointerType(t) || isMapType(t) || implementsError(t) || isBoolType(t)
+	return isPointerType(t) || isMapType(t) || implementsError(t) || isBoolType(t) || isContainerType(t)
 }
 
 func remapPathSet(src bitSet, srcTable, dstTable *pathTable, internMissing bool) bitSet {
@@ -2548,6 +2626,8 @@ func remapMutSet(src bitSet, srcTable, dstTable *pathTable) bitSet {
 	src.forEach(func(id pathID) {
 		if obj := srcTable.objOf(id); obj != nil {
 			out.set(dstTable.internVar(obj))
+		} else if p := srcTable.pathOf(id); p.root != nil {
+			out.set(dstTable.internExactPath(p))
 		}
 	})
 	return out
@@ -2627,8 +2707,10 @@ func derefType(t types.Type) types.Type {
 		return nil
 	}
 	t = types.Unalias(t)
-	if ptr, ok := t.(*types.Pointer); ok {
-		return types.Unalias(ptr.Elem())
+	if _, isTP := t.(*types.TypeParam); !isTP {
+		if ptr, ok := t.Underlying().(*types.Pointer); ok {
+			return types.Unalias(ptr.Elem())
+		}
 	}
 	return t
 }
@@ -2722,10 +2804,11 @@ func isNilInterfaceExpr(info *types.Info, expr ast.Expr) bool {
 		if !ok || !tv.IsType() || tv.Type == nil {
 			return false
 		}
-		if _, isTP := tv.Type.(*types.TypeParam); isTP {
+		tvType := types.Unalias(tv.Type)
+		if _, isTP := tvType.(*types.TypeParam); isTP {
 			return false
 		}
-		if _, isIface := tv.Type.Underlying().(*types.Interface); !isIface {
+		if _, isIface := tvType.Underlying().(*types.Interface); !isIface {
 			return false
 		}
 		expr = call.Args[0]
@@ -2761,6 +2844,7 @@ func isPointerOrUnsafePointer(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -2932,6 +3016,7 @@ func isDirectUnsafePointer(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -3160,6 +3245,7 @@ func implementsError(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -3170,6 +3256,7 @@ func isBoolType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}

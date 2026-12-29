@@ -172,10 +172,17 @@ func (p canonPath) parentPath() (canonPath, bool) {
 	if p.root == nil || len(p.segs) == 0 {
 		return canonPath{}, false
 	}
-	if len(p.segs) == 1 {
-		return bareVarPath(p.root), true
+	return p.prefixAt(len(p.segs) - 1), true
+}
+
+// prefixAt returns the n-segment prefix of p (0 <= n <= len(p.segs)).
+func (p canonPath) prefixAt(n int) canonPath {
+	if p.root == nil || n <= 0 {
+		return bareVarPath(p.root)
 	}
-	n := len(p.segs) - 1
+	if n >= len(p.segs) {
+		return p
+	}
 	parentType := p.segTypes[n-1]
 	depth := 0
 	disp := p.root.Name()
@@ -194,7 +201,7 @@ func (p canonPath) parentPath() (canonPath, bool) {
 		depth:        depth,
 		display:      disp,
 		canonDisplay: disp,
-	}, true
+	}
 }
 
 // appendSuffix rebases src's trailing segments starting at startSeg onto p,
@@ -356,6 +363,30 @@ func (p canonPath) usesIndexKeyPrefix(target canonPath) bool {
 	return false
 }
 
+// usesStrictIndexKeyPrefix reports whether p uses a selector-chain map key
+// strictly beneath target (e.g. m[req.ID] when target is req).
+func (p canonPath) usesStrictIndexKeyPrefix(target canonPath) bool {
+	if target.root == nil {
+		return false
+	}
+	for _, seg := range p.segs {
+		if seg.kind != pathSegSelKey || seg.indexVar != target.root || len(seg.indexFields) <= len(target.segs) {
+			continue
+		}
+		match := true
+		for i, tseg := range target.segs {
+			if tseg.kind != pathSegField || tseg.field != seg.indexFields[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // hasPointerHopBeforeLastSeg reports whether p dereferences any pointer (or
 // crosses a map/slice index) before its final segment.
 func (p canonPath) hasPointerHopBeforeLastSeg() bool {
@@ -403,28 +434,73 @@ func underlyingMapType(t types.Type) *types.Map {
 		if !ok {
 			return nil
 		}
-		var mapType *types.Map
-		for i := range iface.NumEmbeddeds() {
-			u, ok := iface.EmbeddedType(i).(*types.Union)
-			if !ok {
-				if m, ok := iface.EmbeddedType(i).Underlying().(*types.Map); ok {
-					mapType = m
-					continue
-				}
-				return nil
-			}
-			for j := range u.Len() {
-				m, ok := u.Term(j).Type().Underlying().(*types.Map)
-				if !ok {
-					return nil
-				}
-				mapType = m
-			}
+		visited := make(map[*types.Interface]bool)
+		mapType, valid := inspectConstraintMapType(iface, visited)
+		if !valid {
+			return nil
 		}
 		return mapType
 	}
 	m, _ := t.Underlying().(*types.Map)
 	return m
+}
+
+func inspectConstraintMapType(iface *types.Interface, visited map[*types.Interface]bool) (*types.Map, bool) {
+	if iface == nil || visited[iface] {
+		return nil, true
+	}
+	visited[iface] = true
+	var mapType *types.Map
+	adoptMap := func(m *types.Map) bool {
+		if m == nil || isFloatOrComplexType(m.Key()) {
+			return false
+		}
+		if mapType != nil && !types.Identical(mapType, m) {
+			return false
+		}
+		mapType = m
+		return true
+	}
+	for i := range iface.NumEmbeddeds() {
+		emb := types.Unalias(iface.EmbeddedType(i))
+		switch u := emb.(type) {
+		case *types.Union:
+			if u.Len() == 0 {
+				return nil, false
+			}
+			for j := range u.Len() {
+				termType := types.Unalias(u.Term(j).Type())
+				if subIface, isIface := termType.Underlying().(*types.Interface); isIface {
+					subM, ok := inspectConstraintMapType(subIface, visited)
+					if !ok || subM == nil || !adoptMap(subM) {
+						return nil, false
+					}
+					continue
+				}
+				m, ok := termType.Underlying().(*types.Map)
+				if !ok || !adoptMap(m) {
+					return nil, false
+				}
+			}
+		default:
+			if subIface, isIface := emb.Underlying().(*types.Interface); isIface {
+				subM, ok := inspectConstraintMapType(subIface, visited)
+				if !ok {
+					return nil, false
+				}
+				if subM != nil && !adoptMap(subM) {
+					return nil, false
+				}
+			} else if m, ok := emb.Underlying().(*types.Map); ok {
+				if !adoptMap(m) {
+					return nil, false
+				}
+			} else {
+				return nil, false
+			}
+		}
+	}
+	return mapType, true
 }
 
 func isMapType(t types.Type) bool {
@@ -439,6 +515,7 @@ func isSliceType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -450,6 +527,7 @@ func isArrayType(t types.Type) (int64, bool) {
 	if t == nil {
 		return 0, false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return 0, false
 	}
@@ -472,6 +550,7 @@ func isFloatOrComplexType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -485,6 +564,7 @@ func isNillableType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -639,7 +719,8 @@ func exprContainsCallOrRecv(info *types.Info, expr ast.Expr) bool {
 }
 
 // unwrapPtrOrMapConv strips parentheses and single-argument concrete pointer
-// or map type conversions (plus unsafe.Pointer when allowUnsafe is true).
+// or map type conversions where BOTH target and operand match per [R-COPY]
+// (plus unsafe.Pointer when allowUnsafe is true), never unwrapping nil.
 func unwrapPtrOrMapConv(info *types.Info, expr ast.Expr, allowUnsafe bool) ast.Expr {
 	for expr != nil {
 		expr = unwrapParen(expr)
@@ -651,8 +732,15 @@ func unwrapPtrOrMapConv(info *types.Info, expr ast.Expr, allowUnsafe bool) ast.E
 		if !ok || !tv.IsType() {
 			break
 		}
-		if isPointerType(tv.Type) || isMapType(tv.Type) || (allowUnsafe && isPointerOrUnsafePointer(tv.Type)) {
-			expr = call.Args[0]
+		arg := call.Args[0]
+		if isNil(info, unwrapParen(arg)) {
+			break
+		}
+		argType := info.TypeOf(arg)
+		if (isPointerType(tv.Type) && isPointerType(argType)) ||
+			(isMapType(tv.Type) && isMapType(argType)) ||
+			(allowUnsafe && isPointerOrUnsafePointer(tv.Type) && isPointerOrUnsafePointer(argType)) {
+			expr = arg
 			continue
 		}
 		break
@@ -734,7 +822,7 @@ func decomposePath(info *types.Info, expr ast.Expr) (canonPath, pathStatus) {
 			}
 		}
 		sel, ok := info.Selections[e]
-		if !ok || sel.Kind() != types.FieldVal {
+		if !ok || sel == nil || sel.Kind() != types.FieldVal {
 			return canonPath{}, pathNonStable
 		}
 		base, status := decomposePath(info, e.X)
@@ -782,6 +870,18 @@ func decomposePath(info *types.Info, expr ast.Expr) (canonPath, pathStatus) {
 		seg.isMapIndex = isMapIdx
 		return base.appendSeg(seg, "["+srcIdx+"]", "["+canonIdx+"]", elemType), pathOK
 
+	case *ast.StarExpr:
+		if t := info.TypeOf(e); t != nil {
+			u := types.Unalias(t)
+			if _, isTP := u.(*types.TypeParam); !isTP {
+				switch u.Underlying().(type) {
+				case *types.Struct, *types.Array:
+					return decomposePath(info, e.X)
+				}
+			}
+		}
+		return canonPath{}, pathNonStable
+
 	default:
 		return canonPath{}, pathNonStable
 	}
@@ -798,14 +898,17 @@ func resolveStableIndex(info *types.Info, idxExpr ast.Expr, isMapIdx bool) (seg 
 		if id, isID := idxExpr.(*ast.Ident); isID {
 			src = id.Name
 		}
-		return pathSeg{kind: pathSegConstIdx, indexKey: key}, src, key, true
+		if isMapIdx && tv.Type != nil {
+			key = types.TypeString(types.Default(types.Unalias(tv.Type)), nil) + ":" + key
+		}
+		return pathSeg{kind: pathSegConstIdx, indexKey: key, isMapIndex: isMapIdx}, src, key, true
 	}
 	if id, isID := idxExpr.(*ast.Ident); isID {
 		if v, isVar := info.ObjectOf(id).(*types.Var); isVar && !v.IsField() {
 			if isPackageGlobalVar(v) {
 				return pathSeg{}, "", "", false
 			}
-			return pathSeg{kind: pathSegVarIdx, indexVar: v}, id.Name, id.Name, true
+			return pathSeg{kind: pathSegVarIdx, indexVar: v, isMapIndex: isMapIdx}, id.Name, id.Name, true
 		}
 	}
 	if sel, isSel := idxExpr.(*ast.SelectorExpr); isSel {
@@ -814,6 +917,7 @@ func resolveStableIndex(info *types.Info, idxExpr ast.Expr, isMapIdx bool) (seg 
 				kind:        pathSegSelKey,
 				indexVar:    root,
 				indexFields: fields,
+				isMapIndex:  isMapIdx,
 			}, src, canon, true
 		}
 	}
@@ -835,7 +939,7 @@ func resolveSelectorKeyChain(
 
 	case *ast.SelectorExpr:
 		sel, hasSel := info.Selections[e]
-		if !hasSel || sel.Kind() != types.FieldVal {
+		if !hasSel || sel == nil || sel.Kind() != types.FieldVal {
 			return nil, nil, "", "", false
 		}
 		baseRoot, baseFields, baseSrc, baseCanon, baseOK := resolveSelectorKeyChain(info, e.X)
@@ -884,7 +988,7 @@ func exprSegmentDepth(info *types.Info, expr ast.Expr) int {
 			}
 		}
 		sel, ok := info.Selections[e]
-		if !ok || sel.Kind() != types.FieldVal {
+		if !ok || sel == nil || sel.Kind() != types.FieldVal {
 			return 0
 		}
 		d := exprSegmentDepth(info, e.X)
@@ -904,6 +1008,8 @@ func exprSegmentDepth(info *types.Info, expr ast.Expr) int {
 		return d
 	case *ast.IndexExpr:
 		return exprSegmentDepth(info, e.X) + 1
+	case *ast.StarExpr:
+		return exprSegmentDepth(info, e.X)
 	default:
 		return 0
 	}
@@ -923,7 +1029,7 @@ func selectorDerefSteps(info *types.Info, sel *ast.SelectorExpr, isCalled bool) 
 		return nil, false
 	}
 	selection, ok := info.Selections[sel]
-	if !ok {
+	if !ok || selection == nil {
 		return nil, false
 	}
 	base, status := decomposePath(info, sel.X)
@@ -1017,7 +1123,8 @@ func isDirectPtrMethodVal(info *types.Info, sel *ast.SelectorExpr) bool {
 	if !isFinalPtrMethodVal(info, sel) {
 		return false
 	}
-	return len(info.Selections[sel].Index()) == 1
+	selection := info.Selections[sel]
+	return selection != nil && len(selection.Index()) == 1
 }
 
 // isFinalPtrMethodVal reports whether sel selects a pointer-receiver method
@@ -1126,6 +1233,24 @@ func (t *pathTable) internPath(p canonPath) pathID {
 		if pref.depth <= maxTrackedPathDepth {
 			t.internPath(pref)
 		}
+	}
+	return t.internExactPath(p)
+}
+
+// internExactPath interns p without interning its strict prefixes (used by
+// auxiliary mutation tables such as mutVars).
+func (t *pathTable) internExactPath(p canonPath) pathID {
+	if p.root == nil {
+		return 0
+	}
+	if len(p.segs) == 0 {
+		return t.internVar(p.root)
+	}
+	if id, ok := t.lookupPath(p); ok {
+		if p.display != "" && (t.paths[id].display == "" || len(p.display) < len(t.paths[id].display)) {
+			t.paths[id].display = p.display
+		}
+		return id
 	}
 	id := pathID(len(t.paths))
 	t.paths = append(t.paths, p)
