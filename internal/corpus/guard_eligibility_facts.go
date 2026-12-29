@@ -352,6 +352,8 @@ func filterBoolGuardLink(
 	return out
 }
 
+const maxWrittenNilMaskElems = 16
+
 // ptrFacts records dominating safety facts (must-facts), local nil-evidence
 // (may-fact), stored bool-guard links, and must-equal copy-alias
 // equivalence-class peers tracked for a path within a function.
@@ -369,17 +371,18 @@ type ptrFacts struct {
 	dereferenced            bool
 	knownNil                bool
 	localNilEvidence        bool
-	allElemsHardNonNil      bool // Phase 1a: every container element hard flow-proven non-nil (prunes == nil)
-	allElemsSoftNonNil      bool // Phase 1b: every container element optimistically/policy non-nil (non-pruning)
-	elemsZeroNilEvidence    bool // Phase 2 container-init zero/nil evidence (cleared by [R-COPY] triggers (a)-(d))
-	elemsWrittenNilEvidence bool // Phase 2 written-element nil evidence (preserved across triggers (a)/(d))
-	hasZeroedSpareCap       bool // Phase 1a: true ONLY for tracked local make([]*T, len, cap) with spare zeroed cap
-	localFreshContainer     bool // true for unescaped local slice/map with unescaped fresh backing storage
+	allElemsHardNonNil      bool   // Phase 1a: every container element hard flow-proven non-nil (prunes == nil)
+	allElemsSoftNonNil      bool   // Phase 1b: every container element optimistically/policy non-nil (non-pruning)
+	elemsZeroNilEvidence    bool   // Phase 2 container-init zero/nil evidence (cleared by [R-COPY] triggers (a)-(d))
+	elemsWrittenNilMask     uint16 // Phase 2 per-slot written nil-evidence for constant indices 0..15 (valid while knownLen <= 16)
+	elemsOverflowWrittenNil bool   // Phase 2 written nil-evidence at unknown index, >=16, may-alias write, or after knownLen -> unknown/>16
+	hasZeroedSpareCap       bool   // Phase 1a: true ONLY for tracked local make([]*T, len, cap) with spare zeroed cap
+	localFreshContainer     bool   // true for unescaped local slice/map with unescaped fresh backing storage
 	zeroElemOverwritten     bool
 	knownLenPlusOne         int    // 0 = unknown; n+1 = exact compile-time container len n >= 0
 	initConstIndices        uint64 // Phase 1a: bitmask of constant indices 0..N-1 written with hard non-nil RHS
 	softInitConstIndices    uint64 // Phase 1b: bitmask of constant indices 0..N-1 written with hard or soft non-nil RHS
-	overwrittenConstIndices uint64 // Phase 1a: bitmask of constant indices 0..N-1 written with any non-literal-nil RHS
+	overwrittenConstIndices uint64 // Phase 1a: bitmask of constant indices 0..N-1 written with any non-nil-evidence RHS
 	closureLits             []*ast.FuncLit
 	addrTargets             []pathID
 	methodRecvPaths         []pathID
@@ -391,6 +394,17 @@ type ptrFacts struct {
 
 func (pf ptrFacts) hasAllElemsNonNil() bool {
 	return pf.allElemsHardNonNil || pf.allElemsSoftNonNil
+}
+
+func (pf ptrFacts) hasElemsWrittenNilEvidence() bool {
+	return pf.elemsWrittenNilMask != 0 || pf.elemsOverflowWrittenNil
+}
+
+func (pf *ptrFacts) foldWrittenNilMaskToOverflow() {
+	if pf.elemsWrittenNilMask != 0 {
+		pf.elemsOverflowWrittenNil = true
+		pf.elemsWrittenNilMask = 0
+	}
 }
 
 func (pf ptrFacts) isEmpty() bool {
@@ -410,7 +424,8 @@ func (pf ptrFacts) isEmpty() bool {
 		!pf.allElemsHardNonNil &&
 		!pf.allElemsSoftNonNil &&
 		!pf.elemsZeroNilEvidence &&
-		!pf.elemsWrittenNilEvidence &&
+		pf.elemsWrittenNilMask == 0 &&
+		!pf.elemsOverflowWrittenNil &&
 		!pf.hasZeroedSpareCap &&
 		!pf.localFreshContainer &&
 		!pf.zeroElemOverwritten &&
@@ -2734,8 +2749,9 @@ func joinFacts(paths *pathTable, a, b map[pathID]ptrFacts) map[pathID]ptrFacts {
 }
 
 // containerAllElemsStateForIndexPath reports whether slice/array element path
-// target (`xs[i]` — NEVER map indexing `m[k]`) inherits container-level hard
-// (`allElemsHardNonNil`) or soft (`allElemsSoftNonNil`) non-nil from its parent
+// target (`xs[i]` — NEVER map indexing `m[k]`) inherits container-level or
+// constant-index hard (`allElemsHardNonNil` / `initConstIndices`) or soft
+// (`allElemsSoftNonNil` / `softInitConstIndices`) non-nil from its parent
 // container or a live alias (Policy [R-COPY] / [R-COND]).
 func containerAllElemsStateForIndexPath(ctx *fileGuardCtx, target guardPath, facts map[pathID]ptrFacts) (hard, soft bool) {
 	if ctx == nil || len(facts) == 0 || target.root == nil || len(target.segs) == 0 {
@@ -2749,15 +2765,21 @@ func containerAllElemsStateForIndexPath(ctx *fileGuardCtx, target guardPath, fac
 	if !ok || (!isSliceType(parent.typ) && !isArrayOrArrayPtrType(parent.typ)) {
 		return false, false
 	}
+	constIdx, hasConstIdx := segNonNegConstInt(last)
+	hasConstBit := hasConstIdx && constIdx < maxWrittenNilMaskElems
+	var constBit uint64
+	if hasConstBit {
+		constBit = uint64(1) << uint(constIdx)
+	}
 	parentID := ctx.paths.intern(parent)
 	for _, ep := range expandFactsEqPathsWithPrefixesTrackingDemotion(ctx.paths, facts, parentID) {
 		ppf := facts[ep.id]
-		if ppf.allElemsHardNonNil {
+		if ppf.allElemsHardNonNil || (hasConstBit && ppf.initConstIndices&constBit != 0) {
 			if !ep.demoted {
 				return true, false
 			}
 			soft = true
-		} else if ppf.allElemsSoftNonNil {
+		} else if ppf.allElemsSoftNonNil || (hasConstBit && ppf.softInitConstIndices&constBit != 0) {
 			soft = true
 		}
 	}
@@ -2768,13 +2790,20 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 	joinedAllElemsHard := a.allElemsHardNonNil && b.allElemsHardNonNil
 	joinedAllElemsSoft := !joinedAllElemsHard && a.hasAllElemsNonNil() && b.hasAllElemsNonNil()
 	joinedElemsZeroNil := a.elemsZeroNilEvidence || b.elemsZeroNilEvidence
-	joinedElemsWrittenNil := a.elemsWrittenNilEvidence || b.elemsWrittenNilEvidence
 	joinedHasZeroedSpareCap := a.hasZeroedSpareCap || b.hasZeroedSpareCap
 	joinedLocalFresh := a.localFreshContainer && b.localFreshContainer
 	joinedZeroElemOverwritten := a.zeroElemOverwritten && b.zeroElemOverwritten
 	joinedKnownLen := 0
 	if a.knownLenPlusOne > 0 && a.knownLenPlusOne == b.knownLenPlusOne {
 		joinedKnownLen = a.knownLenPlusOne
+	}
+	joinedWrittenNilMask := a.elemsWrittenNilMask | b.elemsWrittenNilMask
+	joinedOverflowWrittenNil := a.elemsOverflowWrittenNil || b.elemsOverflowWrittenNil
+	if joinedKnownLen == 0 || joinedKnownLen-1 > maxWrittenNilMaskElems {
+		if joinedWrittenNilMask != 0 {
+			joinedOverflowWrittenNil = true
+			joinedWrittenNilMask = 0
+		}
 	}
 	joinedInitConst := a.initConstIndices & b.initConstIndices
 	joinedSoftInitConst := (a.softInitConstIndices | a.initConstIndices) & (b.softInitConstIndices | b.initConstIndices)
@@ -2795,7 +2824,8 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 			allElemsHardNonNil:      joinedAllElemsHard,
 			allElemsSoftNonNil:      joinedAllElemsSoft,
 			elemsZeroNilEvidence:    joinedElemsZeroNil,
-			elemsWrittenNilEvidence: joinedElemsWrittenNil,
+			elemsWrittenNilMask:     joinedWrittenNilMask,
+			elemsOverflowWrittenNil: joinedOverflowWrittenNil,
 			hasZeroedSpareCap:       joinedHasZeroedSpareCap,
 			localFreshContainer:     joinedLocalFresh,
 			zeroElemOverwritten:     joinedZeroElemOverwritten,
@@ -2836,7 +2866,8 @@ func joinPtrFacts(a, b ptrFacts) ptrFacts {
 		allElemsHardNonNil:      joinedAllElemsHard,
 		allElemsSoftNonNil:      joinedAllElemsSoft,
 		elemsZeroNilEvidence:    joinedElemsZeroNil,
-		elemsWrittenNilEvidence: joinedElemsWrittenNil,
+		elemsWrittenNilMask:     joinedWrittenNilMask,
+		elemsOverflowWrittenNil: joinedOverflowWrittenNil,
 		hasZeroedSpareCap:       joinedHasZeroedSpareCap,
 		localFreshContainer:     joinedLocalFresh,
 		zeroElemOverwritten:     joinedZeroElemOverwritten,
@@ -2960,7 +2991,8 @@ func ptrFactsEqual(a, b ptrFacts) bool {
 		a.allElemsHardNonNil == b.allElemsHardNonNil &&
 		a.allElemsSoftNonNil == b.allElemsSoftNonNil &&
 		a.elemsZeroNilEvidence == b.elemsZeroNilEvidence &&
-		a.elemsWrittenNilEvidence == b.elemsWrittenNilEvidence &&
+		a.elemsWrittenNilMask == b.elemsWrittenNilMask &&
+		a.elemsOverflowWrittenNil == b.elemsOverflowWrittenNil &&
 		a.hasZeroedSpareCap == b.hasZeroedSpareCap &&
 		a.localFreshContainer == b.localFreshContainer &&
 		a.zeroElemOverwritten == b.zeroElemOverwritten &&

@@ -353,6 +353,10 @@ func TestSampleFindingsDeterminismAndGolden(t *testing.T) {
 		if _, err := SampleFindings([]*Report{nonEmptyRep, diffGoVerRep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "does not match") {
 			t.Errorf("SampleFindings(mismatched GoVersion) err = %v, want platform mismatch error", err)
 		}
+		diffCGORep := &Report{Target: "cobra", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", CGOEnabled: true, GoVersion: "go1.25.0"}
+		if _, err := SampleFindings([]*Report{nonEmptyRep, diffCGORep}, DefaultGate5Seed, 5); err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Errorf("SampleFindings(mismatched CGOEnabled) err = %v, want platform mismatch error", err)
+		}
 	})
 }
 
@@ -576,6 +580,7 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 					GOOS:         "linux",
 					GOARCH:       "amd64",
 					GoVersion:    "go1.25.0",
+					Files:        1,
 					NonEmptyLOC:  locPerRepo,
 					Findings:     makeFindings(spec.Name+".go", counts[spec.Name]),
 				})
@@ -698,14 +703,23 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{Index: 2, Finding: smallSample[0], Label: AuditAccepted},
 		}
 
-		// Zero summed NonEmptyLOC across all 5 manifest repos must fail.
+		// Zero Files, negative Files, or zero NonEmptyLOC on any manifest repo must fail.
+		zeroFilesReports := makeManifestReports(nil, 1000)
+		zeroFilesReports[2].Files = 0
+
+		negFilesReports := makeManifestReports(nil, 1000)
+		negFilesReports[0].Files = -1
+
 		zeroLOCReports := makeManifestReports(nil, 0)
+
+		singleZeroLOCReports := makeManifestReports(nil, 1000)
+		singleZeroLOCReports[3].NonEmptyLOC = 0
 
 		// Missing one manifest repo must fail.
 		missingManifestRepo := reports[:len(reports)-1]
 
 		// Extra/unknown non-manifest repo alongside all 5 manifest repos must fail.
-		extraUnknownRepo := append(slices.Clone(zeroReports), &Report{Repo: "unknown-repo", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: 1000})
+		extraUnknownRepo := append(slices.Clone(zeroReports), &Report{Repo: "unknown-repo", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Files: 1, NonEmptyLOC: 1000})
 
 		// Non-default DisableNoLint, TrustedTypes, or empty/mismatched platform fields must fail.
 		disableNoLintReports := makeManifestReports(nil, 1000)
@@ -731,6 +745,9 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 
 		mixedGoVerReports := makeManifestReports(nil, 1000)
 		mixedGoVerReports[1].GoVersion = "go1.24.0"
+
+		mixedCGOReports := makeManifestReports(nil, 1000)
+		mixedCGOReports[1].CGOEnabled = true
 
 		// Empty/wrong Commit or empty/subset/extra/duplicate Packages must fail Gate 5 manifest enforcement.
 		emptyCommitReports := makeManifestReports(nil, 1000)
@@ -781,6 +798,7 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"mismatched GOOS rejected", mixedGOOSReports, DefaultGate5Seed, nil, "does not match"},
 			{"mismatched GOARCH rejected", mixedGOARCHReports, DefaultGate5Seed, nil, "does not match"},
 			{"mismatched GoVersion rejected", mixedGoVerReports, DefaultGate5Seed, nil, "does not match"},
+			{"mismatched CGOEnabled rejected", mixedCGOReports, DefaultGate5Seed, nil, "does not match"},
 			{"missing manifest repo rejected", missingManifestRepo, DefaultGate5Seed, audited, "missing required corpus manifest repo(s): cobra"},
 			{"extra unknown repo rejected", extraUnknownRepo, DefaultGate5Seed, nil, "unknown non-manifest repo(s): unknown-repo"},
 			{"empty Commit rejected", emptyCommitReports, DefaultGate5Seed, nil, "must have a non-empty Commit"},
@@ -791,8 +809,11 @@ func TestComputeAndFormatGate5Summary(t *testing.T) {
 			{"subset Packages rejected", subsetPackagesReports, DefaultGate5Seed, nil, "do not match manifest packages"},
 			{"missing package from multi-package manifest rejected", wrongMultiPackagesReports, DefaultGate5Seed, nil, "do not match manifest packages"},
 			{"duplicate Packages rejected", duplicatePackagesReports, DefaultGate5Seed, nil, "do not match manifest packages"},
-			{"negative NonEmptyLOC rejected", []*Report{{Repo: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", NonEmptyLOC: -1}}, DefaultGate5Seed, nil, "negative NonEmptyLOC"},
-			{"zero summed NonEmptyLOC rejected", zeroLOCReports, DefaultGate5Seed, nil, "nonEmptyLOC"},
+			{"zero Files rejected", zeroFilesReports, DefaultGate5Seed, nil, "must have Files > 0"},
+			{"negative Files rejected", negFilesReports, DefaultGate5Seed, nil, "must have Files > 0"},
+			{"negative NonEmptyLOC rejected", []*Report{{Repo: "chi", ExcludeTests: true, GOOS: "linux", GOARCH: "amd64", GoVersion: "go1.25.0", Files: 1, NonEmptyLOC: -1}}, DefaultGate5Seed, nil, "must have NonEmptyLOC > 0"},
+			{"zero summed NonEmptyLOC rejected", zeroLOCReports, DefaultGate5Seed, nil, "must have NonEmptyLOC > 0"},
+			{"single repo zero NonEmptyLOC rejected", singleZeroLOCReports, DefaultGate5Seed, nil, "must have NonEmptyLOC > 0"},
 			{"audited entries supplied for zero findings rejected", zeroReports, DefaultGate5Seed, audited[:1], "exceeds totalFindings (0)"},
 			{"audited entries exceeding totalFindings rejected", smallReports, DefaultGate5Seed, tooManySmall, "exceeds totalFindings"},
 			{"undersized 99-item sample rejected", reports, DefaultGate5Seed, audited[:99], "must equal Gate 5a sample size (100) or full population (200)"},
@@ -861,6 +882,7 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 				GOOS:         "linux",
 				GOARCH:       "amd64",
 				GoVersion:    "go1.25.0",
+				Files:        1,
 				NonEmptyLOC:  locPerRepo,
 				Findings:     makeStrictFindings(spec.Name+".go", counts[spec.Name]),
 			})
@@ -1030,10 +1052,21 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 		if _, err := ComputeGate5bSummaryFromReports(badReports, Gate5bSampleSeed, nil); err == nil || !strings.Contains(err.Error(), "default-mode") {
 			t.Errorf("ComputeGate5bSummaryFromReports(default report) err = %v", err)
 		}
-		// Zero LOC rejected inside ComputeGate5bSummary delegation.
+		// Zero Files or zero LOC rejected inside validateAuditedReports.
+		zeroFiles := makeStrictManifestReports(nil, 1000)
+		zeroFiles[0].Files = 0
+		if _, err := ComputeGate5bSummaryFromReports(zeroFiles, Gate5bSampleSeed, nil); err == nil || !strings.Contains(err.Error(), "must have Files > 0") {
+			t.Errorf("ComputeGate5bSummaryFromReports(zero Files) err = %v", err)
+		}
 		zeroLOC := makeStrictManifestReports(nil, 0)
-		if _, err := ComputeGate5bSummaryFromReports(zeroLOC, Gate5bSampleSeed, nil); err == nil || !strings.Contains(err.Error(), "nonEmptyLOC") {
+		if _, err := ComputeGate5bSummaryFromReports(zeroLOC, Gate5bSampleSeed, nil); err == nil || !strings.Contains(err.Error(), "must have NonEmptyLOC > 0") {
 			t.Errorf("ComputeGate5bSummaryFromReports(zero LOC) err = %v", err)
+		}
+		// Invalid label rejected inside ComputeGate5bSummary delegation.
+		badLabel5b := slices.Clone(audited)
+		badLabel5b[0].Label = AuditLabel("bogus")
+		if _, err := ComputeGate5bSummaryFromReports(reports, Gate5bSampleSeed, badLabel5b); err == nil || !strings.Contains(err.Error(), "invalid Gate 5 audit label") {
+			t.Errorf("ComputeGate5bSummaryFromReports(invalid label) err = %v", err)
 		}
 		// Zero findings passes cleanly.
 		zeroReports := makeStrictManifestReports(nil, 1000)
@@ -1173,6 +1206,8 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 		mismatchGOOS5b.GOOS = "darwin"
 		mismatchGOARCH5b := pass5b
 		mismatchGOARCH5b.GOARCH = "arm64"
+		mismatchCGO5b := pass5b
+		mismatchCGO5b.CGOEnabled = !pass5a.CGOEnabled
 		mismatchGoVer5b := pass5b
 		mismatchGoVer5b.GoVersion = "go1.26.0"
 		mismatchLOC5b := pass5b
@@ -1207,6 +1242,7 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 			{"zero NonEmptyLOC gate5b rejected", true, pass5a, zeroLOC5b, false, "gate5b NonEmptyLOC=0 must be > 0", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b NonEmptyLOC=0 must be > 0))"},
 			{"mismatched GOOS rejected", true, pass5a, mismatchGOOS5b, false, "GOOS mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (GOOS mismatch:"},
 			{"mismatched GOARCH rejected", true, pass5a, mismatchGOARCH5b, false, "GOARCH mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (GOARCH mismatch:"},
+			{"mismatched CGOEnabled rejected", true, pass5a, mismatchCGO5b, false, "CGOEnabled mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (CGOEnabled mismatch:"},
 			{"mismatched GoVersion rejected", true, pass5a, mismatchGoVer5b, false, "GoVersion mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (GoVersion mismatch:"},
 			{"mismatched NonEmptyLOC rejected", true, pass5a, mismatchLOC5b, false, "NonEmptyLOC mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (NonEmptyLOC mismatch:"},
 		} {

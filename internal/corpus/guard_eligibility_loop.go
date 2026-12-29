@@ -16,6 +16,7 @@ func (sim *loopBackEdgeSim) computeNestedLoopHead(loop ast.Node, d *loopDirtySta
 	probe.allElemsNonNil = maps.Clone(d.allElemsNonNil)
 	probe.localFreshContainer = maps.Clone(d.localFreshContainer)
 	probe.knownSliceLen = maps.Clone(d.knownSliceLen)
+	probe.constInitElems = maps.Clone(d.constInitElems)
 	probe.sliceBases = maps.Clone(d.sliceBases)
 	probe.boolNilLinks = maps.Clone(d.boolNilLinks)
 	probe.errLinks = maps.Clone(d.errLinks)
@@ -55,6 +56,7 @@ func (sim *loopBackEdgeSim) walkNestedForStmt(s *ast.ForStmt, stmtLabel string, 
 	entry.allElemsNonNil = maps.Clone(innerHead.allElemsNonNil)
 	entry.localFreshContainer = maps.Clone(innerHead.localFreshContainer)
 	entry.knownSliceLen = maps.Clone(innerHead.knownSliceLen)
+	entry.constInitElems = maps.Clone(innerHead.constInitElems)
 	entry.sliceBases = maps.Clone(innerHead.sliceBases)
 	entry.boolNilLinks = maps.Clone(innerHead.boolNilLinks)
 	entry.errLinks = maps.Clone(innerHead.errLinks)
@@ -112,6 +114,7 @@ func (sim *loopBackEdgeSim) walkNestedForStmt(s *ast.ForStmt, stmtLabel string, 
 	backExit.allElemsNonNil = maps.Clone(innerHead.allElemsNonNil)
 	backExit.localFreshContainer = maps.Clone(innerHead.localFreshContainer)
 	backExit.knownSliceLen = maps.Clone(innerHead.knownSliceLen)
+	backExit.constInitElems = maps.Clone(innerHead.constInitElems)
 	backExit.sliceBases = maps.Clone(innerHead.sliceBases)
 	backExit.boolNilLinks = maps.Clone(innerHead.boolNilLinks)
 	backExit.errLinks = maps.Clone(innerHead.errLinks)
@@ -151,6 +154,7 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 	entry.allElemsNonNil = maps.Clone(bodyHead.allElemsNonNil)
 	entry.localFreshContainer = maps.Clone(bodyHead.localFreshContainer)
 	entry.knownSliceLen = maps.Clone(bodyHead.knownSliceLen)
+	entry.constInitElems = maps.Clone(bodyHead.constInitElems)
 	entry.sliceBases = maps.Clone(bodyHead.sliceBases)
 	entry.boolNilLinks = maps.Clone(bodyHead.boolNilLinks)
 	entry.errLinks = maps.Clone(bodyHead.errLinks)
@@ -158,7 +162,7 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 
 	const maxNestedRangeDirtyPasses = 4
 	innerSim.initRangeDemotion(s)
-	rangeValAllNonNil := sim.c.isRangeSourceAllElemsNonNil(s.X, bodyHead.eqAliases, bodyHead.nonNilPaths, bodyHead.allElemsNonNil, bodyHead.knownSliceLen, bodyHead.knownNilPaths)
+	rangeValAllNonNil := sim.c.isRangeSourceAllElemsNonNil(s.X, bodyHead.eqAliases, bodyHead.nonNilPaths, bodyHead.allElemsNonNil, bodyHead.knownSliceLen, bodyHead.constInitElems, bodyHead.knownNilPaths)
 	passInput := entry.clone()
 	for pass := 0; pass < maxNestedRangeDirtyPasses; pass++ {
 		prevDem := innerSim.rangeBackEdgeDem
@@ -207,6 +211,7 @@ func (sim *loopBackEdgeSim) walkNestedRangeStmt(s *ast.RangeStmt, stmtLabel stri
 	merged.allElemsNonNil = maps.Clone(postHead.allElemsNonNil)
 	merged.localFreshContainer = maps.Clone(postHead.localFreshContainer)
 	merged.knownSliceLen = maps.Clone(postHead.knownSliceLen)
+	merged.constInitElems = maps.Clone(postHead.constInitElems)
 	merged.sliceBases = maps.Clone(postHead.sliceBases)
 	merged.boolNilLinks = maps.Clone(postHead.boolNilLinks)
 	merged.errLinks = maps.Clone(postHead.errLinks)
@@ -227,6 +232,7 @@ type loopHeadState struct {
 	allElemsNonNil      map[pathID]bool
 	localFreshContainer map[pathID]bool
 	knownSliceLen       map[pathID]int
+	constInitElems      map[pathID]uint64
 	sliceBases          map[pathID][]pathID
 	boolNilLinks        map[*types.Var]*boolGuardLink
 	errLinks            map[pathID]*types.Var
@@ -240,6 +246,7 @@ func (h loopHeadState) applyTo(state *postFlowState) {
 	state.allElemsNonNil = maps.Clone(h.allElemsNonNil)
 	state.localFreshContainer = maps.Clone(h.localFreshContainer)
 	state.knownSliceLen = maps.Clone(h.knownSliceLen)
+	state.constInitElems = maps.Clone(h.constInitElems)
 	state.sliceBases = maps.Clone(h.sliceBases)
 	state.boolNilLinks = maps.Clone(h.boolNilLinks)
 	state.errLinks = maps.Clone(h.errLinks)
@@ -262,6 +269,7 @@ func (c *postUseCollector) computeLoopHeadState(
 		allElemsNonNil:      maps.Clone(bodyState.allElemsNonNil),
 		localFreshContainer: maps.Clone(bodyState.localFreshContainer),
 		knownSliceLen:       maps.Clone(bodyState.knownSliceLen),
+		constInitElems:      maps.Clone(bodyState.constInitElems),
 		boolNilLinks:        maps.Clone(bodyState.boolNilLinks),
 		errLinks:            maps.Clone(bodyState.errLinks),
 		eqAliases:           bodyState.eqAliases.clone(),
@@ -284,6 +292,9 @@ func (c *postUseCollector) computeLoopHeadState(
 	if probe.knownSliceLen == nil {
 		probe.knownSliceLen = make(map[pathID]int)
 	}
+	if probe.constInitElems == nil {
+		probe.constInitElems = make(map[pathID]uint64)
+	}
 	switch s := loop.(type) {
 	case *ast.ForStmt:
 		c.applyNodeInvalidationToState(s.Cond, probe, false, false, nil, nil)
@@ -304,7 +315,7 @@ func (c *postUseCollector) computeLoopHeadState(
 		}
 		c.applyRangeHeaderInvalidation(s, probe, false)
 		c.applyNodeInvalidationToState(s.Body, probe, false, false, nil, nil)
-		if includeRangeMapEntry && s.Value != nil && c.isRangeSourceAllElemsNonNil(s.X, probe.eqAliases, preNonNil, probe.allElemsNonNil, probe.knownSliceLen, probe.knownNilPaths) {
+		if includeRangeMapEntry && s.Value != nil && c.isRangeSourceAllElemsNonNil(s.X, probe.eqAliases, preNonNil, probe.allElemsNonNil, probe.knownSliceLen, probe.constInitElems, probe.knownNilPaths) {
 			if vp, st := resolveGuardPath(c.ctx.pkg.TypesInfo, s.Value); st == pathOK {
 				vid := c.ctx.paths.intern(vp)
 				probe.nonNilPaths[vid] = true
@@ -320,6 +331,7 @@ func (c *postUseCollector) computeLoopHeadState(
 		allElemsNonNil:      probe.allElemsNonNil,
 		localFreshContainer: probe.localFreshContainer,
 		knownSliceLen:       probe.knownSliceLen,
+		constInitElems:      probe.constInitElems,
 		sliceBases:          probe.sliceBases,
 		boolNilLinks:        probe.boolNilLinks,
 		errLinks:            probe.errLinks,
@@ -380,7 +392,7 @@ func (c *postUseCollector) applyLoopBackEdgeInvalidation(
 		}
 	case *ast.RangeStmt:
 		sim.initRangeDemotion(s)
-		rangeValAllNonNil := c.isRangeSourceAllElemsNonNil(s.X, head.eqAliases, head.nonNilPaths, head.allElemsNonNil, head.knownSliceLen, head.knownNilPaths)
+		rangeValAllNonNil := c.isRangeSourceAllElemsNonNil(s.X, head.eqAliases, head.nonNilPaths, head.allElemsNonNil, head.knownSliceLen, head.constInitElems, head.knownNilPaths)
 		sim.probeInto(cur, func(probe *postFlowState) {
 			if isChanOrFuncRange(c.ctx.pkg.TypesInfo, s) {
 				c.demotePostStateForNonTargetingOp(probe)
@@ -464,6 +476,7 @@ func (c *postUseCollector) applyPostLoopDirtyToState(
 				condFalseD.allElemsNonNil = maps.Clone(head.allElemsNonNil)
 				condFalseD.localFreshContainer = maps.Clone(head.localFreshContainer)
 				condFalseD.knownSliceLen = maps.Clone(head.knownSliceLen)
+				condFalseD.constInitElems = maps.Clone(head.constInitElems)
 				condFalseD.sliceBases = maps.Clone(head.sliceBases)
 				condFalseD.boolNilLinks = maps.Clone(head.boolNilLinks)
 				condFalseD.errLinks = maps.Clone(head.errLinks)
@@ -481,6 +494,7 @@ func (c *postUseCollector) applyPostLoopDirtyToState(
 			state.allElemsNonNil = maps.Clone(condFalseD.allElemsNonNil)
 			state.localFreshContainer = maps.Clone(condFalseD.localFreshContainer)
 			state.knownSliceLen = maps.Clone(condFalseD.knownSliceLen)
+			state.constInitElems = maps.Clone(condFalseD.constInitElems)
 			state.sliceBases = maps.Clone(condFalseD.sliceBases)
 			state.boolNilLinks = maps.Clone(condFalseD.boolNilLinks)
 			state.errLinks = maps.Clone(condFalseD.errLinks)
@@ -512,6 +526,7 @@ type loopDirtyState struct {
 	allElemsNonNil      map[pathID]bool
 	localFreshContainer map[pathID]bool
 	knownSliceLen       map[pathID]int
+	constInitElems      map[pathID]uint64
 	sliceBases          map[pathID][]pathID
 	boolNilLinks        map[*types.Var]*boolGuardLink
 	errLinks            map[pathID]*types.Var
@@ -531,6 +546,7 @@ func newLoopDirtyState(
 		allElemsNonNil:      maps.Clone(head.allElemsNonNil),
 		localFreshContainer: maps.Clone(head.localFreshContainer),
 		knownSliceLen:       maps.Clone(head.knownSliceLen),
+		constInitElems:      maps.Clone(head.constInitElems),
 		sliceBases:          maps.Clone(head.sliceBases),
 		boolNilLinks:        maps.Clone(head.boolNilLinks),
 		errLinks:            maps.Clone(head.errLinks),
@@ -554,6 +570,9 @@ func newLoopDirtyState(
 	if out.knownSliceLen == nil {
 		out.knownSliceLen = make(map[pathID]int)
 	}
+	if out.constInitElems == nil {
+		out.constInitElems = make(map[pathID]uint64)
+	}
 	for i, a := range state.aliases {
 		if len(a.prefixes) > 0 {
 			out.prefixDirty[i] = make([]bool, len(a.prefixes))
@@ -572,6 +591,7 @@ func (d *loopDirtyState) clone() *loopDirtyState {
 		allElemsNonNil:      maps.Clone(d.allElemsNonNil),
 		localFreshContainer: maps.Clone(d.localFreshContainer),
 		knownSliceLen:       maps.Clone(d.knownSliceLen),
+		constInitElems:      maps.Clone(d.constInitElems),
 		sliceBases:          maps.Clone(d.sliceBases),
 		boolNilLinks:        maps.Clone(d.boolNilLinks),
 		errLinks:            maps.Clone(d.errLinks),
@@ -594,6 +614,9 @@ func (d *loopDirtyState) clone() *loopDirtyState {
 	}
 	if out.knownSliceLen == nil {
 		out.knownSliceLen = make(map[pathID]int)
+	}
+	if out.constInitElems == nil {
+		out.constInitElems = make(map[pathID]uint64)
 	}
 	for i, p := range d.prefixDirty {
 		out.prefixDirty[i] = slices.Clone(p)
@@ -629,6 +652,7 @@ func (d *loopDirtyState) mergeOr(paths *pathTable, other *loopDirtyState) {
 	d.nonNilPaths = intersectNonNilPaths(d.nonNilPaths, other.nonNilPaths)
 	d.indepNonNil = intersectNonNilPaths(d.indepNonNil, other.indepNonNil)
 	d.knownNilPaths = intersectNonNilPaths(d.knownNilPaths, other.knownNilPaths)
+	d.constInitElems = intersectConstInitElems(d.allElemsNonNil, other.allElemsNonNil, d.constInitElems, other.constInitElems)
 	d.allElemsNonNil = intersectNonNilPaths(d.allElemsNonNil, other.allElemsNonNil)
 	d.localFreshContainer = intersectNonNilPaths(d.localFreshContainer, other.localFreshContainer)
 	d.sliceBases, d.knownSliceLen = joinContainerTrackingMaps(
@@ -705,6 +729,7 @@ func (sim *loopBackEdgeSim) probeInto(d *loopDirtyState, fn func(*postFlowState)
 	probe.allElemsNonNil = maps.Clone(d.allElemsNonNil)
 	probe.localFreshContainer = maps.Clone(d.localFreshContainer)
 	probe.knownSliceLen = maps.Clone(d.knownSliceLen)
+	probe.constInitElems = maps.Clone(d.constInitElems)
 	probe.sliceBases = maps.Clone(d.sliceBases)
 	probe.boolNilLinks = maps.Clone(d.boolNilLinks)
 	probe.errLinks = maps.Clone(d.errLinks)
@@ -722,6 +747,7 @@ func (sim *loopBackEdgeSim) probeInto(d *loopDirtyState, fn func(*postFlowState)
 	d.allElemsNonNil = probe.allElemsNonNil
 	d.localFreshContainer = probe.localFreshContainer
 	d.knownSliceLen = probe.knownSliceLen
+	d.constInitElems = probe.constInitElems
 	d.sliceBases = probe.sliceBases
 	d.boolNilLinks = probe.boolNilLinks
 	d.errLinks = probe.errLinks
@@ -979,10 +1005,10 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			rhsKnownNil = make([]bool, len(s.Rhs))
 			rhsContainers = make([]containerElemsInfo, len(s.Rhs))
 			rhsSliceBases = make([][]pathID, len(s.Rhs))
-			containerEnv := postContainerElemsEnv(info, sim.c.ctx.paths, preEq, d.indepNonNil, d.allElemsNonNil, d.knownSliceLen, d.knownNilPaths, sim.c.ctx.pkgNonNilVars)
+			containerEnv := postContainerElemsEnv(info, sim.c.ctx.paths, preEq, d.indepNonNil, d.allElemsNonNil, d.knownSliceLen, d.constInitElems, d.knownNilPaths, sim.c.ctx.pkgNonNilVars)
 			for i, rhs := range s.Rhs {
-				rhsFlowNonNil[i] = sim.c.isExprFlowNonNil(rhs, d.nonNilPaths, preEq, d.allElemsNonNil, d.knownNilPaths)
-				rhsIndepNonNil[i] = sim.c.isExprFlowNonNil(rhs, d.indepNonNil, preEq, d.allElemsNonNil, d.knownNilPaths)
+				rhsFlowNonNil[i] = sim.c.isExprFlowNonNil(rhs, d.nonNilPaths, preEq, d.allElemsNonNil, d.constInitElems, d.knownNilPaths)
+				rhsIndepNonNil[i] = sim.c.isExprFlowNonNil(rhs, d.indepNonNil, preEq, d.allElemsNonNil, d.constInitElems, d.knownNilPaths)
 				rhsKnownNil[i] = sim.c.isExprFlowKnownNil(rhs, d.knownNilPaths)
 				rhsContainers[i] = evalContainerElemsExpr(containerEnv, rhs, info.TypeOf(s.Lhs[i]))
 				rhsSliceBases[i] = evalSliceBasesForRHS(info, sim.c.ctx.paths, preEq, preSliceBases, rhs)
@@ -1047,7 +1073,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			preIndepForLit := maps.Clone(d.indepNonNil)
 			updateNonNilPathsForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, rhsNonNil, writeTargets, starBases, d.nonNilPaths)
 			updateNonNilPathsForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, rhsIndep, writeTargets, starBases, d.indepNonNil)
-			updateAllElemsNonNilForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, writeTargets, starBases, preIndepForLit, rhsContainer, d.allElemsNonNil, d.knownSliceLen)
+			updateAllElemsNonNilForAssignLHSWithEq(info, scope, sim.c.ctx.paths, preEq, preSliceBases, lhs, rhsExpr, rhsIndep, writeTargets, starBases, preIndepForLit, rhsContainer, d.allElemsNonNil, d.knownSliceLen, d.constInitElems)
 			for _, wt := range writeTargets {
 				wtID := sim.c.ctx.paths.intern(wt)
 				if rhsContainer.localFreshContainer && sim.c.isPostUnescapedLocalStorage(wt) {
@@ -1172,11 +1198,11 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 				rhsNil := make([]bool, len(vs.Values))
 				rhsContainers := make([]containerElemsInfo, len(vs.Values))
 				rhsSliceBases := make([][]pathID, len(vs.Values))
-				containerEnv := postContainerElemsEnv(info, sim.c.ctx.paths, preEq, d.indepNonNil, d.allElemsNonNil, d.knownSliceLen, d.knownNilPaths, sim.c.ctx.pkgNonNilVars)
+				containerEnv := postContainerElemsEnv(info, sim.c.ctx.paths, preEq, d.indepNonNil, d.allElemsNonNil, d.knownSliceLen, d.constInitElems, d.knownNilPaths, sim.c.ctx.pkgNonNilVars)
 				for i, val := range vs.Values {
 					lhs[i] = vs.Names[i]
-					rhsNonNil[i] = sim.c.isExprFlowNonNil(val, d.nonNilPaths, preEq, d.allElemsNonNil, d.knownNilPaths)
-					rhsIndep[i] = sim.c.isExprFlowNonNil(val, d.indepNonNil, preEq, d.allElemsNonNil, d.knownNilPaths)
+					rhsNonNil[i] = sim.c.isExprFlowNonNil(val, d.nonNilPaths, preEq, d.allElemsNonNil, d.constInitElems, d.knownNilPaths)
+					rhsIndep[i] = sim.c.isExprFlowNonNil(val, d.indepNonNil, preEq, d.allElemsNonNil, d.constInitElems, d.knownNilPaths)
 					rhsNil[i] = sim.c.isExprFlowKnownNil(val, d.knownNilPaths)
 					rhsContainers[i] = evalContainerElemsExpr(containerEnv, val, info.TypeOf(vs.Names[i]))
 					rhsSliceBases[i] = evalSliceBasesForRHS(info, sim.c.ctx.paths, preEq, preSliceBases, val)
@@ -1216,12 +1242,15 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 						if rhsContainers[i].knownLenPlusOne > 0 {
 							d.knownSliceLen[id] = rhsContainers[i].knownLenPlusOne - 1
 						}
+						if mask := rhsContainers[i].initConstIndices | rhsContainers[i].softInitConstIndices; mask != 0 {
+							d.constInitElems[id] = mask
+						}
 					}
 					if lit := extractCompositeLit(info, vs.Values[i]); lit != nil {
 						if bp, ok := structAssignTargetPath(info, name); ok {
 							markCompositeLitNonNilPaths(info, sim.c.ctx.paths, bp, lit, nil, d.nonNilPaths, nil)
 							markCompositeLitNonNilPaths(info, sim.c.ctx.paths, bp, lit, nil, d.indepNonNil, nil)
-							markCompositeLitAllElemsNonNil(info, sim.c.ctx.paths, bp, lit, nil, d.indepNonNil, d.allElemsNonNil, d.knownSliceLen)
+							markCompositeLitAllElemsNonNil(info, sim.c.ctx.paths, bp, lit, nil, d.indepNonNil, d.allElemsNonNil, d.knownSliceLen, d.constInitElems)
 						}
 					}
 				}
@@ -1265,6 +1294,19 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 		if s.Body == nil {
 			return false
 		}
+		// Per Go spec, evaluate all clause channel and send-value operands
+		// once in source order upon entering select before cloning per case.
+		for _, item := range s.Body.List {
+			cc, ok := item.(*ast.CommClause)
+			if !ok || cc.Comm == nil {
+				continue
+			}
+			for _, op := range selectCommEntryOperands(cc.Comm) {
+				if op != nil {
+					sim.applyNodeDirty(op, d)
+				}
+			}
+		}
 		col := &loopDirtyBreakCollector{}
 		sim.breakStack = append(sim.breakStack, loopBreakTarget{label: stmtLabel, collector: col})
 		var surviving []*loopDirtyState
@@ -1275,10 +1317,7 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 			}
 			commD := d.clone()
 			if cc.Comm != nil {
-				sim.walkStmt(cc.Comm, commD)
-				sim.probeInto(commD, func(probe *postFlowState) {
-					sim.c.demotePostStateForNonTargetingOp(probe)
-				})
+				sim.applySelectCommSelectedDirty(cc.Comm, commD)
 			}
 			exited := sim.walkStmtList(cc.Body, commD)
 			if !exited {
@@ -1313,6 +1352,31 @@ func (sim *loopBackEdgeSim) walkStmtWithLabel(stmt ast.Stmt, d *loopDirtyState, 
 	default:
 		sim.applyNodeDirty(s, d)
 		return false
+	}
+}
+
+func (sim *loopBackEdgeSim) applySelectCommSelectedDirty(comm ast.Stmt, d *loopDirtyState) {
+	switch s := comm.(type) {
+	case *ast.SendStmt:
+		sim.probeInto(d, func(probe *postFlowState) {
+			sim.c.recordPostSendClosuresAndAddrs(s.Chan, s.Value, probe)
+			sim.c.applyStorageEscapeInvalidation(s.Value, probe)
+			sim.c.demotePostStateForNonTargetingOp(probe)
+		})
+	case *ast.ExprStmt:
+		sim.probeInto(d, func(probe *postFlowState) {
+			sim.c.demotePostStateForNonTargetingOp(probe)
+		})
+	case *ast.AssignStmt:
+		sim.probeInto(d, func(probe *postFlowState) {
+			sim.c.demotePostStateForNonTargetingOp(probe)
+		})
+		for _, lhs := range s.Lhs {
+			if _, isID := unwrapParens(lhs).(*ast.Ident); !isID {
+				sim.applyNodeDirty(lhs, d)
+			}
+		}
+		sim.walkStmt(&ast.AssignStmt{Lhs: s.Lhs, TokPos: s.TokPos, Tok: s.Tok}, d)
 	}
 }
 

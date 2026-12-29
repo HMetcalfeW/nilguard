@@ -357,6 +357,24 @@ func pathHasLocalNilEvidence(ctx *fileGuardCtx, target guardPath, facts map[path
 	return hasElemsZeroNilPrefix(ctx, target, facts)
 }
 
+func containerFactHasSlotNilEvidence(pf ptrFacts, idxSeg pathSeg) bool {
+	if pf.elemsOverflowWrittenNil {
+		return true
+	}
+	if c, ok := segNonNegConstInt(idxSeg); ok {
+		if c < maxWrittenNilMaskElems && pf.elemsWrittenNilMask&(uint16(1)<<uint(c)) != 0 {
+			return true
+		}
+		if pf.elemsZeroNilEvidence {
+			if c >= maxZeroIndexedElems || pf.overwrittenConstIndices&(uint64(1)<<uint(c)) == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	return pf.elemsZeroNilEvidence || pf.elemsWrittenNilMask != 0
+}
+
 func hasElemsZeroNilPrefix(ctx *fileGuardCtx, target guardPath, facts map[pathID]ptrFacts) bool {
 	if target.root == nil || len(target.segs) == 0 || len(facts) == 0 {
 		return false
@@ -386,11 +404,11 @@ func hasElemsZeroNilPrefix(ctx *fileGuardCtx, target guardPath, facts map[pathID
 			continue
 		}
 		prefID := ctx.paths.intern(prefixes[segLen])
-		if facts[prefID].elemsZeroNilEvidence || facts[prefID].elemsWrittenNilEvidence {
+		if containerFactHasSlotNilEvidence(facts[prefID], nextSeg) {
 			return true
 		}
 		for _, mid := range expandFactsEqPathsWithPrefixes(ctx.paths, facts, prefID) {
-			if facts[mid].elemsZeroNilEvidence || facts[mid].elemsWrittenNilEvidence {
+			if containerFactHasSlotNilEvidence(facts[mid], nextSeg) {
 				return true
 			}
 		}
@@ -1549,28 +1567,29 @@ type varWrite struct {
 }
 
 type funcScopeInfo struct {
-	parent              *funcScopeInfo
-	lit                 *ast.FuncLit // non-nil when this scope belongs to a FuncLit body
-	body                *ast.BlockStmt
-	info                *types.Info
-	cfgBuilt            bool
-	scopeCFG            *funcScopeCFG
-	namedResults        map[*types.Var]int
-	hasResultReturn     bool
-	writes              map[*types.Var][]varWrite
-	addrTaken           map[*types.Var]bool
-	addrTakenExact      map[*types.Var]bool
-	addrTakenFieldPaths map[*types.Var][]guardPath
-	elemAliased         map[*types.Var]bool
-	escapedContainers   map[*types.Var]bool
-	loopHeaderDefVars   map[*types.Var]ast.Node
-	syncIIFEs           map[*ast.FuncLit]token.Pos
-	syncStoredLits      map[*ast.FuncLit]bool
-	deferStoredLits     map[*ast.FuncLit]bool
-	deferOnlyLits       map[*ast.FuncLit]bool
-	hasGoto             bool
-	gotoTargetLabels    map[string]bool
-	go122LoopVar        bool
+	parent                *funcScopeInfo
+	lit                   *ast.FuncLit // non-nil when this scope belongs to a FuncLit body
+	body                  *ast.BlockStmt
+	info                  *types.Info
+	cfgBuilt              bool
+	scopeCFG              *funcScopeCFG
+	namedResults          map[*types.Var]int
+	hasResultReturn       bool
+	writes                map[*types.Var][]varWrite
+	addrTaken             map[*types.Var]bool
+	addrTakenExact        map[*types.Var]bool
+	addrTakenFieldPaths   map[*types.Var][]guardPath
+	elemAliased           map[*types.Var]bool
+	escapedContainers     map[*types.Var]bool
+	phase0FreshContainers map[*types.Var]bool
+	loopHeaderDefVars     map[*types.Var]ast.Node
+	syncIIFEs             map[*ast.FuncLit]token.Pos
+	syncStoredLits        map[*ast.FuncLit]bool
+	deferStoredLits       map[*ast.FuncLit]bool
+	deferOnlyLits         map[*ast.FuncLit]bool
+	hasGoto               bool
+	gotoTargetLabels      map[string]bool
+	go122LoopVar          bool
 }
 
 func (s *funcScopeInfo) isGotoTargetLabel(name string) bool {
@@ -1589,6 +1608,8 @@ type scopeClosureTracker struct {
 	assignLHSIdents       map[*ast.Ident]bool
 	containerCopiedTo     map[*types.Var][]*types.Var
 	litCapturedContainers map[*ast.FuncLit][]*types.Var
+	freshContainerDefs    map[*types.Var]bool
+	nonFreshContainers    map[*types.Var]bool
 }
 
 func newScopeClosureTracker() *scopeClosureTracker {
@@ -1604,6 +1625,8 @@ func newScopeClosureTracker() *scopeClosureTracker {
 		assignLHSIdents:       make(map[*ast.Ident]bool),
 		containerCopiedTo:     make(map[*types.Var][]*types.Var),
 		litCapturedContainers: make(map[*ast.FuncLit][]*types.Var),
+		freshContainerDefs:    make(map[*types.Var]bool),
+		nonFreshContainers:    make(map[*types.Var]bool),
 	}
 }
 
@@ -1638,23 +1661,24 @@ func collectFuncScopeInfo(
 	go122 := isGo122LoopVarSemantics(info, file)
 	namedResults, _ := collectNamedResultVars(info, fnType)
 	scope := &funcScopeInfo{
-		parent:              parent,
-		lit:                 lit,
-		body:                body,
-		info:                info,
-		namedResults:        namedResults,
-		writes:              make(map[*types.Var][]varWrite),
-		addrTaken:           make(map[*types.Var]bool),
-		addrTakenExact:      make(map[*types.Var]bool),
-		addrTakenFieldPaths: make(map[*types.Var][]guardPath),
-		elemAliased:         make(map[*types.Var]bool),
-		escapedContainers:   make(map[*types.Var]bool),
-		loopHeaderDefVars:   make(map[*types.Var]ast.Node),
-		syncIIFEs:           make(map[*ast.FuncLit]token.Pos),
-		syncStoredLits:      make(map[*ast.FuncLit]bool),
-		deferStoredLits:     make(map[*ast.FuncLit]bool),
-		deferOnlyLits:       make(map[*ast.FuncLit]bool),
-		go122LoopVar:        go122,
+		parent:                parent,
+		lit:                   lit,
+		body:                  body,
+		info:                  info,
+		namedResults:          namedResults,
+		writes:                make(map[*types.Var][]varWrite),
+		addrTaken:             make(map[*types.Var]bool),
+		addrTakenExact:        make(map[*types.Var]bool),
+		addrTakenFieldPaths:   make(map[*types.Var][]guardPath),
+		elemAliased:           make(map[*types.Var]bool),
+		escapedContainers:     make(map[*types.Var]bool),
+		phase0FreshContainers: make(map[*types.Var]bool),
+		loopHeaderDefVars:     make(map[*types.Var]ast.Node),
+		syncIIFEs:             make(map[*ast.FuncLit]token.Pos),
+		syncStoredLits:        make(map[*ast.FuncLit]bool),
+		deferStoredLits:       make(map[*ast.FuncLit]bool),
+		deferOnlyLits:         make(map[*ast.FuncLit]bool),
+		go122LoopVar:          go122,
 	}
 	if body == nil {
 		return scope
@@ -1919,6 +1943,90 @@ func finalizeClosureTracker(scope *funcScopeInfo, ct *scopeClosureTracker) {
 			}
 		}
 	}
+	// Compute phase0FreshLocal slice/map containers: local definitions whose
+	// every assignment comes from fresh local allocations (or other fresh
+	// unescaped local containers), never escaped, address-taken, or
+	// element-aliased.
+	for src := range ct.containerCopiedTo {
+		if !ct.freshContainerDefs[src] || scope.escapedContainers[src] {
+			ct.nonFreshContainers[src] = true
+		}
+	}
+	changed = true
+	for changed {
+		changed = false
+		for src, dsts := range ct.containerCopiedTo {
+			if !ct.nonFreshContainers[src] {
+				continue
+			}
+			for _, dst := range dsts {
+				if !ct.nonFreshContainers[dst] {
+					ct.nonFreshContainers[dst] = true
+					changed = true
+				}
+			}
+		}
+	}
+	for v := range ct.freshContainerDefs {
+		if !ct.nonFreshContainers[v] && !scope.escapedContainers[v] && !scope.addrTaken[v] && !scope.elemAliased[v] {
+			scope.phase0FreshContainers[v] = true
+		}
+	}
+}
+
+func classifyFreshContainerRHS(info *types.Info, expr ast.Expr) (isFresh bool, srcVar *types.Var) {
+	if info == nil || expr == nil {
+		return false, nil
+	}
+	e := unwrapParens(expr)
+	if isExplicitNilExpr(info, e) {
+		return true, nil
+	}
+	switch x := e.(type) {
+	case *ast.CompositeLit:
+		t := info.TypeOf(x)
+		if t != nil && isSliceOrMapType(t) {
+			return true, nil
+		}
+		return false, nil
+	case *ast.CallExpr:
+		if tv, ok := info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
+			t := info.TypeOf(x)
+			if t == nil || !isSliceOrMapType(t) {
+				return false, nil
+			}
+			if isExplicitNilExpr(info, x.Args[0]) {
+				return true, nil
+			}
+			return classifyFreshContainerRHS(info, x.Args[0])
+		}
+		if bName, isBuiltin := resolveBuiltinCallName(info, x); isBuiltin {
+			switch bName {
+			case "make":
+				t := info.TypeOf(x)
+				if t != nil && isSliceOrMapType(t) {
+					return true, nil
+				}
+			case "append":
+				if len(x.Args) >= 1 {
+					return classifyFreshContainerRHS(info, x.Args[0])
+				}
+			}
+		}
+		return false, nil
+	case *ast.SliceExpr:
+		baseType := info.TypeOf(x.X)
+		if baseType == nil || !isSliceType(baseType) {
+			return false, nil
+		}
+		return classifyFreshContainerRHS(info, x.X)
+	case *ast.Ident:
+		if v, ok := info.ObjectOf(x).(*types.Var); ok && !isPackageScopeVar(v) && isSliceOrMapType(v.Type()) {
+			return true, v
+		}
+		return false, nil
+	}
+	return false, nil
 }
 
 func typeMayContainContainer(t types.Type) bool {
@@ -2224,9 +2332,15 @@ func walkFuncScopeNode(
 						recordScopeWrite(scope, v, x, headerEnd, st.inClosure, st.ownerLit, nextLoops, x, nil, nil, false)
 						if st.ct != nil {
 							st.ct.varNonLitWrite[v] = true
+							if isSliceOrMapType(v.Type()) {
+								st.ct.nonFreshContainers[v] = true
+							}
 						}
 					} else if v, ok := info.Defs[id].(*types.Var); ok {
 						scope.loopHeaderDefVars[v] = x
+						if st.ct != nil && isSliceOrMapType(v.Type()) {
+							st.ct.nonFreshContainers[v] = true
+						}
 					}
 				}
 			}
@@ -2294,7 +2408,23 @@ func walkFuncScopeNode(
 										st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], dstVar)
 									}
 								}
+								if isSliceOrMapType(dstVar.Type()) {
+									if fresh, srcVar := classifyFreshContainerRHS(info, x.Rhs[i]); fresh {
+										if !st.inClosure && info.Defs[id] == dstVar {
+											st.ct.freshContainerDefs[dstVar] = true
+										}
+										if srcVar != nil && srcVar != dstVar && !slices.Contains(st.ct.containerCopiedTo[srcVar], dstVar) {
+											st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], dstVar)
+										}
+									} else {
+										st.ct.nonFreshContainers[dstVar] = true
+									}
+								}
 							}
+						}
+					} else if st.ct != nil {
+						if dstVar, ok := info.ObjectOf(id).(*types.Var); ok && !isPackageScopeVar(dstVar) && isSliceOrMapType(dstVar.Type()) {
+							st.ct.nonFreshContainers[dstVar] = true
 						}
 					}
 				} else if isDirect && !isBlankIdent(unwrapParens(lhs)) {
@@ -2314,7 +2444,18 @@ func walkFuncScopeNode(
 				}
 			}
 		case *ast.ValueSpec:
-			if len(x.Names) == len(x.Values) {
+			if len(x.Values) == 0 {
+				if !st.inClosure && st.ct != nil {
+					for _, name := range x.Names {
+						if name == nil || name.Name == "_" {
+							continue
+						}
+						if v, ok := info.Defs[name].(*types.Var); ok && !isPackageScopeVar(v) && isSliceOrMapType(v.Type()) {
+							st.ct.freshContainerDefs[v] = true
+						}
+					}
+				}
+			} else if len(x.Names) == len(x.Values) {
 				for i, name := range x.Names {
 					if name == nil || name.Name == "_" {
 						continue
@@ -2340,7 +2481,28 @@ func walkFuncScopeNode(
 									st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], v)
 								}
 							}
+							if isSliceOrMapType(v.Type()) {
+								if fresh, srcVar := classifyFreshContainerRHS(info, x.Values[i]); fresh {
+									if !st.inClosure && info.Defs[name] == v {
+										st.ct.freshContainerDefs[v] = true
+									}
+									if srcVar != nil && srcVar != v && !slices.Contains(st.ct.containerCopiedTo[srcVar], v) {
+										st.ct.containerCopiedTo[srcVar] = append(st.ct.containerCopiedTo[srcVar], v)
+									}
+								} else {
+									st.ct.nonFreshContainers[v] = true
+								}
+							}
 						}
+					}
+				}
+			} else if st.ct != nil {
+				for _, name := range x.Names {
+					if name == nil || name.Name == "_" {
+						continue
+					}
+					if v, ok := info.ObjectOf(name).(*types.Var); ok && !isPackageScopeVar(v) && isSliceOrMapType(v.Type()) {
+						st.ct.nonFreshContainers[v] = true
 					}
 				}
 			}
@@ -2771,7 +2933,7 @@ func seedDirectFuncLitParamFacts(
 			enclEq := eqPartitionFromFacts(enclosingFacts)
 			ci := evalContainerElemsExpr(factsContainerElemsEnv(ctx, enclosingFacts, enclEq), pb.arg, paramPath.typ)
 			sb := evalSliceBasesForRHS(info, ctx.paths, enclEq, sliceBasesFromFacts(enclosingFacts), pb.arg)
-			if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.elemsWrittenNilEvidence || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || ci.localFreshContainer || len(sb) > 0 {
+			if ci.allElemsHardNonNil || ci.allElemsSoftNonNil || ci.elemsZeroNilEvidence || ci.hasElemsWrittenNilEvidence() || ci.hasZeroedSpareCap || ci.knownLenPlusOne > 0 || ci.initConstIndices != 0 || ci.softInitConstIndices != 0 || ci.overwrittenConstIndices != 0 || ci.localFreshContainer || len(sb) > 0 {
 				pf := childFacts[paramID]
 				if ci.allElemsHardNonNil {
 					pf.allElemsHardNonNil = true
@@ -2784,8 +2946,11 @@ func seedDirectFuncLitParamFacts(
 					pf.allElemsHardNonNil = false
 					pf.allElemsSoftNonNil = false
 				}
-				if ci.elemsWrittenNilEvidence {
-					pf.elemsWrittenNilEvidence = true
+				if ci.elemsWrittenNilMask != 0 {
+					pf.elemsWrittenNilMask = ci.elemsWrittenNilMask
+				}
+				if ci.elemsOverflowWrittenNil {
+					pf.elemsOverflowWrittenNil = true
 				}
 				if ci.hasZeroedSpareCap {
 					pf.hasZeroedSpareCap = true
@@ -2801,6 +2966,9 @@ func seedDirectFuncLitParamFacts(
 				pf.overwrittenConstIndices = ci.overwrittenConstIndices
 				if len(sb) > 0 {
 					pf.sliceBases = removePathID(sb, paramID)
+				}
+				if n, hasN := constContainerLen(paramPath, pf.knownLenPlusOne); !hasN || n > maxWrittenNilMaskElems {
+					pf.foldWrittenNilMaskToOverflow()
 				}
 				childFacts[paramID] = pf
 			}
@@ -2853,7 +3021,8 @@ func seedClosureFacts(
 					allElemsHardNonNil:      pf.allElemsHardNonNil,
 					allElemsSoftNonNil:      pf.allElemsSoftNonNil,
 					elemsZeroNilEvidence:    pf.elemsZeroNilEvidence,
-					elemsWrittenNilEvidence: pf.elemsWrittenNilEvidence,
+					elemsWrittenNilMask:     pf.elemsWrittenNilMask,
+					elemsOverflowWrittenNil: pf.elemsOverflowWrittenNil,
 					hasZeroedSpareCap:       pf.hasZeroedSpareCap,
 					localFreshContainer:     pf.localFreshContainer,
 					zeroElemOverwritten:     pf.zeroElemOverwritten,
@@ -2881,7 +3050,8 @@ func seedClosureFacts(
 				allElemsHardNonNil:      pf.allElemsHardNonNil,
 				allElemsSoftNonNil:      pf.allElemsSoftNonNil,
 				elemsZeroNilEvidence:    pf.elemsZeroNilEvidence,
-				elemsWrittenNilEvidence: pf.elemsWrittenNilEvidence,
+				elemsWrittenNilMask:     pf.elemsWrittenNilMask,
+				elemsOverflowWrittenNil: pf.elemsOverflowWrittenNil,
 				hasZeroedSpareCap:       pf.hasZeroedSpareCap,
 				localFreshContainer:     pf.localFreshContainer,
 				zeroElemOverwritten:     pf.zeroElemOverwritten,
@@ -2969,7 +3139,7 @@ func seedClosureFacts(
 			childPF.knownNil = pf.knownNil
 			childPF.localNilEvidence = pf.localNilEvidence
 			childPF.elemsZeroNilEvidence = pf.elemsZeroNilEvidence
-			childPF.elemsWrittenNilEvidence = pf.elemsWrittenNilEvidence
+			childPF.elemsOverflowWrittenNil = pf.hasElemsWrittenNilEvidence()
 			childPF.hasZeroedSpareCap = pf.hasZeroedSpareCap
 			childPF.zeroElemOverwritten = pf.zeroElemOverwritten
 			childPF.closureLits = slices.Clone(pf.closureLits)

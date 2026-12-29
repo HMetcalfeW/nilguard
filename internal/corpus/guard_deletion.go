@@ -574,7 +574,7 @@ func loadBaseline(
 		return rep, nil
 	}
 	if basePkg != nil {
-		findings, err := runAnalyzerOnPackage(analyzer, basePkg, pkgDir)
+		findings, err := runAnalyzerOnPackage(analyzer, basePkg, pkgDir, nil)
 		if err != nil {
 			return Report{}, fmt.Errorf("baseline analysis in %s: %w", pkgDir, err)
 		}
@@ -1836,6 +1836,51 @@ func switchCaseCondExpr(tag, caseExpr ast.Expr) ast.Expr {
 	return &ast.BinaryExpr{X: tag, Op: token.EQL, Y: caseExpr}
 }
 
+func selectCommEntryOperands(comm ast.Stmt) []ast.Expr {
+	switch s := comm.(type) {
+	case *ast.SendStmt:
+		return []ast.Expr{s.Chan, s.Value}
+	case *ast.ExprStmt:
+		if u, ok := unwrapParens(s.X).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+			return []ast.Expr{u.X}
+		}
+		return []ast.Expr{s.X}
+	case *ast.AssignStmt:
+		ops := make([]ast.Expr, 0, len(s.Rhs))
+		for _, rhs := range s.Rhs {
+			if u, ok := unwrapParens(rhs).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+				ops = append(ops, u.X)
+			} else {
+				ops = append(ops, rhs)
+			}
+		}
+		return ops
+	default:
+		return nil
+	}
+}
+
+func applySelectCommSelected(ctx *fileGuardCtx, facts map[pathID]ptrFacts, comm ast.Stmt) {
+	switch s := comm.(type) {
+	case *ast.SendStmt:
+		applyEscapingClosureExpr(ctx, facts, s.Value)
+		recordFactsSendClosuresAndAddrs(ctx, facts, s.Chan, s.Value)
+		invalidateAddrTakenVars(ctx, facts, s.Value, addrEscapeStorage)
+		demoteFactsForNonTargetingOp(ctx, facts)
+	case *ast.ExprStmt:
+		demoteFactsForNonTargetingOp(ctx, facts)
+	case *ast.AssignStmt:
+		demoteFactsForNonTargetingOp(ctx, facts)
+		for _, lhs := range s.Lhs {
+			if exprMayPanic(ctx.pkg.TypesInfo, lhs) {
+				ctx.recordExplicitRecoverPrePanic(facts)
+			}
+			evalAssignLHSExpr(ctx, facts, lhs)
+		}
+		applyAssignFacts(ctx, facts, s.Lhs, s.Rhs, s.Tok)
+	}
+}
+
 func scanCommClauses(
 	ctx *fileGuardCtx,
 	stmts []ast.Stmt,
@@ -1843,19 +1888,39 @@ func scanCommClauses(
 	selectStmt *ast.SelectStmt,
 	label string,
 ) []map[pathID]ptrFacts {
+	// Per Go spec, channel operands of receive operations and channel + value
+	// expressions of send statements across all CommClauses are evaluated once
+	// in source order upon entering select before any case is selected.
+	entryFacts := maps.Clone(baseFacts)
+	for _, stmt := range stmts {
+		cc, ok := stmt.(*ast.CommClause)
+		if !ok || cc.Comm == nil {
+			continue
+		}
+		for _, op := range selectCommEntryOperands(cc.Comm) {
+			if op == nil {
+				continue
+			}
+			if exprMayPanic(ctx.pkg.TypesInfo, op) {
+				ctx.recordExplicitRecoverPrePanic(entryFacts)
+			}
+			scanExprFuncLits(ctx, op, entryFacts)
+			recordUnconditionalDerefs(ctx, entryFacts, op)
+			applyClosureCallsInExpr(ctx, entryFacts, op, callSiteNormal)
+			invalidateAddrTakenVars(ctx, entryFacts, op, addrEscapeNone)
+			invalidateAppendAndCopyCallsInExpr(ctx, entryFacts, op)
+		}
+	}
+
 	var nonExiting []map[pathID]ptrFacts
 	for idx, stmt := range stmts {
 		cc, ok := stmt.(*ast.CommClause)
 		if !ok {
 			continue
 		}
-		commFacts := maps.Clone(baseFacts)
+		commFacts := maps.Clone(entryFacts)
 		if cc.Comm != nil {
-			if simpleStmtMayPanic(ctx.pkg.TypesInfo, cc.Comm) {
-				ctx.recordExplicitRecoverPrePanic(commFacts)
-			}
-			updateFactsForSimpleStmt(ctx, commFacts, cc.Comm)
-			demoteFactsForNonTargetingOp(ctx, commFacts)
+			applySelectCommSelected(ctx, commFacts, cc.Comm)
 		}
 		if !ctx.factsOnly {
 			ctx.enclosingFrames = append(ctx.enclosingFrames, enclosingFrame{
@@ -2581,7 +2646,7 @@ func analyzeMutatedTarget(
 	if target.basePkg != nil {
 		mutPkg, err := retypecheckMutatedPackage(target.basePkg, target.absFile, mutated, sources)
 		if err == nil {
-			findings, runErr := runAnalyzerOnPackage(analyzer, mutPkg, target.pkgDir)
+			findings, runErr := runAnalyzerOnPackage(analyzer, mutPkg, target.pkgDir, map[string][]byte{target.absFile: mutated})
 			if runErr != nil {
 				return Report{}, runErr
 			}

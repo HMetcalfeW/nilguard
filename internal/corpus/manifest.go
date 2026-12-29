@@ -219,6 +219,9 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 	if err := checkCleanLocalGitConfig(resolvedDir, repoDir, spec.Name); err != nil {
 		return err
 	}
+	if err := checkGitWorktreeRoot(resolvedDir, repoDir, spec.Name); err != nil {
+		return err
+	}
 
 	headSHA, err := gitRevParse(resolvedDir, "HEAD^{commit}")
 	if err != nil {
@@ -256,6 +259,25 @@ func VerifyRepoPin(repoDir string, spec RepoSpec) error {
 		return fmt.Errorf("verify pin for %s in %s: check index flags: %w", spec.Name, repoDir, err)
 	}
 	return checkCleanGitIndexFlags(repoDir, spec.Name, lsOut)
+}
+
+func checkGitWorktreeRoot(resolvedDir, repoDir, specName string) error {
+	topOut, err := runGitCommand(resolvedDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return fmt.Errorf("verify pin for %s in %s: resolve git worktree root: %w", specName, repoDir, err)
+	}
+	top := strings.TrimSpace(topOut)
+	if top == "" {
+		return fmt.Errorf("verify pin for %s in %s: git worktree root is empty", specName, repoDir)
+	}
+	resolvedTop := filepath.Clean(top)
+	if evalTop, evalErr := filepath.EvalSymlinks(resolvedTop); evalErr == nil {
+		resolvedTop = filepath.Clean(evalTop)
+	}
+	if resolvedTop != filepath.Clean(resolvedDir) {
+		return fmt.Errorf("verify pin for %s in %s: path is not the git worktree root (toplevel is %s)", specName, repoDir, resolvedTop)
+	}
+	return nil
 }
 
 func checkCleanLocalGitConfig(resolvedDir, repoDir, specName string) error {

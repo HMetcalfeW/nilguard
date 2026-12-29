@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -38,6 +39,17 @@ func (s pathSeg) equal(other pathSeg) bool {
 		s.indexVar == other.indexVar &&
 		s.indexKey == other.indexKey &&
 		slices.Equal(s.indexFields, other.indexFields)
+}
+
+func segNonNegConstInt(seg pathSeg) (int, bool) {
+	if seg.kind != segIndexConst || seg.isMapIndex || seg.indexKey == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(seg.indexKey)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 type pathStatus uint8

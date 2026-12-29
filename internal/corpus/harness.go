@@ -162,7 +162,7 @@ func analyzePackagesWithAnalyzer(
 		report.NonEmptyLOC += loc
 		report.Suppressions += supps
 
-		findings, err := runAnalyzerOnPackage(analyzer, pkg, rootDir)
+		findings, err := runAnalyzerOnPackage(analyzer, pkg, rootDir, overlay)
 		if err != nil {
 			return Report{}, err
 		}
@@ -505,7 +505,7 @@ func hasGoMod(dir string) bool {
 	}
 }
 
-func runAnalyzerOnPackage(a *analysis.Analyzer, pkg *packages.Package, rootDir string) ([]Finding, error) {
+func runAnalyzerOnPackage(a *analysis.Analyzer, pkg *packages.Package, rootDir string, overlay map[string][]byte) ([]Finding, error) {
 	if pkg.Types == nil || pkg.TypesInfo == nil || pkg.Fset == nil {
 		return nil, fmt.Errorf("package %s missing type information", pkg.PkgPath)
 	}
@@ -523,15 +523,52 @@ func runAnalyzerOnPackage(a *analysis.Analyzer, pkg *packages.Package, rootDir s
 		})
 	}
 
-	if err := executeAnalyzerTree(a, pkg, results, report); err != nil {
+	if err := executeAnalyzerTree(a, pkg, overlay, results, report); err != nil {
 		return nil, err
 	}
 	return findings, nil
 }
 
+func lookupOverlayFile(overlay map[string][]byte, filename string) ([]byte, bool) {
+	if len(overlay) == 0 {
+		return nil, false
+	}
+	if data, ok := overlay[filename]; ok {
+		return data, true
+	}
+	clean := filepath.Clean(filename)
+	if data, ok := overlay[clean]; ok {
+		return data, true
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		resolved = filepath.Clean(resolved)
+		if data, ok := overlay[resolved]; ok {
+			return data, true
+		}
+		for k, data := range overlay {
+			if kRes, kErr := filepath.EvalSymlinks(k); kErr == nil && filepath.Clean(kRes) == resolved {
+				return data, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func analysisModuleForPackage(pkg *packages.Package) *analysis.Module {
+	if pkg == nil || pkg.Module == nil {
+		return nil
+	}
+	return &analysis.Module{
+		Path:      pkg.Module.Path,
+		Version:   pkg.Module.Version,
+		GoVersion: pkg.Module.GoVersion,
+	}
+}
+
 func executeAnalyzerTree(
 	a *analysis.Analyzer,
 	pkg *packages.Package,
+	overlay map[string][]byte,
 	results map[*analysis.Analyzer]any,
 	report func(analysis.Diagnostic),
 ) error {
@@ -539,7 +576,7 @@ func executeAnalyzerTree(
 		return nil
 	}
 	for _, req := range a.Requires {
-		if err := executeAnalyzerTree(req, pkg, results, nil); err != nil {
+		if err := executeAnalyzerTree(req, pkg, overlay, results, nil); err != nil {
 			return err
 		}
 	}
@@ -549,16 +586,23 @@ func executeAnalyzerTree(
 		reportFn = func(analysis.Diagnostic) {}
 	}
 	pass := &analysis.Pass{
-		Analyzer:          a,
-		Fset:              pkg.Fset,
-		Files:             pkg.Syntax,
-		OtherFiles:        pkg.OtherFiles,
-		IgnoredFiles:      pkg.IgnoredFiles,
-		Pkg:               pkg.Types,
-		TypesInfo:         pkg.TypesInfo,
-		TypesSizes:        pkg.TypesSizes,
-		ResultOf:          results,
-		Report:            reportFn,
+		Analyzer:     a,
+		Fset:         pkg.Fset,
+		Files:        pkg.Syntax,
+		OtherFiles:   pkg.OtherFiles,
+		IgnoredFiles: pkg.IgnoredFiles,
+		Pkg:          pkg.Types,
+		TypesInfo:    pkg.TypesInfo,
+		TypesSizes:   pkg.TypesSizes,
+		Module:       analysisModuleForPackage(pkg),
+		ResultOf:     results,
+		Report:       reportFn,
+		ReadFile: func(filename string) ([]byte, error) {
+			if data, ok := lookupOverlayFile(overlay, filename); ok {
+				return slices.Clone(data), nil
+			}
+			return os.ReadFile(filename)
+		},
 		ImportObjectFact:  func(types.Object, analysis.Fact) bool { return false },
 		ExportObjectFact:  func(types.Object, analysis.Fact) {},
 		ImportPackageFact: func(*types.Package, analysis.Fact) bool { return false },

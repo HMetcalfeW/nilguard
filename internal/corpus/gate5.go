@@ -106,9 +106,10 @@ func reportRepoName(rep *Report) string {
 }
 
 type gate5Platform struct {
-	goos      string
-	goarch    string
-	goVersion string
+	goos       string
+	goarch     string
+	cgoEnabled bool
+	goVersion  string
 }
 
 func validateGate5Report(i int, rep *Report, wantStrict bool, seenRepos map[string]int, platform *gate5Platform) error {
@@ -156,10 +157,11 @@ func validateGate5Report(i int, rep *Report, wantStrict bool, seenRepos map[stri
 	if platform.goos == "" {
 		platform.goos = goos
 		platform.goarch = goarch
+		platform.cgoEnabled = rep.CGOEnabled
 		platform.goVersion = goVersion
-	} else if goos != platform.goos || goarch != platform.goarch || goVersion != platform.goVersion {
-		return fmt.Errorf("reports[%d] (%q) platform/GoVersion %s/%s (%s) does not match %s/%s (%s)",
-			i, name, goos, goarch, goVersion, platform.goos, platform.goarch, platform.goVersion)
+	} else if goos != platform.goos || goarch != platform.goarch || rep.CGOEnabled != platform.cgoEnabled || goVersion != platform.goVersion {
+		return fmt.Errorf("reports[%d] (%q) platform/GoVersion %s/%s (cgo=%t, %s) does not match %s/%s (cgo=%t, %s)",
+			i, name, goos, goarch, rep.CGOEnabled, goVersion, platform.goos, platform.goarch, platform.cgoEnabled, platform.goVersion)
 	}
 	return nil
 }
@@ -377,6 +379,7 @@ type Gate5Summary struct {
 	Seed                         uint64
 	GOOS                         string
 	GOARCH                       string
+	CGOEnabled                   bool
 	GoVersion                    string
 	TotalFindings                int
 	SampleSize                   int
@@ -399,6 +402,7 @@ type Gate5bSummary struct {
 	Seed                 uint64
 	GOOS                 string
 	GOARCH               string
+	CGOEnabled           bool
 	GoVersion            string
 	TotalFindings        int
 	SampleSize           int
@@ -478,6 +482,8 @@ func ComputeGate1Verdict(fixturesZeroFactuallyWrong bool, gate5a Gate5Summary, g
 		mismatchReason = fmt.Sprintf("GOOS mismatch: gate5a=%q vs gate5b=%q", gate5a.GOOS, gate5b.GOOS)
 	case gate5a.GOARCH != gate5b.GOARCH:
 		mismatchReason = fmt.Sprintf("GOARCH mismatch: gate5a=%q vs gate5b=%q", gate5a.GOARCH, gate5b.GOARCH)
+	case gate5a.CGOEnabled != gate5b.CGOEnabled:
+		mismatchReason = fmt.Sprintf("CGOEnabled mismatch: gate5a=%t vs gate5b=%t", gate5a.CGOEnabled, gate5b.CGOEnabled)
 	case gate5a.GoVersion != gate5b.GoVersion:
 		mismatchReason = fmt.Sprintf("GoVersion mismatch: gate5a=%q vs gate5b=%q", gate5a.GoVersion, gate5b.GoVersion)
 	case gate5a.NonEmptyLOC != gate5b.NonEmptyLOC:
@@ -603,8 +609,11 @@ func validateAuditedReports(
 		if err := validateGate5Report(i, rep, wantStrict, seenRepos, &platform); err != nil {
 			return 0, 0, gate5Platform{}, nil, err
 		}
-		if rep.NonEmptyLOC < 0 {
-			return 0, 0, gate5Platform{}, nil, fmt.Errorf("reports[%d] (%q) has negative NonEmptyLOC (%d)", i, reportRepoName(rep), rep.NonEmptyLOC)
+		if rep.Files <= 0 {
+			return 0, 0, gate5Platform{}, nil, fmt.Errorf("reports[%d] (%q) must have Files > 0, got %d", i, reportRepoName(rep), rep.Files)
+		}
+		if rep.NonEmptyLOC <= 0 {
+			return 0, 0, gate5Platform{}, nil, fmt.Errorf("reports[%d] (%q) must have NonEmptyLOC > 0, got %d", i, reportRepoName(rep), rep.NonEmptyLOC)
 		}
 		totalFindings += len(rep.Findings)
 		totalLOC += rep.NonEmptyLOC
@@ -668,6 +677,7 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 	summary.Seed = seed
 	summary.GOOS = platform.goos
 	summary.GOARCH = platform.goarch
+	summary.CGOEnabled = platform.cgoEnabled
 	summary.GoVersion = platform.goVersion
 	return summary, nil
 }
@@ -677,7 +687,7 @@ func ComputeGate5SummaryFromReports(reports []*Report, seed uint64, audited []Au
 // non-generated Report matching DefaultManifest() exactly, verifies audited
 // 1-to-1 against the deterministic PCG Fisher-Yates sample of size
 // min(Gate5bSampleSize, total) or full population total, and delegates to
-// ComputeGate5bSummary while recording Seed, GOOS, GOARCH, and GoVersion.
+// ComputeGate5bSummary while recording Seed, GOOS, GOARCH, CGOEnabled, and GoVersion.
 func ComputeGate5bSummaryFromReports(reports []*Report, seed uint64, audited []AuditedFinding) (Gate5bSummary, error) {
 	totalFindings, totalLOC, platform, labels, err := validateAuditedReports(
 		reports, true, seed, Gate5bSampleSeed, "Gate5bSampleSeed", Gate5bSampleSize, "Gate 5b", audited,
@@ -693,6 +703,7 @@ func ComputeGate5bSummaryFromReports(reports []*Report, seed uint64, audited []A
 	summary.Seed = seed
 	summary.GOOS = platform.goos
 	summary.GOARCH = platform.goarch
+	summary.CGOEnabled = platform.cgoEnabled
 	summary.GoVersion = platform.goVersion
 	return summary, nil
 }

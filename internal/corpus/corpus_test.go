@@ -735,6 +735,29 @@ func TestVerifyRepoPin(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects subdirectory of a pinned repo checkout", func(t *testing.T) {
+		subDir := filepath.Join(repoDir, "subpkg")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir subpkg: %v", err)
+		}
+		writeTestFile(t, filepath.Join(subDir, "sub.go"), "package subpkg\n")
+		runGit("add", "subpkg/sub.go")
+		runGit("commit", "-m", "add subpkg")
+		subSHA := runGit("rev-parse", "HEAD")
+
+		spec := RepoSpec{Name: "subpkg-check", Commit: subSHA}
+		if err := VerifyRepoPin(repoDir, spec); err != nil {
+			t.Fatalf("VerifyRepoPin(repoDir) unexpected error: %v", err)
+		}
+		err := VerifyRepoPin(subDir, spec)
+		if err == nil || !strings.Contains(err.Error(), "not the git worktree root") {
+			t.Errorf("VerifyRepoPin(subDir) = %v, want not the git worktree root error", err)
+		}
+
+		// Reset back to sha2 so downstream errCases see the expected HEAD.
+		runGit("reset", "--hard", sha2)
+	})
+
 	errCases := []struct {
 		name    string
 		dir     string
@@ -1068,7 +1091,7 @@ func TestRunPassSafeRecoversPanicAndErrors(t *testing.T) {
 			Requires: []*analysis.Analyzer{reqPanicker},
 			Run:      func(*analysis.Pass) (any, error) { return nil, nil },
 		}
-		_, err = runAnalyzerOnPackage(parent, pkgs[0], rootDir)
+		_, err = runAnalyzerOnPackage(parent, pkgs[0], rootDir, nil)
 		if err == nil || !strings.Contains(err.Error(), "req boom") {
 			t.Fatalf("runAnalyzerOnPackage() err = %v, want req boom", err)
 		}
@@ -1082,7 +1105,7 @@ func TestHarnessEdgeCases(t *testing.T) {
 			Doc:  "noop analyzer",
 			Run:  func(*analysis.Pass) (any, error) { return nil, nil },
 		}
-		_, err := runAnalyzerOnPackage(a, &packages.Package{PkgPath: "example.com/missing"}, t.TempDir())
+		_, err := runAnalyzerOnPackage(a, &packages.Package{PkgPath: "example.com/missing"}, t.TempDir(), nil)
 		if err == nil || !strings.Contains(err.Error(), "missing type information") {
 			t.Fatalf("runAnalyzerOnPackage() err = %v, want missing type information", err)
 		}
@@ -1136,7 +1159,7 @@ func TestHarnessEdgeCases(t *testing.T) {
 				return nil, nil
 			},
 		}
-		findings, err := runAnalyzerOnPackage(top, pkgs[0], rootDir)
+		findings, err := runAnalyzerOnPackage(top, pkgs[0], rootDir, nil)
 		if err != nil {
 			t.Fatalf("runAnalyzerOnPackage(diamond): %v", err)
 		}
@@ -1145,6 +1168,92 @@ func TestHarnessEdgeCases(t *testing.T) {
 		}
 		if len(findings) != 0 {
 			t.Errorf("findings = %+v, want empty (required pass diagnostics ignored)", findings)
+		}
+	})
+
+	t.Run("executeAnalyzerTree populates overlay-aware ReadFile and Module on analysis.Pass", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		writeTestFile(t, filepath.Join(tmpDir, "go.mod"), "module example.com/passmeta\n\ngo 1.25.0\n")
+		origSrc := "package passmeta\n\nfunc Hello() int { return 1 }\n"
+		mutatedSrc := "package passmeta\n\nfunc Hello() int { return 2 }\n"
+		samplePath := filepath.Join(tmpDir, "sample.go")
+		writeTestFile(t, samplePath, origSrc)
+
+		var gotBytes []byte
+		var gotMod *analysis.Module
+		inspectPass := &analysis.Analyzer{
+			Name: "inspectpass",
+			Doc:  "verifies pass.ReadFile and pass.Module",
+			Run: func(pass *analysis.Pass) (any, error) {
+				if pass.ReadFile == nil {
+					return nil, errors.New("pass.ReadFile is nil")
+				}
+				if pass.Module == nil {
+					return nil, errors.New("pass.Module is nil")
+				}
+				gotMod = pass.Module
+				fname := pass.Fset.Position(pass.Files[0].Pos()).Filename
+				data, err := pass.ReadFile(fname)
+				if err != nil {
+					return nil, err
+				}
+				gotBytes = data
+				return nil, nil
+			},
+		}
+
+		// Normal load (no overlay): ReadFile reads disk bytes and Module matches go.mod.
+		if _, err := analyzePackagesWithAnalyzer(
+			tmpDir,
+			[]string{"./..."},
+			AnalyzeOptions{Config: nilguard.DefaultConfig()},
+			nil,
+			inspectPass,
+		); err != nil {
+			t.Fatalf("analyzePackagesWithAnalyzer(normal): %v", err)
+		}
+		if string(gotBytes) != origSrc {
+			t.Errorf("normal pass.ReadFile = %q, want %q", string(gotBytes), origSrc)
+		}
+		if gotMod == nil || gotMod.Path != "example.com/passmeta" || gotMod.GoVersion != "1.25.0" {
+			t.Errorf("normal pass.Module = %+v, want Path=example.com/passmeta GoVersion=1.25.0", gotMod)
+		}
+
+		// Mutated overlay load: ReadFile returns overlay bytes (and returns a copy).
+		gotBytes = nil
+		gotMod = nil
+		resolvedDir, err := resolveDir(tmpDir)
+		if err != nil {
+			t.Fatalf("resolveDir: %v", err)
+		}
+		overlay := map[string][]byte{
+			filepath.Join(resolvedDir, "sample.go"): []byte(mutatedSrc),
+		}
+		if _, err := analyzePackagesWithAnalyzer(
+			tmpDir,
+			[]string{"./..."},
+			AnalyzeOptions{Config: nilguard.DefaultConfig()},
+			overlay,
+			inspectPass,
+		); err != nil {
+			t.Fatalf("analyzePackagesWithAnalyzer(overlay): %v", err)
+		}
+		if string(gotBytes) != mutatedSrc {
+			t.Errorf("overlay pass.ReadFile = %q, want %q", string(gotBytes), mutatedSrc)
+		}
+		if gotMod == nil || gotMod.Path != "example.com/passmeta" || gotMod.GoVersion != "1.25.0" {
+			t.Errorf("overlay pass.Module = %+v, want Path=example.com/passmeta GoVersion=1.25.0", gotMod)
+		}
+
+		// Also verify symlink / uncleaned overlay lookup and nil pkg.Module safety.
+		if _, ok := lookupOverlayFile(overlay, filepath.Join(tmpDir, ".", "sample.go")); !ok {
+			t.Errorf("lookupOverlayFile failed on uncleaned path")
+		}
+		if _, ok := lookupOverlayFile(overlay, filepath.Join(tmpDir, "other.go")); ok {
+			t.Errorf("lookupOverlayFile unexpectedly matched unrelated file")
+		}
+		if mod := analysisModuleForPackage(&packages.Package{}); mod != nil {
+			t.Errorf("analysisModuleForPackage(nil Module) = %+v, want nil", mod)
 		}
 	})
 
