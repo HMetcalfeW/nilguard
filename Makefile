@@ -3,9 +3,8 @@ MODULE := github.com/HMetcalfeW/nilguard
 BIN_DIR := bin
 CLI_BIN := $(BIN_DIR)/nilguard
 VET_BIN := $(BIN_DIR)/nilguard-vet
-PLUGIN  := $(BIN_DIR)/nilguard.so
 
-.PHONY: all build cli vettool plugin test lint tidy ci clean tools
+.PHONY: all build cli vettool test lint tidy ci clean tools
 
 all: build
 
@@ -17,19 +16,15 @@ cli:
 vettool:
 	go build -o $(VET_BIN) ./cmd/nilguard-vet
 
-plugin:
-	GOFLAGS=-buildmode=plugin go build -o $(PLUGIN) ./plugin
-
 test:
-	go test ./... -v
+	go test -race ./... -v
 
+# golangci-lint v2 runs staticcheck natively via .golangci.yml.
 lint:
 	golangci-lint run
-	staticcheck ./...
 
 tools:
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-	go install honnef.co/go/tools/cmd/staticcheck@latest
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
 
 tidy:
 	go mod tidy
