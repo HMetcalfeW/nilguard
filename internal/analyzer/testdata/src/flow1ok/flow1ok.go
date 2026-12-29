@@ -1942,3 +1942,62 @@ func unescapedLocalContradictoryRecheckAfterCallSafe(p *S) {
 	}
 	_ = p.X
 }
+
+// --- Escaped companion errLinks preserved across opaque calls inside nil branch ---
+
+var sharedPkgOK *S
+
+func escapedCompanionErrLinksSurviveOpaqueCallInNilBranch(reg func(func())) error {
+	var err error
+	sharedPkgOK, err = open()
+	if sharedPkgOK == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = sharedPkgOK.X
+
+	var addrLocal *S
+	saveAddrOK(&addrLocal)
+	addrLocal, err = open()
+	if addrLocal == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = addrLocal.X
+
+	var closLocal *S
+	reg(func() { closLocal = nil })
+	closLocal, err = open()
+	if closLocal == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = closLocal.X
+	return nil
+}
+
+// --- F1-01: multi-expression tagless switch case ---
+
+func f101TaglessSwitchMultiExprNilReturn(p, q *S) {
+	switch {
+	case p == nil, q == nil:
+		return
+	}
+	_ = p.X
+	_ = q.X
+}
+
+// --- F1-14 / F1-18: require.NotNil inside direct synchronous IIFE ---
+
+func f114F118DirectIIFERequireNotNil(t *testing.T, p *S) {
+	func() {
+		require.NotNil(t, p)
+	}()
+	_ = p.X
+}

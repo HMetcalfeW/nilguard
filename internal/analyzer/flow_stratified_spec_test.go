@@ -13,7 +13,7 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 )
 
-func TestStratifiedSpecReviewFindings(t *testing.T) {
+func TestStratifiedFixpointAndCheckSemantics(t *testing.T) {
 	files := map[string]string{
 		"github.com/stretchr/testify/require/require.go": `package require
 
@@ -1188,7 +1188,7 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 	}
 }
 
-func TestPR12Review8Fixes(t *testing.T) {
+func TestIIFEPanicIndirectRHSAndClosureWriteSemantics(t *testing.T) {
 	files := map[string]string{
 		"github.com/stretchr/testify/require/require.go": `package require
 
@@ -1604,7 +1604,7 @@ func fix8NestedNoLintIIFE(p1, p2, p3 *T) {
 	runFlowPackageBothModes(t, files, "review8")
 }
 
-func TestPR12Review9Fixes(t *testing.T) {
+func TestIIFEClosureMutationAndGenericFuncRange(t *testing.T) {
 	files := map[string]string{
 		"review9/review9.go": `package review9
 
@@ -2264,7 +2264,7 @@ func positiveControlsInfeasibleBoolLifetime(flag bool) {
 }
 `,
 	}
-	runFlowPackageBothModes(t, files, "vacuouslinks")
+	runFlowPackageBothModesDeterministic(t, files, "vacuouslinks", 5)
 }
 
 func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
@@ -2625,7 +2625,7 @@ func useManyFields(s *Big, p *Elem) {
 	})
 }
 
-func TestPR12OpusReview4Fixes(t *testing.T) {
+func TestNamedReturnDeferLinksAndMonotoneMeet(t *testing.T) {
 	files := map[string]string{
 		"review10/review10.go": `package review10
 
@@ -3210,7 +3210,7 @@ func cgoReturnExprDerefGuarded(p *Handle) (h *Handle, err error) {
 	}
 }
 
-func TestPR12Review11Fixes(t *testing.T) {
+func TestIIFESummaryGateMonotoneLinksAndCompanionForwarding(t *testing.T) {
 	files := map[string]string{
 		"review11/review11.go": `package review11
 
@@ -3508,7 +3508,7 @@ func item3IIFECompanionForwarding(other *S) {
 	runFlowPackageBothModes(t, files, "review11")
 }
 
-func TestFlowReview12FixesAndDeterminism(t *testing.T) {
+func TestFlowSoftBoolUnionInfeasibleBoolsAndSyncIIFEMaskDeterminism(t *testing.T) {
 	files := map[string]string{
 		"github.com/stretchr/testify/assert/assert.go": `package assert
 type TestingT interface{ Errorf(string, ...any) }
@@ -3897,10 +3897,10 @@ func item3SyncIIFELoopMaskNegShadowedLocal(n8 *S) {
 }
 `,
 	}
-	runFlowPackageBothModes(t, files, "review12")
+	runFlowPackageBothModesDeterministic(t, files, "review12", 5)
 }
 
-func TestFlowReview13FixesAndDeterminism(t *testing.T) {
+func TestFlowNilLinkProvenanceRangeFuncExitsAndZeroVarBoolDeterminism(t *testing.T) {
 	files := map[string]string{
 		"review13/review13.go": `package review13
 
@@ -4277,5 +4277,5 @@ func item3ZeroValueVarBool(p1, p2, p3, p4, q *S, c bool) {
 }
 `,
 	}
-	runFlowPackageBothModes(t, files, "review13")
+	runFlowPackageBothModesDeterministic(t, files, "review13", 5)
 }

@@ -2562,7 +2562,7 @@ func (f *funcFlow) clearEscapedKnownNil(state *flowState, ec *evalCtx) {
 		(!state.knownNil.isEmpty() || len(state.trueNilLinks) > 0 || len(state.falseNilLinks) > 0 ||
 			len(state.trueNilCheckLinks) > 0 || len(state.falseNilCheckLinks) > 0 || len(state.errorsAsRestores) > 0) {
 		f.pkgAndAddrTakenKnownNilTargets.forEach(func(pid pathID) {
-			state.clearKnownNilOnPossibleNonNilWrite(pid)
+			state.clearKnownNilForNonTargetingCall(pid)
 		})
 	}
 	if len(f.escapedBoolObjs) > 0 {

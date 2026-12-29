@@ -44,7 +44,7 @@ func (f *funcFlow) blockEntryMayPanic(blk *cfg.Block, state flowState) bool {
 // single-value type assertion, slice/array/string indexing or slicing, map
 // write, non-constant integer division/remainder, or channel send). Bare
 // tracked-pointer dereferences are handled with short-circuit precision via
-// f.sawUnguardedDeref.
+// ec.sawUnguardedDeref.
 func (f *funcFlow) nodeMayPanic(n ast.Node) bool {
 	if n == nil {
 		return false

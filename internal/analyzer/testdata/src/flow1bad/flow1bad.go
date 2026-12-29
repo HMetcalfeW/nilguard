@@ -1748,3 +1748,49 @@ func policyTrustedErrBranchMergedWithErrLink(c bool) error {
 	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
 	return nil
 }
+
+// --- F1-01: multi-expression tagless switch not-nil case & fallthrough ---
+
+func f101TaglessSwitchMultiExprNotNilAndFallthrough(p, q, r *S, force bool) {
+	switch {
+	case p != nil, q != nil:
+		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+	}
+
+	switch {
+	case force:
+		fallthrough
+	case r != nil:
+		_ = r.X // want "pointer \"r\" has a nil check that may not cover this use"
+	}
+}
+
+// --- F1-14 / F1-18: direct IIFE require.NotNil guards only checked pointer ---
+
+func f114F118DirectIIFERequireNotNilUnrelated(t *testing.T, p, q *S) {
+	func() {
+		require.NotNil(t, p)
+	}()
+	_ = p.X
+	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+}
+
+// --- F1-15: two consecutive loops over the same variable ---
+
+func f115ConsecutiveLoopsSameVar(n *S, xs, ys []int) {
+	for range xs {
+		_ = n.X // want "pointer \"n\" is used in this function but never nil-checked"
+		n = getPtr()
+		if n == nil {
+			return
+		}
+	}
+	for range ys {
+		_ = n.X // want "pointer \"n\" has a nil check that may not cover this use"
+		n = getPtr()
+		if n == nil {
+			return
+		}
+	}
+}

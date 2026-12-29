@@ -1087,6 +1087,22 @@ func (s *flowState) demoteOnErrorsAs(pid pathID, hardOnly bool) {
 	s.demoteEscapedProven(target, hardOnly)
 }
 
+// clearKnownNilForNonTargetingCall clears knownNil, nil-alias links, and
+// knownNil bits in errorsAsRestores on pid after an opaque call, goroutine
+// launch, or channel synchronization that does not explicitly target pid.
+// Non-nil-concluding companion links (errLinks, okLinks, falseOkLinks,
+// provenOkLinks, provenFalseOkLinks) and non-knownNil errorsAsRestores are
+// preserved so escaped pointers keep the same err/ok-link behavior as
+// unescaped locals across opaque calls (e.g. logging inside `if shared == nil`).
+func (s *flowState) clearKnownNilForNonTargetingCall(pid pathID) {
+	s.knownNil.clear(pid)
+	clearBitInLinkMap(s.trueNilLinks, pid)
+	clearBitInLinkMap(s.falseNilLinks, pid)
+	clearBitInLinkMap(s.trueNilCheckLinks, pid)
+	clearBitInLinkMap(s.falseNilCheckLinks, pid)
+	clearKnownNilInErrorsAsRestores(&s.errorsAsRestores, pid)
+}
+
 // clearKnownNilOnPossibleNonNilWrite clears stale nil-alias links, knownNil,
 // and knownNil restore bits on pid when a may-write can assign a guaranteed
 // non-nil pointer without guaranteeing non-nil. Hard provenOkLinks,

@@ -1,6 +1,7 @@
 package analyzer
 
 import (
+	"fmt"
 	"go/ast"
 	"go/importer"
 	"go/parser"
@@ -8,6 +9,7 @@ import (
 	"go/types"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -151,6 +153,54 @@ func runFlowPackageBothModes(t *testing.T, files map[string]string, pkg string) 
 		}
 		t.Run(name, func(t *testing.T) {
 			runFlowPackage(t, files, pkg, Config{Strict: strict})
+		})
+	}
+}
+
+type diagSnapshot struct {
+	pos      string
+	category string
+	message  string
+}
+
+func snapshotDiagnostics(res *analysistest.Result) []diagSnapshot {
+	out := make([]diagSnapshot, len(res.Diagnostics))
+	for i, d := range res.Diagnostics {
+		pos := res.Pass.Fset.Position(d.Pos)
+		out[i] = diagSnapshot{
+			pos:      fmt.Sprintf("%s:%d:%d", filepath.Base(pos.Filename), pos.Line, pos.Column),
+			category: d.Category,
+			message:  d.Message,
+		}
+	}
+	return out
+}
+
+func runFlowPackageBothModesDeterministic(t *testing.T, files map[string]string, pkg string, iters int) {
+	t.Helper()
+	dir := writeTestFiles(t, files)
+	for _, strict := range []bool{false, true} {
+		name := "default"
+		if strict {
+			name = "strict"
+		}
+		t.Run(name, func(t *testing.T) {
+			var baseline []diagSnapshot
+			for iter := range iters {
+				results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), pkg)
+				if len(results) != 1 {
+					t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
+				}
+				assertWantCategories(t, results[0], files)
+				got := snapshotDiagnostics(results[0])
+				if iter == 0 {
+					baseline = got
+					continue
+				}
+				if !slices.Equal(got, baseline) {
+					t.Fatalf("iter %d: non-deterministic diagnostics:\ngot:  %+v\nwant: %+v", iter, got, baseline)
+				}
+			}
 		})
 	}
 }
@@ -695,6 +745,13 @@ func TestFlowStateLattice(t *testing.T) {
 					t.Fatalf("revokeAndMarkKnownNil not monotone on (%d<=%d): a=%+v b=%+v => ra=%+v rb=%+v meet=%+v",
 						i, j, a, b, ra, rb, got)
 				}
+				na, nb := a.clone(), b.clone()
+				na.clearKnownNilForNonTargetingCall(0)
+				nb.clearKnownNilForNonTargetingCall(0)
+				if got := meetFlowState(na, nb); !got.equal(nb) {
+					t.Fatalf("clearKnownNilForNonTargetingCall not monotone on (%d<=%d): a=%+v b=%+v => na=%+v nb=%+v meet=%+v",
+						i, j, a, b, na, nb, got)
+				}
 			}
 			// Check non-nil / policy-trust monotonicity of promoteErrLink,
 			// promoteOkLink, and promoteFalseOkLink, plus Phase-1b monotonicity of
@@ -817,6 +874,13 @@ func TestFlowStateLattice(t *testing.T) {
 					t.Fatalf("clearKnownNilOnPossibleNonNilWrite not monotone on nilLinkStates (%d<=%d): ca=%+v cb=%+v meet=%+v",
 						i, j, ca, cb, got)
 				}
+				na, nb := a.clone(), b.clone()
+				na.clearKnownNilForNonTargetingCall(0)
+				nb.clearKnownNilForNonTargetingCall(0)
+				if got := meetFlowState(na, nb); !got.equal(nb) {
+					t.Fatalf("clearKnownNilForNonTargetingCall not monotone on nilLinkStates (%d<=%d): na=%+v nb=%+v meet=%+v",
+						i, j, na, nb, got)
+				}
 			}
 			for k, c := range nilLinkStates {
 				if !meetFlowState(ab, c).equal(meetFlowState(a, meetFlowState(b, c))) {
@@ -881,6 +945,13 @@ func TestFlowStateLattice(t *testing.T) {
 				t.Fatalf("clearKnownNilOnPossibleNonNilWrite not monotone on Phase-1a (%d<=%d): s1=%+v s2=%+v => c1=%+v c2=%+v meet=%+v",
 					i, j, s1, s2, c1, c2, got)
 			}
+			n1, n2 := s1.clone(), s2.clone()
+			n1.clearKnownNilForNonTargetingCall(0)
+			n2.clearKnownNilForNonTargetingCall(0)
+			if got := meetFlowState(n1, n2); !got.equal(n2) {
+				t.Fatalf("clearKnownNilForNonTargetingCall not monotone on Phase-1a (%d<=%d): s1=%+v s2=%+v => n1=%+v n2=%+v meet=%+v",
+					i, j, s1, s2, n1, n2, got)
+			}
 		}
 	}
 
@@ -912,6 +983,47 @@ func TestFlowStateLattice(t *testing.T) {
 	eaNilMap.clearKnownNilOnPossibleNonNilWrite(0)
 	if eaNilMap.errorsAsRestores != nil {
 		t.Fatalf("clearKnownNilOnPossibleNonNilWrite did not nil out empty errorsAsRestores: %+v", eaNilMap.errorsAsRestores)
+	}
+
+	// Verify clearKnownNilForNonTargetingCall clears knownNil, nil-alias links,
+	// and knownNil restore bits while preserving non-nil companion links
+	// (errLinks/okLinks/falseOkLinks/provenOkLinks/provenFalseOkLinks) and
+	// non-knownNil errorsAsRestores.
+	ntClear := flowState{reachable: true}
+	ntClear.knownNil.set(0)
+	ntClear.addErrLink(vErr, 0)
+	ntClear.addOkLink(vOk, 0)
+	ntClear.addFalseOkLink(vOk, 0)
+	ntClear.addProvenOkLink(vOk, 0)
+	ntClear.addProvenFalseOkLink(vOk, 0)
+	ntClear.setTrueNilLinkSet(vOk, bit0)
+	ntClear.setFalseNilLinkSet(vOk, bit0)
+	ntClear.setTrueNilCheckLinkSet(vOk, bit0)
+	ntClear.setFalseNilCheckLinkSet(vOk, bit0)
+	ntClear.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, knownNil: true})
+	ntClear.setErrorsAsRestore(vErr, errorsAsRestore{target: 0, knownNil: true, policyTrusted: true, postReportNonNil: true})
+	ntClear.clearKnownNilForNonTargetingCall(0)
+	if ntClear.knownNil.has(0) ||
+		len(ntClear.trueNilLinks) != 0 || len(ntClear.falseNilLinks) != 0 ||
+		len(ntClear.trueNilCheckLinks) != 0 || len(ntClear.falseNilCheckLinks) != 0 {
+		t.Fatalf("clearKnownNilForNonTargetingCall failed to clear knownNil/nil-links: %+v", ntClear)
+	}
+	if !ntClear.errLinks[vErr].has(0) || !ntClear.okLinks[vOk].has(0) || !ntClear.falseOkLinks[vOk].has(0) ||
+		!ntClear.provenOkLinks[vOk].has(0) || !ntClear.provenFalseOkLinks[vOk].has(0) {
+		t.Fatalf("clearKnownNilForNonTargetingCall must preserve non-nil companion links: %+v", ntClear)
+	}
+	if _, exists := ntClear.errorsAsRestores[vOk]; exists {
+		t.Fatalf("clearKnownNilForNonTargetingCall did not delete knownNil-only restore: %+v", ntClear.errorsAsRestores)
+	}
+	if r := ntClear.errorsAsRestores[vErr]; r.knownNil || !r.policyTrusted || !r.postReportNonNil {
+		t.Fatalf("clearKnownNilForNonTargetingCall did not preserve non-knownNil restore bits: %+v", r)
+	}
+	ntNilMap := flowState{reachable: true}
+	ntNilMap.knownNil.set(0)
+	ntNilMap.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, knownNil: true})
+	ntNilMap.clearKnownNilForNonTargetingCall(0)
+	if ntNilMap.errorsAsRestores != nil {
+		t.Fatalf("clearKnownNilForNonTargetingCall did not nil out empty errorsAsRestores: %+v", ntNilMap.errorsAsRestores)
 	}
 
 	// Verify holderWrites map operations in clone/equal/meet/set/delete.
@@ -1358,6 +1470,10 @@ func TestFlowStateLattice(t *testing.T) {
 			c1.clearKnownNilOnPossibleNonNilWrite(p0)
 			c2.clearKnownNilOnPossibleNonNilWrite(p0)
 			checkMono("clearKnownNil(p0)", i, j, c1, c2)
+			n1, n2 := s1.clone(), s2.clone()
+			n1.clearKnownNilForNonTargetingCall(p0)
+			n2.clearKnownNilForNonTargetingCall(p0)
+			checkMono("clearKnownNilForNonTargetingCall(p0)", i, j, n1, n2)
 		}
 	}
 }
@@ -4017,20 +4133,5 @@ func iifeThreeLevelLocalChainDeterministic(p *S) {
 	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
 }
 `
-	dir := writeTestFiles(t, map[string]string{"selfwrite/selfwrite.go": src})
-	for iter := range 10 {
-		results := analysistest.Run(t, dir, NewAnalyzer(DefaultConfig()), "selfwrite")
-		if len(results) != 1 {
-			t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
-		}
-		diags := results[0].Diagnostics
-		if len(diags) != 6 {
-			t.Fatalf("iter %d: got %d diagnostics (%+v), want 6", iter, len(diags), diags)
-		}
-		for i, d := range diags {
-			if d.Category != CategoryIncompleteGuard {
-				t.Errorf("iter %d diag[%d] %q category = %q, want %q", iter, i, d.Message, d.Category, CategoryIncompleteGuard)
-			}
-		}
-	}
+	runFlowPackageBothModesDeterministic(t, map[string]string{"selfwrite/selfwrite.go": src}, "selfwrite", 5)
 }

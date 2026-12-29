@@ -186,3 +186,52 @@ func bareAssertNotNilPostUseRemainsNG001(t *testing.T, p *S) {
 	}
 	runFlowPackageBothModes(t, files, "assertloop")
 }
+
+func TestTestifyPostArgRecheckRespectsPhase1aInfeasibility(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/require/require.go": `package require
+type TestingT interface{ FailNow() }
+func True(_ TestingT, _ bool, _ ...any) {}
+`,
+		"tfphase1a/tfphase1a.go": `package tfphase1a
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type S struct{ X int }
+
+func resetInt(p **S) int {
+	if p != nil {
+		*p = nil
+	}
+	return 0
+}
+
+func deadSiblingNilCheckIgnoredOnPostArgRecheck(t *testing.T, cond bool) {
+	p := &S{}
+	if cond {
+		require.True(t, p.X > 0, resetInt(&p)) // want "pointer \"p\" is used in this function but never nil-checked"
+	} else if false {
+		if p == nil {
+			return
+		}
+	}
+}
+
+func liveSiblingNilCheckStillNG004OnPostArgRecheck(t *testing.T, cond, cond2 bool) {
+	q := &S{}
+	if cond {
+		require.True(t, q.X > 0, resetInt(&q)) // want "pointer \"q\" has a nil check that may not cover this use"
+	} else if cond2 {
+		if q == nil {
+			return
+		}
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "tfphase1a")
+}

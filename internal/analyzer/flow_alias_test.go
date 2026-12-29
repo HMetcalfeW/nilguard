@@ -3494,6 +3494,75 @@ func localBoolPositiveControls(p1, p2, p3, q1, q2 *S, register func(func()), fir
 	_ = fire
 	_ = q2
 }
+
+var sharedPkg *S
+
+func openEsc() (*S, error) { return &S{}, nil }
+
+func escapedCompanionLinksPreservedAcrossOpaqueCallsInNilBranch(register func(func())) error {
+	// Package-scope variable: errLink preserved across opaque log inside if shared == nil.
+	var err error
+	sharedPkg, err = openEsc()
+	if sharedPkg == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = sharedPkg.X
+
+	// Package-scope variable: okLink & falseOkLink derived from err == nil / err != nil
+	// preserved across opaque log inside if shared == nil in both default and strict modes.
+	sharedPkg, err = openEsc()
+	ok := err == nil
+	notOk := err != nil
+	if sharedPkg == nil {
+		log.Print("nil")
+	}
+	if ok {
+		_ = sharedPkg.X
+	}
+	if !notOk {
+		_ = sharedPkg.X
+	}
+
+	// Address-taken local (&p): errLink preserved across opaque log inside if p == nil.
+	var addrLocal *S
+	saveAddr(&addrLocal)
+	addrLocal, err = openEsc()
+	if addrLocal == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = addrLocal.X
+
+	// Closure-written local (may-nil): errLink preserved across opaque log inside if p == nil.
+	var closNil *S
+	register(func() { closNil = nil })
+	closNil, err = openEsc()
+	if closNil == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = closNil.X
+
+	// Closure-written local (non-nil-only): errLink preserved across opaque log inside if p == nil.
+	var closNonNil *S
+	register(func() { closNonNil = &S{} })
+	closNonNil, err = openEsc()
+	if closNonNil == nil {
+		log.Print("nil")
+	}
+	if err != nil {
+		return err
+	}
+	_ = closNonNil.X
+	return nil
+}
 `,
 	}
 	runFlowPackageBothModes(t, files, "escknownnil")

@@ -404,7 +404,13 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 		if mayActive {
 			exit = meetFlowState(exit, ps)
 			recordExitMust(curMust)
-		} else if hasOuterPanicHook {
+		}
+		// A mayActive defer only *may* recover (e.g., cross-package cleanup
+		// `defer other.Flush()`, conditional `if c { defer func() { _ = recover() }() }`,
+		// or a recovering defer that conditionally re-panics). Whenever an
+		// enclosing IIFE has a panic hook, also propagate the unrecovered
+		// unwind state so outer recovery paths cannot silently skip it.
+		if hasOuterPanicHook {
 			unrecoveredPanicExit = meetFlowState(unrecoveredPanicExit, ps)
 			recordPanicMust(curMust)
 		}

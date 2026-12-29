@@ -1509,12 +1509,17 @@ func TestNestedIIFEUnrecoveredPanicPropagation(t *testing.T) {
 
 func Handle() {}
 `,
+		"example.com/other/other.go": `package other
+
+func Flush() {}
+`,
 		"nestediifepanic/nestediifepanic.go": `package nestediifepanic
 
 import (
 	"sync"
 
 	"example.com/crash"
+	"example.com/other"
 )
 
 type T struct {
@@ -1639,6 +1644,95 @@ func nestedIIFEGuardPanicNonRecoveringDeferClean(p *T) {
 		}()
 	}()
 	_ = p.X
+}
+
+func nestedIIFEMayRecoverDeferStillPropagatesUnrecoveredPanic(p, other1, other2, other3 *T, c bool) {
+	// Inner opaque defer (other.Flush) may not recover -> outer crash.Handle catches panic
+	// before q = &T{} runs; q.X must report and if q == nil must NOT be pruned.
+	var q1 *T
+	func() {
+		defer crash.Handle()
+		func() {
+			defer other.Flush()
+			if p == nil {
+				panic("x")
+			}
+		}()
+		q1 = &T{}
+	}()
+	if q1 == nil {
+		_ = other1.X // want "pointer \"other1\" is used in this function but never nil-checked"
+	}
+	_ = q1.X // want "pointer \"q1\" has a nil check that may not cover this use"
+
+	// Direct unguarded use of q1b without nil check -> NG001.
+	var q1b *T
+	func() {
+		defer crash.Handle()
+		func() {
+			defer other.Flush()
+			if p == nil {
+				panic("x")
+			}
+		}()
+		q1b = &T{}
+	}()
+	_ = q1b.X // want "pointer \"q1b\" is used in this function but never nil-checked"
+
+	// Conditional inner explicit recover defer may not be registered -> outer catches panic.
+	var q2 *T
+	func() {
+		defer crash.Handle()
+		func() {
+			if c {
+				defer func() { _ = recover() }()
+			}
+			if p == nil {
+				panic("x")
+			}
+		}()
+		q2 = &T{}
+	}()
+	if q2 == nil {
+		_ = other2.X // want "pointer \"other2\" is used in this function but never nil-checked"
+	}
+	_ = q2.X // want "pointer \"q2\" has a nil check that may not cover this use"
+
+	var q2b *T
+	func() {
+		defer crash.Handle()
+		func() {
+			if c {
+				defer func() { _ = recover() }()
+			}
+			if p == nil {
+				panic("x")
+			}
+		}()
+		q2b = &T{}
+	}()
+	_ = q2b.X // want "pointer \"q2b\" is used in this function but never nil-checked"
+
+	// Inner recovering defer that re-panics -> outer catches panic before q3 = &T{} runs.
+	var q3 *T
+	func() {
+		defer crash.Handle()
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panic(r)
+				}
+			}()
+			if p == nil {
+				panic("x")
+			}
+		}()
+		q3 = &T{}
+	}()
+	if q3 == nil {
+		_ = other3.X // want "pointer \"other3\" is used in this function but never nil-checked"
+	}
+	_ = q3.X // want "pointer \"q3\" has a nil check that may not cover this use"
 }
 `,
 	}

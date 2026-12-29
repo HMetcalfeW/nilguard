@@ -242,6 +242,7 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 				curNodeIdx:            ec.curNodeIdx,
 				trackPanicDerefs:      ec.trackPanicDerefs,
 				emitter:               ec.emitter,
+				phase1a:               ec.phase1a,
 			}
 			f.cond(targetArg, killedPre, recheckEC, nil)
 			if recheckEC.sawUnguardedDeref {
