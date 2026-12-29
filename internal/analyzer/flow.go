@@ -1358,19 +1358,24 @@ func (f *funcFlow) transferValueSpec(spec *ast.ValueSpec, in flowState, ec *eval
 	return out
 }
 
-func (f *funcFlow) isRefinableBoolAssignSlot(lhs, rhs ast.Expr) bool {
+func (f *funcFlow) refinableBoolAssignObj(lhs, rhs ast.Expr) (types.Object, bool) {
 	if !canRefineBoolExpr(rhs) {
-		return false
+		return nil, false
 	}
 	id := baseIdentOf(lhs)
 	if id == nil || id.Name == "_" {
-		return false
+		return nil, false
 	}
 	lhsObj := f.info.ObjectOf(id)
-	if lhsObj == nil {
-		return false
+	if lhsObj == nil || !isBoolType(lhsObj.Type()) {
+		return nil, false
 	}
-	return isBoolType(lhsObj.Type())
+	return lhsObj, true
+}
+
+func (f *funcFlow) isRefinableBoolAssignSlot(lhs, rhs ast.Expr) bool {
+	_, ok := f.refinableBoolAssignObj(lhs, rhs)
+	return ok
 }
 
 func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec *evalCtx) {
@@ -1405,16 +1410,18 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 			}
 			slot := make(map[types.Object]bool)
 			rhsEffects[i] = slot
-			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
-				facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot)
-				boolOutcomes[i] = facts
-				boolPreSlots[i] = preSlot
-				hasBoolOutcome[i] = true
-				eaRestores[i] = eaRestore
-				hasEARestore[i] = hasRestore
-			} else {
-				f.evalExpr(r, out, ec, slot)
+			if len(lhs) == len(rhs) {
+				if lhsObj, ok := f.refinableBoolAssignObj(lhs[i], r); ok {
+					facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot, f.escapedBoolObjs[lhsObj])
+					boolOutcomes[i] = facts
+					boolPreSlots[i] = preSlot
+					hasBoolOutcome[i] = true
+					eaRestores[i] = eaRestore
+					hasEARestore[i] = hasRestore
+					continue
+				}
 			}
+			f.evalExpr(r, out, ec, slot)
 		}
 	}
 
@@ -1542,6 +1549,7 @@ func (f *funcFlow) evalBoolAssignRHS(
 	out *flowState,
 	ec *evalCtx,
 	slot map[types.Object]bool,
+	lhsEscaped bool,
 ) (boolOutcomeFacts, flowState, errorsAsRestore, bool) {
 	preSlot := out.clone()
 	inner, negated := peelBoolNegation(f.info, r)
@@ -1589,7 +1597,15 @@ func (f *funcFlow) evalBoolAssignRHS(
 	}
 
 	tState, fState := f.cond(r, *out, ec, slot)
-	facts := diffBoolOutcomeFacts(preSlot, tState, fState)
+	facts := diffBoolOutcomeFacts(preSlot, tState, fState, lhsEscaped)
+	if (ec == nil || !ec.hardOnly) && !preSlot.policyTrusted.isEmpty() {
+		baseNoSoft := preSlot.withoutPolicyTrusted()
+		pureEC := &evalCtx{suppressPriorNilCheck: true}
+		tNoSoft, fNoSoft := f.cond(r, baseNoSoft, pureEC, nil)
+		softFacts := diffBoolOutcomeFacts(baseNoSoft, tNoSoft, fNoSoft, lhsEscaped)
+		facts.okNonNil = softFacts.okNonNil
+		facts.falseNonNil = softFacts.falseNonNil
+	}
 	*out = meetFlowState(tState, fState)
 	f.restoreUnmutatedPolicyTrusted(preSlot, out, slot)
 	f.restoreUnmutatedPostReportNonNil(preSlot, out, slot)
@@ -1621,10 +1637,15 @@ func (f *funcFlow) evalAssignOperandsPhased(
 	hasEARestore []bool,
 ) {
 	boolInPhase1 := make([]bool, len(rhs))
+	var boolLHSEscaped []bool
 	if len(lhs) == len(rhs) {
+		boolLHSEscaped = make([]bool, len(rhs))
 		for i, r := range rhs {
-			if f.isRefinableBoolAssignSlot(lhs[i], r) && f.isSequencedCondExpr(r) {
-				boolInPhase1[i] = true
+			if lhsObj, ok := f.refinableBoolAssignObj(lhs[i], r); ok {
+				boolLHSEscaped[i] = f.escapedBoolObjs[lhsObj]
+				if f.isSequencedCondExpr(r) {
+					boolInPhase1[i] = true
+				}
 			}
 		}
 	}
@@ -1644,7 +1665,7 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			slot := make(map[types.Object]bool)
 			rhsEffects[i] = slot
 			if boolInPhase1[i] {
-				facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot)
+				facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot, boolLHSEscaped[i])
 				boolOutcomes[i] = facts
 				boolPreSlots[i] = preSlot
 				hasBoolOutcome[i] = true
@@ -1666,7 +1687,7 @@ func (f *funcFlow) evalAssignOperandsPhased(
 			slot := rhsEffects[i]
 			if len(lhs) == len(rhs) && f.isRefinableBoolAssignSlot(lhs[i], r) {
 				if !f.exprHasSequencedOp(r) {
-					facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot)
+					facts, preSlot, eaRestore, hasRestore := f.evalBoolAssignRHS(r, out, ec, slot, boolLHSEscaped[i])
 					boolOutcomes[i] = facts
 					boolPreSlots[i] = preSlot
 					hasBoolOutcome[i] = true
@@ -1678,7 +1699,16 @@ func (f *funcFlow) evalAssignOperandsPhased(
 						if bin, ok := unwrapParen(r).(*ast.BinaryExpr); ok && (bin.Op == token.EQL || bin.Op == token.NEQ) {
 							preSlot := out.clone()
 							tState, fState := f.condEq(bin.X, bin.Y, bin.Op, *out, ec)
-							boolOutcomes[i] = diffBoolOutcomeFacts(preSlot, tState, fState)
+							facts := diffBoolOutcomeFacts(preSlot, tState, fState, boolLHSEscaped[i])
+							if (ec == nil || !ec.hardOnly) && !preSlot.policyTrusted.isEmpty() {
+								baseNoSoft := preSlot.withoutPolicyTrusted()
+								pureEC := &evalCtx{suppressPriorNilCheck: true}
+								tNoSoft, fNoSoft := f.condEq(bin.X, bin.Y, bin.Op, baseNoSoft, pureEC)
+								softFacts := diffBoolOutcomeFacts(baseNoSoft, tNoSoft, fNoSoft, boolLHSEscaped[i])
+								facts.okNonNil = softFacts.okNonNil
+								facts.falseNonNil = softFacts.falseNonNil
+							}
+							boolOutcomes[i] = facts
 							boolPreSlots[i] = preSlot
 							hasBoolOutcome[i] = true
 						}
@@ -1868,7 +1898,7 @@ type boolOutcomeFacts struct {
 	falseNil    bitSet
 }
 
-func diffBoolOutcomeFacts(in, t, fState flowState) boolOutcomeFacts {
+func diffBoolOutcomeFacts(in, t, fState flowState, lhsEscaped bool) boolOutcomeFacts {
 	var out boolOutcomeFacts
 	tProven := t.provenNonNil()
 	fProven := fState.provenNonNil()
@@ -1896,12 +1926,16 @@ func diffBoolOutcomeFacts(in, t, fState flowState) boolOutcomeFacts {
 		out.trueNil = t.knownNil.clone()
 		out.trueNil.andNot(in.knownNil)
 
-		// False outcome is infeasible: record vacuous links from the surviving
-		// true state so Phase 1a/1b stay monotone when a stronger input prunes
-		// the false branch and later checks on !b prune the dead branch.
-		out.falseNonNil = t.knownNil.clone()
-		out.falseProven = t.knownNil.clone()
-		out.falseNil = tProven.clone()
+		if !lhsEscaped {
+			// False outcome is infeasible: record vacuous links from the surviving
+			// true state so Phase 1a/1b stay monotone when a stronger input prunes
+			// the false branch and later checks on !b prune the dead branch.
+			// Never record vacuous links on escaped bools, which an opaque call or
+			// concurrent mutation can flip to the previously infeasible outcome.
+			out.falseNonNil = t.knownNil.clone()
+			out.falseProven = t.knownNil.clone()
+			out.falseNil = tProven.clone()
+		}
 	case fState.reachable:
 		out.falseNonNil = fState.nonNil.clone()
 		out.falseNonNil.andNot(in.nonNil)
@@ -1910,12 +1944,16 @@ func diffBoolOutcomeFacts(in, t, fState flowState) boolOutcomeFacts {
 		out.falseNil = fState.knownNil.clone()
 		out.falseNil.andNot(in.knownNil)
 
-		// True outcome is infeasible: record vacuous links from the surviving
-		// false state so Phase 1a/1b stay monotone when a stronger input prunes
-		// the true branch and later checks on b prune the dead branch.
-		out.okNonNil = fState.knownNil.clone()
-		out.okProven = fState.knownNil.clone()
-		out.trueNil = fProven.clone()
+		if !lhsEscaped {
+			// True outcome is infeasible: record vacuous links from the surviving
+			// false state so Phase 1a/1b stay monotone when a stronger input prunes
+			// the true branch and later checks on b prune the dead branch.
+			// Never record vacuous links on escaped bools, which an opaque call or
+			// concurrent mutation can flip to the previously infeasible outcome.
+			out.okNonNil = fState.knownNil.clone()
+			out.okProven = fState.knownNil.clone()
+			out.trueNil = fProven.clone()
+		}
 	}
 	return out
 }
@@ -2307,6 +2345,12 @@ func (f *funcFlow) evalCgoStmt(stmt ast.Stmt, state flowState, ec *evalCtx) flow
 			state = f.evalCgoStmt(inner, state, ec)
 		}
 		return state
+	case *ast.ReturnStmt:
+		// A return inside a cmd/cgo-synthesized wrapper returns from the wrapper
+		// literal itself, never assigning the enclosing Go function's named results.
+		out := state.clone()
+		f.evalUnsequencedExprs(s.Results, &out, ec, nil)
+		return out
 	default:
 		return f.transferNode(stmt, state, ec)
 	}

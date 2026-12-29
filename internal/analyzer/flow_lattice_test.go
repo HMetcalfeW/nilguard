@@ -708,6 +708,31 @@ func TestFlowStateLattice(t *testing.T) {
 					t.Fatalf("promoteFalseOkLink nonNil rank not monotone on (%d<=%d): fa=%+v fb=%+v", i, j, fa, fb)
 				}
 			}
+			// Check Phase-1b soft bool-link differential monotonicity when a <= b
+			// with identical frozen Phase-1a hard facts (hardProvenNonNil & knownNil):
+			// stripping policyTrusted before computing ok := err == nil outcomes
+			// ensures okNonNil / falseNonNil stay monotone across iterations.
+			if ab.equal(b) && a.provenNonNil().equal(b.provenNonNil()) && a.knownNil.equal(b.knownNil) {
+				evalErrEqNilDiff := func(s flowState) flowState {
+					out := s.clone()
+					if !out.reachable {
+						return out
+					}
+					baseNoSoft := s.withoutPolicyTrusted()
+					tNoSoft, fNoSoft := baseNoSoft.clone(), baseNoSoft.clone()
+					tNoSoft.promoteErrLink(vErr)
+					facts := diffBoolOutcomeFacts(baseNoSoft, tNoSoft, fNoSoft, false)
+					out.setOkLinkSet(vOk, facts.okNonNil)
+					out.setFalseOkLinkSet(vOk, facts.falseNonNil)
+					return out
+				}
+				da := evalErrEqNilDiff(a)
+				db := evalErrEqNilDiff(b)
+				if got := meetFlowState(da, db); !got.equal(db) {
+					t.Fatalf("diffBoolOutcomeFacts(withoutPolicyTrusted) not monotone on (%d<=%d): da=%+v db=%+v meet=%+v",
+						i, j, da, db, got)
+				}
+			}
 			for k, c := range states {
 				lhs := meetFlowState(ab, c)
 				rhs := meetFlowState(a, meetFlowState(b, c))

@@ -7,6 +7,10 @@ import (
 	"go/types"
 	"reflect"
 	"testing"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/passes/inspect"
+	"golang.org/x/tools/go/ast/inspector"
 )
 
 func TestStratifiedSpecReviewFindings(t *testing.T) {
@@ -2202,11 +2206,11 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		in.setProvenNonNil(p0)
 		in.knownNil.set(p1)
 
-		// Case 1: t reachable, f unreachable -> normal t\in diffs + vacuous false links from t.
+		// Case 1: t reachable, f unreachable -> normal t\in diffs + vacuous false links from t (unescaped only).
 		tOnly := in.clone()
 		tOnly.setProvenNonNil(p2)
 		fUnreach := flowState{}
-		factsT := diffBoolOutcomeFacts(in, tOnly, fUnreach)
+		factsT := diffBoolOutcomeFacts(in, tOnly, fUnreach, false)
 		if !factsT.okProven.has(p2) || !factsT.okNonNil.has(p2) {
 			t.Fatalf("t-only normal diff missing p2: %+v", factsT)
 		}
@@ -2216,11 +2220,18 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		if !factsT.falseNil.has(p0) || !factsT.falseNil.has(p2) {
 			t.Fatalf("t-only vacuous falseNil missing provenNonNil {p0,p2}: %+v", factsT)
 		}
+		factsTEsc := diffBoolOutcomeFacts(in, tOnly, fUnreach, true)
+		if !factsTEsc.okProven.has(p2) || !factsTEsc.okNonNil.has(p2) {
+			t.Fatalf("t-only escaped normal diff missing p2: %+v", factsTEsc)
+		}
+		if !factsTEsc.falseProven.isEmpty() || !factsTEsc.falseNonNil.isEmpty() || !factsTEsc.falseNil.isEmpty() {
+			t.Fatalf("t-only escaped must skip vacuous false links: %+v", factsTEsc)
+		}
 
-		// Case 2: t unreachable, f reachable -> normal f\in diffs + vacuous true links from f.
+		// Case 2: t unreachable, f reachable -> normal f\in diffs + vacuous true links from f (unescaped only).
 		fOnly := in.clone()
 		fOnly.knownNil.set(p2)
-		factsF := diffBoolOutcomeFacts(in, flowState{}, fOnly)
+		factsF := diffBoolOutcomeFacts(in, flowState{}, fOnly, false)
 		if !factsF.falseNil.has(p2) {
 			t.Fatalf("f-only normal diff missing p2: %+v", factsF)
 		}
@@ -2230,9 +2241,16 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		if !factsF.trueNil.has(p0) {
 			t.Fatalf("f-only vacuous trueNil missing provenNonNil p0: %+v", factsF)
 		}
+		factsFEsc := diffBoolOutcomeFacts(in, flowState{}, fOnly, true)
+		if !factsFEsc.falseNil.has(p2) {
+			t.Fatalf("f-only escaped normal diff missing p2: %+v", factsFEsc)
+		}
+		if !factsFEsc.okProven.isEmpty() || !factsFEsc.okNonNil.isEmpty() || !factsFEsc.trueNil.isEmpty() {
+			t.Fatalf("f-only escaped must skip vacuous true links: %+v", factsFEsc)
+		}
 
 		// Case 3: both unreachable -> empty facts, no panic.
-		factsBothUnreach := diffBoolOutcomeFacts(in, flowState{}, flowState{})
+		factsBothUnreach := diffBoolOutcomeFacts(in, flowState{}, flowState{}, false)
 		if !factsBothUnreach.okNonNil.isEmpty() || !factsBothUnreach.okProven.isEmpty() ||
 			!factsBothUnreach.falseNonNil.isEmpty() || !factsBothUnreach.falseProven.isEmpty() ||
 			!factsBothUnreach.trueNil.isEmpty() || !factsBothUnreach.falseNil.isEmpty() {
@@ -2245,7 +2263,7 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 
 		strongIn := flowState{reachable: true}
 		strongIn.setProvenNonNil(p0)
-		strongFacts := diffBoolOutcomeFacts(strongIn, flowState{}, strongIn.clone())
+		strongFacts := diffBoolOutcomeFacts(strongIn, flowState{}, strongIn.clone(), false)
 		strongOut := strongIn.clone()
 		strongOut.setProvenOkLinkSet(bObj, strongFacts.okProven)
 		strongOut.setProvenFalseOkLinkSet(bObj, strongFacts.falseProven)
@@ -2257,7 +2275,7 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		weakT.knownNil.set(p0)
 		weakF := flowState{reachable: true}
 		weakF.setProvenNonNil(p0)
-		weakFacts := diffBoolOutcomeFacts(weakIn, weakT, weakF)
+		weakFacts := diffBoolOutcomeFacts(weakIn, weakT, weakF, false)
 		weakOut := meetFlowState(weakT, weakF)
 		weakOut.setProvenOkLinkSet(bObj, weakFacts.okProven)
 		weakOut.setProvenFalseOkLinkSet(bObj, weakFacts.falseProven)
@@ -2266,6 +2284,31 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 
 		if joined := meetFlowState(strongOut, weakOut); !joined.equal(weakOut) {
 			t.Fatalf("diffBoolOutcomeFacts violated monotonicity: meet(strongOut, weakOut) = %+v, want %+v", joined, weakOut)
+		}
+
+		// Case 5: withoutPolicyTrusted preserves unreachable/hard/knownNil/links and strips policyTrusted.
+		if (flowState{}).withoutPolicyTrusted().reachable {
+			t.Fatal("withoutPolicyTrusted on unreachable state must remain unreachable")
+		}
+		errObj := types.NewVar(token.NoPos, pkg, "err", types.Universe.Lookup("error").Type())
+		ptIn := flowState{reachable: true}
+		ptIn.setProvenNonNil(p0)
+		ptIn.knownNil.set(p1)
+		ptIn.setPolicyTrustedNonNil(p2)
+		ptIn.addErrLink(errObj, p2)
+		noSoft := ptIn.withoutPolicyTrusted()
+		if !noSoft.isHardProvenNonNil(p0) || !noSoft.knownNil.has(p1) || noSoft.nonNil.has(p2) || !noSoft.policyTrusted.isEmpty() || !noSoft.errLinks[errObj].has(p2) {
+			t.Fatalf("withoutPolicyTrusted corrupted state: %+v", noSoft)
+		}
+		tNoSoft, fNoSoft := noSoft.clone(), noSoft.clone()
+		tNoSoft.promoteErrLink(errObj)
+		softLinkFacts := diffBoolOutcomeFacts(noSoft, tNoSoft, fNoSoft, false)
+		if !softLinkFacts.okNonNil.has(p2) || !softLinkFacts.falseNonNil.isEmpty() {
+			t.Fatalf("stripped-soft diff for err == nil missed err-linked p2: %+v", softLinkFacts)
+		}
+		unrelatedFacts := diffBoolOutcomeFacts(noSoft, noSoft.clone(), noSoft.clone(), false)
+		if !unrelatedFacts.okNonNil.isEmpty() || !unrelatedFacts.falseNonNil.isEmpty() {
+			t.Fatalf("stripped-soft diff for unrelated bool must be empty: %+v", unrelatedFacts)
 		}
 	})
 
@@ -2768,4 +2811,320 @@ func errLinkKeptAcrossHardProvenBranchAndLoop(c bool, d func() bool) error {
 `,
 	}
 	runFlowPackageBothModes(t, files, "review10")
+}
+
+func TestBoolLinkMonotonicityAndEscapedVacuousLinks(t *testing.T) {
+	files := map[string]string{
+		"review11/review11.go": `package review11
+
+import "log"
+
+type S struct{ X int }
+type Config struct{ Host string }
+
+func open() (*S, error) { return &S{}, nil }
+func lookup() *S        { return nil }
+func idInt(n int) int   { return n }
+func sideEffect() int   { return 0 }
+
+var loaded bool
+var savedBool *bool
+
+func load()          { loaded = true }
+func loadFalse()     { loaded = false }
+func loadInt() int   { loaded = true; return 1 }
+func takeBool(b *bool) { savedBool = b }
+
+// --- Fix #1: Soft bool-link differential strips policyTrusted for Phase 1b monotonicity ---
+
+// Exact locked F1-17 loop: res is already policyTrusted on iter 1, Unknown with
+// (res, err) link on iter 2 -> ok := err == nil must keep okLinks[ok]={res} on
+// both iterations so the merge after if c preserves okLinks[ok].
+func f117BoolAssignErrEqNilLoop(c bool, d func() bool) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	for d() {
+		ok := err == nil
+		if c {
+			log.Print()
+		}
+		if ok {
+			_ = res.X
+		}
+		res, err = open()
+	}
+	return nil
+}
+
+// Mirrored polarity: hasErr := err != nil preserves falseOkLinks[hasErr]={res}.
+func f117BoolAssignErrNeqNilLoop(c bool, d func() bool) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	for d() {
+		hasErr := err != nil
+		if c {
+			log.Print()
+		}
+		if !hasErr {
+			_ = res.X
+		}
+		res, err = open()
+	}
+	return nil
+}
+
+// Phased sibling-call & Phase-2 condEq paths with non-empty policyTrusted.
+func f117PhasedBoolAssignAndCondEq(c bool, d func() bool) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	for d() {
+		ok, _ := err == nil, sideEffect()
+		flag := idInt(1) == 0
+		_ = flag
+		if c {
+			log.Print()
+		}
+		if ok {
+			_ = res.X
+		}
+		res, err = open()
+	}
+	return nil
+}
+
+// Negative control: unrelated bool flag := x > 0 MUST NOT revive revoked trust.
+func unrelatedBoolDoesNotReviveRevokedTrust(x int) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	flag := x > 0
+	if res == nil {
+		log.Print()
+	}
+	if flag {
+		_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+	}
+	return nil
+}
+
+// --- Fix #2: Never record vacuous infeasible-outcome links on escaped bools ---
+
+func escapedPkgBoolFalseVacuousLink(c bool) {
+	var cfg *Config
+	loaded = false
+	load()
+	if c {
+		cfg = &Config{}
+	}
+	if loaded {
+		_ = cfg.Host // want "pointer \"cfg\" is used in this function but never nil-checked"
+	}
+}
+
+func escapedPkgBoolTrueMirroredVacuousLink(c bool) {
+	var cfg *Config
+	loaded = true
+	loadFalse()
+	if c {
+		cfg = &Config{}
+	}
+	if !loaded {
+		_ = cfg.Host // want "pointer \"cfg\" is used in this function but never nil-checked"
+	}
+}
+
+func escapedAddrTakenLocalBoolVacuousLink(c bool) {
+	var cfg *Config
+	var localLoaded bool
+	takeBool(&localLoaded)
+	localLoaded = false
+	load()
+	if c {
+		cfg = &Config{}
+	}
+	if localLoaded {
+		_ = cfg.Host // want "pointer \"cfg\" is used in this function but never nil-checked"
+	}
+}
+
+func escapedClosureMutatedLocalBoolVacuousLink(c bool) {
+	var cfg *Config
+	localLoaded := false
+	f := func() { localLoaded = true }
+	f()
+	if c {
+		cfg = &Config{}
+	}
+	if localLoaded {
+		_ = cfg.Host // want "pointer \"cfg\" is used in this function but never nil-checked"
+	}
+}
+
+func escapedSiblingCallParallelAssignVacuousLink(c bool) {
+	var cfg *Config
+	loaded, _ = false, loadInt()
+	if c {
+		cfg = &Config{}
+	}
+	if loaded {
+		_ = cfg.Host // want "pointer \"cfg\" is used in this function but never nil-checked"
+	}
+}
+
+// Positive control: unescaped local bool vacuous link stays intact -> 0 diagnostics.
+func unescapedLocalBoolVacuousLinkStillClean() {
+	p := &S{}
+	missing := p == nil
+	if missing {
+		p = lookup()
+	}
+	_ = p.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review11")
+}
+
+func TestCgoReturnDoesNotClobberEnclosingNamedResults(t *testing.T) {
+	fset := token.NewFileSet()
+	cgoFile, err := parser.ParseFile(fset, "namedret.cgo1.go", `// Code generated by cmd/cgo; DO NOT EDIT.
+
+package cgoret
+
+type CData struct{ V int }
+type Handle struct {
+	ptr   *CData
+	ready bool
+}
+
+func _cgoCheckPointer(any, any) {}
+func _Cfunc_open(int) int       { return 0 }
+func _Cfunc_use(*CData) int     { return 0 }
+func _C2func_open(int) (*CData, error) {
+	return &CData{}, nil
+}
+
+//line namedret.go:10
+func cgoSingleReturnPreservesNamedResult(n int) (h *Handle, err error) {
+	h = &Handle{}
+	rc := func() int {
+		var _cgo0 = n
+		_cgoCheckPointer(_cgo0, nil)
+		return _Cfunc_open(_cgo0)
+	}()
+	_ = rc
+	h.ready = true
+	return h, nil
+}
+
+//line namedret.go:30
+func cgoTwoResultPreservesNamedResult(n int) (h *Handle, err error) {
+	h = &Handle{}
+	_, _ = func() (*CData, error) {
+		_cgo0 := n
+		_cgoCheckPointer(_cgo0, nil)
+		return _C2func_open(_cgo0)
+	}()
+	h.ready = true
+	return h, nil
+}
+
+//line namedret.go:50
+func cgoTwoResultNoBogusErrLink(n int) (h *Handle, err error) {
+	_, _ = func() (*CData, error) {
+		_cgo0 := n
+		_cgoCheckPointer(_cgo0, nil)
+		return _C2func_open(_cgo0)
+	}()
+	if err != nil {
+		return nil, err
+	}
+	h.ready = true
+	return h, nil
+}
+
+//line namedret.go:70
+func cgoReturnExprDerefUnguarded(p *Handle) (h *Handle, err error) {
+	h = &Handle{}
+	_ = func(_cgo0 int) int {
+		return _Cfunc_use(p.ptr)
+	}(0)
+	h.ready = true
+	return h, nil
+}
+
+//line namedret.go:90
+func cgoReturnExprDerefGuarded(p *Handle) (h *Handle, err error) {
+	if p == nil {
+		return nil, nil
+	}
+	h = &Handle{}
+	_ = func(_cgo0 int) int {
+		return _Cfunc_use(p.ptr)
+	}(0)
+	h.ready = true
+	return h, nil
+}
+`, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse namedret.cgo1.go: %v", err)
+	}
+	if !ast.IsGenerated(cgoFile) {
+		t.Fatal("expected namedret.cgo1.go to satisfy ast.IsGenerated")
+	}
+
+	files := []*ast.File{cgoFile}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	pkg, err := (&types.Config{}).Check("cgoret", fset, files, info)
+	if err != nil {
+		t.Fatalf("type-check cgoret: %v", err)
+	}
+
+	for _, strict := range []bool{false, true} {
+		a := NewAnalyzer(Config{Strict: strict})
+		var got []analysis.Diagnostic
+		pass := &analysis.Pass{
+			Analyzer:  a,
+			Fset:      fset,
+			Files:     files,
+			Pkg:       pkg,
+			TypesInfo: info,
+			ResultOf: map[*analysis.Analyzer]any{
+				inspect.Analyzer: inspector.New(files),
+			},
+			Report: func(d analysis.Diagnostic) {
+				got = append(got, d)
+			},
+		}
+		if _, err := a.Run(pass); err != nil {
+			t.Fatalf("Analyzer.Run(strict=%v): %v", strict, err)
+		}
+		wantLines := []int{59, 73}
+		if len(got) != len(wantLines) {
+			t.Fatalf("strict=%v: got %d diagnostics, want %d: %+v", strict, len(got), len(wantLines), got)
+		}
+		for i, wantLine := range wantLines {
+			posn := fset.Position(got[i].Pos)
+			if posn.Filename != "namedret.go" || posn.Line != wantLine {
+				t.Errorf("strict=%v diag[%d] pos = %s:%d, want namedret.go:%d (%q)",
+					strict, i, posn.Filename, posn.Line, wantLine, got[i].Message)
+			}
+			if got[i].Category != CategoryUnguardedPointer {
+				t.Errorf("strict=%v diag[%d] category = %q, want %q", strict, i, got[i].Category, CategoryUnguardedPointer)
+			}
+		}
+	}
 }

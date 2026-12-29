@@ -785,6 +785,20 @@ func (s flowState) isHardProvenNonNil(pid pathID) bool {
 	return s.nonNil.has(pid) && !s.policyTrusted.has(pid)
 }
 
+// withoutPolicyTrusted returns a copy of s with policyTrusted non-nil bits
+// stripped while preserving hardProvenNonNil, knownNil, all companion/bool
+// links, and holderState so soft bool-link differentials stay monotone in
+// Phase 1b even when a linked pointer is already policy-trusted on entry.
+func (s flowState) withoutPolicyTrusted() flowState {
+	if !s.reachable {
+		return flowState{}
+	}
+	out := s.clone()
+	out.nonNil.andNot(out.policyTrusted)
+	out.policyTrusted = bitSet{}
+	return out
+}
+
 // hardProjection returns the Phase 1a hard-fact projection of s: reachability,
 // hardProvenNonNil, knownNil, hard bool-stored guard links, and holderState,
 // stripping all Phase 1b policy-trusted facts, soft companion links, check
