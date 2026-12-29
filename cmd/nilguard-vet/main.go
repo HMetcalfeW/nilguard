@@ -6,10 +6,10 @@
 package main
 
 import (
-	"github.com/HMetcalfeW/nilguard/internal/analyzer"
+	"github.com/HMetcalfeW/nilguard"
 	"golang.org/x/tools/go/analysis/multichecker"
 )
 
 func main() {
-	multichecker.Main(analyzer.Analyzer)
+	multichecker.Main(nilguard.Analyzer)
 }

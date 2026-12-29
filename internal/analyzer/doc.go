@@ -1,75 +1,51 @@
 // Package analyzer implements the core nilguard static analysis pass.
 //
-// # v1 Policy (Per-Function, Coarse)
+// # Policy Overview
 //
 // For each function (a top-level function declaration or a function literal),
 // nilguard enforces the following rule:
 //
-//	If a pointer-typed identifier is *used* anywhere in the function body,
+//	If a pointer-typed variable identifier is used anywhere in the function body,
 //	that same identifier must have at least one qualifying nil-check somewhere
 //	in that function body. Nested function literals are treated as separate
 //	functions and do not share checks or uses with their enclosing functions.
 //
-// A "use" (for v1) is any of the following:
+// A "use" is any of the following:
 //
 //   - Star dereference: *p
 //   - Selector on a pointer base: p.Field
 //   - Method call on a pointer base: p.Method()
 //
-// Parenthesized forms such as (*p).Field and (*p).Method() are conceptually
-// treated the same as the unparenthesized forms.
+// Type expressions such as *SPtr (where SPtr is a pointer type alias) are not
+// treated as pointer value dereferences.
 //
-// A "qualifying nil-check" (for v1) is any of:
+// A "qualifying nil-check" is any of:
 //
-//   - An if statement whose condition is `p != nil`.
-//   - An if statement whose condition is `p == nil` and whose "then" branch
-//     exits the function early via return or panic(...).
+//   - An if statement whose condition checks `p != nil` (using the predeclared
+//     unshadowed nil), including compound conditions.
+//   - An if statement whose condition checks `p == nil` and whose "then" branch
+//     exits early via return, panic(...), break, continue, or goto.
+//   - Two-value type assertions (`v, ok := x.(*T)`) and type switches.
 //
-// Examples of checks that DO count:
+// # Configuration and Isolation
 //
-//	if p != nil {
-//	    // ...
-//	}
+// Use NewAnalyzer(cfg) to create an *analysis.Analyzer with its own isolated
+// Config and CLI flag set. Analyzer is a convenience default instance.
 //
-//	if p == nil {
-//	    return
-//	}
+//   - Generated files (detected via ast.IsGenerated, excluding handwritten Go
+//     code mapped via //line directives in cmd/cgo *.cgo1.go files) are skipped
+//     by default unless Config.IncludeGenerated is true.
+//   - Test files (*_test.go) are excluded when Config.ExcludeTests is true.
+//   - Strict //nolint:nilguard directives are recognized inline, on the
+//     standalone line immediately above a use, or on a function declaration /
+//     function literal header. Setting Config.DisableNoLint disables built-in
+//     suppression so host drivers such as golangci-lint (nolintlint) can manage
+//     directives without reporting them unused.
 //
-//	if p == nil {
-//	    panic("nil pointer")
-//	}
+// # Diagnostics
 //
-// Examples of checks that do NOT count:
-//
-//	if p == nil {
-//	    p = new(T) // no early exit; function continues
-//	}
-//
-//	if p == nil || someOtherCond {
-//	    // complex condition; out of scope for v1
-//	}
-//
-// # Out of Scope for v1
-//
-// The following are intentionally out of scope for the initial implementation:
-//
-//   - Alias tracking: q := p; uses of q are not associated back to p.
-//   - Interprocedural reasoning: constructors like NewT() are not treated
-//     specially, even if they always return non-nil.
-//   - Dominance / per-use flow: a single qualifying check anywhere in the
-//     function satisfies all uses of the pointer in that function.
-//   - Checks or uses inside nested function literals: a func literal is
-//     treated as its own function for nilguard's purposes.
-//
-// # Integrations
-//
-// The Analyzer type defined in this package is designed to be reused in
-// multiple frontends:
-//
-//   - Standalone CLI (via x/tools/go/analysis/singlechecker).
-//   - go vet tool (via x/tools/go/analysis/multichecker).
-//   - golangci-lint plugin (exported Analyzer symbol in a plugin package).
-//
-// The Analyzer itself does not perform any I/O beyond reporting diagnostics
-// through analysis.Pass.
+// Diagnostics are emitted in deterministic sorted order (by position, rule
+// category, then message) and carry rule IDs via analysis.Diagnostic.Category
+// (e.g. NG001). The Analyzer does not perform any I/O beyond reporting
+// diagnostics through analysis.Pass.
 package analyzer
