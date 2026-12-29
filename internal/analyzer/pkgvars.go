@@ -29,10 +29,21 @@ type pkgVarIndex struct {
 	// nil/unproven write or address-take (used by [R-DEFER] Step 1).
 	guaranteedNonNilErrVars map[types.Object]bool
 
+	// locallyMutatedPkgVars holds package-level vars (same-package or imported)
+	// visibly written or address-taken anywhere in the current package, used to
+	// disqualify locally mutated imported error sentinels (e.g. otherpkg.ErrFoo = nil).
+	locallyMutatedPkgVars map[types.Object]bool
+
 	// pkgFuncAssignsVar maps each same-package *types.Func to the set of
-	// package-level vars visibly assigned in its own body (including nested
-	// FuncLits, without transitive call-graph recursion).
+	// bare package-level root vars visibly assigned or address-taken in its own
+	// body (including nested FuncLits, without transitive call-graph recursion).
 	pkgFuncAssignsVar map[*types.Func]map[types.Object]bool
+
+	// pkgFuncAssignsPaths maps each same-package *types.Func to the deduplicated
+	// list of canonical paths rooted at package globals (both bare `g = ...` and
+	// compound `g.conn = ...`, `g[0] = ...`, `clear(g)`, `delete(g, k)`, etc.)
+	// visibly assigned or address-taken in its own body.
+	pkgFuncAssignsPaths map[*types.Func][]canonPath
 }
 
 func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
@@ -40,7 +51,9 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 		guaranteedNonNil:        make(map[types.Object]bool),
 		exportedAllocNonNil:     make(map[types.Object]bool),
 		guaranteedNonNilErrVars: make(map[types.Object]bool),
+		locallyMutatedPkgVars:   make(map[types.Object]bool),
 		pkgFuncAssignsVar:       make(map[*types.Func]map[types.Object]bool),
+		pkgFuncAssignsPaths:     make(map[*types.Func][]canonPath),
 	}
 	if pass == nil || pass.TypesInfo == nil {
 		return idx
@@ -100,7 +113,7 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 
 	// Pass 2: scan all package function/method bodies (including init() and
 	// nested FuncLits) for package-var writes and address-takes.
-	recordFuncAssign := func(fn *types.Func, v *types.Var) {
+	recordFuncAssignBare := func(fn *types.Func, v *types.Var) {
 		if fn == nil || v == nil {
 			return
 		}
@@ -111,16 +124,32 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 		idx.pkgFuncAssignsVar[origin][v] = true
 	}
 
+	recordFuncAssignPath := func(fn *types.Func, p canonPath) {
+		if fn == nil || p.root == nil {
+			return
+		}
+		origin := fn.Origin()
+		existing := idx.pkgFuncAssignsPaths[origin]
+		for _, ep := range existing {
+			if ep.equal(p) {
+				return
+			}
+		}
+		idx.pkgFuncAssignsPaths[origin] = append(existing, p)
+	}
+
 	checkWrite := func(fn *types.Func, lhs, rhs ast.Expr, hasSingleRHS bool) {
-		id := baseIdentOf(lhs)
-		if id == nil || id.Name == "_" {
+		p, isBare, ok := extractPkgGlobalWritePath(info, lhs)
+		if !ok || p.root == nil {
 			return
 		}
-		v, ok := info.ObjectOf(id).(*types.Var)
-		if !ok || !isPackageGlobalVar(v) {
+		v := p.root
+		idx.locallyMutatedPkgVars[v] = true
+		recordFuncAssignPath(fn, p)
+		if !isBare {
 			return
 		}
-		recordFuncAssign(fn, v)
+		recordFuncAssignBare(fn, v)
 		if !hasSingleRHS || rhs == nil {
 			unprovenWritten[v] = true
 			return
@@ -161,16 +190,36 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 					errorsAsAddrs[addr] = true
 					if targetID != nil {
 						if v, ok := info.ObjectOf(targetID).(*types.Var); ok && isPackageGlobalVar(v) {
-							recordFuncAssign(fnObj, v)
+							idx.locallyMutatedPkgVars[v] = true
+							bp := bareVarPath(v)
+							recordFuncAssignBare(fnObj, v)
+							recordFuncAssignPath(fnObj, bp)
 							unprovenWritten[v] = true
 						}
+					}
+				} else if (isBuiltinCall(info, x, "clear") && len(x.Args) == 1) ||
+					(isBuiltinCall(info, x, "delete") && len(x.Args) == 2) ||
+					(isBuiltinCall(info, x, "copy") && len(x.Args) == 2) {
+					if p, _, ok := extractPkgGlobalWritePath(info, x.Args[0]); ok && p.root != nil {
+						idx.locallyMutatedPkgVars[p.root] = true
+						targetPath := p
+						if isBuiltinCall(info, x, "delete") && p.isMap && p.depth+1 <= maxTrackedPathDepth {
+							if seg, srcK, canonK, okK := resolveStableIndex(info, x.Args[1], true); okK {
+								seg.isMapIndex = true
+								targetPath = p.appendSeg(seg, "["+srcK+"]", "["+canonK+"]", containerElemType(p.typ))
+							}
+						}
+						recordFuncAssignPath(fnObj, targetPath)
 					}
 				}
 			case *ast.UnaryExpr:
 				if x.Op == token.AND && !errorsAsAddrs[x] {
-					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-						if v, ok := info.ObjectOf(id).(*types.Var); ok && isPackageGlobalVar(v) {
-							recordFuncAssign(fnObj, v)
+					if p, isBare, ok := extractPkgGlobalWritePath(info, x.X); ok && p.root != nil {
+						v := p.root
+						idx.locallyMutatedPkgVars[v] = true
+						recordFuncAssignPath(fnObj, p)
+						if isBare {
+							recordFuncAssignBare(fnObj, v)
 							addrTaken[v] = true
 							unprovenWritten[v] = true
 						}
@@ -180,9 +229,12 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 				if sel := info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal {
 					if mfn, ok := sel.Obj().(*types.Func); ok {
 						if sig, ok := mfn.Type().(*types.Signature); ok && sig.Recv() != nil && isPointerType(sig.Recv().Type()) && !isPointerType(sel.Recv()) {
-							if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-								if v, ok := info.ObjectOf(id).(*types.Var); ok && isPackageGlobalVar(v) {
-									recordFuncAssign(fnObj, v)
+							if p, isBare, ok := extractPkgGlobalWritePath(info, x.X); ok && p.root != nil {
+								v := p.root
+								idx.locallyMutatedPkgVars[v] = true
+								recordFuncAssignPath(fnObj, p)
+								if isBare {
+									recordFuncAssignBare(fnObj, v)
 									addrTaken[v] = true
 									unprovenWritten[v] = true
 								}
@@ -259,6 +311,126 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 	return idx
 }
 
+// extractPkgGlobalWritePath resolves expr (an assignment LHS or address-take
+// operand) to its longest canonical path rooted at a package-level *types.Var,
+// reporting whether expr directly targets the bare package variable itself
+// (as opposed to a field, slice/map element, or subslice).
+func extractPkgGlobalWritePath(info *types.Info, expr ast.Expr) (canonPath, bool, bool) {
+	if info == nil || expr == nil {
+		return canonPath{}, false, false
+	}
+	cur := unwrapParen(expr)
+	if id, ok := cur.(*ast.Ident); ok && id.Name == "_" {
+		return canonPath{}, false, false
+	}
+	if p, st := decomposePath(info, cur); st == pathOK && p.root != nil && isPackageGlobalVar(p.root) {
+		return p, p.isBare(), true
+	}
+	// Peel unstable/deep compound selectors, indices, or slice expressions down
+	// to the longest canonical prefix rooted at a package global.
+	for cur != nil {
+		switch e := unwrapParen(cur).(type) {
+		case *ast.IndexExpr:
+			cur = e.X
+		case *ast.SliceExpr:
+			cur = e.X
+		case *ast.SelectorExpr:
+			if info.Selections[e] == nil {
+				return canonPath{}, false, false
+			}
+			cur = e.X
+		default:
+			return canonPath{}, false, false
+		}
+		if p, st := decomposePath(info, cur); st == pathOK && p.root != nil && isPackageGlobalVar(p.root) {
+			return p, false, true
+		}
+	}
+	return canonPath{}, false, false
+}
+
+func resolveArgFuncOrigin(info *types.Info, expr ast.Expr) *types.Func {
+	if info == nil || expr == nil {
+		return nil
+	}
+	switch e := unwrapFuncExpr(info, expr).(type) {
+	case *ast.Ident:
+		if fn, ok := info.Uses[e].(*types.Func); ok && fn != nil {
+			return fn.Origin()
+		}
+	case *ast.SelectorExpr:
+		if sel := info.Selections[e]; sel != nil {
+			if fn, ok := sel.Obj().(*types.Func); ok && fn != nil {
+				return fn.Origin()
+			}
+		}
+		if fn, ok := info.Uses[e.Sel].(*types.Func); ok && fn != nil {
+			return fn.Origin()
+		}
+	}
+	return nil
+}
+
+// callTargetsPkgPaths returns all canonical package-global paths visibly
+// assigned or address-taken by call's direct same-package callee or by any
+// same-package *types.Func passed as a call argument (e.g. once.Do(initG)).
+func (f *funcFlow) callTargetsPkgPaths(call *ast.CallExpr) []canonPath {
+	if f == nil || f.info == nil || call == nil || f.typeCaches == nil || f.typeCaches.pkgVars == nil {
+		return nil
+	}
+	pv := f.typeCaches.pkgVars
+	var out []canonPath
+	addFrom := func(fn *types.Func) {
+		if fn == nil {
+			return
+		}
+		for _, p := range pv.pkgFuncAssignsPaths[fn.Origin()] {
+			dup := false
+			for _, ep := range out {
+				if ep.equal(p) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, p)
+			}
+		}
+	}
+	if fn, _ := calleeFunc(f.info, call); fn != nil {
+		addFrom(fn)
+	}
+	for _, arg := range call.Args {
+		if fn := resolveArgFuncOrigin(f.info, arg); fn != nil {
+			addFrom(fn)
+		}
+	}
+	return out
+}
+
+// callTargetsPkgObj reports whether call's direct same-package callee or any
+// same-package *types.Func passed as a call argument visibly assigns or takes
+// the address of bare package-global variable root.
+func (f *funcFlow) callTargetsPkgObj(call *ast.CallExpr, root types.Object) bool {
+	if root == nil || f == nil || f.info == nil || call == nil || f.typeCaches == nil || f.typeCaches.pkgVars == nil {
+		return false
+	}
+	pv := f.typeCaches.pkgVars
+	if fn, _ := calleeFunc(f.info, call); fn != nil {
+		if pv.pkgFuncAssignsVar[fn.Origin()][root] {
+			return true
+		}
+	}
+	for _, arg := range call.Args {
+		if fn := resolveArgFuncOrigin(f.info, arg); fn != nil {
+			if pv.pkgFuncAssignsVar[fn][root] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *pkgVarIndex) isGuaranteedNonNilPkgVar(obj types.Object) bool {
 	return p != nil && p.guaranteedNonNil[obj]
 }
@@ -294,15 +466,32 @@ func isClosedProvablyNonNilErrExpr(info *types.Info, expr ast.Expr, pkgVars *pkg
 			return true
 		}
 		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
-			// Value-type conversion (e.g. myErr("x")) is always non-nil;
-			// interface conversion wraps its inner expression.
-			if isPointerType(tv.Type) {
+			t := types.Unalias(tv.Type)
+			if isPointerType(t) {
 				return isGuaranteedNonNilExpr(info, e.Args[0])
 			}
-			if _, isIface := tv.Type.Underlying().(*types.Interface); isIface {
+			if isMapType(t) {
+				return isGuaranteedNonNilMapExpr(info, e.Args[0])
+			}
+			if _, isIface := t.Underlying().(*types.Interface); isIface {
 				return isClosedProvablyNonNilErrExpr(info, e.Args[0], pkgVars)
 			}
-			return true
+			// Value-type conversion (e.g. myStrErr("x"), myIntErr(1), MyStructErr(s))
+			// is non-nillable and always produces a non-nil error value.
+			if !isNillableType(t) {
+				return true
+			}
+			// Other nillable concrete conversions (slice/func/chan, e.g. MultiErr(...)):
+			// ONLY provably non-nil when converting a fresh composite/func literal or make(...),
+			// NEVER for MultiErr(nil) or unproven slice/func/chan operands.
+			switch arg := unwrapParen(e.Args[0]).(type) {
+			case *ast.CompositeLit, *ast.FuncLit:
+				return true
+			case *ast.CallExpr:
+				return isBuiltinCall(info, arg, "make")
+			default:
+				return false
+			}
 		}
 		fn, _ := calleeFunc(info, e)
 		if fn != nil && fn.Pkg() != nil {
@@ -328,11 +517,20 @@ func isClosedProvablyNonNilErrExpr(info *types.Info, expr ast.Expr, pkgVars *pkg
 		}
 	case *ast.SelectorExpr:
 		if xID, ok := unwrapParen(e.X).(*ast.Ident); ok {
-			if _, isPkg := info.Uses[xID].(*types.PkgName); isPkg {
+			if pkgName, isPkg := info.Uses[xID].(*types.PkgName); isPkg {
 				if v, ok := info.Uses[e.Sel].(*types.Var); ok && isPackageGlobalVar(v) && v.Exported() && implementsError(v.Type()) {
+					if pkgVars != nil && pkgVars.locallyMutatedPkgVars[v] {
+						return false
+					}
+					pkgPath := ""
+					if v.Pkg() != nil {
+						pkgPath = stripVendor(v.Pkg().Path())
+					} else if pkgName.Imported() != nil {
+						pkgPath = stripVendor(pkgName.Imported().Path())
+					}
 					name := v.Name()
-					if name == "EOF" || name == "Canceled" || name == "DeadlineExceeded" ||
-						(len(name) >= 3 && name[:3] == "Err") {
+					if name == "EOF" || (len(name) >= 3 && name[:3] == "Err") ||
+						(pkgPath == "context" && (name == "Canceled" || name == "DeadlineExceeded")) {
 						return true
 					}
 				}

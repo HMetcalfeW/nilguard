@@ -117,6 +117,43 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for _, cp := range f.containers.paths {
 		sub.containers.intern(cp)
 	}
+	if f.cMeta != nil && sub.cMeta != nil {
+		for fld := range f.cMeta.addrTakenFields {
+			sub.cMeta.addrTakenFields[fld] = true
+		}
+		for obj := range f.cMeta.elemAddrTakenRoot {
+			sub.cMeta.elemAddrTakenRoot[obj] = true
+		}
+		for obj := range f.cMeta.elementAliased {
+			sub.cMeta.elementAliased[obj] = true
+		}
+		for obj := range f.cMeta.escapedContainers {
+			sub.cMeta.escapedContainers[obj] = true
+		}
+		for obj := range f.cMeta.nonFreshLocal {
+			sub.cMeta.nonFreshLocal[obj] = true
+		}
+		for obj := range f.cMeta.phase0FreshLocal {
+			if !localDefs[obj] {
+				sub.cMeta.phase0FreshLocal[obj] = true
+			}
+		}
+		for dstID, ancSet := range f.cMeta.backingAncestors {
+			dstP := f.containers.pathOf(dstID)
+			if dstP.root == nil {
+				continue
+			}
+			subDst := sub.containers.intern(dstP)
+			cur := sub.cMeta.backingAncestors[subDst]
+			ancSet.forEach(func(srcID pathID) {
+				srcP := f.containers.pathOf(srcID)
+				if srcP.root != nil {
+					cur.set(sub.containers.intern(srcP))
+				}
+			})
+			sub.cMeta.backingAncestors[subDst] = cur
+		}
+	}
 	sub.buildPkgAndAddrTakenKnownNilTargets()
 	for obj := range f.escapedBoolObjs {
 		if sub.escapedBoolObjs == nil {
@@ -633,30 +670,24 @@ func (f *funcFlow) applyIIFEDefers(
 		}
 		ds := entry.deferStmts[a]
 		dc := ds.Call
+		if dc == nil {
+			continue
+		}
+		hasLaterRecover := false
+		for e := range k {
+			if e != a && reachable[e] && canReach[e].has(pathID(a)) && entry.mayRecoverDefers[entry.deferStmts[e]] {
+				hasLaterRecover = true
+				break
+			}
+		}
+		isUncond := uncondDefers.has(pathID(a))
+		isMultiExec := plan.multiLoc[a] || canReach[a].has(pathID(a))
+
 		if lit, ok := unwrapParen(dc.Fun).(*ast.FuncLit); ok &&
 			(!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) &&
-			f.canInlineIIFE() &&
-			uncondDefers.has(pathID(a)) &&
-			!plan.multiLoc[a] &&
-			!canReach[a].has(pathID(a)) {
-			hasLaterRecover := false
-			for e := range k {
-				if e != a && reachable[e] && canReach[e].has(pathID(a)) && entry.mayRecoverDefers[entry.deferStmts[e]] {
-					hasLaterRecover = true
-					break
-				}
-			}
-			if !hasLaterRecover {
-				argState := *exit
-				if len(dc.Args) > 0 {
-					blk := entry.g.Blocks[plan.deferBlock[a]]
-					regEC := &evalCtx{hardOnly: ec != nil && ec.hardOnly}
-					regState := f.transferBlockPrefix(blk, inStates[blk.Index], plan.deferNodeIdx[a], regEC)
-					argMask := f.evalCallCalleeAndArgs(dc, dc.Args, &regState, regEC, nil)
-					argState = regState.clone()
-					f.applyPhasedArgMask(&argState, argMask)
-					argState.holderState = regState.union(exit.holderState)
-				}
+			f.canInlineIIFE() {
+			argState := f.computeIIFEDeferArgState(entry, inStates, plan, a, ds, dc, *exit, ec != nil && ec.hardOnly)
+			if isUncond && !isMultiExec && !hasLaterRecover {
 				// Deferred FuncLits inside an IIFE are non-IIFE defer closures
 				// analyzed independently by run(); evaluate with emit=false here.
 				deferRunEC := &evalCtx{
@@ -667,19 +698,131 @@ func (f *funcFlow) applyIIFEDefers(
 				if f.applyDirectIIFEWithArgState(dc, lit, exit, argState, true, deferRunEC, recorded) {
 					continue
 				}
+			} else {
+				var innerPanic flowState
+				deferRunEC := &evalCtx{
+					hardOnly:    ec != nil && ec.hardOnly,
+					recordedMut: ec.recordedMut,
+					onIIFEUnrecoveredPanic: func(ps flowState) {
+						innerPanic = meetFlowState(innerPanic, ps)
+						if ec.onIIFEUnrecoveredPanic != nil {
+							ec.onIIFEUnrecoveredPanic(ps)
+						}
+					},
+				}
+				post := exit.clone()
+				if f.applyDirectIIFEWithArgState(dc, lit, &post, argState, true, deferRunEC, recorded) {
+					if post.reachable && isMultiExec {
+						post2 := post.clone()
+						if f.applyDirectIIFEWithArgState(dc, lit, &post2, argState, true, deferRunEC, recorded) && post2.reachable {
+							post = meetFlowState(post, post2)
+						}
+					}
+					if isUncond && !hasLaterRecover {
+						*exit = post
+					} else {
+						if post.reachable {
+							*exit = meetFlowState(*exit, post)
+						}
+						if hasLaterRecover && innerPanic.reachable {
+							*exit = meetFlowState(*exit, innerPanic)
+						}
+					}
+					continue
+				}
 			}
 		}
-		f.taintMethodReceiver(dc, exit)
-		f.killCallAddrEffects(dc, exit, ec, recorded)
-		taint := f.callTaint(dc, *exit)
-		if f.mayFlowTaint.reachable {
-			taint.union(f.callTaint(dc, f.mayFlowTaint))
+
+		post := exit.clone()
+		if !isRealCall(f.info, dc) {
+			prePost := post.clone()
+			f.propagateCopyTaint(dc, &post)
+			f.applyBuiltinDeleteOrClear(dc, &post, ec)
+			f.applyBuiltinCopy(dc, &post, ec)
+			f.applyNonFreshAppendToOtherContainers(dc, prePost, &post, ec)
+			if isRecoverablePanicCall(f.info, dc) {
+				if ec.onIIFEUnrecoveredPanic != nil {
+					ec.onIIFEUnrecoveredPanic(prePost)
+				}
+				if !hasLaterRecover {
+					post = flowState{}
+				}
+			}
+		} else if isUnrecoverableTerminatorCall(f.info, dc) {
+			post = flowState{}
+		} else {
+			prePost := post.clone()
+			f.applyCallEffects(dc, &post, ec, recorded)
+			if f.mayFlowTaint.reachable {
+				f.applyInvokedTaint(f.callTaint(dc, f.mayFlowTaint), &post, ec, recorded)
+			}
+			if isRecoverablePanicCall(f.info, dc) {
+				if ec.onIIFEUnrecoveredPanic != nil {
+					ec.onIIFEUnrecoveredPanic(prePost)
+				}
+				if !hasLaterRecover {
+					post = flowState{}
+				}
+			}
 		}
-		f.applyInvokedTaint(taint, exit, ec, recorded)
-		if isRealCall(f.info, dc) {
-			f.clearEscapedKnownNil(exit, ec)
+		if isUncond && !hasLaterRecover {
+			*exit = post
+		} else if post.reachable {
+			*exit = meetFlowState(*exit, post)
 		}
 	}
+}
+
+func (f *funcFlow) computeIIFEDeferArgState(
+	entry *iifeCacheEntry,
+	inStates []flowState,
+	plan *iifeDeferPlan,
+	deferIdx int,
+	ds *ast.DeferStmt,
+	dc *ast.CallExpr,
+	exit flowState,
+	hardOnly bool,
+) flowState {
+	if len(dc.Args) == 0 {
+		return exit
+	}
+	evalSite := func(blk *cfg.Block, nodeIdx int) flowState {
+		regEC := &evalCtx{hardOnly: hardOnly}
+		regState := f.transferBlockPrefix(blk, inStates[blk.Index], nodeIdx, regEC)
+		if !regState.reachable {
+			return flowState{}
+		}
+		argMask := f.evalCallCalleeAndArgs(dc, dc.Args, &regState, regEC, nil)
+		out := regState.clone()
+		f.applyPhasedArgMask(&out, argMask)
+		return out
+	}
+	if !plan.multiLoc[deferIdx] && plan.deferBlock[deferIdx] >= 0 {
+		blk := entry.g.Blocks[plan.deferBlock[deferIdx]]
+		if siteState := evalSite(blk, plan.deferNodeIdx[deferIdx]); siteState.reachable {
+			siteState.holderState = siteState.union(exit.holderState)
+			return siteState
+		}
+		return exit
+	}
+	var met flowState
+	for _, blk := range entry.rpo {
+		if !inStates[blk.Index].reachable {
+			continue
+		}
+		for i, node := range blk.Nodes {
+			if node == ds {
+				if siteState := evalSite(blk, i); siteState.reachable {
+					met = meetFlowState(met, siteState)
+				}
+			}
+		}
+	}
+	if met.reachable {
+		met.holderState = met.union(exit.holderState)
+		return met
+	}
+	return exit
 }
 
 func computeIIFERecoverActive(entry *iifeCacheEntry, inStates []flowState) ([]bool, []bool) {
@@ -1570,14 +1713,20 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 			} else if isNilExpr(f.info, arg) {
 				subEntry.knownNil.set(paramPID)
 			} else if srcPath, st := resolveTrackedPath(f.info, arg); st == pathOK {
-				if srcPID, found := f.paths.lookupPath(srcPath); found {
-					if outerState.isHardProvenNonNil(srcPID) {
-						subEntry.setProvenNonNil(paramPID)
-					} else if !hardOnly && outerState.nonNil.has(srcPID) {
-						subEntry.setPolicyTrustedNonNil(paramPID)
-					} else if outerState.knownNil.has(srcPID) {
-						subEntry.knownNil.set(paramPID)
-					}
+				srcPID, found := f.paths.lookupPath(srcPath)
+				srcHard := found && outerState.isHardProvenNonNil(srcPID)
+				srcNonNil := found && outerState.nonNil.has(srcPID)
+				srcKnownNil := found && outerState.knownNil.has(srcPID)
+				elemHard, elemSoft := f.containerProvesElemNonNil(srcPath, outerState, hardOnly)
+				elemZeroNil := f.containerElemKnownZeroNil(srcPath, outerState)
+				if srcHard || elemHard {
+					subEntry.setProvenNonNil(paramPID)
+				} else if !hardOnly && (srcNonNil || elemSoft) && !srcKnownNil {
+					subEntry.setPolicyTrustedNonNil(paramPID)
+				} else if srcKnownNil || (!srcNonNil && elemZeroNil) {
+					subEntry.knownNil.set(paramPID)
+				}
+				if found {
 					if !hardOnly {
 						if outerState.postReportNonNil.has(srcPID) {
 							subEntry.postReportNonNil.set(paramPID)
@@ -1593,6 +1742,17 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 						ptrArgParams[srcPID] = append(ptrArgParams[srcPID], paramPID)
 					}
 				}
+			} else if idx, isIdx := unwrapParen(arg).(*ast.IndexExpr); isIdx && !isMapType(f.info.TypeOf(idx.X)) {
+				fact := f.evalContainerExprFact(idx.X, outerState, hardOnly)
+				if fact.allElemsHard {
+					subEntry.setProvenNonNil(paramPID)
+				} else if !hardOnly && fact.allElemsSoft {
+					subEntry.setPolicyTrustedNonNil(paramPID)
+				} else if fact.knownZeroInit && fact.initConst.isEmpty() && fact.softInitConst.isEmpty() {
+					subEntry.knownNil.set(paramPID)
+				}
+			} else if nsID, _, okNS := f.nonStable.lookup(f.info, f.fset(), arg); okNS && outerState.nonStableLitNil.has(nsID) {
+				subEntry.knownNil.set(paramPID)
 			}
 		}
 		// Deferred call parameters bind registration-time values, not
@@ -2292,4 +2452,26 @@ func (f *funcFlow) resolveLocalWriteTaint(
 		addrs:       addrs,
 		addrRefs:    addrRefs,
 	}
+}
+
+func (f *funcFlow) containerElemKnownZeroNil(p canonPath, state flowState) bool {
+	if !p.isSliceOrArrayIndex() {
+		return false
+	}
+	parent, ok := p.parentPath()
+	if !ok {
+		return false
+	}
+	cid, okC := f.containers.lookup(parent)
+	if !okC {
+		return false
+	}
+	fact := f.getContainerFact(state, cid)
+	if !fact.knownZeroInit || fact.allElemsHard || fact.allElemsSoft {
+		return false
+	}
+	if cIdx, isConst := p.lastConstIndex(); isConst && cIdx < 64 {
+		return !fact.initConst.has(pathID(cIdx)) && !fact.softInitConst.has(pathID(cIdx))
+	}
+	return fact.initConst.isEmpty() && fact.softInitConst.isEmpty()
 }
