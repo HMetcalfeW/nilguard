@@ -1654,6 +1654,32 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 			}
 		}
 	}
+	for keyObj, targets := range boolCompanionParams {
+		if _, ok := outerState.infeasibleTrueBools[keyObj]; ok {
+			for _, bt := range targets {
+				if sub.escapedBoolObjs[bt.paramObj] {
+					continue
+				}
+				if bt.negated {
+					subEntry.setInfeasibleFalseBool(bt.paramObj)
+				} else {
+					subEntry.setInfeasibleTrueBool(bt.paramObj)
+				}
+			}
+		}
+		if _, ok := outerState.infeasibleFalseBools[keyObj]; ok {
+			for _, bt := range targets {
+				if sub.escapedBoolObjs[bt.paramObj] {
+					continue
+				}
+				if bt.negated {
+					subEntry.setInfeasibleTrueBool(bt.paramObj)
+				} else {
+					subEntry.setInfeasibleFalseBool(bt.paramObj)
+				}
+			}
+		}
+	}
 }
 
 // remapStateToSub projects the enclosing function's flowState into sub's
@@ -1662,42 +1688,50 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 // postReportNonNil, knownNil, priorNilCheck, links, and holderState).
 func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 	out := flowState{
-		reachable:          outer.reachable,
-		nonNil:             remapPathSet(outer.nonNil, f.paths, sub.paths, true),
-		policyTrusted:      remapPathSet(outer.policyTrusted, f.paths, sub.paths, true),
-		postReportNonNil:   remapPathSet(outer.postReportNonNil, f.paths, sub.paths, true),
-		knownNil:           remapPathSet(outer.knownNil, f.paths, sub.paths, true),
-		priorNilCheck:      remapPathSet(outer.priorNilCheck, f.paths, sub.paths, true),
-		maskedPriorCheck:   remapPathSet(outer.maskedPriorCheck, f.paths, sub.paths, true),
-		errLinks:           remapLinkMap(outer.errLinks, f.paths, sub.paths, nil, true),
-		okLinks:            remapLinkMap(outer.okLinks, f.paths, sub.paths, nil, true),
-		falseOkLinks:       remapLinkMap(outer.falseOkLinks, f.paths, sub.paths, nil, true),
-		provenOkLinks:      remapLinkMap(outer.provenOkLinks, f.paths, sub.paths, nil, true),
-		provenFalseOkLinks: remapLinkMap(outer.provenFalseOkLinks, f.paths, sub.paths, nil, true),
-		trueNilLinks:       remapLinkMap(outer.trueNilLinks, f.paths, sub.paths, nil, true),
-		falseNilLinks:      remapLinkMap(outer.falseNilLinks, f.paths, sub.paths, nil, true),
-		errorsAsRestores:   remapErrorsAsRestores(outer.errorsAsRestores, f.paths, sub.paths, nil, true),
-		holderState:        outer.remap(f.holderTables(), sub.holderTables(), nil),
+		reachable:            outer.reachable,
+		nonNil:               remapPathSet(outer.nonNil, f.paths, sub.paths, true),
+		policyTrusted:        remapPathSet(outer.policyTrusted, f.paths, sub.paths, true),
+		postReportNonNil:     remapPathSet(outer.postReportNonNil, f.paths, sub.paths, true),
+		knownNil:             remapPathSet(outer.knownNil, f.paths, sub.paths, true),
+		priorNilCheck:        remapPathSet(outer.priorNilCheck, f.paths, sub.paths, true),
+		maskedPriorCheck:     remapPathSet(outer.maskedPriorCheck, f.paths, sub.paths, true),
+		errLinks:             remapLinkMap(outer.errLinks, f.paths, sub.paths, nil, true),
+		okLinks:              remapLinkMap(outer.okLinks, f.paths, sub.paths, nil, true),
+		falseOkLinks:         remapLinkMap(outer.falseOkLinks, f.paths, sub.paths, nil, true),
+		provenOkLinks:        remapLinkMap(outer.provenOkLinks, f.paths, sub.paths, nil, true),
+		provenFalseOkLinks:   remapLinkMap(outer.provenFalseOkLinks, f.paths, sub.paths, nil, true),
+		trueNilLinks:         remapLinkMap(outer.trueNilLinks, f.paths, sub.paths, nil, true),
+		falseNilLinks:        remapLinkMap(outer.falseNilLinks, f.paths, sub.paths, nil, true),
+		infeasibleTrueBools:  remapObjSet(outer.infeasibleTrueBools, nil),
+		infeasibleFalseBools: remapObjSet(outer.infeasibleFalseBools, nil),
+		errorsAsRestores:     remapErrorsAsRestores(outer.errorsAsRestores, f.paths, sub.paths, nil, true),
+		holderState:          outer.remap(f.holderTables(), sub.holderTables(), nil),
 	}
 	return out
 }
 
 func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map[types.Object]bool, priorNilCheck bitSet) flowState {
 	out := flowState{
-		nonNil:             remapPathSet(exit.nonNil, sub.paths, f.paths, false),
-		policyTrusted:      remapPathSet(exit.policyTrusted, sub.paths, f.paths, false),
-		postReportNonNil:   remapPathSet(exit.postReportNonNil, sub.paths, f.paths, false),
-		knownNil:           remapPathSet(exit.knownNil, sub.paths, f.paths, false),
-		priorNilCheck:      priorNilCheck.clone(),
-		maskedPriorCheck:   remapPathSet(exit.maskedPriorCheck, sub.paths, f.paths, false),
-		errLinks:           remapLinkMap(exit.errLinks, sub.paths, f.paths, localDefs, false),
-		okLinks:            remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false),
-		falseOkLinks:       remapLinkMap(exit.falseOkLinks, sub.paths, f.paths, localDefs, false),
-		provenOkLinks:      remapLinkMap(exit.provenOkLinks, sub.paths, f.paths, localDefs, false),
-		provenFalseOkLinks: remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false),
-		trueNilLinks:       remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false),
-		falseNilLinks:      remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false),
-		errorsAsRestores:   remapErrorsAsRestores(exit.errorsAsRestores, sub.paths, f.paths, localDefs, false),
+		nonNil:               remapPathSet(exit.nonNil, sub.paths, f.paths, false),
+		policyTrusted:        remapPathSet(exit.policyTrusted, sub.paths, f.paths, false),
+		postReportNonNil:     remapPathSet(exit.postReportNonNil, sub.paths, f.paths, false),
+		knownNil:             remapPathSet(exit.knownNil, sub.paths, f.paths, false),
+		priorNilCheck:        priorNilCheck.clone(),
+		maskedPriorCheck:     remapPathSet(exit.maskedPriorCheck, sub.paths, f.paths, false),
+		errLinks:             remapLinkMap(exit.errLinks, sub.paths, f.paths, localDefs, false),
+		okLinks:              remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false),
+		falseOkLinks:         remapLinkMap(exit.falseOkLinks, sub.paths, f.paths, localDefs, false),
+		provenOkLinks:        remapLinkMap(exit.provenOkLinks, sub.paths, f.paths, localDefs, false),
+		provenFalseOkLinks:   remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false),
+		trueNilLinks:         remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false),
+		falseNilLinks:        remapLinkMap(exit.falseNilLinks, sub.paths, f.paths, localDefs, false),
+		infeasibleTrueBools:  remapObjSet(exit.infeasibleTrueBools, localDefs),
+		infeasibleFalseBools: remapObjSet(exit.infeasibleFalseBools, localDefs),
+		errorsAsRestores:     remapErrorsAsRestores(exit.errorsAsRestores, sub.paths, f.paths, localDefs, false),
+	}
+	for obj := range f.escapedBoolObjs {
+		delete(out.infeasibleTrueBools, obj)
+		delete(out.infeasibleFalseBools, obj)
 	}
 	out.priorNilCheck.union(remapPathSet(exit.priorNilCheck, sub.paths, f.paths, false))
 	f.adoptIIFEHolders(exit, sub, localDefs, &out)

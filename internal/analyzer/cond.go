@@ -281,10 +281,18 @@ func (f *funcFlow) condIdent(id *ast.Ident, in flowState, ec *evalCtx) (flowStat
 	hardOnly := ec != nil && ec.hardOnly
 	suppressPrior := ec != nil && ec.suppressPriorNilCheck
 	if obj := f.info.ObjectOf(id); obj != nil {
-		whenTrue.applyNilLinks(whenTrue.trueNilLinks, obj, hardOnly, suppressPrior)
-		whenTrue.promoteOkLink(obj, hardOnly)
-		whenFalse.applyNilLinks(whenFalse.falseNilLinks, obj, hardOnly, suppressPrior)
-		whenFalse.promoteFalseOkLink(obj, hardOnly)
+		if _, infeasible := in.infeasibleTrueBools[obj]; infeasible {
+			whenTrue = flowState{}
+		} else {
+			whenTrue.applyNilLinks(whenTrue.trueNilLinks, obj, hardOnly, suppressPrior)
+			whenTrue.promoteOkLink(obj, hardOnly)
+		}
+		if _, infeasible := in.infeasibleFalseBools[obj]; infeasible {
+			whenFalse = flowState{}
+		} else {
+			whenFalse.applyNilLinks(whenFalse.falseNilLinks, obj, hardOnly, suppressPrior)
+			whenFalse.promoteFalseOkLink(obj, hardOnly)
+		}
 		if r, ok := in.errorsAsRestores[obj]; ok {
 			if r.onTrue {
 				whenTrue.applyErrorsAsRestore(r, hardOnly)
@@ -670,6 +678,8 @@ func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 		delete(argState.provenFalseOkLinks, obj)
 		delete(argState.trueNilLinks, obj)
 		delete(argState.falseNilLinks, obj)
+		delete(argState.infeasibleTrueBools, obj)
+		delete(argState.infeasibleFalseBools, obj)
 	}
 }
 

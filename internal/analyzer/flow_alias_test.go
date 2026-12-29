@@ -1111,13 +1111,20 @@ func boolConstAndErrAliasRevocationVsProven(p *S) {
 		return
 	}
 	alwaysTrue := true
-	alwaysFalse := false
 	if res == nil {
 		if alwaysTrue {
 			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
 		}
+	}
+
+	res1b, err1b := open()
+	if err1b != nil {
+		return
+	}
+	alwaysFalse := false
+	if res1b == nil {
 		if !alwaysFalse {
-			_ = res.X // want "pointer \"res\" has a nil check that may not cover this use"
+			_ = res1b.X // want "pointer \"res1b\" has a nil check that may not cover this use"
 		}
 	}
 
@@ -1548,6 +1555,10 @@ func knownNilVariantsBlockPromotion(t *testing.T) {
 		}
 	}
 
+	// Intermediate flow-1 scope: applyPointerAssign does not copy priorNilCheck
+	// on bare pointer copies because distinct [R-COPY]/[R-CHECK] transferred
+	// check-history records (dropped on reassignment) are owned by downstream
+	// stacked PR flow-2, which will update this expectation from NG001 to NG004.
 	res6, err6 := open()
 	if res6 == nil {
 		alias := res6

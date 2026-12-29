@@ -1012,6 +1012,330 @@ func TestFlowStateLattice(t *testing.T) {
 	if len(haMerged.holderAliases) != 0 {
 		t.Fatalf("deleteHolderAliasSubtree failed: %+v", haMerged.holderAliases)
 	}
+
+	// Verify setInfeasibleTrueBool / setInfeasibleFalseBool nil-safety, canonical
+	// link clearing, objSetsEqual / intersectObjSets / remapObjSet edge cases.
+	vOk2 := types.NewVar(token.NoPos, nil, "ok2", types.Typ[types.Bool])
+	var infS flowState
+	infS.reachable = true
+	infS.setInfeasibleTrueBool(nil)
+	infS.setInfeasibleFalseBool(nil)
+	infS.addOkLink(vOk, 0)
+	infS.addProvenOkLink(vOk, 0)
+	infS.setTrueNilLinkSet(vOk, bit0)
+	infS.setInfeasibleTrueBool(vOk)
+	if len(infS.okLinks) != 0 || len(infS.provenOkLinks) != 0 || len(infS.trueNilLinks) != 0 {
+		t.Fatalf("setInfeasibleTrueBool must clear redundant true-outcome links: %+v", infS)
+	}
+	infS.addFalseOkLink(vOk2, 1)
+	infS.addProvenFalseOkLink(vOk2, 1)
+	infS.setFalseNilLinkSet(vOk2, bit1)
+	infS.setInfeasibleFalseBool(vOk2)
+	if len(infS.falseOkLinks) != 0 || len(infS.provenFalseOkLinks) != 0 || len(infS.falseNilLinks) != 0 {
+		t.Fatalf("setInfeasibleFalseBool must clear redundant false-outcome links: %+v", infS)
+	}
+	if objSetsEqual(map[types.Object]struct{}{vOk: {}}, map[types.Object]struct{}{vOk2: {}}) {
+		t.Fatal("objSetsEqual must reject distinct keys of equal length")
+	}
+	if got := intersectObjSets(map[types.Object]struct{}{vOk: {}, vOk2: {}}, map[types.Object]struct{}{vOk2: {}}); len(got) != 1 {
+		t.Fatalf("intersectObjSets(larger, smaller) = %+v, want {vOk2}", got)
+	}
+	if got := remapObjSet(map[types.Object]struct{}{vOk: {}, vOk2: {}}, map[types.Object]bool{vOk: true}); len(got) != 1 {
+		t.Fatalf("remapObjSet(skip vOk) = %+v, want {vOk2}", got)
+	}
+
+	// Exhaustive semilattice laws (idempotence, commutativity, associativity,
+	// meet monotonicity) across canonical 1-pointer + infeasible-bool states.
+	infStates := []flowState{{}}
+	for valKind := range 4 { // 0=Unknown, 1=PolicyTrusted, 2=HardProven, 3=KnownNil
+		for trueKind := range 5 { // 0=none, 1=infeasibleTrue, 2=provenOk+ok, 3=okOnly, 4=trueNil
+			for falseKind := range 3 { // 0=none, 1=infeasibleFalse, 2=provenFalseOk
+				if trueKind == 1 && falseKind == 1 {
+					continue // both outcomes infeasible => unreachable bottom
+				}
+				s := flowState{reachable: true}
+				switch valKind {
+				case 1:
+					s.setPolicyTrustedNonNil(0)
+				case 2:
+					s.setProvenNonNil(0)
+				case 3:
+					s.knownNil.set(0)
+				}
+				switch trueKind {
+				case 1:
+					s.setInfeasibleTrueBool(vOk)
+				case 2:
+					s.addProvenOkLink(vOk, 0)
+					s.addOkLink(vOk, 0)
+				case 3:
+					s.addOkLink(vOk, 0)
+				case 4:
+					s.setTrueNilLinkSet(vOk, bit0)
+				}
+				switch falseKind {
+				case 1:
+					s.setInfeasibleFalseBool(vOk)
+				case 2:
+					s.addProvenFalseOkLink(vOk, 0)
+					s.addFalseOkLink(vOk, 0)
+				}
+				infStates = append(infStates, s)
+			}
+		}
+	}
+	for i, a := range infStates {
+		if !meetFlowState(a, a).equal(a) {
+			t.Fatalf("infeasible-bool meet not idempotent on [%d]: %+v", i, a)
+		}
+		for j, b := range infStates {
+			ab := meetFlowState(a, b)
+			if !ab.equal(meetFlowState(b, a)) {
+				t.Fatalf("infeasible-bool meet not commutative on (%d,%d): %+v vs %+v", i, j, ab, meetFlowState(b, a))
+			}
+			for k, c := range infStates {
+				lhs := meetFlowState(ab, c)
+				rhs := meetFlowState(a, meetFlowState(b, c))
+				if !lhs.equal(rhs) {
+					t.Fatalf("infeasible-bool meet not associative on (%d,%d,%d):\na=%+v\nb=%+v\nc=%+v\nlhs=%+v\nrhs=%+v",
+						i, j, k, a, b, c, lhs, rhs)
+				}
+				if ab.equal(b) {
+					ac := meetFlowState(a, c)
+					bc := meetFlowState(b, c)
+					if !meetFlowState(ac, bc).equal(bc) {
+						t.Fatalf("infeasible-bool meet not monotone on (%d<=%d, c=%d): ac=%+v bc=%+v", i, j, k, ac, bc)
+					}
+				}
+			}
+		}
+	}
+
+	// Exhaustive 2-pointer (p0=0, p1=1) Phase-1a monotonicity with
+	// infeasibleTrueBools / infeasibleFalseBools across compound && / || guards,
+	// bool copy/negation, branching condIdent, and clearKnownNilOnPossibleNonNilWrite.
+	const (
+		p0 pathID = 0
+		p1 pathID = 1
+	)
+	setPtrPhase1a := func(s *flowState, pid pathID, kind int) {
+		switch kind {
+		case 1:
+			s.setProvenNonNil(pid)
+		case 2:
+			s.knownNil.set(pid)
+		}
+	}
+	applyBoolFactsPhase1a := func(out *flowState, dst types.Object, facts boolOutcomeFacts) {
+		delete(out.provenOkLinks, dst)
+		delete(out.provenFalseOkLinks, dst)
+		delete(out.trueNilLinks, dst)
+		delete(out.falseNilLinks, dst)
+		delete(out.infeasibleTrueBools, dst)
+		delete(out.infeasibleFalseBools, dst)
+		if facts.infeasibleTrue {
+			out.setInfeasibleTrueBool(dst)
+		} else {
+			out.setProvenOkLinkSet(dst, facts.okProven)
+			out.setTrueNilLinkSet(dst, facts.trueNil)
+		}
+		if facts.infeasibleFalse {
+			out.setInfeasibleFalseBool(dst)
+		} else {
+			out.setProvenFalseOkLinkSet(dst, facts.falseProven)
+			out.setFalseNilLinkSet(dst, facts.falseNil)
+		}
+	}
+	condNilNeq := func(in flowState, pid pathID) (flowState, flowState) {
+		if !in.reachable {
+			return flowState{}, flowState{}
+		}
+		tS, fS := in.clone(), in.clone()
+		if in.knownNil.has(pid) {
+			tS = flowState{}
+		} else {
+			tS.setProvenNonNil(pid)
+		}
+		if in.isHardProvenNonNil(pid) {
+			fS = flowState{}
+		} else {
+			fS.revokeAndMarkKnownNil(pid)
+		}
+		return tS, fS
+	}
+	condBoolPhase1a := func(in flowState, obj types.Object) (flowState, flowState) {
+		if !in.reachable {
+			return flowState{}, flowState{}
+		}
+		tS, fS := in.clone(), in.clone()
+		if _, inf := in.infeasibleTrueBools[obj]; inf {
+			tS = flowState{}
+		} else {
+			tS.applyNilLinks(tS.trueNilLinks, obj, true, false)
+			tS.promoteOkLink(obj, true)
+		}
+		if _, inf := in.infeasibleFalseBools[obj]; inf {
+			fS = flowState{}
+		} else {
+			fS.applyNilLinks(fS.falseNilLinks, obj, true, false)
+			fS.promoteFalseOkLink(obj, true)
+		}
+		return tS, fS
+	}
+	evalCompoundAnd := func(in flowState) flowState {
+		if !in.reachable {
+			return flowState{}
+		}
+		tA, fA := condNilNeq(in, p0)
+		tB, fB := condNilNeq(tA, p1)
+		fAll := meetFlowState(fA, fB)
+		facts := diffBoolOutcomeFacts(in, tB, fAll, false)
+		out := meetFlowState(tB, fAll)
+		if !out.reachable {
+			return flowState{}
+		}
+		applyBoolFactsPhase1a(&out, vOk2, facts)
+		return out
+	}
+	evalCompoundOrNil := func(in flowState) flowState {
+		if !in.reachable {
+			return flowState{}
+		}
+		fA, tA := condNilNeq(in, p0) // p0 == nil
+		fB, tB := condNilNeq(fA, p1) // p1 == nil
+		tAll := meetFlowState(tA, tB)
+		facts := diffBoolOutcomeFacts(in, tAll, fB, false)
+		out := meetFlowState(tAll, fB)
+		if !out.reachable {
+			return flowState{}
+		}
+		applyBoolFactsPhase1a(&out, vOk2, facts)
+		return out
+	}
+	evalBoolCopy := func(in flowState, negate bool) flowState {
+		if !in.reachable {
+			return flowState{}
+		}
+		tS, fS := condBoolPhase1a(in, vOk)
+		if negate {
+			tS, fS = fS, tS
+		}
+		facts := diffBoolOutcomeFacts(in, tS, fS, false)
+		out := meetFlowState(tS, fS)
+		if !out.reachable {
+			return flowState{}
+		}
+		applyBoolFactsPhase1a(&out, vOk2, facts)
+		return out
+	}
+
+	var bit01 bitSet
+	bit01.set(p0)
+	bit01.set(p1)
+	twoPtrStates := []flowState{{}}
+	for k0 := range 3 {
+		for k1 := range 3 {
+			for bMode := range 9 {
+				s := flowState{reachable: true}
+				setPtrPhase1a(&s, p0, k0)
+				setPtrPhase1a(&s, p1, k1)
+				switch bMode {
+				case 1:
+					s.setInfeasibleTrueBool(vOk)
+				case 2:
+					s.setInfeasibleFalseBool(vOk)
+				case 3:
+					s.setProvenOkLinkSet(vOk, bit0)
+				case 4:
+					s.setProvenOkLinkSet(vOk, bit01)
+				case 5:
+					s.setProvenFalseOkLinkSet(vOk, bit01)
+				case 6:
+					s.setTrueNilLinkSet(vOk, bit0)
+				case 7:
+					s.setFalseNilLinkSet(vOk, bit1)
+				case 8:
+					s.setProvenOkLinkSet(vOk, bit01)
+					s.setFalseNilLinkSet(vOk, bit0)
+				}
+				twoPtrStates = append(twoPtrStates, s)
+			}
+		}
+	}
+	checkMono := func(name string, i, j int, r1, r2 flowState) {
+		if got := meetFlowState(r1, r2); !got.equal(r2) {
+			t.Fatalf("2-ptr Phase-1a %s not monotone on (%d<=%d):\ns1=%+v\ns2=%+v\nr1=%+v\nr2=%+v\nmeet=%+v",
+				name, i, j, twoPtrStates[i], twoPtrStates[j], r1, r2, got)
+		}
+	}
+	checkSemanticMono := func(name string, i, j int, r1, r2 flowState) {
+		if !r1.reachable {
+			return // bottom <= anything
+		}
+		if !r2.reachable {
+			t.Fatalf("2-ptr Phase-1a %s not monotone (r1 reachable while r2 bottom) on (%d<=%d):\ns1=%+v\ns2=%+v\nr1=%+v\nr2=%+v",
+				name, i, j, twoPtrStates[i], twoPtrStates[j], r1, r2)
+		}
+		p1nn, p2nn := r1.provenNonNil(), r2.provenNonNil()
+		diffNN := p2nn.clone()
+		diffNN.andNot(p1nn)
+		diffKN := r2.knownNil.clone()
+		diffKN.andNot(r1.knownNil)
+		if !diffNN.isEmpty() || !diffKN.isEmpty() {
+			t.Fatalf("2-ptr Phase-1a %s lost hard facts on (%d<=%d):\nr1=%+v\nr2=%+v", name, i, j, r1, r2)
+		}
+		checkEff := func(label string, m1, m2 map[types.Object]bitSet, sat1, sat2 bitSet, top1, top2 map[types.Object]struct{}) {
+			for _, key := range []types.Object{vOk, vOk2} {
+				_, t1 := top1[key]
+				_, t2 := top2[key]
+				if t2 && !t1 {
+					t.Fatalf("2-ptr Phase-1a %s lost %s TOP on (%d<=%d):\nr1=%+v\nr2=%+v", name, label, i, j, r1, r2)
+				}
+				if t1 {
+					continue
+				}
+				e1 := m1[key].clone()
+				e1.union(sat1)
+				e2 := m2[key].clone()
+				e2.union(sat2)
+				missing := e2.clone()
+				missing.andNot(e1)
+				if !missing.isEmpty() {
+					t.Fatalf("2-ptr Phase-1a %s lost %s effective links on (%d<=%d):\nr1=%+v\nr2=%+v", name, label, i, j, r1, r2)
+				}
+			}
+		}
+		checkEff("provenOkLinks", r1.provenOkLinks, r2.provenOkLinks, p1nn, p2nn, r1.infeasibleTrueBools, r2.infeasibleTrueBools)
+		checkEff("provenFalseOkLinks", r1.provenFalseOkLinks, r2.provenFalseOkLinks, p1nn, p2nn, r1.infeasibleFalseBools, r2.infeasibleFalseBools)
+		checkEff("trueNilLinks", r1.trueNilLinks, r2.trueNilLinks, r1.knownNil, r2.knownNil, r1.infeasibleTrueBools, r2.infeasibleTrueBools)
+		checkEff("falseNilLinks", r1.falseNilLinks, r2.falseNilLinks, r1.knownNil, r2.knownNil, r1.infeasibleFalseBools, r2.infeasibleFalseBools)
+	}
+	for i, s1 := range twoPtrStates {
+		if !meetFlowState(s1, s1).equal(s1) {
+			t.Fatalf("2-ptr meet not idempotent on [%d]: %+v", i, s1)
+		}
+		for j, s2 := range twoPtrStates {
+			ab := meetFlowState(s1, s2)
+			if !ab.equal(meetFlowState(s2, s1)) {
+				t.Fatalf("2-ptr meet not commutative on (%d,%d)", i, j)
+			}
+			if !ab.equal(s2) {
+				continue
+			}
+			checkMono("compound_and", i, j, evalCompoundAnd(s1), evalCompoundAnd(s2))
+			checkMono("compound_or_nil", i, j, evalCompoundOrNil(s1), evalCompoundOrNil(s2))
+			checkMono("bool_copy", i, j, evalBoolCopy(s1, false), evalBoolCopy(s2, false))
+			checkMono("bool_neg", i, j, evalBoolCopy(s1, true), evalBoolCopy(s2, true))
+			t1, f1 := condBoolPhase1a(s1, vOk)
+			t2, f2 := condBoolPhase1a(s2, vOk)
+			checkSemanticMono("condIdent_true", i, j, t1, t2)
+			checkSemanticMono("condIdent_false", i, j, f1, f2)
+			c1, c2 := s1.clone(), s2.clone()
+			c1.clearKnownNilOnPossibleNonNilWrite(p0)
+			c2.clearKnownNilOnPossibleNonNilWrite(p0)
+			checkMono("clearKnownNil(p0)", i, j, c1, c2)
+		}
+	}
 }
 
 func TestFlowStateFieldExhaustiveness(t *testing.T) {
@@ -1041,21 +1365,23 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 
 	// Explicitly documented non-holder flow/guard/link fields never seeded by seedEnclosingKills.
 	enclosingNonHolderFields := map[string]string{
-		"reachable":          "enclosingKillSummary never seeds reachability",
-		"nonNil":             "enclosingKillSummary never carries non-nil proofs into nested FuncLits",
-		"policyTrusted":      "enclosingKillSummary never carries policy-trusted proofs into nested FuncLits",
-		"postReportNonNil":   "enclosingKillSummary never carries post-report deduplication bits into non-IIFE FuncLits",
-		"knownNil":           "enclosingKillSummary never carries known-nil facts into nested FuncLits",
-		"priorNilCheck":      "nested FuncLits track their own priorNilCheck independently",
-		"maskedPriorCheck":   "nested FuncLits track their own loop-masked priorNilCheck independently",
-		"errLinks":           "enclosingKillSummary never carries errLinks into nested FuncLits",
-		"okLinks":            "enclosingKillSummary never carries okLinks into nested FuncLits",
-		"falseOkLinks":       "enclosingKillSummary never carries falseOkLinks into nested FuncLits",
-		"provenOkLinks":      "enclosingKillSummary never carries provenOkLinks into nested FuncLits",
-		"provenFalseOkLinks": "enclosingKillSummary never carries provenFalseOkLinks into nested FuncLits",
-		"trueNilLinks":       "enclosingKillSummary never carries trueNilLinks into nested FuncLits",
-		"falseNilLinks":      "enclosingKillSummary never carries falseNilLinks into nested FuncLits",
-		"errorsAsRestores":   "enclosingKillSummary never carries errors.As restore links into nested FuncLits",
+		"reachable":            "enclosingKillSummary never seeds reachability",
+		"nonNil":               "enclosingKillSummary never carries non-nil proofs into nested FuncLits",
+		"policyTrusted":        "enclosingKillSummary never carries policy-trusted proofs into nested FuncLits",
+		"postReportNonNil":     "enclosingKillSummary never carries post-report deduplication bits into non-IIFE FuncLits",
+		"knownNil":             "enclosingKillSummary never carries known-nil facts into nested FuncLits",
+		"priorNilCheck":        "nested FuncLits track their own priorNilCheck independently",
+		"maskedPriorCheck":     "nested FuncLits track their own loop-masked priorNilCheck independently",
+		"errLinks":             "enclosingKillSummary never carries errLinks into nested FuncLits",
+		"okLinks":              "enclosingKillSummary never carries okLinks into nested FuncLits",
+		"falseOkLinks":         "enclosingKillSummary never carries falseOkLinks into nested FuncLits",
+		"provenOkLinks":        "enclosingKillSummary never carries provenOkLinks into nested FuncLits",
+		"provenFalseOkLinks":   "enclosingKillSummary never carries provenFalseOkLinks into nested FuncLits",
+		"trueNilLinks":         "enclosingKillSummary never carries trueNilLinks into nested FuncLits",
+		"falseNilLinks":        "enclosingKillSummary never carries falseNilLinks into nested FuncLits",
+		"infeasibleTrueBools":  "enclosingKillSummary never carries infeasibleTrueBools into nested FuncLits",
+		"infeasibleFalseBools": "enclosingKillSummary never carries infeasibleFalseBools into nested FuncLits",
+		"errorsAsRestores":     "enclosingKillSummary never carries errors.As restore links into nested FuncLits",
 	}
 
 	// Use bit >= 64 (overflow hi slice) in clone/equal checks to verify bitSet
@@ -1467,6 +1793,68 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseNilLinks[vOk].has(id) || got.falseNilLinks[vOk].has(0) {
 					t.Fatalf("adoptIIFEExitState falseNilLinks = %+v, want bit %d only", got.falseNilLinks, id)
+				}
+			},
+		},
+		"infeasibleTrueBools": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.setInfeasibleTrueBool(vOk) },
+			mutate: func(s *flowState) {
+				s.setInfeasibleTrueBool(vErr)
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true}
+				a.setInfeasibleTrueBool(vOk)
+				b := flowState{reachable: true, provenOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0, 1)}}
+				m := meetFlowState(a, b)
+				if _, stillInf := m.infeasibleTrueBools[vOk]; stillInf || !m.provenOkLinks[vOk].has(0) || !m.provenOkLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState infeasibleTrueBools TOP = %+v", m)
+				}
+				mBoth := meetFlowState(a, a.clone())
+				if _, stillInf := mBoth.infeasibleTrueBools[vOk]; !stillInf {
+					t.Fatalf("meetFlowState infeasibleTrueBools intersection = %+v, want vOk", mBoth.infeasibleTrueBools)
+				}
+			},
+			setForRemap: func(s *flowState) { s.setInfeasibleTrueBool(vOk) },
+			verifyRemap: func(t *testing.T, got flowState, _ *funcFlow) {
+				if _, ok := got.infeasibleTrueBools[vOk]; !ok {
+					t.Fatalf("remapStateToSub infeasibleTrueBools = %+v, want vOk", got.infeasibleTrueBools)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, _ *funcFlow) {
+				if _, ok := got.infeasibleTrueBools[vOk]; !ok {
+					t.Fatalf("adoptIIFEExitState infeasibleTrueBools = %+v, want vOk", got.infeasibleTrueBools)
+				}
+			},
+		},
+		"infeasibleFalseBools": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.setInfeasibleFalseBool(vOk) },
+			mutate: func(s *flowState) {
+				s.setInfeasibleFalseBool(vErr)
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true}
+				a.setInfeasibleFalseBool(vOk)
+				b := flowState{reachable: true, provenFalseOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0, 1)}}
+				m := meetFlowState(a, b)
+				if _, stillInf := m.infeasibleFalseBools[vOk]; stillInf || !m.provenFalseOkLinks[vOk].has(0) || !m.provenFalseOkLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState infeasibleFalseBools TOP = %+v", m)
+				}
+				mBoth := meetFlowState(a, a.clone())
+				if _, stillInf := mBoth.infeasibleFalseBools[vOk]; !stillInf {
+					t.Fatalf("meetFlowState infeasibleFalseBools intersection = %+v, want vOk", mBoth.infeasibleFalseBools)
+				}
+			},
+			setForRemap: func(s *flowState) { s.setInfeasibleFalseBool(vOk) },
+			verifyRemap: func(t *testing.T, got flowState, _ *funcFlow) {
+				if _, ok := got.infeasibleFalseBools[vOk]; !ok {
+					t.Fatalf("remapStateToSub infeasibleFalseBools = %+v, want vOk", got.infeasibleFalseBools)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, _ *funcFlow) {
+				if _, ok := got.infeasibleFalseBools[vOk]; !ok {
+					t.Fatalf("adoptIIFEExitState infeasibleFalseBools = %+v, want vOk", got.infeasibleFalseBools)
 				}
 			},
 		},

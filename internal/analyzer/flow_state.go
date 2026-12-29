@@ -432,21 +432,23 @@ func (r errorsAsRestore) hardProjection() errorsAsRestore {
 // flowState is the forward must-non-nil abstract state at a CFG program point.
 // Unreachable states (reachable == false) represent lattice bottom.
 type flowState struct {
-	reachable          bool
-	nonNil             bitSet
-	policyTrusted      bitSet
-	postReportNonNil   bitSet
-	knownNil           bitSet
-	priorNilCheck      bitSet
-	maskedPriorCheck   bitSet
-	errLinks           map[types.Object]bitSet
-	okLinks            map[types.Object]bitSet
-	falseOkLinks       map[types.Object]bitSet
-	provenOkLinks      map[types.Object]bitSet
-	provenFalseOkLinks map[types.Object]bitSet
-	trueNilLinks       map[types.Object]bitSet
-	falseNilLinks      map[types.Object]bitSet
-	errorsAsRestores   map[types.Object]errorsAsRestore
+	reachable            bool
+	nonNil               bitSet
+	policyTrusted        bitSet
+	postReportNonNil     bitSet
+	knownNil             bitSet
+	priorNilCheck        bitSet
+	maskedPriorCheck     bitSet
+	errLinks             map[types.Object]bitSet
+	okLinks              map[types.Object]bitSet
+	falseOkLinks         map[types.Object]bitSet
+	provenOkLinks        map[types.Object]bitSet
+	provenFalseOkLinks   map[types.Object]bitSet
+	trueNilLinks         map[types.Object]bitSet
+	falseNilLinks        map[types.Object]bitSet
+	infeasibleTrueBools  map[types.Object]struct{}
+	infeasibleFalseBools map[types.Object]struct{}
+	errorsAsRestores     map[types.Object]errorsAsRestore
 	holderState
 }
 
@@ -732,22 +734,24 @@ func (s flowState) clone() flowState {
 		return flowState{}
 	}
 	return flowState{
-		reachable:          true,
-		nonNil:             s.nonNil.clone(),
-		policyTrusted:      s.policyTrusted.clone(),
-		postReportNonNil:   s.postReportNonNil.clone(),
-		knownNil:           s.knownNil.clone(),
-		priorNilCheck:      s.priorNilCheck.clone(),
-		maskedPriorCheck:   s.maskedPriorCheck.clone(),
-		errLinks:           cloneLinkMap(s.errLinks),
-		okLinks:            cloneLinkMap(s.okLinks),
-		falseOkLinks:       cloneLinkMap(s.falseOkLinks),
-		provenOkLinks:      cloneLinkMap(s.provenOkLinks),
-		provenFalseOkLinks: cloneLinkMap(s.provenFalseOkLinks),
-		trueNilLinks:       cloneLinkMap(s.trueNilLinks),
-		falseNilLinks:      cloneLinkMap(s.falseNilLinks),
-		errorsAsRestores:   cloneErrorsAsRestores(s.errorsAsRestores),
-		holderState:        s.holderState.clone(),
+		reachable:            true,
+		nonNil:               s.nonNil.clone(),
+		policyTrusted:        s.policyTrusted.clone(),
+		postReportNonNil:     s.postReportNonNil.clone(),
+		knownNil:             s.knownNil.clone(),
+		priorNilCheck:        s.priorNilCheck.clone(),
+		maskedPriorCheck:     s.maskedPriorCheck.clone(),
+		errLinks:             cloneLinkMap(s.errLinks),
+		okLinks:              cloneLinkMap(s.okLinks),
+		falseOkLinks:         cloneLinkMap(s.falseOkLinks),
+		provenOkLinks:        cloneLinkMap(s.provenOkLinks),
+		provenFalseOkLinks:   cloneLinkMap(s.provenFalseOkLinks),
+		trueNilLinks:         cloneLinkMap(s.trueNilLinks),
+		falseNilLinks:        cloneLinkMap(s.falseNilLinks),
+		infeasibleTrueBools:  cloneObjSet(s.infeasibleTrueBools),
+		infeasibleFalseBools: cloneObjSet(s.infeasibleFalseBools),
+		errorsAsRestores:     cloneErrorsAsRestores(s.errorsAsRestores),
+		holderState:          s.holderState.clone(),
 	}
 }
 
@@ -771,6 +775,8 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.provenFalseOkLinks, other.provenFalseOkLinks) &&
 		linkMapsEqual(s.trueNilLinks, other.trueNilLinks) &&
 		linkMapsEqual(s.falseNilLinks, other.falseNilLinks) &&
+		objSetsEqual(s.infeasibleTrueBools, other.infeasibleTrueBools) &&
+		objSetsEqual(s.infeasibleFalseBools, other.infeasibleFalseBools) &&
 		errorsAsRestoresEqual(s.errorsAsRestores, other.errorsAsRestores) &&
 		s.holderState.equal(other.holderState)
 }
@@ -808,15 +814,17 @@ func (s flowState) hardProjection() flowState {
 		return flowState{}
 	}
 	return flowState{
-		reachable:          true,
-		nonNil:             s.provenNonNil(),
-		knownNil:           s.knownNil.clone(),
-		provenOkLinks:      cloneLinkMap(s.provenOkLinks),
-		provenFalseOkLinks: cloneLinkMap(s.provenFalseOkLinks),
-		trueNilLinks:       cloneLinkMap(s.trueNilLinks),
-		falseNilLinks:      cloneLinkMap(s.falseNilLinks),
-		errorsAsRestores:   hardProjectErrorsAsRestores(s.errorsAsRestores),
-		holderState:        s.holderState.clone(),
+		reachable:            true,
+		nonNil:               s.provenNonNil(),
+		knownNil:             s.knownNil.clone(),
+		provenOkLinks:        cloneLinkMap(s.provenOkLinks),
+		provenFalseOkLinks:   cloneLinkMap(s.provenFalseOkLinks),
+		trueNilLinks:         cloneLinkMap(s.trueNilLinks),
+		falseNilLinks:        cloneLinkMap(s.falseNilLinks),
+		infeasibleTrueBools:  cloneObjSet(s.infeasibleTrueBools),
+		infeasibleFalseBools: cloneObjSet(s.infeasibleFalseBools),
+		errorsAsRestores:     hardProjectErrorsAsRestores(s.errorsAsRestores),
+		holderState:          s.holderState.clone(),
 	}
 }
 
@@ -844,6 +852,14 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.provenFalseOkLinks = cloneLinkMap(frozen1a.provenFalseOkLinks)
 	s.trueNilLinks = cloneLinkMap(frozen1a.trueNilLinks)
 	s.falseNilLinks = cloneLinkMap(frozen1a.falseNilLinks)
+	s.infeasibleTrueBools = cloneObjSet(frozen1a.infeasibleTrueBools)
+	s.infeasibleFalseBools = cloneObjSet(frozen1a.infeasibleFalseBools)
+	for obj := range s.infeasibleTrueBools {
+		delete(s.okLinks, obj)
+	}
+	for obj := range s.infeasibleFalseBools {
+		delete(s.falseOkLinks, obj)
+	}
 	clampErrorsAsRestores(&s.errorsAsRestores, frozen1a.errorsAsRestores)
 	s.holderState = frozen1a.holderState.clone()
 }
@@ -1003,6 +1019,7 @@ func demoteProvenLinks(proven, trusted *map[types.Object]bitSet, targets bitSet)
 func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool, hardOnly bool) {
 	if len(s.provenOkLinks) == 0 && len(s.provenFalseOkLinks) == 0 &&
 		len(s.trueNilLinks) == 0 && len(s.falseNilLinks) == 0 &&
+		len(s.infeasibleTrueBools) == 0 && len(s.infeasibleFalseBools) == 0 &&
 		len(s.errorsAsRestores) == 0 {
 		return
 	}
@@ -1021,6 +1038,8 @@ func (s *flowState) demoteEscapedBoolLinkKeys(escapedBools map[types.Object]bool
 		}
 		delete(s.trueNilLinks, obj)
 		delete(s.falseNilLinks, obj)
+		delete(s.infeasibleTrueBools, obj)
+		delete(s.infeasibleFalseBools, obj)
 		if r, ok := s.errorsAsRestores[obj]; ok {
 			if hardOnly {
 				delete(s.errorsAsRestores, obj)
@@ -1175,6 +1194,32 @@ func (s *flowState) setTrueNilLinkSet(okObj types.Object, bs bitSet) {
 
 func (s *flowState) setFalseNilLinkSet(okObj types.Object, bs bitSet) {
 	setBitSetInMap(&s.falseNilLinks, okObj, bs)
+}
+
+func (s *flowState) setInfeasibleTrueBool(okObj types.Object) {
+	if okObj == nil {
+		return
+	}
+	if s.infeasibleTrueBools == nil {
+		s.infeasibleTrueBools = make(map[types.Object]struct{})
+	}
+	s.infeasibleTrueBools[okObj] = struct{}{}
+	delete(s.okLinks, okObj)
+	delete(s.provenOkLinks, okObj)
+	delete(s.trueNilLinks, okObj)
+}
+
+func (s *flowState) setInfeasibleFalseBool(okObj types.Object) {
+	if okObj == nil {
+		return
+	}
+	if s.infeasibleFalseBools == nil {
+		s.infeasibleFalseBools = make(map[types.Object]struct{})
+	}
+	s.infeasibleFalseBools[okObj] = struct{}{}
+	delete(s.falseOkLinks, okObj)
+	delete(s.provenFalseOkLinks, okObj)
+	delete(s.falseNilLinks, okObj)
 }
 
 func (s *flowState) setErrorsAsRestore(okObj types.Object, r errorsAsRestore) {
@@ -1413,22 +1458,24 @@ func meetFlowState(a, b flowState) flowState {
 	maskedPrior := a.maskedPriorCheck.clone()
 	maskedPrior.union(b.maskedPriorCheck)
 	return flowState{
-		reachable:          true,
-		nonNil:             nn,
-		policyTrusted:      pt,
-		postReportNonNil:   pr,
-		knownNil:           kn,
-		priorNilCheck:      prior,
-		maskedPriorCheck:   maskedPrior,
-		errLinks:           meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven),
-		okLinks:            meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven),
-		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, aProven, bProven),
-		provenOkLinks:      meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven),
-		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven),
-		trueNilLinks:       meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil),
-		falseNilLinks:      meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil),
-		errorsAsRestores:   meetErrorsAsRestores(a.errorsAsRestores, b.errorsAsRestores),
-		holderState:        a.union(b.holderState),
+		reachable:            true,
+		nonNil:               nn,
+		policyTrusted:        pt,
+		postReportNonNil:     pr,
+		knownNil:             kn,
+		priorNilCheck:        prior,
+		maskedPriorCheck:     maskedPrior,
+		errLinks:             meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven, nil, nil),
+		okLinks:              meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
+		falseOkLinks:         meetLinkMaps(a.falseOkLinks, b.falseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
+		provenOkLinks:        meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
+		provenFalseOkLinks:   meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
+		trueNilLinks:         meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, a.infeasibleTrueBools, b.infeasibleTrueBools),
+		falseNilLinks:        meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil, a.infeasibleFalseBools, b.infeasibleFalseBools),
+		infeasibleTrueBools:  intersectObjSets(a.infeasibleTrueBools, b.infeasibleTrueBools),
+		infeasibleFalseBools: intersectObjSets(a.infeasibleFalseBools, b.infeasibleFalseBools),
+		errorsAsRestores:     meetErrorsAsRestores(a.errorsAsRestores, b.errorsAsRestores),
+		holderState:          a.union(b.holderState),
 	}
 }
 
@@ -1648,29 +1695,119 @@ func linkMapsEqual[K comparable](a, b map[K]bitSet) bool {
 	return true
 }
 
+func cloneObjSet(m map[types.Object]struct{}) map[types.Object]struct{} {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[types.Object]struct{}, len(m))
+	for k := range m {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+func objSetsEqual(a, b map[types.Object]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func intersectObjSets(a, b map[types.Object]struct{}) map[types.Object]struct{} {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	var out map[types.Object]struct{}
+	for k := range a {
+		if _, ok := b[k]; ok {
+			if out == nil {
+				out = make(map[types.Object]struct{})
+			}
+			out[k] = struct{}{}
+		}
+	}
+	return out
+}
+
+func remapObjSet(src map[types.Object]struct{}, skipKeys map[types.Object]bool) map[types.Object]struct{} {
+	if len(src) == 0 {
+		return nil
+	}
+	var out map[types.Object]struct{}
+	for k := range src {
+		if skipKeys[k] {
+			continue
+		}
+		if out == nil {
+			out = make(map[types.Object]struct{})
+		}
+		out[k] = struct{}{}
+	}
+	return out
+}
+
 // meetLinkMaps joins two companion-link maps per [R-JOIN]:
-// ((a[k] ∪ aSat) ∩ (b[k] ∪ bSat)) ∩ (a[k] ∪ b[k]) with zero subtraction.
-func meetLinkMaps(a, b map[types.Object]bitSet, aSat, bSat bitSet) map[types.Object]bitSet {
-	if len(a) == 0 && len(b) == 0 {
+//   - if k is infeasible on both sides (aTop[k] && bTop[k]), the joined
+//     infeasible-bool set already carries TOP so no redundant link bits are stored;
+//   - if k is infeasible on side a only (aTop[k]), side a acts as TOP so the
+//     joined link set is b[k] ∪ (bSat \ aSat), keeping meet associative and
+//     monotone when side b satisfies links unconditionally via bSat;
+//   - symmetrically if k is infeasible on side b only (bTop[k]), the joined
+//     link set is a[k] ∪ (aSat \ bSat);
+//   - otherwise ((a[k] ∪ aSat) ∩ (b[k] ∪ bSat)) ∩ (a[k] ∪ b[k]) with zero subtraction.
+func meetLinkMaps(
+	a, b map[types.Object]bitSet,
+	aSat, bSat bitSet,
+	aTop, bTop map[types.Object]struct{},
+) map[types.Object]bitSet {
+	if len(a) == 0 && len(b) == 0 && len(aTop) == 0 && len(bTop) == 0 {
 		return nil
 	}
 	var out map[types.Object]bitSet
-	mergeKey := func(k types.Object, vA, vB bitSet) {
-		effA := vA.clone()
-		effA.union(aSat)
-		effB := vB.clone()
-		effB.union(bSat)
-		effA.intersect(effB)
-		anyLink := vA.clone()
-		anyLink.union(vB)
-		effA.intersect(anyLink)
-		if effA.isEmpty() {
+	setOut := func(k types.Object, bs bitSet) {
+		if bs.isEmpty() {
 			return
 		}
 		if out == nil {
 			out = make(map[types.Object]bitSet)
 		}
-		out[k] = effA
+		out[k] = bs
+	}
+	mergeKey := func(k types.Object, vA, vB bitSet) {
+		_, aIsTop := aTop[k]
+		_, bIsTop := bTop[k]
+		switch {
+		case aIsTop && bIsTop:
+			return
+		case aIsTop:
+			eff := bSat.clone()
+			eff.andNot(aSat)
+			eff.union(vB)
+			setOut(k, eff)
+		case bIsTop:
+			eff := aSat.clone()
+			eff.andNot(bSat)
+			eff.union(vA)
+			setOut(k, eff)
+		default:
+			effA := vA.clone()
+			effA.union(aSat)
+			effB := vB.clone()
+			effB.union(bSat)
+			effA.intersect(effB)
+			anyLink := vA.clone()
+			anyLink.union(vB)
+			effA.intersect(anyLink)
+			setOut(k, effA)
+		}
 	}
 	for k, vA := range a {
 		mergeKey(k, vA, b[k])
@@ -1678,6 +1815,22 @@ func meetLinkMaps(a, b map[types.Object]bitSet, aSat, bSat bitSet) map[types.Obj
 	for k, vB := range b {
 		if _, seen := a[k]; !seen {
 			mergeKey(k, bitSet{}, vB)
+		}
+	}
+	for k := range aTop {
+		if _, seenA := a[k]; !seenA {
+			if _, seenB := b[k]; !seenB {
+				mergeKey(k, bitSet{}, bitSet{})
+			}
+		}
+	}
+	for k := range bTop {
+		if _, seenA := a[k]; !seenA {
+			if _, seenB := b[k]; !seenB {
+				if _, seenTopA := aTop[k]; !seenTopA {
+					mergeKey(k, bitSet{}, bitSet{})
+				}
+			}
 		}
 	}
 	return out

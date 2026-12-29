@@ -952,11 +952,15 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 	s.knownNil.set(3)
 	s.priorNilCheck.set(0)
 	s.maskedPriorCheck.set(1)
+	vInfT := types.NewVar(token.NoPos, nil, "infT", types.Typ[types.Bool])
+	vInfF := types.NewVar(token.NoPos, nil, "infF", types.Typ[types.Bool])
 	s.addErrLink(vErr, 4)
 	s.addOkLink(vOk, 4)
 	s.addFalseOkLink(vOk, 4)
 	s.addProvenOkLink(vOk, 5)
 	s.addProvenFalseOkLink(vOk, 6)
+	s.setInfeasibleTrueBool(vInfT)
+	s.setInfeasibleFalseBool(vInfF)
 
 	if !s.isHardProvenNonNil(0) || s.isHardProvenNonNil(1) || s.isHardProvenNonNil(2) {
 		t.Fatalf("isHardProvenNonNil mismatch: %+v", s)
@@ -969,6 +973,12 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 		len(hp.falseOkLinks) != 0 || !hp.provenOkLinks[vOk].has(5) || !hp.provenFalseOkLinks[vOk].has(6) {
 		t.Fatalf("unexpected hardProjection: %+v", hp)
 	}
+	if _, ok := hp.infeasibleTrueBools[vInfT]; !ok {
+		t.Fatalf("hardProjection dropped infeasibleTrueBools: %+v", hp.infeasibleTrueBools)
+	}
+	if _, ok := hp.infeasibleFalseBools[vInfF]; !ok {
+		t.Fatalf("hardProjection dropped infeasibleFalseBools: %+v", hp.infeasibleFalseBools)
+	}
 
 	// clampToPhase1a with unreachable frozen1a yields bottom.
 	clampedBottom := s.clone()
@@ -977,17 +987,28 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 		t.Fatalf("clampToPhase1a(bottom) must yield unreachable: %+v", clampedBottom)
 	}
 
-	// clampToPhase1a demotes non-frozen nonNil to policyTrusted and pins knownNil.
+	// clampToPhase1a demotes non-frozen nonNil to policyTrusted, pins knownNil,
+	// pins infeasible bool sets, and clears redundant soft ok/falseOk links.
 	frozen := flowState{reachable: true}
 	frozen.setProvenNonNil(0)
 	frozen.knownNil.set(1)
+	frozen.setInfeasibleTrueBool(vInfT)
+	frozen.setInfeasibleFalseBool(vInfF)
 	clamped := s.clone()
 	clamped.setProvenNonNil(7) // not in frozen -> demoted to policyTrusted
+	clamped.addOkLink(vInfT, 7)
+	clamped.addFalseOkLink(vInfF, 7)
 	clamped.clampToPhase1a(frozen)
 	if !clamped.isHardProvenNonNil(0) || clamped.nonNil.has(1) || !clamped.knownNil.has(1) ||
 		!clamped.nonNil.has(7) || !clamped.policyTrusted.has(7) ||
 		!clamped.errLinks[vErr].has(4) || !clamped.okLinks[vOk].has(4) || !clamped.falseOkLinks[vOk].has(4) {
 		t.Fatalf("unexpected clampToPhase1a result: %+v", clamped)
+	}
+	if _, ok := clamped.infeasibleTrueBools[vInfT]; !ok || len(clamped.okLinks[vInfT].hi) != 0 || clamped.okLinks[vInfT].lo != 0 {
+		t.Fatalf("clampToPhase1a failed to pin infeasibleTrueBools / clear soft okLinks: %+v", clamped)
+	}
+	if _, ok := clamped.infeasibleFalseBools[vInfF]; !ok || len(clamped.falseOkLinks[vInfF].hi) != 0 || clamped.falseOkLinks[vInfF].lo != 0 {
+		t.Fatalf("clampToPhase1a failed to pin infeasibleFalseBools / clear soft falseOkLinks: %+v", clamped)
 	}
 
 	// demoteOnErrorsAs clears hardProvenNonNil in hardOnly mode and demotes to policyTrusted in Phase 1b.
@@ -1008,13 +1029,16 @@ func TestStratifiedHelpersAndEvalCtxInvariants(t *testing.T) {
 		t.Fatalf("demoteOnErrorsAs(hardOnly=false) failed: %+v", eaSoft)
 	}
 
-	// demoteEscapedBoolLinkKeys in hardOnly mode deletes proven links without adding soft links.
+	// demoteEscapedBoolLinkKeys in hardOnly mode deletes proven links and infeasible bools without adding soft links.
 	eb := flowState{reachable: true}
 	eb.addProvenOkLink(vOk, 0)
 	eb.addProvenFalseOkLink(vOk, 1)
+	eb.setInfeasibleTrueBool(vInfT)
+	eb.setInfeasibleFalseBool(vInfF)
 	eb.setErrorsAsRestore(vOk, errorsAsRestore{target: 0, hardProvenNonNil: true, knownNil: true})
-	eb.demoteEscapedBoolLinkKeys(map[types.Object]bool{vOk: true}, true)
-	if len(eb.provenOkLinks) != 0 || len(eb.provenFalseOkLinks) != 0 || len(eb.okLinks) != 0 || len(eb.falseOkLinks) != 0 || len(eb.errorsAsRestores) != 0 {
+	eb.demoteEscapedBoolLinkKeys(map[types.Object]bool{vOk: true, vInfT: true, vInfF: true}, true)
+	if len(eb.provenOkLinks) != 0 || len(eb.provenFalseOkLinks) != 0 || len(eb.okLinks) != 0 || len(eb.falseOkLinks) != 0 ||
+		len(eb.infeasibleTrueBools) != 0 || len(eb.infeasibleFalseBools) != 0 || len(eb.errorsAsRestores) != 0 {
 		t.Fatalf("demoteEscapedBoolLinkKeys(hardOnly=true) failed: %+v", eb)
 	}
 
@@ -2175,21 +2199,41 @@ func hardSourceCopyPreservesVacuousNilLinkAfterOriginalMutation() {
 	_ = q.X
 }
 
-// Positive controls: mutating the sole linked pointer kills its vacuous link
-// so the branch is NOT spuriously pruned or promoted.
-func positiveControlsMutationKillsVacuousLinks() {
+// Unescaped infeasible bools stay infeasible across pointer reassignments (the
+// stored bool value itself did not change), while reassigning or escaping the
+// bool itself clears/skips infeasibleTrueBools so the branch is NOT pruned.
+func positiveControlsInfeasibleBoolLifetime(flag bool) {
+	// Mutating the pointer does NOT change the already-evaluated unescaped bool:
+	// missing and ok are still guaranteed false at runtime -> dead branches pruned (0 diags).
 	p := &S{}
 	missing := p == nil
 	p = lookup()
 	if missing {
-		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		_ = p.X
 	}
 
 	var q *S
 	ok := q != nil
 	q = lookup()
 	if ok {
-		_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+		_ = q.X
+	}
+
+	// Reassigning the bool itself clears infeasibleTrueBools -> NG004.
+	p2 := &S{}
+	missing2 := p2 == nil
+	p2 = lookup()
+	missing2 = flag
+	if missing2 {
+		_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	}
+
+	var q2 *S
+	ok2 := q2 != nil
+	q2 = lookup()
+	ok2 = flag
+	if ok2 {
+		_ = q2.X // want "pointer \"q2\" has a nil check that may not cover this use"
 	}
 }
 `,
@@ -2206,7 +2250,7 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		in.setProvenNonNil(p0)
 		in.knownNil.set(p1)
 
-		// Case 1: t reachable, f unreachable -> normal t\in diffs + vacuous false links from t (unescaped only).
+		// Case 1: t reachable, f unreachable -> normal t\in diffs + infeasibleFalse TOP (unescaped only).
 		tOnly := in.clone()
 		tOnly.setProvenNonNil(p2)
 		fUnreach := flowState{}
@@ -2214,44 +2258,47 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		if !factsT.okProven.has(p2) || !factsT.okNonNil.has(p2) {
 			t.Fatalf("t-only normal diff missing p2: %+v", factsT)
 		}
-		if !factsT.falseProven.has(p1) || !factsT.falseNonNil.has(p1) {
-			t.Fatalf("t-only vacuous falseProven/falseNonNil missing knownNil p1: %+v", factsT)
+		if !factsT.infeasibleFalse || factsT.infeasibleTrue {
+			t.Fatalf("t-only unescaped must set infeasibleFalse only: %+v", factsT)
 		}
-		if !factsT.falseNil.has(p0) || !factsT.falseNil.has(p2) {
-			t.Fatalf("t-only vacuous falseNil missing provenNonNil {p0,p2}: %+v", factsT)
+		if !factsT.falseProven.isEmpty() || !factsT.falseNonNil.isEmpty() || !factsT.falseNil.isEmpty() {
+			t.Fatalf("t-only unescaped must leave false links empty under TOP representation: %+v", factsT)
 		}
 		factsTEsc := diffBoolOutcomeFacts(in, tOnly, fUnreach, true)
 		if !factsTEsc.okProven.has(p2) || !factsTEsc.okNonNil.has(p2) {
 			t.Fatalf("t-only escaped normal diff missing p2: %+v", factsTEsc)
 		}
-		if !factsTEsc.falseProven.isEmpty() || !factsTEsc.falseNonNil.isEmpty() || !factsTEsc.falseNil.isEmpty() {
-			t.Fatalf("t-only escaped must skip vacuous false links: %+v", factsTEsc)
+		if factsTEsc.infeasibleFalse || factsTEsc.infeasibleTrue ||
+			!factsTEsc.falseProven.isEmpty() || !factsTEsc.falseNonNil.isEmpty() || !factsTEsc.falseNil.isEmpty() {
+			t.Fatalf("t-only escaped must skip infeasibleFalse and false links: %+v", factsTEsc)
 		}
 
-		// Case 2: t unreachable, f reachable -> normal f\in diffs + vacuous true links from f (unescaped only).
+		// Case 2: t unreachable, f reachable -> normal f\in diffs + infeasibleTrue TOP (unescaped only).
 		fOnly := in.clone()
 		fOnly.knownNil.set(p2)
 		factsF := diffBoolOutcomeFacts(in, flowState{}, fOnly, false)
 		if !factsF.falseNil.has(p2) {
 			t.Fatalf("f-only normal diff missing p2: %+v", factsF)
 		}
-		if !factsF.okProven.has(p1) || !factsF.okProven.has(p2) || !factsF.okNonNil.has(p1) || !factsF.okNonNil.has(p2) {
-			t.Fatalf("f-only vacuous okProven/okNonNil missing knownNil {p1,p2}: %+v", factsF)
+		if !factsF.infeasibleTrue || factsF.infeasibleFalse {
+			t.Fatalf("f-only unescaped must set infeasibleTrue only: %+v", factsF)
 		}
-		if !factsF.trueNil.has(p0) {
-			t.Fatalf("f-only vacuous trueNil missing provenNonNil p0: %+v", factsF)
+		if !factsF.okProven.isEmpty() || !factsF.okNonNil.isEmpty() || !factsF.trueNil.isEmpty() {
+			t.Fatalf("f-only unescaped must leave true links empty under TOP representation: %+v", factsF)
 		}
 		factsFEsc := diffBoolOutcomeFacts(in, flowState{}, fOnly, true)
 		if !factsFEsc.falseNil.has(p2) {
 			t.Fatalf("f-only escaped normal diff missing p2: %+v", factsFEsc)
 		}
-		if !factsFEsc.okProven.isEmpty() || !factsFEsc.okNonNil.isEmpty() || !factsFEsc.trueNil.isEmpty() {
-			t.Fatalf("f-only escaped must skip vacuous true links: %+v", factsFEsc)
+		if factsFEsc.infeasibleTrue || factsFEsc.infeasibleFalse ||
+			!factsFEsc.okProven.isEmpty() || !factsFEsc.okNonNil.isEmpty() || !factsFEsc.trueNil.isEmpty() {
+			t.Fatalf("f-only escaped must skip infeasibleTrue and true links: %+v", factsFEsc)
 		}
 
 		// Case 3: both unreachable -> empty facts, no panic.
 		factsBothUnreach := diffBoolOutcomeFacts(in, flowState{}, flowState{}, false)
-		if !factsBothUnreach.okNonNil.isEmpty() || !factsBothUnreach.okProven.isEmpty() ||
+		if factsBothUnreach.infeasibleTrue || factsBothUnreach.infeasibleFalse ||
+			!factsBothUnreach.okNonNil.isEmpty() || !factsBothUnreach.okProven.isEmpty() ||
 			!factsBothUnreach.falseNonNil.isEmpty() || !factsBothUnreach.falseProven.isEmpty() ||
 			!factsBothUnreach.trueNil.isEmpty() || !factsBothUnreach.falseNil.isEmpty() {
 			t.Fatalf("both-unreachable facts should be empty, got %+v", factsBothUnreach)
@@ -2265,10 +2312,18 @@ func TestDiffBoolOutcomeFactsAndPrescanSkipStructFields(t *testing.T) {
 		strongIn.setProvenNonNil(p0)
 		strongFacts := diffBoolOutcomeFacts(strongIn, flowState{}, strongIn.clone(), false)
 		strongOut := strongIn.clone()
-		strongOut.setProvenOkLinkSet(bObj, strongFacts.okProven)
-		strongOut.setProvenFalseOkLinkSet(bObj, strongFacts.falseProven)
-		strongOut.setTrueNilLinkSet(bObj, strongFacts.trueNil)
-		strongOut.setFalseNilLinkSet(bObj, strongFacts.falseNil)
+		if strongFacts.infeasibleTrue {
+			strongOut.setInfeasibleTrueBool(bObj)
+		} else {
+			strongOut.setProvenOkLinkSet(bObj, strongFacts.okProven)
+			strongOut.setTrueNilLinkSet(bObj, strongFacts.trueNil)
+		}
+		if strongFacts.infeasibleFalse {
+			strongOut.setInfeasibleFalseBool(bObj)
+		} else {
+			strongOut.setProvenFalseOkLinkSet(bObj, strongFacts.falseProven)
+			strongOut.setFalseNilLinkSet(bObj, strongFacts.falseNil)
+		}
 
 		weakIn := flowState{reachable: true}
 		weakT := flowState{reachable: true}
@@ -3425,4 +3480,396 @@ func item3IIFECompanionForwarding(other *S) {
 `,
 	}
 	runFlowPackageBothModes(t, files, "review11")
+}
+
+func TestFlowReview12FixesAndDeterminism(t *testing.T) {
+	files := map[string]string{
+		"github.com/stretchr/testify/assert/assert.go": `package assert
+type TestingT interface{ Errorf(string, ...any) }
+func True(_ TestingT, _ bool, _ ...any) bool { return true }
+`,
+		"review12/review12.go": `package review12
+
+import (
+	"log"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+type S struct{ X int }
+
+var (
+	pkgLoaded bool
+	pkgReady  bool
+)
+
+func open() (*S, error) { return &S{}, nil }
+func lookup() *S        { return nil }
+func next() *S          { return nil }
+func sideEffect() int   { return 1 }
+func opaque()           {}
+func mutateBool(_ *bool) {}
+
+// Item 1: mergePolicyStrippedSoftFacts unions (never overwrites!) policy-trusted
+// pointer-equality bool differentials with stripped soft differentials.
+
+func item1SoftBoolUnionDirectAndPhased(p, p2, p3, p4, p5, p6 *S) {
+	res, err := open()
+	if err != nil {
+		return
+	}
+	ok := p == res
+	if ok {
+		_ = p.X
+	}
+	if !ok {
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+
+	// Negated equality (!=) preserves falseNonNil transfer.
+	neq := p2 != res
+	if !neq {
+		_ = p2.X
+	}
+	if neq {
+		_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	}
+
+	// Phased sibling-call variant (evalAssignOperandsPhased -> evalBoolAssignRHS).
+	okPhased, _ := p3 == res, sideEffect()
+	if okPhased {
+		_ = p3.X
+	}
+
+	// Phased sequenced-equality variant (evalAssignOperandsPhased -> condEq + mergePolicyStrippedSoftFacts).
+	okSeqEq, _ := (p4 == res) == (true && true), sideEffect()
+	if okSeqEq {
+		_ = p4.X
+	}
+
+	// Phased negated equality variant.
+	neqPhased, _ := (p5 != res) == (true || false), sideEffect()
+	if !neqPhased {
+		_ = p5.X
+	}
+
+	// Policy-trusted transfer via ok := p6 == res stays PolicyTrusted (explicit nil check revokes it -> NG004).
+	okRev := p6 == res
+	if okRev {
+		if p6 == nil {
+			_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+		}
+	}
+
+	// Stripped soft differential still preserves monotone err == nil link for already-trusted res.
+	res2, err2 := open()
+	if err2 != nil {
+		return
+	}
+	errOk := err2 == nil
+	if errOk {
+		_ = res2.X
+	}
+}
+
+// Item 2: infeasibleTrueBools / infeasibleFalseBools TOP representation for
+// unescaped bools preserves multi-pointer compound && / || guards across loops,
+// bool copy/negation, and IIFEs while keeping escaped bools sound.
+
+func item2CompoundAndLoopWithDiamond(p, other *S, cond func() bool, c bool) {
+	var q *S
+	for cond() {
+		ok := p != nil && q != nil
+		if c {
+			log.Print()
+		}
+		if ok {
+			if p == nil {
+				_ = other.X
+			}
+			if q == nil {
+				_ = other.X
+			}
+		}
+		q = lookup()
+	}
+}
+
+func item2CompoundAndLoopWithoutDiamond(p, other *S, cond func() bool) {
+	var q *S
+	for cond() {
+		ok := p != nil && q != nil
+		if ok {
+			if p == nil {
+				_ = other.X
+			}
+			if q == nil {
+				_ = other.X
+			}
+		}
+		q = lookup()
+	}
+}
+
+func item2CompoundOrLoopWithDiamond(q, other *S, cond func() bool, c bool) {
+	var p *S
+	for cond() {
+		bad := p == nil || q == nil
+		if c {
+			log.Print()
+		}
+		if !bad {
+			if p == nil {
+				_ = other.X
+			}
+			if q == nil {
+				_ = other.X
+			}
+		}
+		p = lookup()
+	}
+}
+
+func item2CompoundOrLoopWithoutDiamond(q, other *S, cond func() bool) {
+	var p *S
+	for cond() {
+		bad := p == nil || q == nil
+		if !bad {
+			if p == nil {
+				_ = other.X
+			}
+			if q == nil {
+				_ = other.X
+			}
+		}
+		p = lookup()
+	}
+}
+
+func item2BoolCopyNegationAndIIFEForwarding(p, other *S, cond func() bool, c bool) {
+	// Bool copy and negation preserve/swap infeasibleTrueBools <-> infeasibleFalseBools across loop joins.
+	var q *S
+	for cond() {
+		ok := p != nil && q != nil
+		okCopy := ok
+		notOk := !ok
+		if c {
+			log.Print()
+		}
+		if okCopy {
+			if p == nil {
+				_ = other.X
+			}
+		}
+		if !notOk {
+			if p == nil {
+				_ = other.X
+			}
+		}
+		q = lookup()
+	}
+
+	// Direct synchronous IIFE copies infeasibleTrueBools/infeasibleFalseBools (and swaps on !ok).
+	alwaysFalse := false
+	alwaysTrue := true
+	func(k1, k2, k3, k4 bool) {
+		if k1 {
+			_ = other.X
+		}
+		if !k2 {
+			_ = other.X
+		}
+		if !k3 {
+			_ = other.X
+		}
+		if k4 {
+			_ = other.X
+		}
+	}(alwaysFalse, !alwaysFalse, alwaysTrue, !alwaysTrue)
+
+	// Deferred IIFE strictly strips infeasible bool forwarding on parameters -> NG001.
+	var outD *S
+	deferFlag := false
+	func() {
+		defer func(k bool) {
+			if k {
+				outD = p
+			}
+		}(deferFlag)
+		outD = &S{}
+	}()
+	_ = outD.X // want "pointer \"outD\" is used in this function but never nil-checked"
+}
+
+func item2EscapedBoolNegativeControls(t *testing.T, p1, p2, p3, p4, p5, p6, p7 *S, cond bool) {
+	// Closure-written escaped bool: loaded = false; load(); must NOT prune if loaded.
+	loaded := false
+	load := func() { loaded = true }
+	load()
+	if loaded {
+		_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	}
+
+	// Address-taken escaped bool: must NOT prune if addrFlag.
+	addrFlag := false
+	mutateBool(&addrFlag)
+	if addrFlag {
+		_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	}
+
+	// Package-global escaped bools (both false and true): must NOT prune.
+	pkgLoaded = false
+	opaque()
+	if pkgLoaded {
+		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	}
+	pkgReady = true
+	opaque()
+	if !pkgReady {
+		_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	}
+
+	// Escaped outer bool written inside direct synchronous IIFE must remain escaped on exit.
+	iifeEsc := false
+	flip := func() { iifeEsc = true }
+	func() { iifeEsc = false }()
+	flip()
+	if iifeEsc {
+		_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+	}
+
+	// Unsequenced parallel assignment mutating infeasible bool must NOT prune.
+	bPar := false
+	okPar, _ := bPar, func() int { bPar = true; return 0 }()
+	if okPar {
+		_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+	}
+
+	// Testify post-arg mutating unsequenced infeasible bool must NOT prune.
+	bTestify := false
+	if assert.True(t, bTestify, func() string { bTestify = true; return "" }()) {
+		_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+	}
+
+	// Unchecked zero-value pointer + unrelated bool join must stay NG001 (not NG004).
+	var zeroQ *S
+	found := false
+	if cond {
+		found = true
+	}
+	if found {
+		_ = zeroQ.X // want "pointer \"zeroQ\" is used in this function but never nil-checked"
+	}
+}
+
+// Item 3: collectBlockWrittenVars includes outer captured variables directly
+// written inside direct synchronous IIFEs (matching inline parity) while keeping
+// stored, go, and defer closures excluded.
+
+func item3SyncIIFELoopMaskTwinSyncIIFE(n1 *S) {
+	// Twin 3a: direct synchronous IIFE writing n1 -> NG001 (matching inline).
+	for {
+		_ = n1.X // want "pointer \"n1\" is used in this function but never nil-checked"
+		func() { n1 = next() }()
+		if n1 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskTwinInline(n2 *S) {
+	// Twin 3b: inline parity -> NG001.
+	for {
+		_ = n2.X // want "pointer \"n2\" is used in this function but never nil-checked"
+		n2 = next()
+		if n2 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskTwinNestedIIFE(n3 *S) {
+	// Twin 3c: nested direct synchronous IIFE writing n3 -> NG001.
+	for {
+		_ = n3.X // want "pointer \"n3\" is used in this function but never nil-checked"
+		func() {
+			func() { n3 = next() }()
+		}()
+		if n3 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskTwinRangeIIFE(n4 *S, items []*S) {
+	// Twin 3d: range write to outer n4 inside direct synchronous IIFE -> NG001.
+	for {
+		_ = n4.X // want "pointer \"n4\" is used in this function but never nil-checked"
+		func() {
+			for _, n4 = range items {
+			}
+		}()
+		if n4 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskNegStoredClosure(n5 *S) {
+	// Negative control 3e: stored closure writing n5 stays excluded -> NG004.
+	update := func() { n5 = next() }
+	for {
+		_ = n5.X // want "pointer \"n5\" has a nil check that may not cover this use"
+		update()
+		if n5 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskNegGoClosure(n6 *S) {
+	// Negative control 3f: goroutine closure (and go inside sync IIFE) writing n6 stays excluded -> NG004.
+	for {
+		_ = n6.X // want "pointer \"n6\" has a nil check that may not cover this use"
+		go func() { n6 = next() }()
+		func() {
+			go func() { n6 = next() }()
+		}()
+		if n6 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskNegDeferClosure(n7 *S) {
+	// Negative control 3g: deferred closure (and defer inside sync IIFE) writing n7 stays excluded -> NG004.
+	for {
+		_ = n7.X // want "pointer \"n7\" has a nil check that may not cover this use"
+		defer func() { n7 = next() }()
+		func() {
+			defer func() { n7 = next() }()
+		}()
+		if n7 == nil {
+			return
+		}
+	}
+}
+
+func item3SyncIIFELoopMaskNegShadowedLocal(n8 *S) {
+	// Negative control 3h: shadowed local n8 inside sync IIFE does not mask outer n8 -> NG004.
+	for {
+		_ = n8.X // want "pointer \"n8\" has a nil check that may not cover this use"
+		func() {
+			n8 := next()
+			_ = n8
+		}()
+		if n8 == nil {
+			return
+		}
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review12")
 }

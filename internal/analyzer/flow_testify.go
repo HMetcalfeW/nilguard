@@ -249,6 +249,18 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 			}
 		}
 	}
+	if (!whenTrue.reachable || !whenFalse.reachable) && len(postMut) > 0 && targetArg != nil && !f.exprHasSequencedOp(targetArg) {
+		for obj := range f.collectReferencedVars(targetArg) {
+			if !postMut[obj] {
+				continue
+			}
+			_, wasInfTrue := preCond.infeasibleTrueBools[obj]
+			_, wasInfFalse := preCond.infeasibleFalseBools[obj]
+			if wasInfTrue || wasInfFalse {
+				return postTarget, postTarget.clone()
+			}
+		}
+	}
 	postHasCallOrRecv := f.anyExprHasCallOrRecv(postArgs)
 	hardOnly := ec != nil && ec.hardOnly
 	suppressPrior := ec != nil && ec.suppressPriorNilCheck
