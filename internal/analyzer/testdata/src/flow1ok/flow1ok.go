@@ -1638,15 +1638,11 @@ func errLinkNilCheckMonotonicitySafe(cond bool) {
 
 func keepPtrAddr(_ **S) {}
 
-func policyTrustedErrBranchMergedWithErrLinkSafe(c bool) error {
+func hardProvenBranchMergedWithErrLinkSafe(c bool) error {
 	var res *S
 	var err error
 	if c {
-		r, e := open()
-		if e != nil {
-			return e
-		}
-		res = r
+		res = &S{}
 	} else {
 		res, err = open2()
 	}

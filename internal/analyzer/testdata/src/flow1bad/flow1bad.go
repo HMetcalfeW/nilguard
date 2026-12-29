@@ -1727,3 +1727,24 @@ func policyTrustedDerefWithCallStillRevokedOnNilCheck() {
 	}
 	_ = res2.X // want "pointer \"res2\" has a nil check that may not cover this use"
 }
+
+// Per [R-JOIN], policyTrusted on one branch does NOT vacuously satisfy an
+// errLink on the other branch (only hardProvenNonNil vacuously satisfies links).
+func policyTrustedErrBranchMergedWithErrLink(c bool) error {
+	var res *S
+	var err error
+	if c {
+		r, e := open()
+		if e != nil {
+			return e
+		}
+		res = r
+	} else {
+		res, err = open()
+	}
+	if err != nil {
+		return err
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	return nil
+}

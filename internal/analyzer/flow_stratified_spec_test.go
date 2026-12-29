@@ -321,7 +321,7 @@ func f117LoopControlsAndHTTPClientDo(xs []int) {
 }
 
 // Finding #3: applyNilCompare contradiction pruning & postReportNonNil non-pruning.
-func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, p6, p7, other1, other2, other3 *S) {
+func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, p6, p7, p7b, other1, other2, other3 *S) {
 	// Contradictory p == nil after dominating guard is pruned (lookup unreachable).
 	if p1 == nil {
 		return
@@ -380,15 +380,21 @@ func nilComparePruningAndPostReportSeparation(t *testing.T, p1, p2, p3, p4, p5, 
 	}
 	_ = p6.Y // want "pointer \"p6\" has a nil check that may not cover this use"
 
-	// Joining postReportNonNil with hardProvenNonNil keeps post-report deduplication
-	// without promoting to hardProvenNonNil (so subsequent if == nil is still reachable).
+	// Per [R-EMIT], postReportNonNil joins by strict must-intersection (inA ∩ inB):
+	// merging postReportNonNil with hardProvenNonNil drops postReportNonNil (p7.Y reports),
+	// while merging two branches that both hold postReportNonNil keeps deduplication (p7b.X is 0).
 	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
-	if p1 != nil {
-		if cond() {
-			p7 = p1
-		}
-		_ = p7.Y
+	if cond() {
+		p7 = &S{}
 	}
+	_ = p7.Y // want "pointer \"p7\" is used in this function but never nil-checked"
+
+	if cond() {
+		_ = p7b.X // want "pointer \"p7b\" is used in this function but never nil-checked"
+	} else {
+		_ = p7b.Y // want "pointer \"p7b\" is used in this function but never nil-checked"
+	}
+	_ = p7b.X
 
 	// policyTrusted MUST NOT prune res == nil (even after an earlier covered deref).
 	res1, err1 := open()
@@ -2493,4 +2499,273 @@ func useManyFields(s *Big, p *Elem) {
 			t.Fatalf("expected >=20 struct field idents checked, got %d", checkedFieldIdents)
 		}
 	})
+}
+
+func TestPR12OpusReview4Fixes(t *testing.T) {
+	files := map[string]string{
+		"review10/review10.go": `package review10
+
+import "log"
+
+type T struct {
+	X int
+	Y int
+}
+
+func open() (*T, error) { return &T{}, nil }
+func lookup() *T        { return nil }
+
+// --- Fix #1 (HIGH): Result-bearing return assigns named results before defers run ---
+
+func namedReturnNilOverridesNonNil(o *T, c bool) {
+	if o == nil {
+		return
+	}
+	func() (r *T) {
+		defer func() {
+			if r == nil {
+				o = nil
+			}
+		}()
+		r = &T{}
+		if c {
+			return nil
+		}
+		return r
+	}()
+	_ = o.X // want "pointer \"o\" has a nil check that may not cover this use"
+}
+
+func namedReturnNonNilOverridesZeroKnownNil(o *T) {
+	if o == nil {
+		return
+	}
+	func() (r *T) {
+		defer func() {
+			if r != nil {
+				o = nil
+			}
+		}()
+		return &T{}
+	}()
+	_ = o.X // want "pointer \"o\" has a nil check that may not cover this use"
+}
+
+func namedReturnMultiValueCallOverridesNonNil(o *T) {
+	if o == nil {
+		return
+	}
+	func() (r *T, err error) {
+		defer func() {
+			if r == nil {
+				o = nil
+			}
+		}()
+		r = &T{}
+		return open()
+	}()
+	_ = o.X // want "pointer \"o\" has a nil check that may not cover this use"
+}
+
+func namedReturnMultiValueCallTransfersErrLink(o *T) {
+	if o == nil {
+		return
+	}
+	func() (r *T, err error) {
+		defer func() {
+			if err == nil {
+				o = r
+			}
+		}()
+		return open()
+	}()
+	_ = o.X
+}
+
+func namedReturnBareAndBlankControls(o1, o2, o3 *T) {
+	// Bare return preserves r = &T{} (hardProvenNonNil) -> defer branch r == nil is dead -> 0.
+	if o1 == nil {
+		return
+	}
+	func() (r *T) {
+		defer func() {
+			if r == nil {
+				o1 = nil
+			}
+		}()
+		r = &T{}
+		return
+	}()
+	_ = o1.X
+
+	// Bare return preserves zero-initialized r (knownNil) -> defer branch r != nil is dead -> 0.
+	if o2 == nil {
+		return
+	}
+	func() (r *T) {
+		defer func() {
+			if r != nil {
+				o2 = nil
+			}
+		}()
+		return
+	}()
+	_ = o2.X
+
+	// Blank named results handle both 1-to-1 and multi-value returns cleanly.
+	if o3 == nil {
+		return
+	}
+	func() (_ *T, err error) {
+		return open()
+	}()
+	func() (r *T, _ error) {
+		defer func() {
+			if r == nil {
+				o3 = nil
+			}
+		}()
+		r = &T{}
+		return open()
+	}()
+	_ = o3.X // want "pointer \"o3\" has a nil check that may not cover this use"
+}
+
+// --- Fix #2 (MEDIUM): Deferred IIFE params do NOT inherit registration-time links ---
+
+func deferParamOkReassignedAfterDefer() {
+	out := &T{}
+	func() {
+		res := lookup()
+		ok := res != nil
+		defer func(x *T) {
+			if ok {
+				out = x
+			}
+		}(res)
+		ok = true
+	}()
+	_ = out.X // want "pointer \"out\" is used in this function but never nil-checked"
+}
+
+func deferParamErrReassignedAfterDefer() {
+	out := &T{}
+	func() {
+		res, err := open()
+		defer func(x *T) {
+			if err == nil {
+				out = x
+			}
+		}(res)
+		err = nil
+	}()
+	_ = out.X // want "pointer \"out\" is used in this function but never nil-checked"
+}
+
+func deferParamValueFactPreservedAndSyncIIFEKeepsLinks() {
+	// Positive control: registration-time hardProvenNonNil value fact IS preserved on deferred param.
+	var out1 *T
+	func() {
+		p := &T{}
+		defer func(x *T) {
+			out1 = x
+		}(p)
+		p = nil
+	}()
+	_ = out1.X
+
+	// Positive control: deferred param hardProvenNonNil prunes impossible x == nil inside defer.
+	out2 := &T{}
+	func() {
+		p := &T{}
+		defer func(x *T) {
+			if x == nil {
+				out2 = nil
+			}
+		}(p)
+		p = nil
+	}()
+	_ = out2.X
+
+	// Positive control: non-deferred synchronous IIFE STILL copies companion ok/err links.
+	res1 := lookup()
+	ok1 := res1 != nil
+	func(x *T) {
+		if ok1 {
+			_ = x.X
+		}
+	}(res1)
+
+	res2, err2 := open()
+	func(x *T) {
+		if err2 == nil {
+			_ = x.X
+		}
+	}(res2)
+}
+
+// --- Fix #3 (MEDIUM): [R-JOIN] positive link join with frozen hardProvenNonNil & zero subtraction ---
+
+func errLinkKeptAcrossHardProvenBranchAndNilCheck(c bool) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	if c {
+		res = &T{}
+	}
+	if res == nil {
+		log.Print()
+	}
+	if err != nil {
+		return err
+	}
+	_ = res.X
+	return nil
+}
+
+func errLinkKeptAcrossLoopAndNilCheck(c bool, d func() bool) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	if c {
+		log.Print()
+	}
+	for d() {
+		if res == nil {
+			log.Print()
+		}
+		if err != nil {
+			return err
+		}
+		_ = res.X
+		res, err = open()
+	}
+	return nil
+}
+
+func errLinkKeptAcrossHardProvenBranchAndLoop(c bool, d func() bool) error {
+	res, err := open()
+	if err != nil {
+		return err
+	}
+	if c {
+		res = &T{}
+	}
+	for d() {
+		if res == nil {
+			log.Print()
+		}
+		if err != nil {
+			return err
+		}
+		_ = res.X
+		res, err = open()
+	}
+	return nil
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "review10")
 }

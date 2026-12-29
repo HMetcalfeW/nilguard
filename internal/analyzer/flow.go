@@ -28,6 +28,7 @@ type funcFlow struct {
 	starKeys  *starWriteTable
 
 	// Prescan AST indexes and control-flow parent metadata.
+	funcType                       *ast.FuncType
 	hasTrackedUse                  bool
 	hasPtrCompare                  bool
 	isFuncLit                      bool
@@ -336,6 +337,7 @@ func checkFuncWithCache(
 			ft = funcLit.Type
 		}
 	}
+	f.funcType = ft
 
 	if enclosing != nil {
 		for _, obj := range enclosing.addrTakenObjs {
@@ -1174,6 +1176,12 @@ func (f *funcFlow) transferNode(n ast.Node, in flowState, ec *evalCtx) flowState
 		return f.transferExprStmt(s, in, ec)
 	case *ast.ReturnStmt:
 		out := in.clone()
+		if len(s.Results) > 0 {
+			if lhs := namedResultExprs(f.funcType); len(lhs) > 0 {
+				f.transferAssignValues(lhs, s.Results, &out, ec)
+				return out
+			}
+		}
 		f.evalUnsequencedExprs(s.Results, &out, ec, nil)
 		return out
 	case *ast.SendStmt:
@@ -1322,6 +1330,22 @@ func (f *funcFlow) transferAssign(s *ast.AssignStmt, in flowState, ec *evalCtx) 
 
 	f.transferAssignValues(s.Lhs, s.Rhs, &out, ec)
 	return out
+}
+
+func namedResultExprs(ft *ast.FuncType) []ast.Expr {
+	if ft == nil || ft.Results == nil {
+		return nil
+	}
+	var lhs []ast.Expr
+	for _, field := range ft.Results.List {
+		if len(field.Names) == 0 {
+			return nil
+		}
+		for _, name := range field.Names {
+			lhs = append(lhs, name)
+		}
+	}
+	return lhs
 }
 
 func (f *funcFlow) transferValueSpec(spec *ast.ValueSpec, in flowState, ec *evalCtx) flowState {
@@ -2174,7 +2198,7 @@ func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowSta
 			argState.policyTrusted.andNot(argMask.nonNil)
 			argState.postReportNonNil.andNot(argMask.postReportNonNil)
 			argState.knownNil.andNot(argMask.knownNil)
-			if f.applyDirectIIFEWithArgState(call, lit, state, argState, ec, recorded) {
+			if f.applyDirectIIFEWithArgState(call, lit, state, argState, false, ec, recorded) {
 				return
 			}
 		}

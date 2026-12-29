@@ -61,6 +61,7 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	})
 
 	sub := f.newChildFuncFlow()
+	sub.funcType = lit.Type
 	sub.suppressAllNoLint = f.suppressAllNoLint ||
 		(!f.cfg.DisableNoLint && f.pass != nil && f.noLint != nil && f.noLint.hasFunc(f.pass.Fset, lit))
 	for _, obj := range f.addrTakenObjs {
@@ -304,10 +305,10 @@ func computeIIFEDeferPlan(entry *iifeCacheEntry, inStates []flowState, hardOnly 
 }
 
 func (f *funcFlow) applyDirectIIFE(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, ec *evalCtx, recorded map[types.Object]bool) bool {
-	return f.applyDirectIIFEWithArgState(call, lit, state, *state, ec, recorded)
+	return f.applyDirectIIFEWithArgState(call, lit, state, *state, false, ec, recorded)
 }
 
-func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, argState flowState, ec *evalCtx, recorded map[types.Object]bool) bool {
+func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.FuncLit, state *flowState, argState flowState, isDefer bool, ec *evalCtx, recorded map[types.Object]bool) bool {
 	entry := f.getIIFEEntry(lit)
 	if entry == nil || entry.g == nil || len(entry.rpo) == 0 {
 		return false
@@ -322,7 +323,7 @@ func (f *funcFlow) applyDirectIIFEWithArgState(call *ast.CallExpr, lit *ast.Func
 	if hardOnly {
 		subEntry = subEntry.hardProjection()
 	}
-	f.bindIIFEParams(call, lit, argState, sub, &subEntry, hardOnly)
+	f.bindIIFEParams(call, lit, argState, sub, &subEntry, hardOnly, isDefer)
 	sub.seedNamedResultKnownNil(lit.Type, &subEntry)
 
 	var inStates []flowState
@@ -655,7 +656,7 @@ func (f *funcFlow) applyIIFEDefers(
 					recordedMut:            ec.recordedMut,
 					onIIFEUnrecoveredPanic: ec.onIIFEUnrecoveredPanic,
 				}
-				if f.applyDirectIIFEWithArgState(dc, lit, exit, argState, deferRunEC, recorded) {
+				if f.applyDirectIIFEWithArgState(dc, lit, exit, argState, true, deferRunEC, recorded) {
 					continue
 				}
 			}
@@ -1428,7 +1429,7 @@ func (f *funcFlow) isRecoverablePanicBlock(blk *cfg.Block) bool {
 	return ok && isRecoverablePanicCall(f.info, call)
 }
 
-func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerState flowState, sub *funcFlow, subEntry *flowState, hardOnly bool) {
+func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerState flowState, sub *funcFlow, subEntry *flowState, hardOnly, isDefer bool) {
 	if lit.Type == nil || lit.Type.Params == nil || len(call.Args) == 0 {
 		return
 	}
@@ -1535,22 +1536,6 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 						} else if outerState.knownNil.has(srcPID) {
 							subEntry.knownNil.set(paramPID)
 						}
-						copyLinkFromOuter := func(src map[types.Object]bitSet, dst *map[types.Object]bitSet) {
-							for keyObj, bs := range src {
-								if !paramSet[keyObj] && bs.has(srcPID) {
-									if *dst == nil {
-										*dst = make(map[types.Object]bitSet)
-									}
-									cur := (*dst)[keyObj]
-									cur.set(paramPID)
-									(*dst)[keyObj] = cur
-								}
-							}
-						}
-						copyLinkFromOuter(outerState.provenOkLinks, &subEntry.provenOkLinks)
-						copyLinkFromOuter(outerState.provenFalseOkLinks, &subEntry.provenFalseOkLinks)
-						copyLinkFromOuter(outerState.trueNilLinks, &subEntry.trueNilLinks)
-						copyLinkFromOuter(outerState.falseNilLinks, &subEntry.falseNilLinks)
 						if !hardOnly {
 							if outerState.postReportNonNil.has(srcPID) {
 								subEntry.postReportNonNil.set(paramPID)
@@ -1558,9 +1543,32 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 							if outerState.priorNilCheck.has(srcPID) {
 								subEntry.priorNilCheck.set(paramPID)
 							}
-							copyLinkFromOuter(outerState.errLinks, &subEntry.errLinks)
-							copyLinkFromOuter(outerState.okLinks, &subEntry.okLinks)
-							copyLinkFromOuter(outerState.falseOkLinks, &subEntry.falseOkLinks)
+						}
+						// Deferred call parameters bind registration-time values, not
+						// registration-time companion links, because companion variables
+						// (ok, err, etc.) may be reassigned before the defer executes.
+						if !isDefer {
+							copyLinkFromOuter := func(src map[types.Object]bitSet, dst *map[types.Object]bitSet) {
+								for keyObj, bs := range src {
+									if !paramSet[keyObj] && bs.has(srcPID) {
+										if *dst == nil {
+											*dst = make(map[types.Object]bitSet)
+										}
+										cur := (*dst)[keyObj]
+										cur.set(paramPID)
+										(*dst)[keyObj] = cur
+									}
+								}
+							}
+							copyLinkFromOuter(outerState.provenOkLinks, &subEntry.provenOkLinks)
+							copyLinkFromOuter(outerState.provenFalseOkLinks, &subEntry.provenFalseOkLinks)
+							copyLinkFromOuter(outerState.trueNilLinks, &subEntry.trueNilLinks)
+							copyLinkFromOuter(outerState.falseNilLinks, &subEntry.falseNilLinks)
+							if !hardOnly {
+								copyLinkFromOuter(outerState.errLinks, &subEntry.errLinks)
+								copyLinkFromOuter(outerState.okLinks, &subEntry.okLinks)
+								copyLinkFromOuter(outerState.falseOkLinks, &subEntry.falseOkLinks)
+							}
 						}
 					}
 				}

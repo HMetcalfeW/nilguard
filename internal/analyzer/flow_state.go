@@ -884,6 +884,13 @@ func (s *flowState) revokePolicyTrusted(pid pathID) {
 // and fall-through merges drop nonNil unless a later err/ok guard
 // re-establishes it.
 func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
+	if !s.reachable {
+		return
+	}
+	if s.isHardProvenNonNil(pid) {
+		*s = flowState{}
+		return
+	}
 	if s.policyTrusted.has(pid) {
 		s.nonNil.clear(pid)
 		s.policyTrusted.clear(pid)
@@ -1053,8 +1060,9 @@ func (s *flowState) clearKnownNilOnPossibleNonNilWrite(pid pathID) {
 
 // promoteErrLink, promoteOkLink, and promoteFalseOkLink resolve companion
 // links in Phase 1b over frozen Phase 1a knownNil/hardProvenNonNil facts.
-// Because knownNil is frozen from Phase 1a before Phase 1b runs and links join
-// via plain meetLinkMaps intersection per [R-JOIN], subtracting knownNil is
+// Because knownNil and hardProvenNonNil are frozen from Phase 1a before Phase
+// 1b runs and non-nil links join via positive [R-JOIN] vacuous satisfaction
+// over hardProvenNonNil with zero subtraction, subtracting knownNil is
 // strictly monotone in Phase 1b while preserving idiomatic diamond joins such
 // as `if res != nil { defer res.Close() }; if err != nil`.
 func (s *flowState) promoteErrLink(obj types.Object) {
@@ -1375,24 +1383,14 @@ func meetFlowState(a, b flowState) flowState {
 	pt := a.policyTrusted.clone()
 	pt.union(b.policyTrusted)
 	pt.intersect(nn)
-	// postReportNonNil joins by must-intersection over covered paths (a path
-	// holding nonNil vacuously satisfies post-report deduplication on the
-	// other branch without ever promoting postReportNonNil into nonNil):
-	// pr_out = (a.nn ∪ a.pr) ∩ (b.nn ∪ b.pr) ∩ (a.pr ∪ b.pr).
+	// Per [R-EMIT], postReportNonNil joins by strict must-intersection across
+	// reachable incoming edges without vacuous satisfaction from nonNil.
 	pr := a.postReportNonNil.clone()
-	pr.union(a.nonNil)
-	covB := b.postReportNonNil.clone()
-	covB.union(b.nonNil)
-	pr.intersect(covB)
-	anyPR := a.postReportNonNil.clone()
-	anyPR.union(b.postReportNonNil)
-	pr.intersect(anyPR)
+	pr.intersect(b.postReportNonNil)
 	kn := a.knownNil.clone()
 	kn.intersect(b.knownNil)
 	aProven := a.provenNonNil()
 	bProven := b.provenNonNil()
-	outProven := nn.clone()
-	outProven.andNot(pt)
 	prior := a.priorNilCheck.clone()
 	prior.union(b.priorNilCheck)
 	maskedPrior := a.maskedPriorCheck.clone()
@@ -1405,13 +1403,13 @@ func meetFlowState(a, b flowState) flowState {
 		knownNil:           kn,
 		priorNilCheck:      prior,
 		maskedPriorCheck:   maskedPrior,
-		errLinks:           meetLinkMaps(a.errLinks, b.errLinks, a.nonNil, b.nonNil, nn),
-		okLinks:            meetLinkMaps(a.okLinks, b.okLinks, a.nonNil, b.nonNil, nn),
-		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, a.nonNil, b.nonNil, nn),
-		provenOkLinks:      meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven, outProven),
-		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, outProven),
-		trueNilLinks:       meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, kn),
-		falseNilLinks:      meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil, kn),
+		errLinks:           meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven),
+		okLinks:            meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven),
+		falseOkLinks:       meetLinkMaps(a.falseOkLinks, b.falseOkLinks, aProven, bProven),
+		provenOkLinks:      meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven),
+		provenFalseOkLinks: meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven),
+		trueNilLinks:       meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil),
+		falseNilLinks:      meetLinkMaps(a.falseNilLinks, b.falseNilLinks, a.knownNil, b.knownNil),
 		errorsAsRestores:   meetErrorsAsRestores(a.errorsAsRestores, b.errorsAsRestores),
 		holderState:        a.union(b.holderState),
 	}
@@ -1633,21 +1631,22 @@ func linkMapsEqual[K comparable](a, b map[K]bitSet) bool {
 	return true
 }
 
-func meetLinkMaps(a, b map[types.Object]bitSet, aNonNil, bNonNil, outNonNil bitSet) map[types.Object]bitSet {
+// meetLinkMaps joins two companion-link maps per [R-JOIN]:
+// ((a[k] ∪ aSat) ∩ (b[k] ∪ bSat)) ∩ (a[k] ∪ b[k]) with zero subtraction.
+func meetLinkMaps(a, b map[types.Object]bitSet, aSat, bSat bitSet) map[types.Object]bitSet {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
 	}
 	var out map[types.Object]bitSet
 	mergeKey := func(k types.Object, vA, vB bitSet) {
-		both := vA.clone()
-		both.intersect(vB)
 		effA := vA.clone()
-		effA.union(aNonNil)
+		effA.union(aSat)
 		effB := vB.clone()
-		effB.union(bNonNil)
+		effB.union(bSat)
 		effA.intersect(effB)
-		effA.andNot(outNonNil)
-		effA.union(both)
+		anyLink := vA.clone()
+		anyLink.union(vB)
+		effA.intersect(anyLink)
 		if effA.isEmpty() {
 			return
 		}
@@ -1810,7 +1809,7 @@ func meetErrorsAsRestores(a, b map[types.Object]errorsAsRestore) map[types.Objec
 		bNN := rB.hardProvenNonNil || rB.policyTrusted
 		pt := aNN && bNN && !hard
 		kn := rA.knownNil && rB.knownNil
-		pr := (rA.postReportNonNil || aNN) && (rB.postReportNonNil || bNN) && (rA.postReportNonNil || rB.postReportNonNil)
+		pr := rA.postReportNonNil && rB.postReportNonNil
 		prior := rA.priorNilCheck || rB.priorNilCheck
 		m := errorsAsRestore{
 			target:           rA.target,

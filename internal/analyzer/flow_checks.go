@@ -215,6 +215,7 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 	for i := range trees {
 		f.prescanFuncLitTree(&trees[i])
 	}
+	f.internNamedResultVars()
 	f.buildPkgAndAddrTakenKnownNilTargets()
 }
 
@@ -313,6 +314,23 @@ func (f *funcFlow) markSyncIIFELit(lit *ast.FuncLit) {
 		f.syncIIFELits = make(map[*ast.FuncLit]bool)
 	}
 	f.syncIIFELits[lit] = true
+}
+
+func (f *funcFlow) internNamedResultVars() {
+	if f.funcType == nil || f.funcType.Results == nil || f.info == nil {
+		return
+	}
+	for _, field := range f.funcType.Results.List {
+		for _, name := range field.Names {
+			if name == nil || name.Name == "_" || f.isCgoSynthetic(name) {
+				continue
+			}
+			obj := f.info.Defs[name]
+			if obj != nil && isPointerType(obj.Type()) {
+				f.paths.internVar(obj)
+			}
+		}
+	}
 }
 
 func (f *funcFlow) seedNamedResultKnownNil(ft *ast.FuncType, state *flowState) {

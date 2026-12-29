@@ -1665,7 +1665,8 @@ func resetPP(_ **S)              {}
 
 var globalPP **S
 
-// PolicyTrusted from one err-checked branch merged with err-linked branch -> 0 diags in BOTH modes.
+// Per [R-JOIN], policyTrusted on one branch does NOT vacuously satisfy an
+// errLink on the other branch -> NG001 in both modes; hardProvenNonNil DOES -> 0.
 func policyTrustedAndErrLinkJoinBothModes(c bool) error {
 	var res *S
 	var err error
@@ -1675,6 +1676,21 @@ func policyTrustedAndErrLinkJoinBothModes(c bool) error {
 			return e
 		}
 		res = r
+	} else {
+		res, err = openB()
+	}
+	if err != nil {
+		return err
+	}
+	_ = res.X // want "pointer \"res\" is used in this function but never nil-checked"
+	return nil
+}
+
+func hardProvenAndErrLinkJoinBothModes(c bool) error {
+	var res *S
+	var err error
+	if c {
+		res = &S{}
 	} else {
 		res, err = openB()
 	}
@@ -2102,7 +2118,10 @@ func iifeLIFODefers(cond, bad bool) {
 	}
 	runFlowPackageBothModes(t, files, "addrholders")
 
-	// default mode -> 0 diagnostics, strict mode -> NG001 on v.X.
+	// Per [R-JOIN], map-ok policyTrusted does NOT vacuously satisfy an errLink
+	// across a merge (both modes report cacheOrFetch), whereas resolving the
+	// error inside the !ok branch leaves policyTrusted on both branches
+	// (default mode -> 0, strict mode -> NG001).
 	mapOkJoinDefault := map[string]string{
 		"mapokdef/mapokdef.go": `package mapokdef
 
@@ -2118,6 +2137,19 @@ func cacheOrFetch(cache map[string]*S, k string) error {
 	}
 	if err != nil {
 		return err
+	}
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	return nil
+}
+
+func cacheOrFetchResolvedInBranch(cache map[string]*S, k string) error {
+	v, ok := cache[k]
+	if !ok {
+		var err error
+		v, err = fetch(k)
+		if err != nil {
+			return err
+		}
 	}
 	_ = v.X
 	return nil
@@ -2139,6 +2171,19 @@ func cacheOrFetch(cache map[string]*S, k string) error {
 	}
 	if err != nil {
 		return err
+	}
+	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	return nil
+}
+
+func cacheOrFetchResolvedInBranch(cache map[string]*S, k string) error {
+	v, ok := cache[k]
+	if !ok {
+		var err error
+		v, err = fetch(k)
+		if err != nil {
+			return err
+		}
 	}
 	_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
 	return nil

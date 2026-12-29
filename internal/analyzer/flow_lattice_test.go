@@ -549,11 +549,13 @@ func TestFlowStateLattice(t *testing.T) {
 		t.Fatalf("revokeAndMarkKnownNil not monotone between Unknown and PolicyTrusted: %+v vs %+v", monoUnk, monoMerged)
 	}
 
-	// Verify PolicyTrusted vacuously satisfies errLinks/okLinks/falseOkLinks on
-	// meet while NEVER promoting provenOkLinks/provenFalseOkLinks, and verify
-	// idempotence, commutativity, and associativity across all single-bit link states.
+	// Per [R-JOIN], ONLY hardProvenNonNil vacuously satisfies non-nil-concluding
+	// links (PolicyTrusted NEVER vacuously satisfies any link map), and outNonNil
+	// / outKnownNil are NEVER subtracted from joined links.
 	ptOnly := flowState{reachable: true}
 	ptOnly.setPolicyTrustedNonNil(0)
+	hardOnlyState := flowState{reachable: true}
+	hardOnlyState.setProvenNonNil(0)
 	linkOnly := flowState{reachable: true}
 	linkOnly.addErrLink(vErr, 0)
 	linkOnly.addOkLink(vOk, 0)
@@ -564,20 +566,60 @@ func TestFlowStateLattice(t *testing.T) {
 	if ptLinkMeet.nonNil.has(0) || ptLinkMeet.policyTrusted.has(0) {
 		t.Fatalf("meet(PolicyTrusted, linkOnly) should drop nonNil: %+v", ptLinkMeet)
 	}
-	if !ptLinkMeet.errLinks[vErr].has(0) || !ptLinkMeet.okLinks[vOk].has(0) || !ptLinkMeet.falseOkLinks[vOk].has(0) {
-		t.Fatalf("meet(PolicyTrusted, linkOnly) dropped policy links: %+v", ptLinkMeet)
-	}
-	if ptLinkMeet.provenOkLinks[vOk].has(0) || ptLinkMeet.provenFalseOkLinks[vOk].has(0) {
-		t.Fatalf("meet(PolicyTrusted, linkOnly) must not promote proven ok links: %+v", ptLinkMeet)
+	if len(ptLinkMeet.errLinks) != 0 || len(ptLinkMeet.okLinks) != 0 || len(ptLinkMeet.falseOkLinks) != 0 ||
+		len(ptLinkMeet.provenOkLinks) != 0 || len(ptLinkMeet.provenFalseOkLinks) != 0 {
+		t.Fatalf("meet(PolicyTrusted, linkOnly) must NOT vacuously satisfy links: %+v", ptLinkMeet)
 	}
 	if !ptLinkMeet.equal(meetFlowState(linkOnly, ptOnly)) {
 		t.Fatalf("meet(PolicyTrusted, linkOnly) not commutative")
 	}
 
-	// Exhaustive semilattice laws (idempotence, commutativity, associativity)
-	// and promote monotonicity across all valid 1-bit (nonNil, policyTrusted, postReportNonNil, knownNil, errLink) states.
-	var states []flowState
-	for kind := range 3 { // 0=Unknown, 1=PolicyTrusted, 2=Proven
+	hardLinkMeet := meetFlowState(hardOnlyState, linkOnly)
+	if hardLinkMeet.nonNil.has(0) ||
+		!hardLinkMeet.errLinks[vErr].has(0) || !hardLinkMeet.okLinks[vOk].has(0) || !hardLinkMeet.falseOkLinks[vOk].has(0) ||
+		!hardLinkMeet.provenOkLinks[vOk].has(0) || !hardLinkMeet.provenFalseOkLinks[vOk].has(0) {
+		t.Fatalf("meet(HardProven, linkOnly) lost bridged links: %+v", hardLinkMeet)
+	}
+
+	// Verify ZERO subtraction of outNonNil when PolicyTrusted+link meets HardProven.
+	ptWithLinks := linkOnly.clone()
+	ptWithLinks.setPolicyTrustedNonNil(0)
+	ptHardMeet := meetFlowState(ptWithLinks, hardOnlyState)
+	if !ptHardMeet.nonNil.has(0) || !ptHardMeet.policyTrusted.has(0) ||
+		!ptHardMeet.errLinks[vErr].has(0) || !ptHardMeet.okLinks[vOk].has(0) || !ptHardMeet.falseOkLinks[vOk].has(0) {
+		t.Fatalf("meet(PT+links, HardProven) must keep policyTrusted AND links without subtraction: %+v", ptHardMeet)
+	}
+
+	// Verify ZERO subtraction of outKnownNil when KnownNil+nilLinks meets KnownNil.
+	knWithLinks := flowState{reachable: true}
+	knWithLinks.knownNil.set(0)
+	knWithLinks.setTrueNilLinkSet(vOk, bit0)
+	knWithLinks.setFalseNilLinkSet(vOk, bit0)
+	knOnly := flowState{reachable: true}
+	knOnly.knownNil.set(0)
+	knLinkMeet := meetFlowState(knWithLinks, knOnly)
+	if !knLinkMeet.knownNil.has(0) || !knLinkMeet.trueNilLinks[vOk].has(0) || !knLinkMeet.falseNilLinks[vOk].has(0) {
+		t.Fatalf("meet(KN+nilLinks, KN) must keep knownNil AND nil links without subtraction: %+v", knLinkMeet)
+	}
+
+	// Verify revokeAndMarkKnownNil handles unreachable (no-op) and HardProven (prunes to bottom).
+	unreachRevoke := flowState{}
+	unreachRevoke.revokeAndMarkKnownNil(0)
+	if unreachRevoke.reachable {
+		t.Fatalf("revokeAndMarkKnownNil on unreachable state must stay unreachable: %+v", unreachRevoke)
+	}
+	hardRevoke := hardOnlyState.clone()
+	hardRevoke.revokeAndMarkKnownNil(0)
+	if hardRevoke.reachable {
+		t.Fatalf("revokeAndMarkKnownNil on HardProven must prune to unreachable: %+v", hardRevoke)
+	}
+
+	// Exhaustive semilattice laws (idempotence, commutativity, associativity),
+	// promote monotonicity, AND revokeAndMarkKnownNil monotonicity across EVERY
+	// ordered pair s1 <= s2 over all valid 1-bit (bottom + nonNil, policyTrusted,
+	// postReportNonNil, knownNil, err/ok/provenOk links) states.
+	states := []flowState{{}} // include unreachable bottom
+	for kind := range 3 {     // 0=Unknown, 1=PolicyTrusted, 2=Proven
 		for pr := range 2 {
 			for kn := range 2 {
 				for hasErr := range 2 {
@@ -600,8 +642,10 @@ func TestFlowStateLattice(t *testing.T) {
 					if hasErr == 1 {
 						s.addErrLink(vErr, 0)
 						s.addOkLink(vOk, 0)
+						s.addFalseOkLink(vOk, 0)
 						if kind != 1 {
 							s.addProvenOkLink(vOk, 0)
+							s.addProvenFalseOkLink(vOk, 0)
 						}
 					}
 					states = append(states, s)
@@ -619,13 +663,19 @@ func TestFlowStateLattice(t *testing.T) {
 			if !ab.equal(ba) {
 				t.Fatalf("meetFlowState not commutative on (%d,%d): %+v vs %+v", i, j, ab, ba)
 			}
-			// Check non-nil / policy-trust monotonicity of promoteErrLink and
-			// promoteOkLink when a <= b (meet(a,b)==b) with identical knownNil.
-			// By the semilattice law K <= P ⊔ K, knownNil intentionally blocks
-			// policy-trusted promotion so diamond joins (`if res != nil { defer
-			// res.Close() }; if err != nil { return }`) stay clean while
-			// accumulating joins still guarantee termination and Phase-A
-			// observation union covers loop-entry knownNil.
+			// Verify revokeAndMarkKnownNil monotonicity for EVERY ordered pair a <= b:
+			// a <= b => revokeAndMarkKnownNil(a) <= revokeAndMarkKnownNil(b).
+			if ab.equal(b) {
+				ra, rb := a.clone(), b.clone()
+				ra.revokeAndMarkKnownNil(0)
+				rb.revokeAndMarkKnownNil(0)
+				if got := meetFlowState(ra, rb); !got.equal(rb) {
+					t.Fatalf("revokeAndMarkKnownNil not monotone on (%d<=%d): a=%+v b=%+v => ra=%+v rb=%+v meet=%+v",
+						i, j, a, b, ra, rb, got)
+				}
+			}
+			// Check non-nil / policy-trust monotonicity of promoteErrLink,
+			// promoteOkLink, and promoteFalseOkLink when a <= b with identical knownNil.
 			if ab.equal(b) && a.knownNil.equal(b.knownNil) {
 				nonNilRank := func(s flowState) int {
 					if !s.reachable {
@@ -651,6 +701,12 @@ func TestFlowStateLattice(t *testing.T) {
 				if nonNilRank(qa) > nonNilRank(qb) {
 					t.Fatalf("promoteOkLink nonNil rank not monotone on (%d<=%d): qa=%+v qb=%+v", i, j, qa, qb)
 				}
+				fa, fb := a.clone(), b.clone()
+				fa.promoteFalseOkLink(vOk, false)
+				fb.promoteFalseOkLink(vOk, false)
+				if nonNilRank(fa) > nonNilRank(fb) {
+					t.Fatalf("promoteFalseOkLink nonNil rank not monotone on (%d<=%d): fa=%+v fb=%+v", i, j, fa, fb)
+				}
 			}
 			for k, c := range states {
 				lhs := meetFlowState(ab, c)
@@ -665,6 +721,42 @@ func TestFlowStateLattice(t *testing.T) {
 					if !meetFlowState(ac, bc).equal(bc) {
 						t.Fatalf("meetFlowState not monotone on (%d<=%d, c=%d): ac=%+v bc=%+v", i, j, k, ac, bc)
 					}
+				}
+			}
+		}
+	}
+
+	// Exhaustive semilattice laws across all 1-bit (knownNil, trueNilLinks, falseNilLinks) states.
+	nilLinkStates := []flowState{{}}
+	for kn := range 2 {
+		for hasTrueNil := range 2 {
+			for hasFalseNil := range 2 {
+				s := flowState{reachable: true}
+				if kn == 1 {
+					s.knownNil.set(0)
+				}
+				if hasTrueNil == 1 {
+					s.setTrueNilLinkSet(vOk, bit0)
+				}
+				if hasFalseNil == 1 {
+					s.setFalseNilLinkSet(vOk, bit0)
+				}
+				nilLinkStates = append(nilLinkStates, s)
+			}
+		}
+	}
+	for i, a := range nilLinkStates {
+		if !meetFlowState(a, a).equal(a) {
+			t.Fatalf("nil-link meet not idempotent on [%d]: %+v", i, a)
+		}
+		for j, b := range nilLinkStates {
+			ab := meetFlowState(a, b)
+			if !ab.equal(meetFlowState(b, a)) {
+				t.Fatalf("nil-link meet not commutative on (%d,%d)", i, j)
+			}
+			for k, c := range nilLinkStates {
+				if !meetFlowState(ab, c).equal(meetFlowState(a, meetFlowState(b, c))) {
+					t.Fatalf("nil-link meet not associative on (%d,%d,%d)", i, j, k)
 				}
 			}
 		}
@@ -964,8 +1056,8 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				a := flowState{reachable: true, postReportNonNil: makeHiSet(0, 1)}
 				b := flowState{reachable: true, postReportNonNil: makeHiSet(1, 2), nonNil: makeHiSet(0)}
 				m := meetFlowState(a, b)
-				if !m.postReportNonNil.has(0) || !m.postReportNonNil.has(1) || m.postReportNonNil.has(2) || m.nonNil.has(0) {
-					t.Fatalf("meetFlowState postReportNonNil = %+v, nonNil = %+v, want pr={0,1} nn={}", m.postReportNonNil, m.nonNil)
+				if m.postReportNonNil.has(0) || !m.postReportNonNil.has(1) || m.postReportNonNil.has(2) || m.nonNil.has(0) {
+					t.Fatalf("meetFlowState postReportNonNil = %+v, nonNil = %+v, want strict intersection pr={1} nn={}", m.postReportNonNil, m.nonNil)
 				}
 			},
 			setForRemap: func(s *flowState) { s.postReportNonNil = makeZeroSet() },
@@ -1269,8 +1361,16 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}}
 				m := meetFlowState(a, b)
 				got, ok := m.errorsAsRestores[vOk]
-				if !ok || got.hardProvenNonNil || !got.policyTrusted || !got.postReportNonNil {
-					t.Fatalf("meetFlowState errorsAsRestores = %+v, want policyTrusted+postReportNonNil", m.errorsAsRestores)
+				if !ok || got.hardProvenNonNil || !got.policyTrusted || got.postReportNonNil {
+					t.Fatalf("meetFlowState errorsAsRestores = %+v, want policyTrusted without postReportNonNil", m.errorsAsRestores)
+				}
+				bBoth := flowState{reachable: true, errorsAsRestores: map[types.Object]errorsAsRestore{
+					vOk: {target: 0, policyTrusted: true, postReportNonNil: true},
+				}}
+				mBoth := meetFlowState(a, bBoth)
+				gotBoth, okBoth := mBoth.errorsAsRestores[vOk]
+				if !okBoth || gotBoth.hardProvenNonNil || !gotBoth.policyTrusted || !gotBoth.postReportNonNil {
+					t.Fatalf("meetFlowState errorsAsRestores(both PR) = %+v, want policyTrusted+postReportNonNil", mBoth.errorsAsRestores)
 				}
 			},
 			setForRemap: func(s *flowState) {
