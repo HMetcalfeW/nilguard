@@ -4366,117 +4366,154 @@ func TestPR11ReviewFixesOracle(t *testing.T) {
 		}
 	})
 
-	t.Run("Item 2: opaque mutating calls clear allElemsNonNil on map args, ptr args, ptr receivers, slices, and post-use", func(t *testing.T) {
+	t.Run("Item 2: Row-4 opaque mutating calls demote allElemsHardNonNil -> allElemsSoftNonNil while Row-3 clears both", func(t *testing.T) {
 		dir := t.TempDir()
 		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/callelems\n\ngo 1.24\n")
 		lines := []string{
 			`package callelems`,
 			``,
+			`import "encoding/json"`,
+			``,
 			`type T struct{ X int }`,
 			`type Cfg struct{ Items []*T; M map[string]*T }`,
+			`type MySlice []*T`,
 			`func (c *Cfg) Reset() {}`,
+			`func (s *MySlice) M() {}`,
 			`func mutateMap(m map[string]*T) {}`,
 			`func mutateCfgPtr(c *Cfg) {}`,
 			`func mutateCfgVal(c Cfg) {}`,
 			`func mutateSlice(s []*T) {}`,
 			`func sinkBox(b struct{ M map[string]*T }) {}`,
 			``,
-			// Exact prompt case 1: map argument clears allElemsNonNil.
-			`func MutateMapArg() {`,
+			// Row-4: map argument demotes allElemsHardNonNil -> allElemsSoftNonNil (Ineligible, non-pruning).
+			`func MutateMapArg(other *T) {`,
 			`	m := map[string]*T{"a": {}}`,
 			`	mutateMap(m)`,
 			`	for _, v := range m {`,
-			`		if v == nil { // E:map-arg`,
+			`		if v == nil { // I:map-arg`,
+			`			if other == nil { // E:map-arg-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Aliased map argument clears allElemsNonNil on original map too.
-			`func MutateAliasedMapArg() {`,
+			// Row-4: aliased map argument demotes original map hard -> soft.
+			`func MutateAliasedMapArg(other *T) {`,
 			`	m := map[string]*T{"a": {}}`,
 			`	m2 := m`,
 			`	mutateMap(m2)`,
 			`	for _, v := range m {`,
-			`		if v == nil { // E:aliased-map-arg`,
+			`		if v == nil { // I:aliased-map-arg`,
+			`			if other == nil { // E:aliased-map-arg-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Exact prompt case 2: pointer receiver Reset() clears allElemsNonNil on cfg.Items (even when fact carries ONLY allElemsNonNil!).
-			`func MutatePtrReceiver(cfg *Cfg) {`,
+			// Row-4: pointer receiver Reset() demotes cfg.Items hard -> soft.
+			`func MutatePtrReceiver(cfg *Cfg, other *T) {`,
 			`	cfg.Items = []*T{{}}`,
 			`	cfg.Reset()`,
 			`	for _, v := range cfg.Items {`,
-			`		if v == nil { // E:ptr-recv`,
+			`		if v == nil { // I:ptr-recv`,
+			`			if other == nil { // E:ptr-recv-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Pointer argument clears allElemsNonNil on cfg.Items & cfg.M.
-			`func MutatePtrArg(cfg *Cfg) {`,
+			// Row-4: pointer argument demotes cfg.Items & cfg.M hard -> soft.
+			`func MutatePtrArg(cfg *Cfg, other *T) {`,
 			`	cfg.Items = []*T{{}}`,
 			`	cfg.M = map[string]*T{"a": {}}`,
 			`	mutateCfgPtr(cfg)`,
 			`	for _, v := range cfg.Items {`,
-			`		if v == nil { // E:ptr-arg-items`,
+			`		if v == nil { // I:ptr-arg-items`,
+			`			if other == nil { // E:ptr-arg-items-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`	for _, v := range cfg.M {`,
-			`		if v == nil { // E:ptr-arg-map`,
+			`		if v == nil { // I:ptr-arg-map`,
+			`			if other == nil { // E:ptr-arg-map-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Value-struct argument clears allElemsNonNil on shared slice/map fields.
-			`func MutateValStructArg() {`,
+			// Row-4: value-struct argument demotes shared slice/map fields hard -> soft.
+			`func MutateValStructArg(other *T) {`,
 			`	cfg := Cfg{Items: []*T{{}}, M: map[string]*T{"a": {}}}`,
 			`	mutateCfgVal(cfg)`,
 			`	for _, v := range cfg.Items {`,
-			`		if v == nil { // E:val-struct-items`,
+			`		if v == nil { // I:val-struct-items`,
+			`			if other == nil { // E:val-struct-items-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Array-slice argument clears allElemsNonNil on underlying array.
-			`func MutateArraySliceArg() {`,
+			// Row-4: array-slice argument demotes underlying array hard -> soft.
+			`func MutateArraySliceArg(other *T) {`,
 			`	arr := [1]*T{{}}`,
 			`	mutateSlice(arr[:])`,
 			`	for _, v := range arr {`,
-			`		if v == nil { // E:arr-slice-arg`,
+			`		if v == nil { // I:arr-slice-arg`,
+			`			if other == nil { // E:arr-slice-arg-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Composite lit call argument clears allElemsNonNil on embedded map.
-			`func MutateCompositeLitCallArg() {`,
+			// Row-4: composite lit call argument demotes embedded map hard -> soft.
+			`func MutateCompositeLitCallArg(other *T) {`,
 			`	m := map[string]*T{"a": {}}`,
 			`	sinkBox(struct{ M map[string]*T }{M: m})`,
 			`	for _, v := range m {`,
-			`		if v == nil { // E:complit-arg`,
+			`		if v == nil { // I:complit-arg`,
+			`			if other == nil { // E:complit-arg-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
 			`			return`,
 			`		}`,
 			`		_ = v.X`,
 			`	}`,
 			`}`,
 			``,
-			// Post-use mirroring: after guard on v, map mutated by mutateMap(m) must NOT treat `for _, v = range m` as guaranteed non-nil reassignment!
+			// Post-use mirroring: Row-4 preserves optimistic allElemsNonNil (v stays valid across range),
+			// while Row-3 (&m, (&cfg).Reset(), (*MySlice)(&xs).M()) clears allElemsNonNil and invalidates v!
 			`func PostUseMutateMapMirror(v *T, flag bool) {`,
 			`	m := map[string]*T{"a": {}}`,
-			`	if v == nil { // E:post-map-mirror`,
+			`	if v == nil { // E:post-map-row4-keeps-valid`,
 			`		return`,
 			`	}`,
 			`	mutateMap(m)`,
@@ -4488,15 +4525,56 @@ func TestPR11ReviewFixesOracle(t *testing.T) {
 			`	_ = v.X`,
 			`}`,
 			``,
-			// Post-use mirroring: after guard on v, cfg.Reset() clears cfg.Items allElemsNonNil so `for _, v = range cfg.Items` invalidates v!
 			`func PostUsePtrRecvMirror(cfg *Cfg, v *T, flag bool) {`,
 			`	cfg.Items = []*T{{}}`,
-			`	if v == nil { // E:post-recv-mirror`,
+			`	if v == nil { // E:post-recv-row4-keeps-valid`,
 			`		return`,
 			`	}`,
 			`	cfg.Reset()`,
 			`	if flag {`,
 			`		for _, v = range cfg.Items {`,
+			`			_ = v.X`,
+			`		}`,
+			`	}`,
+			`	_ = v.X`,
+			`}`,
+			``,
+			`func PostUseRow3ClearsAllElems(b []byte, v *T, flag bool) {`,
+			`	m := map[string]*T{"a": {}}`,
+			`	if v == nil { // E:post-row3-unmarshal-map`,
+			`		return`,
+			`	}`,
+			`	_ = json.Unmarshal(b, &m)`,
+			`	if flag {`,
+			`		for _, v = range m {`,
+			`			_ = v.X`,
+			`		}`,
+			`	}`,
+			`	_ = v.X`,
+			`}`,
+			``,
+			`func PostUseRow3ValueRecvReset(v *T, flag bool) {`,
+			`	cfg := Cfg{Items: []*T{{}}}`,
+			`	if v == nil { // E:post-row3-val-reset`,
+			`		return`,
+			`	}`,
+			`	cfg.Reset()`,
+			`	if flag {`,
+			`		for _, v = range cfg.Items {`,
+			`			_ = v.X`,
+			`		}`,
+			`	}`,
+			`	_ = v.X`,
+			`}`,
+			``,
+			`func PostUseRow3SliceConvPtrRecv(v *T, flag bool) {`,
+			`	xs := []*T{{}}`,
+			`	if v == nil { // E:post-row3-conv-ptr-recv`,
+			`		return`,
+			`	}`,
+			`	(*MySlice)(&xs).M()`,
+			`	if flag {`,
+			`		for _, v = range xs {`,
 			`			_ = v.X`,
 			`		}`,
 			`	}`,
@@ -4531,22 +4609,51 @@ func TestPR11ReviewFixesOracle(t *testing.T) {
 		}
 
 		for _, marker := range []string{
-			"E:map-arg",
-			"E:aliased-map-arg",
-			"E:ptr-recv",
-			"E:ptr-arg-items",
-			"E:ptr-arg-map",
-			"E:val-struct-items",
-			"E:arr-slice-arg",
-			"E:complit-arg",
+			"I:map-arg",
+			"I:aliased-map-arg",
+			"I:ptr-recv",
+			"I:ptr-arg-items",
+			"I:ptr-arg-map",
+			"I:val-struct-items",
+			"I:arr-slice-arg",
+			"I:complit-arg",
+		} {
+			ln := lineOf(marker)
+			if got := ineligByLine[ln]; !strings.Contains(got, "all-non-nil") {
+				t.Errorf("%s (line %d) Ineligible=%q (eligible=%v), want all-non-nil", marker, ln, got, targetByLine[ln].site.Line == ln)
+			}
+		}
+		for _, marker := range []string{
+			"E:map-arg-not-pruned",
+			"E:aliased-map-arg-not-pruned",
+			"E:ptr-recv-not-pruned",
+			"E:ptr-arg-items-not-pruned",
+			"E:ptr-arg-map-not-pruned",
+			"E:val-struct-items-not-pruned",
+			"E:arr-slice-arg-not-pruned",
+			"E:complit-arg-not-pruned",
 		} {
 			ln := lineOf(marker)
 			if _, ok := targetByLine[ln]; !ok {
-				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", marker, ln, ineligByLine[ln])
+				t.Errorf("%s (line %d) expected Eligible (non-pruning), got Ineligible=%q", marker, ln, ineligByLine[ln])
 			}
 		}
-		// Post-use mirroring checks: the post-loop `_ = v.X` MUST be invalidated because `for _, v = range ...` ran over a mutated container!
-		for _, marker := range []string{"E:post-map-mirror", "E:post-recv-mirror"} {
+		// Post-use mirroring checks: Row-4 preserves optimistic allElemsNonNil (invalidated=false),
+		// while Row-3 clears allElemsNonNil so post-loop `_ = v.X` MUST be invalidated=true!
+		for _, marker := range []string{"E:post-map-row4-keeps-valid", "E:post-recv-row4-keeps-valid"} {
+			ln := lineOf(marker)
+			gt, ok := targetByLine[ln]
+			if !ok {
+				t.Errorf("%s (line %d) missing from targets (inelig=%q)", marker, ln, ineligByLine[ln])
+				continue
+			}
+			for _, u := range gt.postUses {
+				if u.invalidated {
+					t.Errorf("%s (line %d) postUses = %+v, want invalidated=false across Row-4 range", marker, ln, gt.postUses)
+				}
+			}
+		}
+		for _, marker := range []string{"E:post-row3-unmarshal-map", "E:post-row3-val-reset", "E:post-row3-conv-ptr-recv"} {
 			ln := lineOf(marker)
 			gt, ok := targetByLine[ln]
 			if !ok {
@@ -4560,7 +4667,7 @@ func TestPR11ReviewFixesOracle(t *testing.T) {
 				}
 			}
 			if !sawInv {
-				t.Errorf("%s (line %d) postUses = %+v, want invalidated=true after mutated range", marker, ln, gt.postUses)
+				t.Errorf("%s (line %d) postUses = %+v, want invalidated=true after Row-3 mutated range", marker, ln, gt.postUses)
 			}
 		}
 	})
@@ -8498,5 +8605,612 @@ func NoError(t TestingT, err error, msgAndArgs ...any) {}
 			}
 			return false
 		})
+	})
+}
+
+func TestPR11OpusFinalFixesSuite(t *testing.T) {
+	t.Run("1. Row-4 TargetingOps demote allElemsHardNonNil -> allElemsSoftNonNil and empty maps are vacuously hard-clean", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/row4demote\n\ngo 1.25\n")
+		lines := []string{
+			`package row4demote`,
+			``,
+			`import "encoding/json"`,
+			``,
+			`type T struct{ X int }`,
+			`type Svc struct{ items []*T }`,
+			`func (s *Svc) connect() {}`,
+			`type Cfg struct{ Items []*T; M map[string]*T }`,
+			`type MySlice []*T`,
+			`func (m *MySlice) M() {}`,
+			`func fill(xs []*T) {}`,
+			`func fillMap(m map[string]*T) {}`,
+			``,
+			`func Row4SliceRangeIndexAndSubslice(i int, other, softSeed *T) {`,
+			`	xs := []*T{{}}`,
+			`	fill(xs)`,
+			`	for _, v := range xs {`,
+			`		if v == nil { // I:fill-range`,
+			`			if other == nil { // E:fill-range-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	if xs[i] == nil { // I:fill-index`,
+			`		if other == nil { // E:fill-index-not-pruned`,
+			`			return`,
+			`		}`,
+			`		_ = other.X`,
+			`		return`,
+			`	}`,
+			`	_ = xs[i].X`,
+			`	xs2 := []*T{{}}`,
+			`	fill(xs2[:])`,
+			`	for _, v := range xs2 {`,
+			`		if v == nil { // I:fill-subslice-range`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	// Existing allElemsSoftNonNil is retained across Row-4 fill(soft).`,
+			`	if softSeed == nil { // E:soft-seed`,
+			`		return`,
+			`	}`,
+			`	fill(nil)`,
+			`	soft := []*T{softSeed}`,
+			`	fill(soft)`,
+			`	for _, v := range soft {`,
+			`		if v == nil { // I:fill-retains-soft`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	_ = softSeed.X`,
+			`}`,
+			``,
+			`func Row4PtrRecvAndPtrArg(s *Svc, cfg *Cfg, b []byte, i int, other *T) {`,
+			`	s.items = []*T{{}}`,
+			`	s.connect()`,
+			`	for _, v := range s.items {`,
+			`		if v == nil { // I:connect-items-range`,
+			`			if other == nil { // E:connect-items-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	if s.items[i] == nil { // I:connect-items-index`,
+			`		return`,
+			`	}`,
+			`	_ = s.items[i].X`,
+			`	cfg.Items = []*T{{}}`,
+			`	_ = json.Unmarshal(b, cfg)`,
+			`	for _, v := range cfg.Items {`,
+			`		if v == nil { // I:unmarshal-cfg-ptr`,
+			`			if other == nil { // E:unmarshal-cfg-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`}`,
+			``,
+			`func Row3ContrastsClearAllElems(b []byte, i int) {`,
+			`	xs := []*T{{}}`,
+			`	_ = json.Unmarshal(b, &xs)`,
+			`	for _, v := range xs {`,
+			`		if v == nil { // E:row3-unmarshal-addr-slice`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	xs2 := []*T{{}}`,
+			`	_ = json.Unmarshal(b, &xs2[i])`,
+			`	for _, v := range xs2 {`,
+			`		if v == nil { // E:row3-unmarshal-addr-elem`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	xs3 := []*T{{}}`,
+			`	ys3 := xs3[:]`,
+			`	_ = json.Unmarshal(b, &ys3[0])`,
+			`	for _, v := range xs3 {`,
+			`		if v == nil { // E:row3-unmarshal-alias-elem`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	xs4 := []*T{{}}`,
+			`	(*MySlice)(&xs4).M()`,
+			`	for _, v := range xs4 {`,
+			`		if v == nil { // E:row3-conv-ptr-method`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	var ms MySlice = MySlice{{}}`,
+			`	ms.M()`,
+			`	for _, v := range ms {`,
+			`		if v == nil { // E:row3-implicit-addr-method`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`}`,
+			``,
+			`func EmptyMapsVacuouslyHardClean(other *T) {`,
+			`	m1 := make(map[string]*T)`,
+			`	for _, v := range m1 {`,
+			`		if v == nil { // I:empty-make-map`,
+			`			if other == nil { // I:empty-make-map-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	m2 := make(map[string]*T, 4)`,
+			`	for _, v := range m2 {`,
+			`		if v == nil { // I:empty-make-map-cap`,
+			`			if other == nil { // I:empty-make-map-cap-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	var m3 map[string]*T`,
+			`	for _, v := range m3 {`,
+			`		if v == nil { // I:empty-var-map`,
+			`			if other == nil { // I:empty-var-map-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	m4 := map[string]*T(nil)`,
+			`	for _, v := range m4 {`,
+			`		if v == nil { // I:empty-nil-conv-map`,
+			`			if other == nil { // I:empty-nil-conv-map-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`	m5 := make(map[string]*T, 4)`,
+			`	fillMap(m5)`,
+			`	for _, v := range m5 {`,
+			`		if v == nil { // I:empty-make-map-demoted`,
+			`			if other == nil { // E:empty-make-map-demoted-not-pruned`,
+			`				return`,
+			`			}`,
+			`			_ = other.X`,
+			`			return`,
+			`		}`,
+			`		_ = v.X`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "row4.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, m := range []string{
+			"E:fill-range-not-pruned",
+			"E:fill-index-not-pruned",
+			"E:connect-items-not-pruned",
+			"E:unmarshal-cfg-not-pruned",
+			"E:row3-unmarshal-addr-slice",
+			"E:row3-unmarshal-addr-elem",
+			"E:row3-unmarshal-alias-elem",
+			"E:row3-conv-ptr-method",
+			"E:row3-implicit-addr-method",
+			"E:empty-make-map-demoted-not-pruned",
+		} {
+			ln := lineOf(m)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", m, ln, ineligByLine[ln])
+			}
+		}
+		for m, wantSubstr := range map[string]string{
+			"I:fill-range":                "all-non-nil",
+			"I:fill-index":                "all-non-nil",
+			"I:fill-subslice-range":       "all-non-nil",
+			"I:fill-retains-soft":         "all-non-nil",
+			"I:connect-items-range":       "all-non-nil",
+			"I:connect-items-index":       "all-non-nil",
+			"I:unmarshal-cfg-ptr":         "all-non-nil",
+			"I:empty-make-map":            "all-non-nil",
+			"I:empty-make-map-pruned":     ineligibleInfeasibleBranch,
+			"I:empty-make-map-cap":        "all-non-nil",
+			"I:empty-make-map-cap-pruned": ineligibleInfeasibleBranch,
+			"I:empty-var-map":             "all-non-nil",
+			"I:empty-var-map-pruned":      ineligibleInfeasibleBranch,
+			"I:empty-nil-conv-map":        "all-non-nil",
+			"I:empty-nil-conv-map-pruned": ineligibleInfeasibleBranch,
+			"I:empty-make-map-demoted":    "all-non-nil",
+		} {
+			ln := lineOf(m)
+			if got := ineligByLine[ln]; !strings.Contains(got, wantSubstr) {
+				t.Errorf("%s (line %d) Ineligible=%q (eligible=%v), want containing %q", m, ln, got, targetByLine[ln], wantSubstr)
+			}
+		}
+	})
+
+	t.Run("2. Preserve elemsZeroNilEvidence on derived writes & append, clear hasZeroedSpareCap, and value-receiver container methods", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/item2zero\n\ngo 1.25\n")
+		lines := []string{
+			`package item2zero`,
+			``,
+			`import "net/http"`,
+			``,
+			`type reqSlice []*http.Request`,
+			`func (r reqSlice) Fill() {}`,
+			`func (r reqSlice) Sort() {}`,
+			``,
+			`func DerivedSingleElemWriteAndAppendPreserveZeroInit(r *http.Request) {`,
+			`	reqs := make([]*http.Request, 2)`,
+			`	ys := reqs[:1]`,
+			`	ys[0] = r`,
+			`	if reqs[1] == nil { // E:derived-write-preserves-zero-init`,
+			`		return`,
+			`	}`,
+			`	_ = reqs[1].URL`,
+			``,
+			`	reqs2 := make([]*http.Request, 2)`,
+			`	_ = append(reqs2[:0], r)`,
+			`	if reqs2[1] == nil { // E:append-reslice-preserves-zero-init`,
+			`		return`,
+			`	}`,
+			`	_ = reqs2[1].URL`,
+			``,
+			`	reqs3 := make([]*http.Request, 2)`,
+			`	reqs3[:1][0] = &http.Request{}`,
+			`	for _, v := range reqs3 {`,
+			`		if v == nil { // E:inline-reslice-hard-write-preserves-zero-init`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`}`,
+			``,
+			`func AppendAndResliceWritesClearZeroedSpareCap() {`,
+			`	xs := make([]*http.Request, 0, 4)`,
+			`	_ = append(xs, &http.Request{})`,
+			`	for _, v := range xs[:1] {`,
+			`		if v == nil { // I:append-clears-spare-cap`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`	xs2 := make([]*http.Request, 0, 4)`,
+			`	alias := xs2`,
+			`	_ = append(alias, &http.Request{})`,
+			`	for _, v := range xs2[:1] {`,
+			`		if v == nil { // I:alias-append-clears-spare-cap`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`	xs3 := make([]*http.Request, 0, 4)`,
+			`	xs3[:2][0] = &http.Request{}`,
+			`	for _, v := range xs3[:1] {`,
+			`		if v == nil { // I:reslice-write-clears-spare-cap`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`	xs4 := make([]*http.Request, 0, 4)`,
+			`	_ = copy(xs4[:2], []*http.Request{&http.Request{}})`,
+			`	for _, v := range xs4[:1] {`,
+			`		if v == nil { // I:copy-reslice-clears-spare-cap`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`}`,
+			``,
+			`func ValueReceiverContainerMethodsClearZeroInit() {`,
+			`	reqs := make(reqSlice, 2)`,
+			`	reqs.Fill()`,
+			`	for _, v := range reqs {`,
+			`		if v == nil { // I:val-recv-fill-clears-zero-init`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`	reqs2 := make(reqSlice, 2)`,
+			`	reqs2.Sort()`,
+			`	for _, v := range reqs2 {`,
+			`		if v == nil { // I:val-recv-sort-clears-zero-init`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`	reqs3 := make([]*http.Request, 2)`,
+			`	reqSlice(reqs3).Fill()`,
+			`	for _, v := range reqs3 {`,
+			`		if v == nil { // I:val-recv-conv-fill-clears-zero-init`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`	reqs4 := make(reqSlice, 2)`,
+			`	for range reqs4 {`,
+			`		reqs4.Fill()`,
+			`	}`,
+			`	for _, v := range reqs4 {`,
+			`		if v == nil { // I:val-recv-loop-fill-clears-zero-init`,
+			`			return`,
+			`		}`,
+			`		_ = v.URL`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "item2zero.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, m := range []string{
+			"E:derived-write-preserves-zero-init",
+			"E:append-reslice-preserves-zero-init",
+			"E:inline-reslice-hard-write-preserves-zero-init",
+		} {
+			ln := lineOf(m)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible, got Ineligible=%q", m, ln, ineligByLine[ln])
+			}
+		}
+		for _, m := range []string{
+			"I:append-clears-spare-cap",
+			"I:alias-append-clears-spare-cap",
+			"I:reslice-write-clears-spare-cap",
+			"I:copy-reslice-clears-spare-cap",
+			"I:val-recv-fill-clears-zero-init",
+			"I:val-recv-sort-clears-zero-init",
+			"I:val-recv-conv-fill-clears-zero-init",
+			"I:val-recv-loop-fill-clears-zero-init",
+		} {
+			ln := lineOf(m)
+			if got := ineligByLine[ln]; got != "trusted type *net/http.Request" {
+				t.Errorf("%s (line %d) Ineligible=%q (eligible=%v), want trusted type *net/http.Request", m, ln, got, targetByLine[ln])
+			}
+		}
+	})
+
+	t.Run("3. Zero-initialized and omitted pointer/map struct fields seed knownNil", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/structknownnil\n\ngo 1.25\n")
+		lines := []string{
+			`package structknownnil`,
+			``,
+			`type T struct{ X int }`,
+			`type Config struct {`,
+			`	Tag int`,
+			`	DB  *T`,
+			`	M   map[string]*T`,
+			`}`,
+			``,
+			`func ZeroStructVarInfeasibleBranch(p *T) {`,
+			`	var cfg Config`,
+			`	if cfg.DB != nil {`,
+			`		if p == nil { // I:var-cfg-db-infeasible`,
+			`			return`,
+			`		}`,
+			`		_ = p.X`,
+			`	}`,
+			`}`,
+			``,
+			`func OmittedStructFieldKnownNilComparison(p *T) {`,
+			`	cfg := Config{}`,
+			`	if p != cfg.DB {`,
+			`		if p == nil { // I:omitted-cfg-db-neq-proves-p`,
+			`			return`,
+			`		}`,
+			`		_ = p.X`,
+			`	}`,
+			`	cfg2 := Config{Tag: 1}`,
+			`	if cfg2.DB != nil {`,
+			`		if p == nil { // I:omitted-field-infeasible`,
+			`			return`,
+			`		}`,
+			`		_ = p.X`,
+			`	}`,
+			`	if cfg2.M != nil {`,
+			`		if p == nil { // I:omitted-map-infeasible`,
+			`			return`,
+			`		}`,
+			`		_ = p.X`,
+			`	}`,
+			`	cfg3 := new(Config)`,
+			`	if cfg3.DB != nil {`,
+			`		if p == nil { // I:new-cfg-db-infeasible`,
+			`			return`,
+			`		}`,
+			`		_ = p.X`,
+			`	}`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "structknownnil.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for m, wantReason := range map[string]string{
+			"I:var-cfg-db-infeasible":       ineligibleInfeasibleBranch,
+			"I:omitted-cfg-db-neq-proves-p": "already guarded by dominating nil check",
+			"I:omitted-field-infeasible":    ineligibleInfeasibleBranch,
+			"I:omitted-map-infeasible":      ineligibleInfeasibleBranch,
+			"I:new-cfg-db-infeasible":       ineligibleInfeasibleBranch,
+		} {
+			ln := lineOf(m)
+			if got := ineligByLine[ln]; got != wantReason {
+				t.Errorf("%s (line %d) Ineligible=%q (eligible=%v), want %q", m, ln, got, targetByLine[ln], wantReason)
+			}
+		}
+	})
+
+	t.Run("4. Nested constraint interfaces expand recursively in constraintMayMatchType for division panic", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/nestedconstraint\n\ngo 1.25\n")
+		lines := []string{
+			`package nestedconstraint`,
+			``,
+			`type T struct{ X int }`,
+			`type Signed interface{ ~int | ~int64 }`,
+			`type Unsigned interface{ ~uint | ~uint64 }`,
+			`type Integer interface{ Signed | Unsigned }`,
+			`type DeepInteger interface{ Integer }`,
+			`type Float interface{ ~float32 | ~float64 }`,
+			`type DeepFloat interface{ Float }`,
+			``,
+			`func DivNestedUnionConstraint[N Integer](a, b N, p *T) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a / b`,
+			`		p = &T{X: 1}`,
+			`	}()`,
+			`	if p == nil { // E:nested-union-div-may-panic`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func DivDeepNestedInterfaceConstraint[N DeepInteger](a, b N, p *T) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a / b`,
+			`		p = &T{X: 2}`,
+			`	}()`,
+			`	if p == nil { // E:deep-embedded-div-may-panic`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func DivNestedFloatNeverPanics[F DeepFloat](a, b F, p *T) int {`,
+			`	func() {`,
+			`		defer func() { _ = recover() }()`,
+			`		_ = a / b`,
+			`		p = &T{X: 3}`,
+			`	}()`,
+			`	if p == nil { // I:nested-float-no-panic`,
+			`		return 0`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+		}
+		writeTestFile(t, filepath.Join(dir, "nestedconstraint.go"), strings.Join(lines, "\n")+"\n")
+		lineOf := func(marker string) int {
+			for i, l := range lines {
+				if strings.Contains(l, marker) {
+					return i + 1
+				}
+			}
+			t.Fatalf("marker %q not found", marker)
+			return 0
+		}
+		targets, ineligible, _, err := findGuardTargets(dir, []string{"./..."}, nilguard.Config{DisableNoLint: true})
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		targetByLine := make(map[int]bool, len(targets))
+		for _, gt := range targets {
+			targetByLine[gt.site.Line] = true
+		}
+		ineligByLine := make(map[int]string, len(ineligible))
+		for _, ig := range ineligible {
+			ineligByLine[ig.Site.Line] = ig.Reason
+		}
+		for _, m := range []string{"E:nested-union-div-may-panic", "E:deep-embedded-div-may-panic"} {
+			ln := lineOf(m)
+			if !targetByLine[ln] {
+				t.Errorf("%s (line %d) expected Eligible (division may panic -> pre-panic p in join), got Ineligible=%q", m, ln, ineligByLine[ln])
+			}
+		}
+		lnFloat := lineOf("I:nested-float-no-panic")
+		if got := ineligByLine[lnFloat]; !strings.Contains(got, "non-nil origin") {
+			t.Errorf("I:nested-float-no-panic (line %d) Ineligible=%q (eligible=%v), want non-nil origin", lnFloat, got, targetByLine[lnFloat])
+		}
+
+		// Direct unit checks on constraintMayMatchType edge cases (nil, visited cycle guard).
+		if !constraintMayMatchType(nil, typeMayBeInt) {
+			t.Errorf("constraintMayMatchType(nil) = false, want true")
+		}
+		floatUnion := types.NewUnion([]*types.Term{types.NewTerm(true, types.Typ[types.Float64])})
+		floatIface := types.NewInterfaceType(nil, []types.Type{floatUnion})
+		floatIface.Complete()
+		visited := map[types.Type]bool{floatIface: true}
+		if constraintMayMatchTypeVisited(floatIface, typeMayBeInt, visited) {
+			t.Errorf("constraintMayMatchTypeVisited(already-visited) = true, want false")
+		}
 	})
 }

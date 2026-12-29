@@ -1136,11 +1136,14 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 		}
 
 		allPass := ComputeGate1Verdict(true, pass5a, pass5b)
-		if !allPass.Pass || !allPass.FixturesPass || !allPass.Gate5aPass || !allPass.Gate5bPass {
-			t.Fatalf("allPass = %+v, want all true", allPass)
+		if !allPass.Pass || !allPass.FixturesPass || !allPass.Gate5aPass || !allPass.Gate5bPass || !allPass.InputsMatch || allPass.MismatchReason != "" {
+			t.Fatalf("allPass = %+v, want all true and empty MismatchReason", allPass)
 		}
-		if got := FormatGate1Verdict(allPass); got != "Gate 1 (factually-wrong == 0 across fixtures, Gate 5a, Gate 5b): PASS (fixtures=PASS, gate5a=PASS, gate5b=PASS)\n" {
+		if got := FormatGate1Verdict(allPass); got != "Gate 1 (factually-wrong == 0 across fixtures, Gate 5a, Gate 5b): PASS (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=PASS)\n" {
 			t.Errorf("FormatGate1Verdict(allPass) = %q", got)
+		}
+		if got := FormatGate1Verdict(Gate1Verdict{InputsMatch: false}); got != "Gate 1 (factually-wrong == 0 across fixtures, Gate 5a, Gate 5b): FAIL (fixtures=FAIL, gate5a=FAIL, gate5b=FAIL, inputs=FAIL)\n" {
+			t.Errorf("FormatGate1Verdict(empty mismatch) = %q", got)
 		}
 
 		wrongSeed5a := pass5a
@@ -1177,38 +1180,50 @@ func TestGate5bStrictSamplingAndSummary(t *testing.T) {
 
 		// Failing any single surface, metadata check, or cross-surface match fails Gate 1.
 		for _, tc := range []struct {
-			name     string
-			fixtures bool
-			g5a      Gate5Summary
-			g5b      Gate5bSummary
-			wantStr  string
+			name            string
+			fixtures        bool
+			g5a             Gate5Summary
+			g5b             Gate5bSummary
+			wantInputsMatch bool
+			wantReason      string
+			wantStr         string
 		}{
-			{"fixtures fail", false, pass5a, pass5b, "FAIL (fixtures=FAIL, gate5a=PASS, gate5b=PASS)"},
-			{"gate5a fail", true, fail5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"gate5b fail", true, pass5a, fail5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"uninitialized gate5a rejected", true, Gate5Summary{FactuallyWrongZero: true}, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"uninitialized gate5b rejected", true, pass5a, Gate5bSummary{FactuallyWrongZero: true}, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"unvalidated raw gate5a rejected", true, raw5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"unvalidated raw gate5b rejected", true, pass5a, raw5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"wrong seed gate5a rejected", true, wrongSeed5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"wrong seed gate5b rejected", true, pass5a, wrongSeed5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"empty GOOS gate5a rejected", true, emptyGOOS5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"empty GOARCH gate5a rejected", true, emptyGOARCH5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"empty GoVersion gate5a rejected", true, emptyGoVer5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"zero NonEmptyLOC gate5a rejected", true, zeroLOC5a, pass5b, "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS)"},
-			{"empty GOOS gate5b rejected", true, pass5a, emptyGOOS5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"empty GOARCH gate5b rejected", true, pass5a, emptyGOARCH5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"empty GoVersion gate5b rejected", true, pass5a, emptyGoVer5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"zero NonEmptyLOC gate5b rejected", true, pass5a, zeroLOC5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL)"},
-			{"mismatched GOOS rejected", true, pass5a, mismatchGOOS5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
-			{"mismatched GOARCH rejected", true, pass5a, mismatchGOARCH5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
-			{"mismatched GoVersion rejected", true, pass5a, mismatchGoVer5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
-			{"mismatched NonEmptyLOC rejected", true, pass5a, mismatchLOC5b, "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS)"},
+			{"fixtures fail", false, pass5a, pass5b, true, "", "FAIL (fixtures=FAIL, gate5a=PASS, gate5b=PASS, inputs=PASS)"},
+			{"gate5a fail", true, fail5a, pass5b, true, "", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=PASS)"},
+			{"gate5b fail", true, pass5a, fail5b, true, "", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=PASS)"},
+			{"uninitialized gate5a rejected", true, Gate5Summary{FactuallyWrongZero: true}, pass5b, false, "gate5a summary not from validated reports", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a summary not from validated reports))"},
+			{"uninitialized gate5b rejected", true, pass5a, Gate5bSummary{FactuallyWrongZero: true}, false, "gate5b summary not from validated reports", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b summary not from validated reports))"},
+			{"unvalidated raw gate5a rejected", true, raw5a, pass5b, false, "gate5a summary not from validated reports", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a summary not from validated reports))"},
+			{"unvalidated raw gate5b rejected", true, pass5a, raw5b, false, "gate5b summary not from validated reports", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b summary not from validated reports))"},
+			{"wrong seed gate5a rejected", true, wrongSeed5a, pass5b, false, "gate5a seed=", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a seed="},
+			{"wrong seed gate5b rejected", true, pass5a, wrongSeed5b, false, "gate5b seed=", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b seed="},
+			{"empty GOOS gate5a rejected", true, emptyGOOS5a, pass5b, false, "gate5a missing GOOS", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a missing GOOS))"},
+			{"empty GOARCH gate5a rejected", true, emptyGOARCH5a, pass5b, false, "gate5a missing GOARCH", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a missing GOARCH))"},
+			{"empty GoVersion gate5a rejected", true, emptyGoVer5a, pass5b, false, "gate5a missing GoVersion", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a missing GoVersion))"},
+			{"zero NonEmptyLOC gate5a rejected", true, zeroLOC5a, pass5b, false, "gate5a NonEmptyLOC=0 must be > 0", "FAIL (fixtures=PASS, gate5a=FAIL, gate5b=PASS, inputs=FAIL (gate5a NonEmptyLOC=0 must be > 0))"},
+			{"empty GOOS gate5b rejected", true, pass5a, emptyGOOS5b, false, "gate5b missing GOOS", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b missing GOOS))"},
+			{"empty GOARCH gate5b rejected", true, pass5a, emptyGOARCH5b, false, "gate5b missing GOARCH", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b missing GOARCH))"},
+			{"empty GoVersion gate5b rejected", true, pass5a, emptyGoVer5b, false, "gate5b missing GoVersion", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b missing GoVersion))"},
+			{"zero NonEmptyLOC gate5b rejected", true, pass5a, zeroLOC5b, false, "gate5b NonEmptyLOC=0 must be > 0", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=FAIL, inputs=FAIL (gate5b NonEmptyLOC=0 must be > 0))"},
+			{"mismatched GOOS rejected", true, pass5a, mismatchGOOS5b, false, "GOOS mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (GOOS mismatch:"},
+			{"mismatched GOARCH rejected", true, pass5a, mismatchGOARCH5b, false, "GOARCH mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (GOARCH mismatch:"},
+			{"mismatched GoVersion rejected", true, pass5a, mismatchGoVer5b, false, "GoVersion mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (GoVersion mismatch:"},
+			{"mismatched NonEmptyLOC rejected", true, pass5a, mismatchLOC5b, false, "NonEmptyLOC mismatch:", "FAIL (fixtures=PASS, gate5a=PASS, gate5b=PASS, inputs=FAIL (NonEmptyLOC mismatch:"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				v := ComputeGate1Verdict(tc.fixtures, tc.g5a, tc.g5b)
 				if v.Pass {
 					t.Errorf("ComputeGate1Verdict(%s).Pass = true, want false (%+v)", tc.name, v)
+				}
+				if v.InputsMatch != tc.wantInputsMatch {
+					t.Errorf("ComputeGate1Verdict(%s).InputsMatch = %v, want %v (%+v)", tc.name, v.InputsMatch, tc.wantInputsMatch, v)
+				}
+				if tc.wantReason == "" {
+					if v.MismatchReason != "" {
+						t.Errorf("ComputeGate1Verdict(%s).MismatchReason = %q, want empty", tc.name, v.MismatchReason)
+					}
+				} else if !strings.Contains(v.MismatchReason, tc.wantReason) {
+					t.Errorf("ComputeGate1Verdict(%s).MismatchReason = %q, want substring %q", tc.name, v.MismatchReason, tc.wantReason)
 				}
 				if got := FormatGate1Verdict(v); !strings.Contains(got, tc.wantStr) {
 					t.Errorf("FormatGate1Verdict(%s) = %q, want substring %q", tc.name, got, tc.wantStr)

@@ -2411,6 +2411,12 @@ func loopPopulatesContainerOnAllBackEdges(
 										return false
 									}
 								}
+							} else if isSliceOrMapType(selection.Recv()) {
+								baseExpr, _ := unwrapSliceBaseExpr(info, sel.X)
+								if recv, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, recv) {
+									populated = true
+									return false
+								}
 							}
 						}
 					}

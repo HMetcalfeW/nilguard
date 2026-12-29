@@ -1079,21 +1079,45 @@ func typeMayBeInt(t types.Type) bool {
 }
 
 func constraintMayMatchType(c types.Type, pred func(types.Type) bool) bool {
+	return constraintMayMatchTypeVisited(c, pred, nil)
+}
+
+func constraintMayMatchTypeVisited(c types.Type, pred func(types.Type) bool, visited map[types.Type]bool) bool {
+	if c == nil {
+		return true
+	}
+	c = types.Unalias(c)
+	if visited[c] {
+		return false
+	}
 	iface, ok := c.Underlying().(*types.Interface)
 	if !ok || iface.NumEmbeddeds() == 0 {
 		return true
+	}
+	if visited == nil {
+		visited = make(map[types.Type]bool)
+	}
+	visited[c] = true
+	matchTerm := func(t types.Type) bool {
+		if t == nil {
+			return true
+		}
+		if _, isIface := t.Underlying().(*types.Interface); isIface {
+			return constraintMayMatchTypeVisited(t, pred, visited)
+		}
+		return pred(t)
 	}
 	for i := range iface.NumEmbeddeds() {
 		emb := iface.EmbeddedType(i)
 		if u, isUnion := emb.(*types.Union); isUnion {
 			for j := range u.Len() {
-				if pred(u.Term(j).Type()) {
+				if matchTerm(u.Term(j).Type()) {
 					return true
 				}
 			}
 			continue
 		}
-		if pred(emb) {
+		if matchTerm(emb) {
 			return true
 		}
 	}

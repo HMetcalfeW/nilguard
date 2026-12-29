@@ -3345,6 +3345,16 @@ func (c *postUseCollector) invalidateByAddrPath(addrPath guardPath, state *postF
 			}
 		}
 	}
+	for _, tp := range targets {
+		if len(tp.segs) > 0 {
+			last := tp.segs[len(tp.segs)-1]
+			if last.kind == segIndexConst || last.kind == segIndexVar || last.kind == segIndexPath {
+				if parent, ok := tp.parentPath(); ok {
+					clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, preEq, state.sliceBases, parent, state.allElemsNonNil)
+				}
+			}
+		}
+	}
 	for id := range state.knownSliceLen {
 		if pathInvalidatedByWriteTargets(c.ctx.paths.get(id), targets) {
 			delete(state.knownSliceLen, id)
@@ -3730,13 +3740,22 @@ func (c *postUseCollector) applyCallInvalidation(
 		}
 	} else if sel, isSel := unwrapParens(call.Fun).(*ast.SelectorExpr); isSel {
 		if selection, hasSel := info.Selections[sel]; hasSel && selection.Kind() == types.MethodVal {
-			if recvBase, st := decomposePath(info, sel.X); st == pathOK {
-				cls, held := collectMapClosuresAndAddrsUnderPrefix(c.ctx.paths, state.eqAliases, recvBase, state.closures, state.addrAliases)
-				for _, tid := range held {
-					c.invalidateByAddrPath(c.ctx.paths.get(tid), state)
+			if isPointerReceiverMethod(selection) {
+				// Explicit address/converted pointer receiver such as `(&xs).M()` or `(*MySlice)(&xs).M()`.
+				c.applyCallArgInvalidationVisited(sel.X, state, visited)
+				c.clearPostCallArgAllElemsNonNil(sel.X, state)
+			} else {
+				if recvBase, st := decomposePath(info, sel.X); st == pathOK {
+					cls, held := collectMapClosuresAndAddrsUnderPrefix(c.ctx.paths, state.eqAliases, recvBase, state.closures, state.addrAliases)
+					for _, tid := range held {
+						c.invalidateByAddrPath(c.ctx.paths.get(tid), state)
+					}
+					for _, lit := range cls {
+						c.applyClosureInvalidation(lit, state, visited)
+					}
 				}
-				for _, lit := range cls {
-					c.applyClosureInvalidation(lit, state, visited)
+				if isSliceOrMapType(selection.Recv()) {
+					c.clearPostCallArgAllElemsNonNil(sel.X, state)
 				}
 			}
 		}
@@ -3806,48 +3825,102 @@ func (c *postUseCollector) applyCallInvalidation(
 }
 
 func (c *postUseCollector) clearPostSubPathAllElemsNonNil(target guardPath, state *postFlowState) {
-	if len(state.allElemsNonNil) == 0 && len(state.knownSliceLen) == 0 && len(state.knownNilPaths) == 0 {
-		return
-	}
+	// Row-4 opaque TargetingOps (pointer-receiver methods, pointer args) demote
+	// allElemsHardNonNil -> allElemsSoftNonNil and retain existing
+	// allElemsSoftNonNil, so optimistic state.allElemsNonNil stays intact while
+	// knownSliceLen, knownNilPaths, and localFreshContainer on strict sub-paths
+	// are cleared and surviving links on strict sub-paths are demoted to {T}.
 	targets := []guardPath{target}
 	for _, mid := range expandEqPathsWithPrefixes(c.ctx.paths, state.eqAliases, c.ctx.paths.intern(target)) {
 		if mp := c.ctx.paths.get(mid); mp.root != nil && !containsGuardPath(targets, mp) {
 			targets = append(targets, mp)
 		}
 	}
-	var containerSubPaths []guardPath
-	for id := range state.allElemsNonNil {
-		gp := c.ctx.paths.get(id)
+	hasTargetPrefix := func(gp guardPath) bool {
 		for _, t := range targets {
 			if gp.hasStrictPrefix(t) {
-				delete(state.allElemsNonNil, id)
-				if isSliceOrMapType(gp.typ) || isArrayType(gp.typ) {
-					containerSubPaths = append(containerSubPaths, gp)
-				}
-				break
+				return true
+			}
+		}
+		return false
+	}
+	var containerSubPaths []guardPath
+	for id := range state.localFreshContainer {
+		gp := c.ctx.paths.get(id)
+		if hasTargetPrefix(gp) {
+			delete(state.localFreshContainer, id)
+			if isSliceOrMapType(gp.typ) || isArrayType(gp.typ) {
+				containerSubPaths = append(containerSubPaths, gp)
 			}
 		}
 	}
 	for id := range state.knownSliceLen {
-		gp := c.ctx.paths.get(id)
-		for _, t := range targets {
-			if gp.hasStrictPrefix(t) {
-				delete(state.knownSliceLen, id)
-				break
-			}
+		if hasTargetPrefix(c.ctx.paths.get(id)) {
+			delete(state.knownSliceLen, id)
 		}
 	}
 	for id := range state.knownNilPaths {
-		gp := c.ctx.paths.get(id)
-		for _, t := range targets {
-			if gp.hasStrictPrefix(t) {
-				delete(state.knownNilPaths, id)
+		if hasTargetPrefix(c.ctx.paths.get(id)) {
+			delete(state.knownNilPaths, id)
+		}
+	}
+	for _, cp := range containerSubPaths {
+		exact, mayAlias := expandSliceStorageAliases(c.ctx.paths, state.eqAliases, state.sliceBases, cp, false)
+		for _, ac := range append(exact, mayAlias...) {
+			delete(state.localFreshContainer, c.ctx.paths.intern(ac))
+		}
+	}
+	state.eqAliases.demotePairsMatching(c.ctx.paths, linkTargeting, hasTargetPrefix)
+	for v, link := range state.boolNilLinks {
+		if link == nil {
+			continue
+		}
+		for _, rid := range link.referencedPaths {
+			if hasTargetPrefix(c.ctx.paths.get(rid)) {
+				state.boolNilLinks[v] = link.withDemotion(linkTargeting)
 				break
 			}
 		}
 	}
-	for _, cp := range containerSubPaths {
-		clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, state.eqAliases, state.sliceBases, cp, state.allElemsNonNil)
+}
+
+func (c *postUseCollector) demotePostContainerTargetingOp(container guardPath, clearMapLen bool, state *postFlowState) {
+	exact, mayAlias := expandSliceStorageAliases(c.ctx.paths, state.eqAliases, state.sliceBases, container, false)
+	containers := append(exact, mayAlias...)
+	for _, ac := range containers {
+		id := c.ctx.paths.intern(ac)
+		delete(state.localFreshContainer, id)
+		if clearMapLen && isMapType(ac.typ) {
+			delete(state.knownSliceLen, id)
+		}
+	}
+	matchesElem := func(gp guardPath) bool {
+		for _, ac := range containers {
+			if gp.hasStrictPrefix(ac) {
+				nextSeg := gp.segs[len(ac.segs)]
+				if nextSeg.kind == segIndexConst || nextSeg.kind == segIndexVar || nextSeg.kind == segIndexPath {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for id := range state.knownNilPaths {
+		if matchesElem(c.ctx.paths.get(id)) {
+			delete(state.knownNilPaths, id)
+		}
+	}
+	state.eqAliases.demotePairsMatching(c.ctx.paths, linkTargeting, matchesElem)
+	for v, link := range state.boolNilLinks {
+		if link == nil {
+			continue
+		}
+		for _, rid := range link.referencedPaths {
+			if matchesElem(c.ctx.paths.get(rid)) {
+				state.boolNilLinks[v] = link.withDemotion(linkTargeting)
+				break
+			}
+		}
 	}
 }
 
@@ -3856,6 +3929,12 @@ func (c *postUseCollector) clearPostCallArgAllElemsNonNil(arg ast.Expr, state *p
 		return
 	}
 	info := c.ctx.pkg.TypesInfo
+	if call, isConv := unwrapParens(arg).(*ast.CallExpr); isConv && len(call.Args) == 1 {
+		if tv, isType := info.Types[call.Fun]; isType && tv.IsType() {
+			c.clearPostCallArgAllElemsNonNil(call.Args[0], state)
+			return
+		}
+	}
 	if lit, isLit := unwrapParens(arg).(*ast.CompositeLit); isLit {
 		for _, elt := range lit.Elts {
 			val := elt
@@ -3868,20 +3947,20 @@ func (c *postUseCollector) clearPostCallArgAllElemsNonNil(arg ast.Expr, state *p
 	}
 	if gp, st := resolveGuardPath(info, arg); st == pathOK {
 		if gp.isMap {
-			clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, state.eqAliases, state.sliceBases, gp, state.allElemsNonNil)
+			c.demotePostContainerTargetingOp(gp, true, state)
 		}
 		c.clearPostSubPathAllElemsNonNil(gp, state)
 		return
 	}
 	if baseExpr, isSliceExpr := unwrapSliceBaseExpr(info, arg); isSliceExpr {
 		if sp, st := decomposePath(info, baseExpr); st == pathOK && (isSliceType(sp.typ) || isArrayOrArrayPtrType(sp.typ)) {
-			clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, state.eqAliases, state.sliceBases, sp, state.allElemsNonNil)
+			c.demotePostContainerTargetingOp(sp, false, state)
 		}
 		return
 	}
 	if sp, st := decomposePath(info, arg); st == pathOK {
 		if isSliceType(sp.typ) {
-			clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, state.eqAliases, state.sliceBases, sp, state.allElemsNonNil)
+			c.demotePostContainerTargetingOp(sp, false, state)
 		} else if isStructType(sp.typ) {
 			targets := []guardPath{sp}
 			for _, mid := range expandEqPathsWithPrefixes(c.ctx.paths, state.eqAliases, c.ctx.paths.intern(sp)) {
@@ -3889,21 +3968,49 @@ func (c *postUseCollector) clearPostCallArgAllElemsNonNil(arg ast.Expr, state *p
 					targets = append(targets, mp)
 				}
 			}
-			var toClear []guardPath
-			for id := range state.allElemsNonNil {
-				gp := c.ctx.paths.get(id)
+			matchesShared := func(gp guardPath) bool {
 				for _, t := range targets {
 					if gp.hasStrictPrefix(t) && (suffixCrossesPtrOrMap(gp, len(t.segs)) || isSliceOrMapType(gp.typ)) {
-						delete(state.allElemsNonNil, id)
-						if isSliceOrMapType(gp.typ) {
-							toClear = append(toClear, gp)
-						}
-						break
+						return true
+					}
+				}
+				return false
+			}
+			var toDemote []guardPath
+			for id := range state.localFreshContainer {
+				gp := c.ctx.paths.get(id)
+				if matchesShared(gp) {
+					delete(state.localFreshContainer, id)
+					if isSliceOrMapType(gp.typ) {
+						toDemote = append(toDemote, gp)
 					}
 				}
 			}
-			for _, cp := range toClear {
-				clearPostMapContainerAllElemsNonNil(c.ctx.paths, c.curScope, state.eqAliases, state.sliceBases, cp, state.allElemsNonNil)
+			for id := range state.knownSliceLen {
+				gp := c.ctx.paths.get(id)
+				if matchesShared(gp) && isMapType(gp.typ) {
+					delete(state.knownSliceLen, id)
+				}
+			}
+			for id := range state.knownNilPaths {
+				if matchesShared(c.ctx.paths.get(id)) {
+					delete(state.knownNilPaths, id)
+				}
+			}
+			for _, cp := range toDemote {
+				c.demotePostContainerTargetingOp(cp, isMapType(cp.typ), state)
+			}
+			state.eqAliases.demotePairsMatching(c.ctx.paths, linkTargeting, matchesShared)
+			for v, link := range state.boolNilLinks {
+				if link == nil {
+					continue
+				}
+				for _, rid := range link.referencedPaths {
+					if matchesShared(c.ctx.paths.get(rid)) {
+						state.boolNilLinks[v] = link.withDemotion(linkTargeting)
+						break
+					}
+				}
 			}
 		}
 	}

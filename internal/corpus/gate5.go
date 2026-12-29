@@ -411,12 +411,43 @@ type Gate5bSummary struct {
 
 // Gate1Verdict combines all three Gate 1 verification surfaces defined by
 // docs/policy.md §7: locked Section 6 two-mode fixtures, Gate 5a's audited
-// default-mode sample, and Gate 5b's audited -strict sample.
+// default-mode sample, and Gate 5b's audited -strict sample, together with
+// cross-surface input metadata consistency (InputsMatch / MismatchReason).
 type Gate1Verdict struct {
-	FixturesPass bool
-	Gate5aPass   bool
-	Gate5bPass   bool
-	Pass         bool
+	FixturesPass   bool
+	Gate5aPass     bool
+	Gate5bPass     bool
+	InputsMatch    bool
+	MismatchReason string
+	Pass           bool
+}
+
+func validateGate1SummaryInputs(
+	name string,
+	fromValidated bool,
+	seed, wantSeed uint64,
+	goos, goarch, goVersion string,
+	nonEmptyLOC int,
+) string {
+	if !fromValidated {
+		return fmt.Sprintf("%s summary not from validated reports", name)
+	}
+	if seed != wantSeed {
+		return fmt.Sprintf("%s seed=%d want %d", name, seed, wantSeed)
+	}
+	if strings.TrimSpace(goos) == "" {
+		return fmt.Sprintf("%s missing GOOS", name)
+	}
+	if strings.TrimSpace(goarch) == "" {
+		return fmt.Sprintf("%s missing GOARCH", name)
+	}
+	if strings.TrimSpace(goVersion) == "" {
+		return fmt.Sprintf("%s missing GoVersion", name)
+	}
+	if nonEmptyLOC <= 0 {
+		return fmt.Sprintf("%s NonEmptyLOC=%d must be > 0", name, nonEmptyLOC)
+	}
+	return ""
 }
 
 // ComputeGate1Verdict computes the overall Gate 1 verdict strictly from all
@@ -427,31 +458,39 @@ type Gate1Verdict struct {
 // (GOOS, GOARCH, GoVersion) and NonEmptyLOC > 0, and zero factually-wrong
 // findings.
 func ComputeGate1Verdict(fixturesZeroFactuallyWrong bool, gate5a Gate5Summary, gate5b Gate5bSummary) Gate1Verdict {
-	g5a := gate5a.FromValidatedReports &&
-		gate5a.Seed == DefaultGate5Seed &&
-		strings.TrimSpace(gate5a.GOOS) != "" &&
-		strings.TrimSpace(gate5a.GOARCH) != "" &&
-		strings.TrimSpace(gate5a.GoVersion) != "" &&
-		gate5a.NonEmptyLOC > 0 &&
-		gate5a.FactuallyWrongZero &&
-		gate5a.FactuallyWrong == 0
-	g5b := gate5b.FromValidatedReports &&
-		gate5b.Seed == Gate5bSampleSeed &&
-		strings.TrimSpace(gate5b.GOOS) != "" &&
-		strings.TrimSpace(gate5b.GOARCH) != "" &&
-		strings.TrimSpace(gate5b.GoVersion) != "" &&
-		gate5b.NonEmptyLOC > 0 &&
-		gate5b.FactuallyWrongZero &&
-		gate5b.FactuallyWrong == 0
-	matched := gate5a.GOOS == gate5b.GOOS &&
-		gate5a.GOARCH == gate5b.GOARCH &&
-		gate5a.GoVersion == gate5b.GoVersion &&
-		gate5a.NonEmptyLOC == gate5b.NonEmptyLOC
+	g5aReason := validateGate1SummaryInputs(
+		"gate5a", gate5a.FromValidatedReports, gate5a.Seed, DefaultGate5Seed,
+		gate5a.GOOS, gate5a.GOARCH, gate5a.GoVersion, gate5a.NonEmptyLOC,
+	)
+	g5bReason := validateGate1SummaryInputs(
+		"gate5b", gate5b.FromValidatedReports, gate5b.Seed, Gate5bSampleSeed,
+		gate5b.GOOS, gate5b.GOARCH, gate5b.GoVersion, gate5b.NonEmptyLOC,
+	)
+	g5a := g5aReason == "" && gate5a.FactuallyWrongZero && gate5a.FactuallyWrong == 0
+	g5b := g5bReason == "" && gate5b.FactuallyWrongZero && gate5b.FactuallyWrong == 0
+	var mismatchReason string
+	switch {
+	case g5aReason != "":
+		mismatchReason = g5aReason
+	case g5bReason != "":
+		mismatchReason = g5bReason
+	case gate5a.GOOS != gate5b.GOOS:
+		mismatchReason = fmt.Sprintf("GOOS mismatch: gate5a=%q vs gate5b=%q", gate5a.GOOS, gate5b.GOOS)
+	case gate5a.GOARCH != gate5b.GOARCH:
+		mismatchReason = fmt.Sprintf("GOARCH mismatch: gate5a=%q vs gate5b=%q", gate5a.GOARCH, gate5b.GOARCH)
+	case gate5a.GoVersion != gate5b.GoVersion:
+		mismatchReason = fmt.Sprintf("GoVersion mismatch: gate5a=%q vs gate5b=%q", gate5a.GoVersion, gate5b.GoVersion)
+	case gate5a.NonEmptyLOC != gate5b.NonEmptyLOC:
+		mismatchReason = fmt.Sprintf("NonEmptyLOC mismatch: gate5a=%d vs gate5b=%d", gate5a.NonEmptyLOC, gate5b.NonEmptyLOC)
+	}
+	inputsMatch := mismatchReason == ""
 	return Gate1Verdict{
-		FixturesPass: fixturesZeroFactuallyWrong,
-		Gate5aPass:   g5a,
-		Gate5bPass:   g5b,
-		Pass:         fixturesZeroFactuallyWrong && g5a && g5b && matched,
+		FixturesPass:   fixturesZeroFactuallyWrong,
+		Gate5aPass:     g5a,
+		Gate5bPass:     g5b,
+		InputsMatch:    inputsMatch,
+		MismatchReason: mismatchReason,
+		Pass:           fixturesZeroFactuallyWrong && g5a && g5b && inputsMatch,
 	}
 }
 
@@ -708,6 +747,10 @@ func FormatGate5bSummary(s Gate5bSummary) string {
 
 // FormatGate1Verdict renders a concise, deterministic text summary of v.
 func FormatGate1Verdict(v Gate1Verdict) string {
-	return fmt.Sprintf("Gate 1 (factually-wrong == 0 across fixtures, Gate 5a, Gate 5b): %s (fixtures=%s, gate5a=%s, gate5b=%s)\n",
-		formatPassFail(v.Pass), formatPassFail(v.FixturesPass), formatPassFail(v.Gate5aPass), formatPassFail(v.Gate5bPass))
+	inputs := formatPassFail(v.InputsMatch)
+	if !v.InputsMatch && v.MismatchReason != "" {
+		inputs = fmt.Sprintf("FAIL (%s)", v.MismatchReason)
+	}
+	return fmt.Sprintf("Gate 1 (factually-wrong == 0 across fixtures, Gate 5a, Gate 5b): %s (fixtures=%s, gate5a=%s, gate5b=%s, inputs=%s)\n",
+		formatPassFail(v.Pass), formatPassFail(v.FixturesPass), formatPassFail(v.Gate5aPass), formatPassFail(v.Gate5bPass), inputs)
 }

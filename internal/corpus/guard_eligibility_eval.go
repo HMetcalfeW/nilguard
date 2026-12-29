@@ -1898,7 +1898,7 @@ func propagateCompositeLitElements(
 			valExpr, isProvided := provided[fld]
 			if !isProvided {
 				if isPtrOrMapType(fld.Type()) {
-					resetFact(facts, ctx.paths.intern(fieldPath), ptrFacts{localNilEvidence: true})
+					resetFact(facts, ctx.paths.intern(fieldPath), ptrFacts{localNilEvidence: true, knownNil: true})
 				} else if subSt, isStruct := fld.Type().Underlying().(*types.Struct); isStruct {
 					markZeroStructFieldsNilEvidence(ctx, facts, fieldPath, subSt)
 				} else if subArr, isArr := fld.Type().Underlying().(*types.Array); isArr {
@@ -2678,7 +2678,7 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 							allElemsSoftNonNil:      allSoft,
 							elemsZeroNilEvidence:    !allHard && !allSoft && (baseInfo.elemsZeroNilEvidence || otherInfo.elemsZeroNilEvidence),
 							elemsWrittenNilEvidence: !allHard && !allSoft && (baseInfo.elemsWrittenNilEvidence || otherInfo.elemsWrittenNilEvidence),
-							hasZeroedSpareCap:       baseInfo.hasZeroedSpareCap,
+							hasZeroedSpareCap:       false,
 							localFreshContainer:     baseInfo.localFreshContainer,
 							knownLenPlusOne:         knownLen,
 						}
@@ -2742,7 +2742,7 @@ func evalContainerElemsExpr(env containerElemsEnv, expr ast.Expr, expectedType t
 						allElemsSoftNonNil:      allSoft,
 						elemsZeroNilEvidence:    !allHard && !allSoft && zeroEv,
 						elemsWrittenNilEvidence: !allHard && !allSoft && writtenEv,
-						hasZeroedSpareCap:       baseInfo.hasZeroedSpareCap,
+						hasZeroedSpareCap:       false,
 						localFreshContainer:     baseInfo.localFreshContainer,
 						knownLenPlusOne:         knownLen,
 						initConstIndices:        initMask,
@@ -3102,7 +3102,7 @@ func markZeroStructFieldsNilEvidence(
 			continue
 		}
 		if isPtrOrMapType(fld.Type()) {
-			resetFact(facts, ctx.paths.intern(fieldPath), ptrFacts{localNilEvidence: true})
+			resetFact(facts, ctx.paths.intern(fieldPath), ptrFacts{localNilEvidence: true, knownNil: true})
 		} else if subSt, isStruct := fld.Type().Underlying().(*types.Struct); isStruct {
 			markZeroStructFieldsNilEvidence(ctx, facts, fieldPath, subSt)
 		} else if subArr, isArr := fld.Type().Underlying().(*types.Array); isArr {
