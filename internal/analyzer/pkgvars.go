@@ -52,6 +52,10 @@ type pkgVarIndex struct {
 }
 
 func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
+	return buildPkgVarIndexWithSummary(pass, nil)
+}
+
+func buildPkgVarIndexWithSummary(pass *analysis.Pass, summary *pkgSummary) *pkgVarIndex {
 	idx := &pkgVarIndex{
 		guaranteedNonNil:        make(map[types.Object]bool),
 		exportedAllocNonNil:     make(map[types.Object]bool),
@@ -98,7 +102,7 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 						initExpr = vs.Values[i]
 					}
 					if isPtrOrMapType(v.Type()) {
-						if initExpr != nil && isGuaranteedNonNilExpr(info, initExpr) {
+						if initExpr != nil && isGuaranteedNonNilExprWithSummary(info, initExpr, summary) {
 							if v.Exported() {
 								exportedCandidates[v] = true
 							} else {
@@ -108,7 +112,7 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 							nilWritten[v] = true
 						}
 					} else if implementsError(v.Type()) {
-						if initExpr != nil && isClosedProvablyNonNilErrExpr(info, initExpr, nil) {
+						if initExpr != nil && isProvablyNonNilErrExprWithSummary(info, initExpr, nil, summary) {
 							errCandidates[v] = true
 						}
 					}
@@ -166,13 +170,13 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 				unprovenWritten[v] = true
 				return
 			}
-			if !isGuaranteedNonNilExpr(info, rhs) {
+			if !isGuaranteedNonNilExprWithSummary(info, rhs, summary) {
 				unprovenWritten[v] = true
 			}
 			return
 		}
 		if implementsError(v.Type()) {
-			if !isClosedProvablyNonNilErrExpr(info, rhs, nil) {
+			if !isProvablyNonNilErrExprWithSummary(info, rhs, nil, summary) {
 				unprovenWritten[v] = true
 			}
 		}

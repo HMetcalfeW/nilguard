@@ -18,9 +18,6 @@ func TestDeferAddrAndSideEffects(t *testing.T) {
 type Conn struct{ ID int }
 
 func (c *Conn) Do() error {
-	if c == nil {
-		return nil
-	}
 	return nil
 }
 
@@ -94,7 +91,7 @@ func (e *MyErr) Error() string {
 	return e.Msg
 }
 
-func getPtr() *S          { return &S{} }
+func getPtr() *S          { return nil }
 func resetInt(_ **S) int  { return 0 }
 func useBoolInt(_ bool, _ int) {}
 func useIntBool(_ int, _ bool) {}

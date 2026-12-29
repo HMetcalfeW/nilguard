@@ -2568,7 +2568,7 @@ func (f *funcFlow) bindDirectNonIIFEArgs(seed *closureEntrySeed, entryState *flo
 		if !ok {
 			continue
 		}
-		if isGuaranteedNonNilExpr(f.info, arg) {
+		if f.isGuaranteedNonNilExpr(arg) {
 			entryState.setProvenNonNil(paramPID)
 			continue
 		}
@@ -2668,7 +2668,7 @@ func (f *funcFlow) evalParentContainerIndexArgProof(seed *closureEntrySeed, base
 			if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
 				val = kv.Value
 			}
-			if !isGuaranteedNonNilExpr(f.info, val) {
+			if !f.isGuaranteedNonNilExpr(val) {
 				allHard = false
 				if isNilExpr(f.info, val) {
 					anyNil = true

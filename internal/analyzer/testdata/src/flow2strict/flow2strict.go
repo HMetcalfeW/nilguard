@@ -17,7 +17,7 @@ type Config struct {
 	Host string
 }
 
-func getPtr() *Item { return &Item{} }
+func getPtr() *Item { return nil }
 func getBox() Box   { return Box{} }
 func fnKey() string { return "k" }
 

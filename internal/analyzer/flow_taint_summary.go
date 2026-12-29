@@ -343,7 +343,7 @@ func (s *litSummarizer) recordDirectMut(expr, rhs ast.Expr) {
 	if !s.rootLocalDefs[obj] && isFlowTrackedMutObj(obj) {
 		s.f.recordClosureMutPos(s.f.mutVars.internVar(obj), expr.Pos())
 	}
-	if isPointerType(obj.Type()) && rhs != nil && isGuaranteedNonNilExpr(s.f.info, rhs) {
+	if isPointerType(obj.Type()) && rhs != nil && s.f.isGuaranteedNonNilExpr(rhs) {
 		s.nonNilWritten[obj] = true
 		return
 	}
@@ -498,7 +498,7 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 		}
 		return
 	}
-	gNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
+	gNonNil := rhs != nil && f.isGuaranteedNonNilExpr(rhs)
 	litNil := rhs != nil && isNilExpr(f.info, rhs)
 
 	// Peel trailing field selectors in case an earlier index expression is non-stable
@@ -714,7 +714,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 				allNonNil := true
 				anyNil := false
 				for _, arg := range x.Args[1:] {
-					if !isGuaranteedNonNilExpr(f.info, arg) {
+					if !f.isGuaranteedNonNilExpr(arg) {
 						allNonNil = false
 					}
 					if isNilExpr(f.info, arg) {
@@ -985,7 +985,7 @@ func (s *litSummarizer) resolveIndirectStarWrites(sum *litSummary) []localStarWr
 		if elemType == nil {
 			continue
 		}
-		guaranteedNonNil := is.rhs != nil && isGuaranteedNonNilExpr(f.info, is.rhs)
+		guaranteedNonNil := is.rhs != nil && f.isGuaranteedNonNilExpr(is.rhs)
 		var starWT writeTaint
 		starLocalRefs := make(map[types.Object]bool)
 		s.walkExpr(is.star.X, &starWT, starLocalRefs, nil, nil)

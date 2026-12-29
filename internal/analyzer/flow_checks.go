@@ -824,6 +824,9 @@ func (f *funcFlow) prescanSelector(sel *ast.SelectorExpr, isCalled bool) {
 	if p, status := resolveTrackedPath(f.info, sel); status == pathOK {
 		f.paths.internPath(p)
 	}
+	if f.isNilSafeDirectMethodCall(sel, isCalled) {
+		return
+	}
 	if steps, ok := selectorDerefSteps(f.info, sel, isCalled); ok {
 		for _, step := range steps {
 			if step.path.isBare() && f.inCgoFile && isCgoSyntheticIdent(step.path.root.Name()) {
@@ -1544,7 +1547,7 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	if !state.reachable || expr == nil {
 		return true
 	}
-	if isGuaranteedNonNilExpr(f.info, expr) {
+	if f.isGuaranteedNonNilExpr(expr) {
 		return true
 	}
 	if exprSegmentDepth(f.info, expr) > maxTrackedPathDepth {

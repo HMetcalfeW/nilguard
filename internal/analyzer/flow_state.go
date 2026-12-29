@@ -169,6 +169,7 @@ type flowTypeCaches struct {
 	pkgFuncRecovers map[*types.Func]bool
 	pkgFuncBuilt    bool
 	pkgVars         *pkgVarIndex
+	pkgSummary      *pkgSummary
 	trusted         *TrustedTypeMatcher
 }
 
@@ -2788,7 +2789,7 @@ func isGuaranteedNonNilExpr(info *types.Info, expr ast.Expr) bool {
 	case *ast.UnaryExpr:
 		return e.Op == token.AND
 	case *ast.CallExpr:
-		if isBuiltinCall(info, e, "new") || isTestifyNewCall(info, e) || isBuiltinNonNilConstructor(info, e) {
+		if isBuiltinCall(info, e, "new") || isTestifyNewCall(info, e) || isBuiltinNonNilConstructor(info, e) || isStdlibNonNilCall(info, e) {
 			return true
 		}
 		// Concrete pointer type conversion of a guaranteed non-nil expression

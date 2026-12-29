@@ -1338,7 +1338,7 @@ func (e *EmbeddedSvc) Reset() {}
 
 func open() (*S, error)          { return &S{}, nil }
 func openMyErr() (*MyErr, error) { return &MyErr{}, nil }
-func load() *S                   { return &S{} }
+func load() *S                   { return nil }
 func runAll(_ *Service)          {}
 
 func receiverPathScopeMatrix(s, fresh *Service, freshStore Store) {

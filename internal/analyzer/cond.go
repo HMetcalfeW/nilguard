@@ -834,6 +834,9 @@ func (f *funcFlow) evalSelectorChain(sel *ast.SelectorExpr, isCalled bool, state
 	if !chainOK || !state.reachable {
 		return false
 	}
+	if f.isNilSafeDirectMethodCall(sel, isCalled) {
+		return true
+	}
 	if steps, ok := selectorDerefSteps(f.info, sel, isCalled); ok {
 		for _, step := range steps {
 			pid, found := f.paths.lookupPath(step.path)
@@ -910,7 +913,7 @@ func (f *funcFlow) checkMapWrite(mapExpr ast.Expr, pos token.Pos, state *flowSta
 	if mapExpr == nil || !state.reachable {
 		return true
 	}
-	if isGuaranteedNonNilMapExpr(f.info, mapExpr) {
+	if isGuaranteedNonNilMapExpr(f.info, mapExpr) || f.isGuaranteedNonNilExpr(mapExpr) {
 		return true
 	}
 	p, status := resolveTrackedPath(f.info, mapExpr)

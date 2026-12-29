@@ -1177,7 +1177,7 @@ type LocalPair struct {
 	B *T
 }
 
-func lookupT() *T     { return &T{} }
+func lookupT() *T     { return nil }
 func mutatePtr(_ **T) {}
 
 // Item 3 (strict-only non-stable conversions): *(*[0]byte)(s) and (*T)(unsafe.Pointer(p)).X.

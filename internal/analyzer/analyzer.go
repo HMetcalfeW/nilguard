@@ -143,7 +143,8 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	generatedFiles := buildGeneratedFileIndex(pass)
 	fileIndex := buildFileIndex(pass)
 	trusted := NewTrustedTypeMatcher(cfg.TrustedTypes)
-	pkgVars := buildPkgVarIndex(pass)
+	pkgSummary := buildPkgSummary(pass)
+	pkgVars := buildPkgVarIndexWithSummary(pass, pkgSummary)
 
 	nodeFilter := []ast.Node{
 		(*ast.FuncDecl)(nil),
@@ -226,6 +227,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 	if workers <= 1 {
 		tc := newFlowTypeCaches()
 		tc.trusted = trusted
+		tc.pkgSummary = pkgSummary
 		tc.pkgVars = pkgVars
 		pending = analyzeInspector(ins, tc)
 	} else {
@@ -238,6 +240,7 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 				defer wg.Done()
 				tc := newFlowTypeCaches()
 				tc.trusted = trusted
+				tc.pkgSummary = pkgSummary
 				tc.pkgVars = pkgVars
 				for {
 					idx := int(nextIdx.Add(1) - 1)

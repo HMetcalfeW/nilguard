@@ -1763,7 +1763,7 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 			}
 		}
 		if paramPID, ok := sub.paths.lookupVar(pObj); ok {
-			if isGuaranteedNonNilExpr(f.info, arg) {
+			if f.isGuaranteedNonNilExpr(arg) {
 				subEntry.setProvenNonNil(paramPID)
 			} else if isNilExpr(f.info, arg) {
 				subEntry.knownNil.set(paramPID)

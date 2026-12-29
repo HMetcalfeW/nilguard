@@ -781,7 +781,7 @@ func (f *funcFlow) isGuaranteedNonNilRHS(rhs ast.Expr, state flowState, hardOnly
 	if rhs == nil {
 		return false
 	}
-	if isGuaranteedNonNilExpr(f.info, rhs) {
+	if f.isGuaranteedNonNilExpr(rhs) {
 		return true
 	}
 	if p, st := resolveTrackedPath(f.info, rhs); st == pathOK {

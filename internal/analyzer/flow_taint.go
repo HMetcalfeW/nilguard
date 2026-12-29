@@ -391,7 +391,7 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 		return
 	}
 	hardOnly := ec != nil && ec.hardOnly
-	rhsHardNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
+	rhsHardNonNil := rhs != nil && f.isGuaranteedNonNilExpr(rhs)
 	rhsSoftNonNil := false
 	if !rhsHardNonNil && rhs != nil && addrState.reachable {
 		if srcID := unwrapPtrIdentForCopy(f.info, rhs); srcID != nil {

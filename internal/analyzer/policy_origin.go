@@ -67,6 +67,17 @@ func IsExportedFunc(decl *ast.FuncDecl) bool {
 	return ast.IsExported(decl.Name.Name)
 }
 
+// IsInternalPackagePath reports whether pkgPath refers to a Go internal
+// package ("internal", "internal/...", ".../internal", or ".../internal/..."),
+// whose exported functions are package-internal rather than public API
+// boundaries.
+func IsInternalPackagePath(pkgPath string) bool {
+	return pkgPath == "internal" ||
+		strings.HasPrefix(pkgPath, "internal/") ||
+		strings.HasSuffix(pkgPath, "/internal") ||
+		strings.Contains(pkgPath, "/internal/")
+}
+
 // OriginReportabilityClass classifies concrete origin tokens for [R-JOIN] and
 // [R-MSG] join precedence: LocalNilEvidence > ExportedBoundary > StrictDefaultTrusted.
 type OriginReportabilityClass uint8

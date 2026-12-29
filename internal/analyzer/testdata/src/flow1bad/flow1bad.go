@@ -51,7 +51,7 @@ func (e *MyErr) Error() string {
 
 func open() (*S, error)    { return &S{}, nil }
 func otherErr() error      { return nil }
-func getPtr() *S           { return &S{} }
+func getPtr() *S           { return nil }
 func reset(_ **S)          {}
 func mutatePP(_ **S)       {}
 func resetBool(_ **S) bool { return false }

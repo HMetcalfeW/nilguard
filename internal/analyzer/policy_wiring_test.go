@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/HMetcalfeW/nilguard"
+	"github.com/HMetcalfeW/nilguard/internal/analyzer"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/analysistest"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -171,8 +172,8 @@ type Svc struct{ db *S }
 var ExportedGlobal = &S{X: 1}
 var uninitGlobal *S
 
-func singleCall() *S         { return &S{} }
-func pairCall() (*S, bool)   { return &S{}, true }
+func singleCall() *S         { return nil }
+func pairCall() (*S, bool)   { return nil, true }
 
 func unexportedHelper(p *S, m map[string]*S, x any, ch <-chan *S, k string) {
 	_ = p.X // want "unguarded use of pointer \"p\" \\(unexported parameter\\)"
@@ -399,7 +400,7 @@ type Cfg struct{ DB *S }
 func initPtr(_ **S)       {}
 func loadCfg(_ *Cfg)      {}
 func fillSlice(_ []*S)    {}
-func getSingle() *S       { return &S{} }
+func getSingle() *S       { return nil }
 
 func downgradedInDefaultOnly(src []*S, n int) {
 	var u *S
@@ -569,5 +570,323 @@ func TestSelfScanGate2(t *testing.T) {
 	if len(findings) > 0 {
 		t.Fatalf("Gate-2 self-scan reported %d finding(s) on nilguard itself:\n%s",
 			len(findings), strings.Join(findings, "\n"))
+	}
+}
+
+func TestIsInternalPackagePath(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"internal", true},
+		{"internal/pool", true},
+		{"foo/internal", true},
+		{"foo/internal/bar", true},
+		{"github.com/org/repo/internal/pool", true},
+		{"foo/internal/bar_test", true},
+		{"", false},
+		{"foo", false},
+		{"foo/pkg/bar", false},
+		{"foo/myinternal/bar", false},
+		{"foo/internalize", false},
+		{"foo/internal_test", false},
+		{"corp.internal/vendor/k8s.io/utils/ptr", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			if got := analyzer.IsInternalPackagePath(tc.path); got != tc.want {
+				t.Errorf("IsInternalPackagePath(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPolicyWiringInternalPackageBoundary(t *testing.T) {
+	// Exported functions in internal/ packages are package-internal, NOT public API
+	// boundaries: silent in default mode (unless local nil-evidence applies),
+	// still checked in -strict mode.
+	internalSrc := map[string]string{
+		"foo/internal/bar/bar.go": `package bar
+
+import "log"
+
+type User struct{ Name string }
+type Req struct {
+	User    *User
+	Items   []*User
+	Headers map[string]string
+}
+
+func open() (*User, error) { return &User{}, nil }
+
+func ExportedInInternal(u *User, req *Req, items []*User, m map[string]string) {
+	_ = u.Name // want "unguarded use of pointer \"u\" \\(unexported parameter\\)"
+	m["k"] = "v" // want "unguarded write to map \"m\" \\(unexported parameter\\)"
+	if req != nil {
+		_ = req.User.Name      // want "unguarded use of path \"req\\.User\" \\(struct field\\)"
+		req.Headers["a"] = "b" // want "unguarded write to map \"req\\.Headers\" \\(struct field\\)"
+		_ = req.Items[0].Name  // want "unguarded use of path \"req\\.Items\\[0\\]\" \\(element of slice/array\\)"
+	}
+	_ = items[0].Name // want "unguarded use of path \"items\\[0\\]\" \\(element of slice/array\\)"
+}
+
+func LocalNilEvidenceStillFiresInInternal(u *User) {
+	var z *User
+	_ = z.Name // want "unguarded use of pointer \"z\" \\(zero-initialized local\\)"
+
+	r, _ := open()
+	_ = r.Name // want "unguarded use of pointer \"r\" \\(result of error-returning call\\)"
+
+	if u == nil {
+		log.Print("nil")
+	}
+	_ = u.Name // want "possibly unguarded use of pointer \"u\" \\(unexported parameter\\)"
+}
+`,
+	}
+
+	dirInt := writeWiringFiles(t, internalSrc)
+	strictRes := runAnalyzerOnDir(t, dirInt, nilguard.Config{Strict: true}, "foo/internal/bar")
+	if len(strictRes[0].Diagnostics) != 9 {
+		t.Fatalf("strict foo/internal/bar: got %d diagnostics, want 9", len(strictRes[0].Diagnostics))
+	}
+	defaultDiags := runAnalyzerCollectRaw(t, strictRes[0], nilguard.DefaultConfig())
+	if len(defaultDiags) != 3 {
+		t.Fatalf("default foo/internal/bar: got %d diagnostics, want 3 (local nil-evidence only): %+v", len(defaultDiags), defaultDiags)
+	}
+
+	// Contrast: non-internal public package foo/pkg/bar MUST flag exported params in BOTH modes.
+	publicSrc := map[string]string{
+		"foo/pkg/bar/bar.go": `package bar
+
+type User struct{ Name string }
+
+func ExportedInPublic(u *User) {
+	_ = u.Name // want "unguarded use of pointer \"u\" \\(exported parameter\\)"
+}
+`,
+	}
+	dirPub := writeWiringFiles(t, publicSrc)
+	for _, strict := range []bool{false, true} {
+		mode := "default"
+		if strict {
+			mode = "strict"
+		}
+		t.Run("public/"+mode, func(t *testing.T) {
+			res := runAnalyzerOnDir(t, dirPub, nilguard.Config{Strict: strict}, "foo/pkg/bar")
+			if len(res[0].Diagnostics) != 1 {
+				t.Fatalf("public %s: got %d diagnostics, want 1", mode, len(res[0].Diagnostics))
+			}
+		})
+	}
+}
+
+func TestPolicyWiringErrorWrappingPreservesCompanionLinks(t *testing.T) {
+	src := map[string]string{
+		"errwrap/errwrap.go": `package errwrap
+
+import (
+	"errors"
+	"fmt"
+	"io"
+)
+
+type Client struct{ Addr string }
+type Upstream struct{ Client *Client }
+
+type connectError struct {
+	err   error
+	trace string
+}
+
+func (e connectError) Error() string { return e.trace }
+
+type ptrConnectError struct {
+	err   error
+	trace string
+}
+
+func (e *ptrConnectError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.trace
+}
+
+func connectHTTP() (*Upstream, error) { return &Upstream{}, nil }
+func connectSSE() (*Upstream, error)  { return &Upstream{}, nil }
+func maybeWrap(_ error) error         { return nil }
+func wrapConnect(err error, trace string) error {
+	return connectError{err: err, trace: trace}
+}
+
+// Exact mcp-hub/internal/pool/upstream.go:117-127 pattern.
+func ConnectWithStructLitWrap(trace string) (*Upstream, error) {
+	var u *Upstream
+	var err error
+	if u, err = connectHTTP(); err != nil {
+		err = connectError{err: err, trace: trace}
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = u.Client
+	return u, nil
+}
+
+func ConnectWithVariousNonNilWrappers(mode, trace string) (*Upstream, error) {
+	if u, err := connectHTTP(); true {
+		if err != nil {
+			err = &ptrConnectError{err: err, trace: trace}
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = u.Client
+	}
+
+	if u, err := connectHTTP(); true {
+		if err != nil {
+			err = fmt.Errorf("connect %s: %w", trace, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = u.Client
+	}
+
+	if u, err := connectHTTP(); true {
+		if err != nil {
+			err = errors.New("connect failed")
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = u.Client
+	}
+
+	if u, err := connectHTTP(); true {
+		if err != nil {
+			err = errors.Join(err, errors.New("extra"))
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = u.Client
+	}
+
+	if u, err := connectHTTP(); true {
+		if err != nil {
+			err = io.EOF
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = u.Client
+	}
+
+	if u, err := connectHTTP(); true {
+		if err != nil {
+			err = wrapConnect(err, trace)
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = u.Client
+	}
+
+	var u *Upstream
+	var err error
+	switch mode {
+	case "http":
+		if u, err = connectHTTP(); err != nil {
+			err = connectError{err: err, trace: trace}
+		}
+	case "sse":
+		if u, err = connectSSE(); err != nil {
+			err = connectError{err: err, trace: trace}
+		}
+	default:
+		return nil, errors.New("unknown")
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = u.Client
+	return u, nil
+}
+
+// Negative controls: MUST still report in both default and -strict modes.
+func BadMissingSecondCheck(trace string) *Upstream {
+	var u *Upstream
+	var err error
+	if u, err = connectHTTP(); err != nil {
+		err = connectError{err: err, trace: trace}
+	}
+	_ = u.Client // want "possibly unguarded use of pointer \"u\" \\(result of error-returning call\\)"
+	return u
+}
+
+func BadAssignNilErr() (*Upstream, error) {
+	u, err := connectHTTP()
+	if err != nil {
+		err = nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = u.Client // want "unguarded use of pointer \"u\" \\(result of error-returning call\\)"
+	return u, nil
+}
+
+func BadMaybeNilWrapper() (*Upstream, error) {
+	u, err := connectHTTP()
+	if err != nil {
+		err = maybeWrap(err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = u.Client // want "unguarded use of pointer \"u\" \\(result of error-returning call\\)"
+	return u, nil
+}
+
+func BadDerefInsideErrBranch(trace string) (*Upstream, error) {
+	u, err := connectHTTP()
+	if err != nil {
+		err = connectError{err: err, trace: trace}
+		_ = u.Client // want "unguarded use of pointer \"u\" \\(result of error-returning call\\)"
+		return nil, err
+	}
+	_ = u.Client
+	return u, nil
+}
+
+func BadParallelNilU(trace string) (*Upstream, error) {
+	u, err := connectHTTP()
+	if err != nil {
+		u, err = nil, connectError{err: err, trace: trace}
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = u.Client // want "possibly unguarded use of pointer \"u\" \\(explicit nil\\)"
+	return u, nil
+}
+`,
+	}
+
+	dir := writeWiringFiles(t, src)
+	for _, strict := range []bool{false, true} {
+		mode := "default"
+		if strict {
+			mode = "strict"
+		}
+		t.Run(mode, func(t *testing.T) {
+			res := runAnalyzerOnDir(t, dir, nilguard.Config{Strict: strict}, "errwrap")
+			if len(res[0].Diagnostics) != 5 {
+				t.Fatalf("%s errwrap: got %d diagnostics, want 5: %+v", mode, len(res[0].Diagnostics), res[0].Diagnostics)
+			}
+		})
 	}
 }

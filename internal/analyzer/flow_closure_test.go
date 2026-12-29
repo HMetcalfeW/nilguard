@@ -1658,16 +1658,8 @@ func nonHoldingReturnsAndTestingExemptionsSafe(t *testing.T, p *S) {
 	strictSrc := files["foreignclosure/foreignclosure.go"]
 	for _, repl := range [][2]string{
 		{
-			`srv1 := b.OnReset(func() { p1 = nil }).Build()`,
-			`srv1 := b.OnReset(func() { p1 = nil }).Build() // want "unguarded use of (pointer|non-stable expression) \"b\\.OnReset\\(func\\(\\) \\{ p1 = nil \\}\\)\""`,
-		},
-		{
 			`srv2 := NewLocalBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build()`,
-			`srv2 := NewLocalBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build() // want "unguarded use of (pointer|non-stable expression) \"NewLocalBuilder\\(\\)\"" "unguarded use of (pointer|non-stable expression) \"NewLocalBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\"" "unguarded use of (pointer|non-stable expression) \"NewLocalBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\\.WithTimeout\\(5\\)\""`,
-		},
-		{
-			`srv := b.OnReset(func() { p = nil }).Build()`,
-			`srv := b.OnReset(func() { p = nil }).Build() // want "unguarded use of (pointer|non-stable expression) \"b\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\""`,
+			`srv2 := NewLocalBuilder().OnReset(func() { p2 = nil }).WithTimeout(5).Build() // want "unguarded use of (pointer|non-stable expression) \"NewLocalBuilder\\(\\)\\.OnReset\\(func\\(\\) \\{ p2 = nil \\}\\)\""`,
 		},
 		{
 			`srv1 := b1.OnReset(func() { p1 = nil }).Build()`,

@@ -3219,9 +3219,9 @@ func TestIIFESummaryGateMonotoneLinksAndCompanionForwarding(t *testing.T) {
 
 type S struct{ X int }
 
-func getPtr() *S           { return &S{} }
-func lookup() *S           { return &S{} }
-func lookupBool() (*S, bool) { return &S{}, true }
+func getPtr() *S           { return nil }
+func lookup() *S           { return nil }
+func lookupBool() (*S, bool) { return nil, true }
 func open() (*S, error)    { return &S{}, nil }
 func keep(_ **S)           {}
 func computeN() int        { return 1 }

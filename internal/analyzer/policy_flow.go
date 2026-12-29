@@ -1228,7 +1228,7 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 			AssignPos: assignPos,
 		}, isNonNilOut)
 		out.hasSlot = true
-		hadPriorProofOrCheck := isGuaranteedNonNilExpr(f.info, innerOp)
+		hadPriorProofOrCheck := f.isGuaranteedNonNilExpr(innerOp)
 		if !hadPriorProofOrCheck {
 			if opPath, st := resolveTrackedPath(f.info, innerOp); st == pathOK {
 				if opPID, okP := f.paths.lookupPath(opPath); okP {
@@ -1248,8 +1248,8 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 		return out
 	}
 
-	// 3. Guaranteed non-nil expressions (&T{}, &v, new(T), make(map...), built-in constructors).
-	if isGuaranteedNonNilExpr(f.info, r) {
+	// 3. Guaranteed non-nil expressions (&T{}, &v, new(T), make(map...), built-in/stdlib/summary constructors).
+	if f.isGuaranteedNonNilExpr(r) {
 		kind := OriginLocalVar
 		if call, isC := r.(*ast.CallExpr); isC && isRealCall(f.info, call) {
 			kind = OriginCallResult
@@ -1578,7 +1578,7 @@ func (f *funcFlow) applyDirectAssignPolicy(
 	if lhsPath.lastField() != nil && isNonNilOut {
 		rhsPS.fieldAssignedBeforeAlias = true
 	}
-	if isNonNilOut && rhs != nil && isGuaranteedNonNilExpr(f.info, rhs) {
+	if isNonNilOut && rhs != nil && f.isGuaranteedNonNilExpr(rhs) {
 		var structKind OriginKind
 		switch {
 		case lhsPath.lastField() != nil:
@@ -3252,7 +3252,7 @@ func (f *funcFlow) applyClosureEntryPolicy(seed *closureEntrySeed, entryState *f
 				arg := seed.directCall.Args[idx]
 				isNN := entryState.nonNil.has(paramPID)
 				var argPS pathPolicyState
-				if isGuaranteedNonNilExpr(f.info, arg) {
+				if f.isGuaranteedNonNilExpr(arg) {
 					argPS = pathPolicyState{
 						slot:             makeSlotFromToken(OriginToken{Kind: OriginClosureParam, Depth: ExportedDepthInf, AssignPos: pID.Pos()}, true),
 						hasSlot:          true,
