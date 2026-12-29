@@ -2371,9 +2371,10 @@ func loopPopulatesContainerOnAllBackEdges(
 	}
 	validIndexVars := collectLoopPopulationIndexVars(info, loopNode)
 	// Reject if any literal-nil element write or clear(xs) occurs anywhere in
-	// the loop body or post statement (ignoring nested FuncLit bodies).
+	// the loop body, post statement, or invoked/escaped FuncLit bodies.
 	hasDisqualifier := false
-	checkDisqualifier := func(node ast.Node) {
+	var checkDisqualifier func(node ast.Node)
+	checkDisqualifier = func(node ast.Node) {
 		if node == nil || hasDisqualifier {
 			return
 		}
@@ -2402,6 +2403,14 @@ func loopPopulatesContainerOnAllBackEdges(
 					hasDisqualifier = true
 					return false
 				}
+				if lit, isLit := unwrapParens(x.Fun).(*ast.FuncLit); isLit && lit.Body != nil {
+					checkDisqualifier(lit.Body)
+				}
+				for _, arg := range x.Args {
+					if lit, isLit := unwrapParens(arg).(*ast.FuncLit); isLit && lit.Body != nil {
+						checkDisqualifier(lit.Body)
+					}
+				}
 			}
 			return true
 		})
@@ -2410,6 +2419,44 @@ func loopPopulatesContainerOnAllBackEdges(
 	checkDisqualifier(post)
 	if hasDisqualifier {
 		return false
+	}
+
+	funcLitPopulatesExact := func(lit *ast.FuncLit) bool {
+		if lit == nil || lit.Body == nil {
+			return false
+		}
+		pop := false
+		ast.Inspect(lit.Body, func(n ast.Node) bool {
+			if n == nil || pop {
+				return false
+			}
+			if _, isInnerLit := n.(*ast.FuncLit); isInnerLit {
+				return false
+			}
+			assign, isAssign := n.(*ast.AssignStmt)
+			if !isAssign || (assign.Tok != token.ASSIGN && assign.Tok != token.DEFINE) {
+				return true
+			}
+			isDirect := len(assign.Lhs) == len(assign.Rhs)
+			for i, lhs := range assign.Lhs {
+				idx, isIdx := unwrapParens(lhs).(*ast.IndexExpr)
+				if !isIdx {
+					continue
+				}
+				baseExpr, isInline := unwrapSliceBaseExpr(info, idx.X)
+				if isInline {
+					continue
+				}
+				if base, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, base) {
+					if !isDirect || !isExplicitNilExpr(info, assign.Rhs[i]) {
+						pop = true
+						return false
+					}
+				}
+			}
+			return true
+		})
+		return pop
 	}
 
 	assignsExactContainer := func(lhs ast.Expr) bool {
@@ -2444,14 +2491,23 @@ func loopPopulatesContainerOnAllBackEdges(
 			}
 			if bName, isBuiltin := resolveBuiltinCallName(info, call); isBuiltin {
 				if bName == "copy" && len(call.Args) >= 2 {
-					baseExpr, _ := unwrapSliceBaseExpr(info, call.Args[0])
-					if dst, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, dst) {
-						populated = true
-						return false
+					baseExpr, isInline := unwrapSliceBaseExpr(info, call.Args[0])
+					if !isInline {
+						if dst, st := decomposePath(info, baseExpr); st == pathOK && containsGuardPath(exact, dst) {
+							populated = true
+							return false
+						}
 					}
 				}
 				// Explicitly exclude append(xs, ...) and clear(xs)!
 				return true
+			}
+			// Trigger (e): non-literal-nil element write inside an invoked/spawned
+			// FuncLit (e.g. `g.Go(func() error { reqs[i] = build(); return nil })`,
+			// `go func() { reqs[i] = build() }()`).
+			if lit, isLit := unwrapParens(call.Fun).(*ast.FuncLit); isLit && funcLitPopulatesExact(lit) {
+				populated = true
+				return false
 			}
 			// Non-builtin call targeting exact container directly (e.g., fill(xs),
 			// fill(xs[:]), json.Unmarshal(b, &xs), load(&xs[i]), (&xs[i]).M(), xs[i].M(), xs.Fill()).
@@ -2489,6 +2545,10 @@ func loopPopulatesContainerOnAllBackEdges(
 			for _, arg := range call.Args {
 				if arg == nil {
 					continue
+				}
+				if lit, isLit := unwrapParens(arg).(*ast.FuncLit); isLit && funcLitPopulatesExact(lit) {
+					populated = true
+					return false
 				}
 				if u, isU := unwrapParens(arg).(*ast.UnaryExpr); isU && u.Op == token.AND {
 					if idx, isIdx := unwrapParens(u.X).(*ast.IndexExpr); isIdx {
@@ -2552,6 +2612,11 @@ func loopPopulatesContainerOnAllBackEdges(
 			return false, pop
 		case *ast.SendStmt:
 			if exprPopulatesExact(s.Chan) || exprPopulatesExact(s.Value) {
+				pop = true
+			}
+			return false, pop
+		case *ast.GoStmt:
+			if exprPopulatesExact(s.Call) {
 				pop = true
 			}
 			return false, pop

@@ -373,7 +373,7 @@ type ptrFacts struct {
 	localNilEvidence        bool
 	allElemsHardNonNil      bool   // Phase 1a: every container element hard flow-proven non-nil (prunes == nil)
 	allElemsSoftNonNil      bool   // Phase 1b: every container element optimistically/policy non-nil (non-pruning)
-	elemsZeroNilEvidence    bool   // Phase 2 container-init zero/nil evidence (cleared by [R-COPY] triggers (a)-(d))
+	elemsZeroNilEvidence    bool   // Phase 2 container-init zero/nil evidence (cleared by [R-COPY] triggers (a)-(e))
 	elemsWrittenNilMask     uint16 // Phase 2 per-slot written nil-evidence for constant indices 0..15 (valid while knownLen <= 16)
 	elemsOverflowWrittenNil bool   // Phase 2 written nil-evidence at unknown index, >=16, may-alias write, or after knownLen -> unknown/>16
 	hasZeroedSpareCap       bool   // Phase 1a: true ONLY for tracked local make([]*T, len, cap) with spare zeroed cap
@@ -2766,7 +2766,7 @@ func containerAllElemsStateForIndexPath(ctx *fileGuardCtx, target guardPath, fac
 		return false, false
 	}
 	constIdx, hasConstIdx := segNonNegConstInt(last)
-	hasConstBit := hasConstIdx && constIdx < maxWrittenNilMaskElems
+	hasConstBit := hasConstIdx && constIdx < maxZeroIndexedElems
 	var constBit uint64
 	if hasConstBit {
 		constBit = uint64(1) << uint(constIdx)

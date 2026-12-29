@@ -451,6 +451,15 @@ func demoteContainerAllElemsNonNil(
 	facts map[pathID]ptrFacts,
 	container guardPath,
 ) {
+	applyContainerTargetingOp(ctx, facts, container, false)
+}
+
+func applyContainerTargetingOp(
+	ctx *fileGuardCtx,
+	facts map[pathID]ptrFacts,
+	container guardPath,
+	clearSoft bool,
+) {
 	exact, mayAlias := expandSliceStorageAliases(ctx.paths, eqPartitionFromFacts(facts), sliceBasesFromFacts(facts), container, false)
 	containers := append(exact, mayAlias...)
 	var fields []*types.Var
@@ -464,41 +473,57 @@ func demoteContainerAllElemsNonNil(
 	}
 	for id, pf := range facts {
 		gp := ctx.paths.get(id)
-		if !pf.allElemsHardNonNil && pf.initConstIndices == 0 && pf.softInitConstIndices == 0 && pf.overwrittenConstIndices == 0 &&
-			pf.elemsWrittenNilMask == 0 && !pf.hasZeroedSpareCap && !pf.elemsZeroNilEvidence && !(isMapType(gp.typ) && pf.knownLenPlusOne != 0) {
-			continue
-		}
-		shouldDemote := false
+		shouldApply := false
+		isStrictSub := false
 		for _, c := range containers {
 			if gp.hasPrefix(c) {
-				shouldDemote = true
+				shouldApply = true
+				if gp.hasStrictPrefix(c) {
+					isStrictSub = true
+				}
 				break
 			}
 		}
-		if !shouldDemote && len(fields) > 0 && len(gp.segs) > 0 && gp.segs[len(gp.segs)-1].kind == segField &&
+		if !shouldApply && len(fields) > 0 && len(gp.segs) > 0 && gp.segs[len(gp.segs)-1].kind == segField &&
 			slices.Contains(fields, gp.segs[len(gp.segs)-1].field) &&
 			!isNonAliasingValueStructPath(ctx.funcScope, gp, len(gp.segs)) {
-			shouldDemote = true
+			shouldApply = true
 		}
-		if shouldDemote {
-			if pf.allElemsHardNonNil {
-				pf.allElemsHardNonNil = false
-				pf.allElemsSoftNonNil = true
-			}
-			pf.initConstIndices = 0
-			pf.softInitConstIndices = 0
-			pf.overwrittenConstIndices = 0
-			pf.foldWrittenNilMaskToOverflow()
-			pf.hasZeroedSpareCap = false
-			pf.elemsZeroNilEvidence = false
-			if isMapType(gp.typ) {
-				pf.knownLenPlusOne = 0
-			}
-			if pf.isEmpty() {
-				delete(facts, id)
-			} else {
-				facts[id] = pf
-			}
+		if !shouldApply {
+			continue
+		}
+		// Row 4b (maps & header-reaching pointer/field ops, plus strict nested container sub-paths)
+		// clears BOTH allElemsHardNonNil and allElemsSoftNonNil; Row 4a (by-value slices,
+		// array-slices, array-ptrs) demotes hard -> soft and preserves soft while retaining
+		// knownLenPlusOne iff isUnescapedLocalHeader (and compile-time N for [N]*T).
+		clearThisSoft := clearSoft || isStrictSub || isMapType(gp.typ)
+		clearLen := !isArrayOrArrayPtrType(gp.typ) && !(isSliceType(gp.typ) && isUnescapedLocalHeader(ctx, gp))
+		if !pf.allElemsHardNonNil && !(clearThisSoft && pf.allElemsSoftNonNil) &&
+			pf.initConstIndices == 0 && pf.softInitConstIndices == 0 && pf.overwrittenConstIndices == 0 &&
+			pf.elemsWrittenNilMask == 0 && !pf.hasZeroedSpareCap && !pf.elemsZeroNilEvidence &&
+			!(clearLen && pf.knownLenPlusOne != 0) {
+			continue
+		}
+		if clearThisSoft {
+			pf.allElemsHardNonNil = false
+			pf.allElemsSoftNonNil = false
+		} else if pf.allElemsHardNonNil {
+			pf.allElemsHardNonNil = false
+			pf.allElemsSoftNonNil = true
+		}
+		pf.initConstIndices = 0
+		pf.softInitConstIndices = 0
+		pf.overwrittenConstIndices = 0
+		pf.foldWrittenNilMaskToOverflow()
+		pf.hasZeroedSpareCap = false
+		pf.elemsZeroNilEvidence = false
+		if clearLen {
+			pf.knownLenPlusOne = 0
+		}
+		if pf.isEmpty() {
+			delete(facts, id)
+		} else {
+			facts[id] = pf
 		}
 	}
 }
@@ -1869,11 +1894,14 @@ func applySliceAppendOrCopyCall(ctx *fileGuardCtx, facts map[pathID]ptrFacts, ca
 	srcHasNilEv := srcInfo.elemsZeroNilEvidence || srcInfo.hasElemsWrittenNilEvidence()
 	_, isInlineDst := unwrapSliceBaseExpr(info, call.Args[0])
 	exactDst, mayAliasDst := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, container, isInlineDst)
-	allDst := append(exactDst, mayAliasDst...)
 	if !srcSoft {
 		clearContainerAllElemsNonNil(ctx, facts, container)
 	}
-	updateSliceWriteContainerFacts(ctx, facts, allDst, srcHard, srcSoft, true, srcHasNilEv)
+	// Policy [R-COPY] trigger (b): clear elemsZeroNilEvidence ONLY on exactDst
+	// (container itself or live undemoted must-equal aliases), NEVER on mayAliasDst
+	// parents such as partial `copy(reqs[:1], src)`.
+	updateSliceWriteContainerFacts(ctx, facts, exactDst, srcHard, srcSoft, true, srcHasNilEv)
+	updateSliceWriteContainerFacts(ctx, facts, mayAliasDst, srcHard, srcSoft, false, srcHasNilEv)
 	for _, c := range mayAliasDst {
 		if cid := ctx.paths.intern(c); cid != 0 {
 			if pf, ok := facts[cid]; ok && pf.hasZeroedSpareCap {
@@ -1886,7 +1914,8 @@ func applySliceAppendOrCopyCall(ctx *fileGuardCtx, facts map[pathID]ptrFacts, ca
 			}
 		}
 	}
-	invalidateSliceWriteElementFacts(ctx, facts, allDst, srcHard, srcSoft, srcHasNilEv, !srcHasNilEv)
+	invalidateSliceWriteElementFacts(ctx, facts, exactDst, srcHard, srcSoft, srcHasNilEv, !srcHasNilEv)
+	invalidateSliceWriteElementFacts(ctx, facts, mayAliasDst, srcHard, srcSoft, srcHasNilEv, false)
 	if len(call.Args) >= 2 {
 		cls, ad, recvs := evalAssignRHSClosuresAndAddrs(ctx, facts, unwrapSliceExpr(call.Args[1]))
 		if len(cls) > 0 || len(ad) > 0 || len(recvs) > 0 {
@@ -2524,7 +2553,15 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 	})
 
 	info := ctx.pkg.TypesInfo
+	preClosureFacts := maps.Clone(enclosingFacts)
+	preEq := eqPartitionFromFacts(preClosureFacts)
+	preSliceBases := sliceBasesFromFacts(preClosureFacts)
 	writes := make(map[pathID]closureWriteSummary)
+	type closureElemWriteSummary struct {
+		hasNonNilWrite bool
+		hasNilWrite    bool
+	}
+	closureContainerWrites := make(map[pathID]closureElemWriteSummary)
 
 	var collect func(lit *ast.FuncLit)
 	collect = func(lit *ast.FuncLit) {
@@ -2569,6 +2606,17 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 			}
 			switch x := n.(type) {
 			case *ast.CallExpr:
+				if op, container, matched := resolveContainerMutationCall(info, x); matched && op == "clear" && !isMapType(container.typ) && isCapturedVarForLit(container.root, lit) {
+					_, isInline := unwrapSliceBaseExpr(info, x.Args[0])
+					exact, mayAlias := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, container, isInline)
+					for _, c := range slices.Concat(exact, mayAlias) {
+						if cid := ctx.paths.intern(c); cid != 0 {
+							w := closureContainerWrites[cid]
+							w.hasNilWrite = true
+							closureContainerWrites[cid] = w
+						}
+					}
+				}
 				invalidateMapMutationCall(ctx, enclosingFacts, x)
 				if recvPath, implicitAddr, ok := pointerReceiverMethodPath(info, x.Fun); ok {
 					addrTargets, subPathTargets := resolveMethodRecvTargets(ctx.paths, recvPath, implicitAddr, func(id pathID) []pathID {
@@ -2599,16 +2647,21 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 					}
 					return false
 				}
+				_, isBuiltin := resolveBuiltinCallName(info, x)
+				isTypeConv := false
+				if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+					isTypeConv = true
+				}
 				for _, arg := range x.Args {
-					clearCallArgContainerAllElems(ctx, enclosingFacts, arg)
+					if !isBuiltin && !isTypeConv {
+						clearCallArgContainerAllElems(ctx, enclosingFacts, arg)
+					}
 					if ap, st := decomposePath(info, unwrapParens(arg)); st == pathOK {
 						collectSubLits(closures[ctx.paths.intern(ap)])
 					}
 				}
-				if _, isBuiltin := resolveBuiltinCallName(info, x); !isBuiltin {
-					if tv, ok := info.Types[x.Fun]; !ok || !tv.IsType() {
-						demoteFactsForNonTargetingOp(ctx, enclosingFacts)
-					}
+				if !isBuiltin && !isTypeConv {
+					demoteFactsForNonTargetingOp(ctx, enclosingFacts)
 				}
 			case *ast.AssignStmt:
 				for i, l := range x.Lhs {
@@ -2649,7 +2702,35 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 							if isInlineSlice {
 								hasConstKey = false
 							}
-							invalidateIndexedSiblings(ctx, enclosingFacts, base, writtenKey, hasConstKey, rhsNonNil, rhsNil, isInlineSlice)
+							rhsLocalNilEv := false
+							if rhsExpr != nil && !rhsNil && !rhsNonNil {
+								snap := evalAssignRHSFact(ctx, preClosureFacts, rhsExpr)
+								rhsLocalNilEv = !isProvenNonNil(snap) && snap.localNilEvidence
+							}
+							invalidateIndexedSiblingsOpts(ctx, enclosingFacts, base, writtenKey, hasConstKey, -1, false, rhsNonNil, rhsNonNil, rhsNil, rhsLocalNilEv, isInlineSlice, false)
+							// Policy [R-COPY] trigger (e): record non-literal-nil vs nil/nil-evidence
+							// element writes inside stored/go closures for deterministic weak-update-only
+							// clearing of container-init elemsZeroNilEvidence and pre-existing written-nil slots.
+							if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && !isMapType(base.typ) {
+								exact, mayAlias := expandSliceStorageAliases(ctx.paths, preEq, preSliceBases, base, isInlineSlice)
+								if rhsNil || rhsLocalNilEv {
+									for _, c := range slices.Concat(exact, mayAlias) {
+										if cid := ctx.paths.intern(c); cid != 0 {
+											w := closureContainerWrites[cid]
+											w.hasNilWrite = true
+											closureContainerWrites[cid] = w
+										}
+									}
+								} else {
+									for _, c := range exact {
+										if cid := ctx.paths.intern(c); cid != 0 {
+											w := closureContainerWrites[cid]
+											w.hasNonNilWrite = true
+											closureContainerWrites[cid] = w
+										}
+									}
+								}
+							}
 						}
 					case *ast.StarExpr:
 						invalidateStarWritePaths(ctx, enclosingFacts, ul, rhsExpr, rhsNonNil, rhsNil)
@@ -2810,6 +2891,50 @@ func applyClosureGroupWritesToEnclosingFactsVisited(
 			}
 		}
 	}
+	// Apply Policy [R-COPY] trigger (e) deterministically across the closure group:
+	// a non-literal-nil, non-nil-evidence element write clears container-init
+	// elemsZeroNilEvidence and downgrades pre-existing literal-nil slots ONLY if no
+	// closure in the group writes literal nil / nil-evidence or clears the container
+	// (strictly weak-update-only: never adds to initConstIndices/softInitConstIndices/
+	// overwrittenConstIndices).
+	if len(closureContainerWrites) > 0 {
+		containerIDs := make([]pathID, 0, len(closureContainerWrites))
+		for cid := range closureContainerWrites {
+			containerIDs = append(containerIDs, cid)
+		}
+		slices.Sort(containerIDs)
+		for _, cid := range containerIDs {
+			w := closureContainerWrites[cid]
+			if !w.hasNonNilWrite || w.hasNilWrite {
+				continue
+			}
+			pf, ok := enclosingFacts[cid]
+			if !ok {
+				continue
+			}
+			changed := false
+			if pf.elemsZeroNilEvidence {
+				pf.elemsZeroNilEvidence = false
+				changed = true
+			}
+			if pf.elemsWrittenNilMask != 0 {
+				pf.elemsWrittenNilMask = 0
+				changed = true
+			}
+			if pf.elemsOverflowWrittenNil {
+				pf.elemsOverflowWrittenNil = false
+				changed = true
+			}
+			if changed {
+				if pf.isEmpty() {
+					delete(enclosingFacts, cid)
+				} else {
+					enclosingFacts[cid] = pf
+				}
+			}
+		}
+	}
+
 	for _, id := range explicitNilIDs {
 		gp := ctx.paths.get(id)
 		if len(gp.segs) == 0 {
@@ -3567,16 +3692,34 @@ func clearCallArgContainerAllElems(ctx *fileGuardCtx, facts map[pathID]ptrFacts,
 			return
 		}
 	}
+	if lit, isLit := unwrapParens(arg).(*ast.CompositeLit); isLit {
+		for _, elt := range lit.Elts {
+			val := elt
+			if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
+				val = kv.Value
+			}
+			clearCallArgContainerAllElems(ctx, facts, val)
+		}
+		return
+	}
 	if gp, st := resolveGuardPath(info, arg); st == pathOK {
 		if gp.isMap {
-			demoteContainerAllElemsNonNil(ctx, facts, gp)
+			// Row 4b: opaque map args/methods (populate(m), m.Load()) can insert
+			// nil entries and mutate map length -> clear both hard and soft allElems.
+			applyContainerTargetingOp(ctx, facts, gp, true)
 			clearContainerLocalFresh(ctx, facts, gp)
+		} else if isArrayPointer(gp.typ) {
+			// Row 4a: array-pointer args (`fill(p)` for `*[N]*T`) cannot change
+			// compile-time length N -> demote hard -> soft and preserve soft.
+			clearContainerLocalFresh(ctx, facts, gp)
+			downgradeSliceCopyOrAppend(ctx, facts, gp)
 		}
 		downgradeSubPathNilEvidence(ctx, facts, gp)
 		return
 	}
 	if baseExpr, isSliceExpr := unwrapSliceBaseExpr(info, arg); isSliceExpr {
 		if sp, st := decomposePath(info, baseExpr); st == pathOK && (isSliceType(sp.typ) || isArrayOrArrayPtrType(sp.typ)) {
+			// Row 4a: by-value slice/array-slice expr (`fill(xs[:])`, `fill(arr[:])`).
 			clearContainerLocalFresh(ctx, facts, sp)
 			downgradeSliceCopyOrAppend(ctx, facts, sp)
 		}
@@ -3584,6 +3727,7 @@ func clearCallArgContainerAllElems(ctx *fileGuardCtx, facts map[pathID]ptrFacts,
 	}
 	if sp, st := decomposePath(info, arg); st == pathOK {
 		if isSliceType(sp.typ) {
+			// Row 4a: by-value slice arg or value-receiver slice method (`fill(xs)`, `xs.Fill()`, `xs.Sort()`).
 			clearContainerLocalFresh(ctx, facts, sp)
 			downgradeSliceCopyOrAppend(ctx, facts, sp)
 		} else if isStructType(sp.typ) {
@@ -3607,19 +3751,38 @@ func clearValueStructSharedSubPathsAllElemsNonNil(ctx *fileGuardCtx, facts map[p
 		}
 		return false
 	}
-	var toDemoteContainers []guardPath
+	matchesRow4b := func(gp guardPath) bool {
+		if isMapType(gp.typ) {
+			return true
+		}
+		for _, t := range targets {
+			if gp.hasStrictPrefix(t) && suffixCrossesPtrOrMap(gp, len(t.segs)) {
+				return true
+			}
+		}
+		return false
+	}
+	type containerOp struct {
+		path      guardPath
+		clearSoft bool
+	}
+	var toApplyContainers []containerOp
 	for id, pf := range facts {
-		if !pf.hasAllElemsNonNil() && !pf.elemsZeroNilEvidence && !pf.hasZeroedSpareCap && !pf.zeroElemOverwritten && !pf.knownNil && !pf.localNilEvidence && !pf.localFreshContainer && pf.initConstIndices == 0 && pf.softInitConstIndices == 0 && pf.overwrittenConstIndices == 0 && pf.elemsWrittenNilMask == 0 && !isHardProvenNonNil(pf) {
+		if !pf.hasAllElemsNonNil() && !pf.elemsZeroNilEvidence && !pf.hasZeroedSpareCap && !pf.zeroElemOverwritten && !pf.knownNil && !pf.localNilEvidence && !pf.localFreshContainer && pf.knownLenPlusOne == 0 && pf.initConstIndices == 0 && pf.softInitConstIndices == 0 && pf.overwrittenConstIndices == 0 && pf.elemsWrittenNilMask == 0 && !isHardProvenNonNil(pf) {
 			continue
 		}
 		gp := ctx.paths.get(id)
 		if !matchesShared(gp) {
 			continue
 		}
-		if isSliceOrMapType(gp.typ) && (pf.hasAllElemsNonNil() || pf.elemsZeroNilEvidence || pf.hasZeroedSpareCap || pf.localFreshContainer || pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0) {
-			toDemoteContainers = append(toDemoteContainers, gp)
+		isRow4b := matchesRow4b(gp)
+		if (isSliceOrMapType(gp.typ) || isArrayType(gp.typ)) && (pf.hasAllElemsNonNil() || pf.elemsZeroNilEvidence || pf.hasZeroedSpareCap || pf.localFreshContainer || pf.knownLenPlusOne != 0 || pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0) {
+			toApplyContainers = append(toApplyContainers, containerOp{path: gp, clearSoft: isRow4b})
 		}
-		if pf.allElemsHardNonNil {
+		if isRow4b {
+			pf.allElemsHardNonNil = false
+			pf.allElemsSoftNonNil = false
+		} else if pf.allElemsHardNonNil {
 			pf.allElemsHardNonNil = false
 			pf.allElemsSoftNonNil = true
 		}
@@ -3631,7 +3794,7 @@ func clearValueStructSharedSubPathsAllElemsNonNil(ctx *fileGuardCtx, facts map[p
 		pf.hasZeroedSpareCap = false
 		pf.zeroElemOverwritten = false
 		pf.localFreshContainer = false
-		if isMapType(gp.typ) {
+		if !isArrayOrArrayPtrType(gp.typ) && (isRow4b || !isUnescapedLocalHeader(ctx, gp)) {
 			pf.knownLenPlusOne = 0
 		}
 		if gp.depth > 0 {
@@ -3647,9 +3810,9 @@ func clearValueStructSharedSubPathsAllElemsNonNil(ctx *fileGuardCtx, facts map[p
 			facts[id] = pf
 		}
 	}
-	for _, c := range toDemoteContainers {
-		demoteContainerAllElemsNonNil(ctx, facts, c)
-		clearContainerLocalFresh(ctx, facts, c)
+	for _, c := range toApplyContainers {
+		applyContainerTargetingOp(ctx, facts, c.path, c.clearSoft)
+		clearContainerLocalFresh(ctx, facts, c.path)
 	}
 	demoteLinksTargetingPred(ctx, facts, matchesShared)
 }
@@ -3983,7 +4146,7 @@ func demoteFactsForNonTargetingOp(ctx *fileGuardCtx, facts map[pathID]ptrFacts) 
 		gp := ctx.paths.get(id)
 		unescaped := isUnescapedLocalStorage(ctx, gp)
 		containerUnescaped := unescaped && isContainerUnescapedLocalStorageInFacts(ctx, facts, id, gp)
-		retainHeaderLen := isUnescapedLocalHeader(ctx, gp) || (isMapType(gp.typ) && containerUnescaped)
+		retainHeaderLen := isUnescapedLocalHeader(ctx, gp) || containerUnescaped
 		changed := false
 		if !unescaped {
 			if pf.knownNil {
@@ -3994,26 +4157,23 @@ func demoteFactsForNonTargetingOp(ctx *fileGuardCtx, facts map[pathID]ptrFacts) 
 				pf.softNonNil = true
 				changed = true
 			}
+		}
+		if !containerUnescaped {
 			if pf.allElemsHardNonNil {
 				pf.allElemsHardNonNil = false
 				pf.allElemsSoftNonNil = true
 				changed = true
 			}
-			if pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0 {
-				pf.initConstIndices = 0
-				pf.softInitConstIndices = 0
-				pf.overwrittenConstIndices = 0
-				pf.foldWrittenNilMaskToOverflow()
-				changed = true
-			}
-		} else if (pf.allElemsHardNonNil || pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0) &&
-			!containerUnescaped {
-			if pf.allElemsHardNonNil {
-				pf.allElemsHardNonNil = false
-				pf.allElemsSoftNonNil = true
-				changed = true
-			}
-			if pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0 {
+			if retainHeaderLen {
+				// Unescaped local slice/array header (e.g. `return xs`): demote
+				// hard constant-index slots into softInitConstIndices while keeping
+				// overwrittenConstIndices, per-slot elemsWrittenNilMask, and header len.
+				if pf.initConstIndices != 0 {
+					pf.softInitConstIndices |= pf.initConstIndices
+					pf.initConstIndices = 0
+					changed = true
+				}
+			} else if pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0 {
 				pf.initConstIndices = 0
 				pf.softInitConstIndices = 0
 				pf.overwrittenConstIndices = 0
@@ -4152,15 +4312,16 @@ func downgradeSubPathNilEvidence(ctx *fileGuardCtx, facts map[pathID]ptrFacts, t
 		if !hasTargetPrefix(gp) {
 			continue
 		}
-		if (pf.hasAllElemsNonNil() || pf.elemsZeroNilEvidence || pf.hasZeroedSpareCap || pf.localFreshContainer || pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0) && (isSliceOrMapType(gp.typ) || isArrayType(gp.typ)) {
+		if (pf.hasAllElemsNonNil() || pf.elemsZeroNilEvidence || pf.hasZeroedSpareCap || pf.localFreshContainer || pf.knownLenPlusOne != 0 || pf.initConstIndices != 0 || pf.softInitConstIndices != 0 || pf.overwrittenConstIndices != 0 || pf.elemsWrittenNilMask != 0) && (isSliceOrMapType(gp.typ) || isArrayType(gp.typ)) {
 			containerSubPaths = append(containerSubPaths, gp)
 		}
 		pf.localNilEvidence = false
 		pf.knownNil = false
-		if pf.allElemsHardNonNil {
-			pf.allElemsHardNonNil = false
-			pf.allElemsSoftNonNil = true
-		}
+		// Row 4b: header-reaching pointer/field ops (`s.load()`, `json.Unmarshal(b, s)`)
+		// can replace slice headers, mutate maps, or overwrite array elements -> clear
+		// BOTH allElemsHardNonNil and allElemsSoftNonNil (keeping compile-time N for [N]*T).
+		pf.allElemsHardNonNil = false
+		pf.allElemsSoftNonNil = false
 		pf.initConstIndices = 0
 		pf.softInitConstIndices = 0
 		pf.overwrittenConstIndices = 0
@@ -4169,7 +4330,9 @@ func downgradeSubPathNilEvidence(ctx *fileGuardCtx, facts map[pathID]ptrFacts, t
 		pf.hasZeroedSpareCap = false
 		pf.zeroElemOverwritten = false
 		pf.localFreshContainer = false
-		pf.knownLenPlusOne = 0
+		if !isArrayOrArrayPtrType(gp.typ) {
+			pf.knownLenPlusOne = 0
+		}
 		if isHardProvenNonNil(pf) {
 			pf.softNonNil = true
 		}
@@ -4180,7 +4343,7 @@ func downgradeSubPathNilEvidence(ctx *fileGuardCtx, facts map[pathID]ptrFacts, t
 		}
 	}
 	for _, cp := range containerSubPaths {
-		demoteContainerAllElemsNonNil(ctx, facts, cp)
+		applyContainerTargetingOp(ctx, facts, cp, true)
 		clearContainerLocalFresh(ctx, facts, cp)
 	}
 	demoteLinksTargetingPred(ctx, facts, hasTargetPrefix)

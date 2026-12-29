@@ -746,7 +746,7 @@ func postContainerAllElemsNonNilForIndexPath(
 		return false
 	}
 	constIdx, hasConstIdx := segNonNegConstInt(last)
-	hasConstBit := hasConstIdx && constIdx < maxWrittenNilMaskElems
+	hasConstBit := hasConstIdx && constIdx < maxZeroIndexedElems
 	var constBit uint64
 	if hasConstBit {
 		constBit = uint64(1) << uint(constIdx)
