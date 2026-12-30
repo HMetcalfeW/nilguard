@@ -491,19 +491,29 @@ func (p canonPath) usesStrictIndexKeyPrefix(target canonPath) bool {
 
 // hasPointerHopBeforeLastSeg reports whether p dereferences any pointer (or
 // crosses a map/slice index) before its final segment.
-func (p canonPath) hasPointerHopBeforeLastSeg() bool {
-	if p.root == nil || len(p.segs) == 0 {
+func (p canonPath) hasPointerHopBeforeSeg(segIdx int) bool {
+	if p.root == nil || len(p.segs) == 0 || segIdx < 0 {
 		return false
+	}
+	if segIdx > len(p.segs) {
+		segIdx = len(p.segs)
 	}
 	if isPointerType(p.root.Type()) {
 		return true
 	}
-	for i := range len(p.segs) - 1 {
+	for i := range segIdx {
 		if p.segs[i].kind != pathSegField || isPtrOrMapType(p.segTypes[i]) || isSliceType(p.segTypes[i]) {
 			return true
 		}
 	}
 	return false
+}
+
+func (p canonPath) hasPointerHopBeforeLastSeg() bool {
+	if p.root == nil || len(p.segs) == 0 {
+		return false
+	}
+	return p.hasPointerHopBeforeSeg(len(p.segs) - 1)
 }
 
 // hasPointerOrMapHop reports whether p crosses any pointer, map, or slice hop
@@ -829,6 +839,212 @@ func exprContainsCallOrRecv(info *types.Info, expr ast.Expr) bool {
 		return true
 	})
 	return found
+}
+
+// isPureBuiltinCall reports whether call is a Go builtin that cannot mutate
+// any pre-existing variable, container backing storage, pointer target, or
+// channel (its own arguments are still inspected by callers for nested calls).
+func isPureBuiltinCall(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil {
+		return false
+	}
+	for _, name := range []string{"new", "make", "len", "cap", "min", "max", "complex", "real", "imag"} {
+		if isBuiltinCall(info, call, name) {
+			return true
+		}
+	}
+	return isBuiltinCall(info, call, "append") && len(call.Args) >= 1 && isProvablyFreshAppendBase(info, call.Args[0])
+}
+
+// exprHasSideEffectCallOrRecv reports whether expr contains any channel
+// receive or potentially side-effecting call (used for composite-literal and
+// append sibling side-effect guards, where pure builtins like new/make/len/cap
+// do not invalidate sibling non-nil proofs unless their own arguments contain
+// side effects).
+func exprHasSideEffectCallOrRecv(info *types.Info, expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if info != nil {
+				if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+					return true
+				}
+				if tv, ok := info.Types[x]; ok && tv.Value != nil {
+					return false
+				}
+				if isUnsafeNoEvalCall(info, x) {
+					return false
+				}
+				if isPureBuiltinCall(info, x) {
+					return true
+				}
+			}
+			found = true
+			return false
+		case *ast.UnaryExpr:
+			if x.Op == token.ARROW {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// valueAddrTakenRoot returns the root local or package variable whose own
+// storage (or an inline value subfield / inline array element of it) has its
+// address taken by `&expr` or an implicit pointer-receiver method call on
+// `expr`. Returns nil if expr crosses any pointer, map, or slice indirection.
+func valueAddrTakenRoot(info *types.Info, expr ast.Expr) *types.Var {
+	if info == nil || expr == nil {
+		return nil
+	}
+	cur := unwrapParen(expr)
+	for cur != nil {
+		switch x := cur.(type) {
+		case *ast.Ident:
+			if x.Name == "_" {
+				return nil
+			}
+			if v, ok := info.ObjectOf(x).(*types.Var); ok && !v.IsField() {
+				return v
+			}
+			return nil
+		case *ast.SelectorExpr:
+			sel := info.Selections[x]
+			if sel == nil {
+				if v, ok := info.ObjectOf(x.Sel).(*types.Var); ok && !v.IsField() {
+					return v
+				}
+				return nil
+			}
+			if sel.Kind() != types.FieldVal || sel.Indirect() {
+				return nil
+			}
+			if isPointerType(info.TypeOf(x.X)) {
+				return nil
+			}
+			cur = unwrapParen(x.X)
+		case *ast.IndexExpr:
+			if _, isArr := isArrayType(info.TypeOf(x.X)); !isArr {
+				return nil
+			}
+			cur = unwrapParen(x.X)
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// unwrapAppendCalls extracts builtin append(...) calls from expr after peeling
+// parentheses, single-argument type conversions (e.g. `S(append(...))`),
+// reslices (`append(...)[:1]`), and nested append bases (`append(append(...), ...)`).
+func unwrapAppendCalls(info *types.Info, expr ast.Expr) []*ast.CallExpr {
+	if info == nil || expr == nil {
+		return nil
+	}
+	var calls []*ast.CallExpr
+	cur := expr
+	for cur != nil {
+		cur = unwrapParen(cur)
+		switch x := cur.(type) {
+		case *ast.SliceExpr:
+			cur = x.X
+			continue
+		case *ast.CallExpr:
+			if isBuiltinCall(info, x, "append") {
+				calls = append(calls, x)
+				if len(x.Args) > 0 {
+					cur = x.Args[0]
+					continue
+				}
+				return calls
+			}
+			if len(x.Args) == 1 {
+				if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+					cur = x.Args[0]
+					continue
+				}
+			}
+		}
+		break
+	}
+	return calls
+}
+
+// extractDerefContainerBase recognizes pointer-deref container expressions such
+// as `*p`, `(*p)[:]`, `S(*p)`, or `M(*p)` where `*p` yields a slice, map,
+// array, or array-pointer container type.
+func extractDerefContainerBase(info *types.Info, expr ast.Expr) (star *ast.StarExpr, contType types.Type, partial, ok bool) {
+	if info == nil || expr == nil {
+		return nil, nil, false, false
+	}
+	cur := expr
+	for cur != nil {
+		cur = unwrapParen(cur)
+		switch x := cur.(type) {
+		case *ast.SliceExpr:
+			partial = true
+			cur = x.X
+			continue
+		case *ast.CallExpr:
+			if len(x.Args) == 1 {
+				if tv, hasTV := info.Types[x.Fun]; hasTV && tv.IsType() {
+					if _, isValArr := isArrayType(tv.Type); isValArr {
+						return nil, nil, false, false
+					}
+					if arrLen, isArrPtr := isArrayPtrType(tv.Type); isArrPtr {
+						if arrLen <= 0 {
+							return nil, nil, false, false
+						}
+						if isSliceType(info.TypeOf(x.Args[0])) {
+							partial = true
+						}
+						cur = x.Args[0]
+						continue
+					}
+					if isSliceType(tv.Type) || isMapType(tv.Type) {
+						cur = x.Args[0]
+						continue
+					}
+				}
+			}
+		}
+		break
+	}
+	st, isStar := cur.(*ast.StarExpr)
+	if !isStar {
+		return nil, nil, false, false
+	}
+	ct := info.TypeOf(st)
+	if !isContainerType(ct) {
+		return nil, nil, false, false
+	}
+	return st, ct, partial, true
+}
+
+// extractDerefContainerElemWrite recognizes an LHS element write through a
+// dereferenced container pointer such as `(*ys)[0]`, `(*p)[:][0]`, or `M(*p)[0]`.
+func extractDerefContainerElemWrite(info *types.Info, expr ast.Expr) (star *ast.StarExpr, contType types.Type, partial, ok bool) {
+	if info == nil || expr == nil {
+		return nil, nil, false, false
+	}
+	idx, isIdx := unwrapParen(expr).(*ast.IndexExpr)
+	if !isIdx {
+		return nil, nil, false, false
+	}
+	return extractDerefContainerBase(info, idx.X)
 }
 
 // unwrapPtrOrMapConv strips parentheses and single-argument concrete pointer

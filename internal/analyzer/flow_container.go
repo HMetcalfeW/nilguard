@@ -1822,9 +1822,7 @@ func (f *funcFlow) applyRHSCompositeAndContainerInit(
 					var fact containerFact
 					if srcCID, okS := f.containers.lookup(srcP); okS && !srcP.usesAnyObj(allEffects) {
 						fact = f.getContainerFact(preAssign, srcCID).clone()
-						if f.otherLHSMutatesContainerBacking(ms, srcP, preAssign, true) {
-							fact.clearElemFacts()
-						}
+						f.adjustCopiedContainerFactForMultiAssign(&fact, ms, srcP, preAssign, hardOnly, true, 0)
 					} else {
 						fact = containerFact{knownLen: int(arrLen)}
 					}
@@ -1921,9 +1919,7 @@ func (f *funcFlow) applyRHSCompositeAndContainerInit(
 		if srcP, st := decomposePath(f.info, r); st == pathOK {
 			if srcCID, okS := f.containers.lookup(srcP); okS && !srcP.usesAnyObj(allEffects) {
 				fact := f.getContainerFact(preAssign, srcCID).clone()
-				if f.otherLHSMutatesContainerBacking(ms, srcP, preAssign, false) {
-					fact.clearElemFacts()
-				}
+				f.adjustCopiedContainerFactForMultiAssign(&fact, ms, srcP, preAssign, hardOnly, false, 0)
 				out.setContainerFact(dstCID, fact)
 				if isSliceType(dstPath.typ) && isSliceType(srcP.typ) && !dstPath.equal(srcP) &&
 					!srcP.usesAnyObj(lhsKilled) {
@@ -2055,7 +2051,7 @@ func (f *funcFlow) applyContainerLitInit(
 	hardOnly bool,
 ) {
 	dstCID, hasCID := f.containers.lookup(dstPath)
-	blockAll := allEffects == nil && exprContainsCallOrRecv(f.info, cl)
+	blockAll := allEffects == nil && exprHasSideEffectCallOrRecv(f.info, cl)
 	if isMapType(f.info.TypeOf(cl)) {
 		allHard := true
 		allSoft := true
@@ -2287,6 +2283,10 @@ func (f *funcFlow) evalContainerExprFact(expr ast.Expr, preState flowState, hard
 }
 
 func (f *funcFlow) evalContainerExprFactScoped(expr ast.Expr, preState flowState, hardOnly bool, allEffects map[types.Object]bool, ms multiAssignScope, includeValueArray bool) containerFact {
+	return f.evalContainerExprFactScopedWithMinIdx(expr, preState, hardOnly, allEffects, ms, includeValueArray, 0)
+}
+
+func (f *funcFlow) evalContainerExprFactScopedWithMinIdx(expr ast.Expr, preState flowState, hardOnly bool, allEffects map[types.Object]bool, ms multiAssignScope, includeValueArray bool, minAffectedIdx int64) containerFact {
 	if expr == nil || f.info == nil {
 		return containerFact{knownLen: -1}
 	}
@@ -2297,7 +2297,7 @@ func (f *funcFlow) evalContainerExprFactScoped(expr ast.Expr, preState flowState
 	}
 	switch x := r.(type) {
 	case *ast.CompositeLit:
-		blockAll := allEffects == nil && exprContainsCallOrRecv(f.info, x)
+		blockAll := allEffects == nil && exprHasSideEffectCallOrRecv(f.info, x)
 		if isMapType(t) {
 			allHard, allSoft := true, true
 			for _, elt := range x.Elts {
@@ -2448,9 +2448,7 @@ func (f *funcFlow) evalContainerExprFactScoped(expr ast.Expr, preState flowState
 	if p, st := decomposePath(f.info, r); st == pathOK {
 		if cid, okC := f.containers.lookup(p); okC && !p.usesAnyObj(allEffects) {
 			fact := f.getContainerFact(preState, cid).clone()
-			if f.otherLHSMutatesContainerBacking(ms, p, preState, includeValueArray) {
-				fact.clearElemFacts()
-			}
+			f.adjustCopiedContainerFactForMultiAssign(&fact, ms, p, preState, hardOnly, includeValueArray, minAffectedIdx)
 			return fact
 		}
 		return f.defaultContainerFactForType(p.typ)
@@ -2497,7 +2495,6 @@ func (f *funcFlow) applyResliceContainerInit(dstCID pathID, sl *ast.SliceExpr, p
 
 func (f *funcFlow) evalResliceContainerFactScoped(sl *ast.SliceExpr, preAssign flowState, hardOnly bool, allEffects map[types.Object]bool, ms multiAssignScope) containerFact {
 	srcP, st := decomposePath(f.info, sl.X)
-	srcFact := f.evalContainerExprFactScoped(sl.X, preAssign, hardOnly, allEffects, ms, true)
 
 	loConst, hasLo := int64(0), true
 	if sl.Low != nil {
@@ -2511,6 +2508,11 @@ func (f *funcFlow) evalResliceContainerFactScoped(sl *ast.SliceExpr, preAssign f
 			hasLo = false
 		}
 	}
+	minIdx := int64(0)
+	if hasLo && loConst > 0 {
+		minIdx = loConst
+	}
+	srcFact := f.evalContainerExprFactScopedWithMinIdx(sl.X, preAssign, hardOnly, allEffects, ms, true, minIdx)
 	hiConst, hasHi := int64(0), false
 	if sl.High != nil {
 		if v, ok := intConstVal(f.info, sl.High); ok {
@@ -2673,7 +2675,7 @@ func (f *funcFlow) evalAppendContainerFactScoped(call *ast.CallExpr, preAssign f
 	blockAll := false
 	if allEffects == nil {
 		for _, arg := range call.Args {
-			if exprContainsCallOrRecv(f.info, arg) {
+			if exprHasSideEffectCallOrRecv(f.info, arg) {
 				blockAll = true
 				break
 			}
@@ -3088,17 +3090,20 @@ func (f *funcFlow) applyBuiltinCopy(call *ast.CallExpr, state *flowState, ec *ev
 	}
 }
 
-func (f *funcFlow) typeHasAddrTakenValueField(t types.Type) bool {
-	if f == nil || f.cMeta == nil || len(f.cMeta.addrTakenFields) == 0 || t == nil {
-		return false
+// applyDerefContainerElemWrite applies an indirect container element write
+// `(*p)[i] = rhs` (or `(*p)[i]++`) to every compatible non-unescaped container
+// tracked in the function.
+func (f *funcFlow) applyDerefContainerElemWrite(contType types.Type, rhs ast.Expr, preAssign flowState, out *flowState, ec *evalCtx) {
+	if contType == nil || out == nil || !out.reachable || f.containers == nil {
+		return
 	}
-	found := false
-	collectValueStructFields(t, func(fld *types.Var) {
-		if f.cMeta.addrTakenFields[fld] {
-			found = true
+	for _, cp := range f.containers.paths {
+		if !f.derefContainerMayAlias(contType, cp) {
+			continue
 		}
-	}, nil)
-	return found
+		wild := cp.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: cp.isMap}, "[*]", "[*]", containerElemType(cp.typ))
+		f.applyContainerElementWrite(wild, rhs, preAssign, out, ec)
+	}
 }
 
 // invalidateIndexKeysForArrayContainer invalidates tracked paths and containers
@@ -3201,26 +3206,8 @@ func (f *funcFlow) pathIndexKeyMayAliasFieldWrite(
 		if writtenNoPtrHop && keyNoPtrHop {
 			continue
 		}
-		keyAddrTaken := f.addrTakenSet[seg.indexVar] || f.addrTakenAnySet[seg.indexVar]
-		if !keyAddrTaken && f.cMeta != nil {
-			if f.cMeta.elemAddrTakenRoot[seg.indexVar] || f.cMeta.elementAliased[seg.indexVar] {
-				keyAddrTaken = true
-			} else if seg.kind == pathSegVarIdx {
-				keyAddrTaken = f.typeHasAddrTakenValueField(seg.indexVar.Type())
-			} else if seg.kind == pathSegSelKey {
-				for _, sf := range seg.indexFields {
-					if sf != nil && f.cMeta.addrTakenFields[sf] {
-						keyAddrTaken = true
-						break
-					}
-				}
-				if !keyAddrTaken && len(seg.indexFields) > 0 {
-					if lastSF := seg.indexFields[len(seg.indexFields)-1]; lastSF != nil {
-						keyAddrTaken = f.typeHasAddrTakenValueField(lastSF.Type())
-					}
-				}
-			}
-		}
+		keyAddrTaken := f.addrTakenSet[seg.indexVar] || f.addrTakenAnySet[seg.indexVar] ||
+			(f.cMeta != nil && (f.cMeta.elemAddrTakenRoot[seg.indexVar] || f.cMeta.elementAliased[seg.indexVar]))
 		if keyNoPtrHop && !keyAddrTaken {
 			continue
 		}
@@ -3989,6 +3976,41 @@ func (f *funcFlow) revokeContainerSoftElemOnNilCheck(p canonPath, state *flowSta
 	}
 }
 
+func (f *funcFlow) evalAppendArgsNonNil(call *ast.CallExpr, preAssign flowState, hardOnly bool) (allG1a, allG1b, allKN, hasLitNil bool) {
+	allG1a = true
+	allG1b = true
+	allKN = true
+	if call.Ellipsis.IsValid() && len(call.Args) == 2 {
+		of := f.evalContainerExprFact(call.Args[1], preAssign, hardOnly)
+		return of.allElemsHard, of.allElemsHard || (!hardOnly && of.allElemsSoft), of.allElemsKnownNil || of.knownLen == 0, of.knownZeroInit
+	}
+	for _, arg := range call.Args[1:] {
+		g1a := f.isGuaranteedNonNilRHS(arg, preAssign, true)
+		g1b := g1a || (!hardOnly && f.isGuaranteedNonNilRHS(arg, preAssign, false))
+		isKN := isNilExpr(f.info, arg)
+		if !isKN {
+			if ep, stE := resolveTrackedPath(f.info, arg); stE == pathOK {
+				if epid, okE := f.paths.lookupPath(ep); okE && preAssign.knownNil.has(epid) {
+					isKN = true
+				}
+			}
+		}
+		if !g1a {
+			allG1a = false
+		}
+		if !g1b {
+			allG1b = false
+		}
+		if !isKN {
+			allKN = false
+		}
+		if isKN {
+			hasLitNil = true
+		}
+	}
+	return allG1a, allG1b, allKN, hasLitNil
+}
+
 // applyNonFreshAppendToOtherContainers propagates non-fresh `append(src, ...)`
 // writes to OTHER containers sharing backing storage (`derivedBacking` -> Row 3
 // invalidation; `speculativeExternalAlias` -> Row 5 demotion-only) while
@@ -4010,42 +4032,7 @@ func (f *funcFlow) applyNonFreshAppendToOtherContainers(call *ast.CallExpr, preA
 		return
 	}
 	hardOnly := ec != nil && ec.hardOnly
-	allG1a := true
-	allG1b := true
-	allKN := true
-	hasLitNil := false
-	if call.Ellipsis.IsValid() && len(call.Args) == 2 {
-		of := f.evalContainerExprFact(call.Args[1], preAssign, hardOnly)
-		allG1a = of.allElemsHard
-		allG1b = of.allElemsHard || (!hardOnly && of.allElemsSoft)
-		allKN = of.allElemsKnownNil || of.knownLen == 0
-		hasLitNil = of.knownZeroInit
-	} else {
-		for _, arg := range call.Args[1:] {
-			g1a := f.isGuaranteedNonNilRHS(arg, preAssign, true)
-			g1b := g1a || (!hardOnly && f.isGuaranteedNonNilRHS(arg, preAssign, false))
-			isKN := isNilExpr(f.info, arg)
-			if !isKN {
-				if ep, stE := resolveTrackedPath(f.info, arg); stE == pathOK {
-					if epid, okE := f.paths.lookupPath(ep); okE && preAssign.knownNil.has(epid) {
-						isKN = true
-					}
-				}
-			}
-			if !g1a {
-				allG1a = false
-			}
-			if !g1b {
-				allG1b = false
-			}
-			if !isKN {
-				allKN = false
-			}
-			if isKN {
-				hasLitNil = true
-			}
-		}
-	}
+	allG1a, allG1b, allKN, hasLitNil := f.evalAppendArgsNonNil(call, preAssign, hardOnly)
 
 	var fakeGuaranteed ast.Expr
 	if (hardOnly && allG1a) || (!hardOnly && allG1b) {

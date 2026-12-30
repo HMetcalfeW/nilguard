@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"strings"
 
 	"golang.org/x/tools/go/cfg"
 )
@@ -90,8 +91,13 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 								f.recordAddrTakenObj(v)
 							}
 						}
-					} else if tp, st := decomposePath(f.info, x.X); st == pathOK && tp.root != nil && !tp.hasPointerOrMapHop() {
-						f.recordMutatedOrAddrTakenObj(tp.root)
+					} else {
+						if v := valueAddrTakenRoot(f.info, x.X); v != nil {
+							f.recordAddrTakenAnyObj(v)
+						}
+						if tp, st := decomposePath(f.info, x.X); st == pathOK && tp.root != nil && !tp.hasPointerOrMapHop() {
+							f.recordMutatedOrAddrTakenObj(tp.root)
+						}
 					}
 					fv.markAddrTaken(x.X)
 					if t := f.info.TypeOf(x.X); t != nil && (f.canHoldClosure(t) || f.canHoldAddr(t)) {
@@ -120,11 +126,9 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			case *ast.SelectorExpr:
 				if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
 					f.recordAddrTakenObj(obj)
-				} else if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal && len(sel.Index()) == 1 && selectionHasPtrRecv(sel) && !selectionDerefsEmbeddedPtr(sel) {
-					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !v.IsField() && !isPointerType(v.Type()) {
-							f.recordAddrTakenAnyObj(v)
-						}
+				} else if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal && selectionHasPtrRecv(sel) && !selectionDerefsEmbeddedPtr(sel) && !isPointerType(f.info.TypeOf(x.X)) {
+					if v := valueAddrTakenRoot(f.info, x.X); v != nil {
+						f.recordAddrTakenAnyObj(v)
 					}
 				}
 				f.prescanSelector(x, false)
@@ -394,6 +398,22 @@ func (f *funcFlow) prescanCompositeLitStruct(dstPath canonPath, cl *ast.Composit
 	}
 	if isContainerType(t) {
 		f.containers.intern(dstPath)
+		if isMapType(t) && dstPath.depth+1 <= maxTrackedPathDepth {
+			elemType := containerElemType(dstPath.typ)
+			if isPtrOrMapType(elemType) {
+				for _, elt := range cl.Elts {
+					kv, isKV := elt.(*ast.KeyValueExpr)
+					if !isKV {
+						continue
+					}
+					if seg, srcK, canonK, okK := resolveStableIndex(f.info, kv.Key, true); okK && seg.kind == pathSegConstIdx {
+						seg.isMapIndex = true
+						ep := dstPath.appendSeg(seg, "["+srcK+"]", "["+canonK+"]", elemType)
+						f.paths.internPath(ep)
+					}
+				}
+			}
+		}
 		return
 	}
 	st, ok := derefType(t).Underlying().(*types.Struct)
@@ -1201,8 +1221,31 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 		return false
 	}
 	// Sentinel `*indirect:<type>` from an indirect write `*p = ...` inside a closure.
-	if last.kind == pathSegConstIdx && len(last.indexKey) >= 10 && last.indexKey[:10] == "*indirect:" {
-		return f.pathIndexKeyMayAliasIndirectWrite(target, mp.typ)
+	if last.kind == pathSegConstIdx && strings.HasPrefix(last.indexKey, "*indirect:") {
+		return f.pathIndexKeyMayAliasIndirectWrite(target, mp.typ) ||
+			f.pathMayAliasIndirectFieldWrite(target, mp.typ) ||
+			f.pathMayAliasIndirectStructWrite(target, mp.typ) ||
+			f.pathMayAliasIndirectElemWrite(target, mp.typ)
+	}
+	// Synthetic pointer-based struct-field write (`<unknownAddr>.<fld>`) through a
+	// closure-local alias or closure parameter.
+	if mp.root == unknownAddrVar && last.kind == pathSegField && last.field != nil {
+		fld := last.field
+		return f.fieldWriteMayAliasTarget(mp, fld, target) ||
+			f.pathIndexKeyMayAliasFieldWrite(target, fld, mp, false, false)
+	}
+	// Synthetic container element write (`*elem:<type>` / `*elem-del:<type>`) through
+	// a closure-local/param slice/map alias or dereferenced container pointer.
+	if mp.root == unknownAddrVar && last.kind == pathSegConstIdx &&
+		(strings.HasPrefix(last.indexKey, "*elem:") || strings.HasPrefix(last.indexKey, "*elem-del:")) {
+		if f.containers != nil {
+			for _, cp := range f.containers.paths {
+				if f.derefContainerMayAlias(mp.typ, cp) && (target.hasStrictPrefix(cp) || f.elemWriteMayMutateIndexKey(cp, target)) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	// Sentinel `*deref` on prefix baseP (`*s.ptr = ...`, `s.ptr.Reset()`, `load(s.ptr)`).
 	if last.kind == pathSegConstIdx && last.indexKey == "*deref" {
@@ -1338,30 +1381,28 @@ func (f *funcFlow) fieldWriteMayAliasTarget(writtenPath canonPath, fld *types.Va
 	if fld == nil || target.root == nil {
 		return false
 	}
-	hasField := false
-	for _, seg := range target.segs {
-		if seg.kind == pathSegField && seg.field == fld {
-			hasField = true
-			break
+	writtenNoPtrHop := writtenPath.root != unknownAddrVar && !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
+	writtenNonAliasing := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath)
+	for i, seg := range target.segs {
+		if seg.kind != pathSegField || seg.field != fld {
+			continue
 		}
-	}
-	if !hasField {
-		return false
-	}
-	writtenNoPtrHop := !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
-	otherNoPtrHop := !target.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(target.root)
-	if target.root != writtenPath.root {
-		if writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath) {
+		if target.root == writtenPath.root {
+			return true
+		}
+		if writtenNonAliasing {
 			return false
 		}
+		otherNoPtrHop := !target.hasPointerHopBeforeSeg(i) && !isPackageGlobalVar(target.root)
 		if writtenNoPtrHop && otherNoPtrHop {
-			return false
+			continue
 		}
-		if otherNoPtrHop && !f.hasAddrTakenValuePrefix(target) {
-			return false
+		if otherNoPtrHop && !f.hasAddrTakenValuePrefix(target.prefixAt(i+1)) {
+			continue
 		}
+		return true
 	}
-	return true
+	return false
 }
 
 func (f *funcFlow) exprTaintMutatesObj(expr ast.Expr, target types.Object) bool {

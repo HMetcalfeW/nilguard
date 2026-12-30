@@ -548,7 +548,10 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 		if !ms.active() || sp.isValueSubpathFrom(len(srcPath.segs), srcPath.typ) {
 			return false
 		}
-		return f.targetPathClobberedByOtherLHS(ms.allLHS, ms.slot, sp, in, true)
+		if f.targetPathClobberedByOtherLHS(ms.allLHS, ms.slot, sp, in, true) {
+			return true
+		}
+		return f.targetPathClobberedByOtherRHSAppend(ms, sp, in)
 	}
 
 	copyOne := func(dstPID, srcPID pathID) {
@@ -622,9 +625,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 		}
 		if dstCID, found := f.containers.lookup(dp); found {
 			fact := f.getContainerFact(in, pathID(srcCIDIdx)).clone()
-			if f.otherLHSMutatesContainerBacking(ms, sp, in, false) {
-				fact.clearElemFacts()
-			}
+			f.adjustCopiedContainerFactForMultiAssign(&fact, ms, sp, in, hardOnly, false, 0)
 			out.setContainerFact(dstCID, fact)
 			if allowAlias && isSliceType(sp.typ) && isSliceType(dp.typ) && pathID(srcCIDIdx) != dstCID {
 				addAliasInMap(&out.sliceAliases, dstCID, pathID(srcCIDIdx), linkU)
