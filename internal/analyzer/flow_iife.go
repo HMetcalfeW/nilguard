@@ -61,6 +61,9 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}
+	for obj := range f.addrTakenAnySet {
+		sub.recordAddrTakenAnyObj(obj)
+	}
 	for obj := range f.closureWrittenSet {
 		sub.recordClosureWrittenObj(obj)
 	}

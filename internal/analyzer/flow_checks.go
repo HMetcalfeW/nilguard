@@ -84,8 +84,11 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			case *ast.UnaryExpr:
 				if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
 					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && (isFlowTrackedMutObj(v) || isUnderlyingStructType(v.Type())) {
-							f.recordAddrTakenObj(v)
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !v.IsField() {
+							f.recordAddrTakenAnyObj(v)
+							if isFlowTrackedMutObj(v) || isUnderlyingStructType(v.Type()) {
+								f.recordAddrTakenObj(v)
+							}
 						}
 					} else if tp, st := decomposePath(f.info, x.X); st == pathOK && tp.root != nil && !tp.hasPointerOrMapHop() {
 						f.recordMutatedOrAddrTakenObj(tp.root)
@@ -117,6 +120,12 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			case *ast.SelectorExpr:
 				if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
 					f.recordAddrTakenObj(obj)
+				} else if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal && len(sel.Index()) == 1 && selectionHasPtrRecv(sel) && !selectionDerefsEmbeddedPtr(sel) {
+					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !v.IsField() && !isPointerType(v.Type()) {
+							f.recordAddrTakenAnyObj(v)
+						}
+					}
 				}
 				f.prescanSelector(x, false)
 			case *ast.Ident:
@@ -656,8 +665,22 @@ func (f *funcFlow) recordMutatedOrAddrTakenObj(obj types.Object) {
 	f.mutatedOrAddrTakenObjs[obj] = true
 }
 
+func (f *funcFlow) recordAddrTakenAnyObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.addrTakenAnySet == nil {
+		f.addrTakenAnySet = make(map[types.Object]bool)
+	}
+	f.addrTakenAnySet[obj] = true
+}
+
 func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
-	if obj == nil || f.addrTakenSet[obj] {
+	if obj == nil {
+		return
+	}
+	f.recordAddrTakenAnyObj(obj)
+	if f.addrTakenSet[obj] {
 		return
 	}
 	f.addrTakenSet[obj] = true
@@ -1177,10 +1200,17 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 	if last.kind == pathSegConstIdx && last.indexKey == "*litnil" {
 		return false
 	}
+	// Sentinel `*indirect:<type>` from an indirect write `*p = ...` inside a closure.
+	if last.kind == pathSegConstIdx && len(last.indexKey) >= 10 && last.indexKey[:10] == "*indirect:" {
+		return f.pathIndexKeyMayAliasIndirectWrite(target, mp.typ)
+	}
 	// Sentinel `*deref` on prefix baseP (`*s.ptr = ...`, `s.ptr.Reset()`, `load(s.ptr)`).
 	if last.kind == pathSegConstIdx && last.indexKey == "*deref" {
 		baseP := mp.prefixAt(len(mp.segs) - 1)
-		return target.hasStrictPrefix(baseP) || target.usesStrictIndexKeyPrefix(baseP)
+		if target.hasStrictPrefix(baseP) || target.usesStrictIndexKeyPrefix(baseP) {
+			return true
+		}
+		return isPointerType(baseP.typ) && f.pathIndexKeyMayAliasIndirectWrite(target, derefType(baseP.typ))
 	}
 	// Sentinel `*del:<constKey>` on map prefix (`delete(m, k)`, `clear(m)`).
 	if last.kind == pathSegConstIdx && last.isMapIndex && len(last.indexKey) >= 5 && last.indexKey[:5] == "*del:" {
@@ -1194,7 +1224,7 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 		if last.isMapIndex {
 			return f.mapElementMutationAffects(contP, "", target)
 		}
-		return f.sliceElementMutationAffects(contP, "", target)
+		return f.sliceElementMutationAffects(contP, "", target) || f.elemWriteMayMutateIndexKey(contP, target)
 	}
 	// Exact or wildcard-prefixed compound path write (`s.conn = ...`, `xs[0] = ...`, `m[k] = ...`, `boxes[*].Ptr = ...`).
 	if pathMatchesWithWildcardPrefix(mp, target) || target.usesIndexKeyPrefix(mp) {
@@ -1217,13 +1247,20 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 			if last.kind == pathSegConstIdx {
 				constKey = last.indexKey
 			}
-			if f.sliceElementMutationAffects(contP, constKey, target) {
+			if f.sliceElementMutationAffects(contP, constKey, target) || f.elemWriteMayMutateIndexKey(contP, target) {
 				return true
 			}
 		}
 	}
-	if fld := mp.lastField(); fld != nil && f.fieldWriteMayAliasTarget(mp, fld, target) {
-		return true
+	if fld := mp.lastField(); fld != nil {
+		if f.fieldWriteMayAliasTarget(mp, fld, target) {
+			return true
+		}
+		mpNoPtr := !mp.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(mp.root)
+		mpNonAliasing := mpNoPtr && !f.hasAddrTakenValuePrefix(mp)
+		if f.pathIndexKeyMayAliasFieldWrite(target, fld, mp, mpNoPtr, mpNonAliasing) {
+			return true
+		}
 	}
 	return false
 }

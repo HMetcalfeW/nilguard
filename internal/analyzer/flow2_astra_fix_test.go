@@ -656,8 +656,8 @@ func TestOSFileClosureExemptionWindowsLayout(t *testing.T) {
 
 func TestAstraHelperEdgeCases(t *testing.T) {
 	// Nil / empty edge cases on new helpers.
-	if exprContainsFuncLit(nil) {
-		t.Error("exprContainsFuncLit(nil) = true, want false")
+	if exprContainsCallOrRecv(nil, nil) {
+		t.Error("exprContainsCallOrRecv(nil, nil) = true, want false")
 	}
 	if typeContainsValueStructField(nil, nil, nil) {
 		t.Error("typeContainsValueStructField(nil, nil, nil) = true, want false")
@@ -704,16 +704,716 @@ func TestAstraHelperEdgeCases(t *testing.T) {
 	if ff.isKnownNilLitElem(nil, flowState{}, nil, false) {
 		t.Error("isKnownNilLitElem(nil) = true, want false")
 	}
-	if ff.lhsSlotClobbered(nil, 0) {
+	if ff.lhsSlotClobbered(nil, 0, flowState{}) {
 		t.Error("lhsSlotClobbered(nil, 0) = true, want false")
 	}
-	if ff.starLHSTargetClobbered(nil, 0, emptyPath) {
+	if ff.starLHSTargetClobbered(nil, 0, emptyPath, flowState{}) {
 		t.Error("starLHSTargetClobbered(nil, 0, empty) = true, want false")
 	}
-	if ff.targetClobberedByOtherLHS(nil, 0, emptyPath) {
+	if ff.targetClobberedByOtherLHS(nil, 0, emptyPath, flowState{}) {
 		t.Error("targetClobberedByOtherLHS(nil, 0, empty) = true, want false")
 	}
 	if ff.otherLHSWrittenObjs(nil, 0) != nil {
 		t.Error("otherLHSWrittenObjs(nil, 0) != nil, want nil")
 	}
+	if ff.extractLHSElemWrite(nil); false {
+		t.Error("unreachable")
+	}
+	if ff.otherLHSMutatesContainerBacking(multiAssignScope{}, emptyPath, flowState{}, false) {
+		t.Error("otherLHSMutatesContainerBacking(empty) = true, want false")
+	}
+	if ff.elemWriteMayMutateIndexKey(emptyPath, emptyPath) {
+		t.Error("elemWriteMayMutateIndexKey(empty) = true, want false")
+	}
+	if ff.typeHasAddrTakenOverlap(nil, nil, false, nil) {
+		t.Error("typeHasAddrTakenOverlap(nil) = true, want false")
+	}
+	if ff.typeHasAddrTakenOverlap(arrOfNode, types.Typ[types.Int], true, nil) != true {
+		t.Error("typeHasAddrTakenOverlap([2]Node, int, true) = false, want true")
+	}
+	if ff.typeHasAddrTakenOverlap(arrOfNode, types.Typ[types.String], true, nil) {
+		t.Error("typeHasAddrTakenOverlap([2]Node, string, true) = true, want false")
+	}
+	if ff.pathIndexKeyMayAliasIndirectWrite(emptyPath, nil) {
+		t.Error("pathIndexKeyMayAliasIndirectWrite(empty) = true, want false")
+	}
+	ff.killIndirectIndexKeyWrite(nil, nil, nil)
+	ff.invalidateIndexKeysForArrayContainer(nil, emptyPath, nil)
+}
+
+// TestAstraRound2Finding1AliasedMultiAssignTargets verifies that multi-assignments
+// detect clobbered compound targets across slice aliases, subslices, map aliases,
+// struct pointer aliases, speculative external aliases, and rebound alias prefixes.
+func TestAstraRound2Finding1AliasedMultiAssignTargets(t *testing.T) {
+	files := map[string]string{
+		"astrar2f1/astrar2f1.go": `package astrar2f1
+
+type T struct {
+	X int
+	P *T
+}
+
+type Sub struct {
+	P *T
+}
+
+type Outer struct {
+	Sub *Sub
+}
+
+type Holder struct {
+	B *T
+}
+
+type ArrKey struct {
+	Arr [2]int
+}
+
+func sliceAliasClobber() {
+	xs := []*T{{P: &T{}}}
+	ys := xs
+	ys[0], xs[0].P = &T{}, &T{}
+	_ = xs[0].P.X // want "path \"xs\\[0\\].P\" is used in this function but never nil-checked"
+}
+
+func sliceAliasClobberReverse() {
+	xs := []*T{{P: &T{}}}
+	ys := xs
+	xs[0].P, ys[0] = &T{}, &T{}
+	_ = xs[0].P.X // want "path \"xs\\[0\\].P\" is used in this function but never nil-checked"
+}
+
+func subsliceOffsetClobber() {
+	xs := []*T{{P: &T{}}, {P: &T{}}}
+	ys := xs[1:]
+	ys[0], xs[1].P = &T{}, &T{}
+	_ = xs[1].P.X // want "path \"xs\\[1\\].P\" is used in this function but never nil-checked"
+}
+
+func mapAliasClobber() {
+	m1 := map[string]*T{"a": {P: &T{}}}
+	m2 := m1
+	m2["a"], m1["a"].P = &T{}, &T{}
+	_ = m1["a"].P.X // want "path \"m1\\[\\\\\"a\\\\\"\\].P\" is used in this function but never nil-checked"
+}
+
+func structPtrAliasSubClobber() {
+	a := &Outer{Sub: &Sub{P: &T{}}}
+	b := a
+	b.Sub, a.Sub.P = &Sub{}, &T{}
+	_ = a.Sub.P.X // want "path \"a.Sub.P\" is used in this function but never nil-checked"
+}
+
+func reboundFieldAliasNotSeeded() {
+	a := &T{}
+	s := &Holder{B: a}
+	s.B, a.P = &T{}, &T{}
+	_ = s.B.P.X // want "path \"s.B.P\" is used in this function but never nil-checked"
+}
+
+func reboundSliceElemAliasNotSeeded() {
+	xs := []*T{{}}
+	a := xs[0]
+	xs[0], a.P = &T{}, &T{}
+	_ = xs[0].P.X // want "path \"xs\\[0\\].P\" is used in this function but never nil-checked"
+}
+
+func starTargetClobberedBySliceAlias() {
+	xs := []*Sub{{P: &T{}}}
+	ys := xs
+	ys[0], *xs[0] = &Sub{}, Sub{P: &T{}}
+	_ = xs[0].P.X // want "path \"xs\\[0\\].P\" is used in this function but never nil-checked"
+}
+
+func speculativeExternalSliceAliasClobber(xs, ys []*T) {
+	if len(xs) > 1 && len(ys) > 0 && xs[1] != nil {
+		ys[0], xs[1].P = &T{}, &T{}
+		_ = xs[1].P.X // want "path \"xs\\[1\\].P\" is used in this function but never nil-checked"
+	}
+}
+
+func sliceAliasMutatingArrayMapKey() {
+	var k ArrKey
+	s := k.Arr[:]
+	m := map[ArrKey]*T{}
+	s[0], m[k] = 1, &T{}
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func safeControls() {
+	xs := []*T{{P: &T{}}, {P: &T{}}}
+	ys := xs
+	ys[0], xs[1].P = &T{}, &T{}
+	_ = xs[1].P.X
+
+	m1 := map[string]*T{"a": {P: &T{}}, "b": {P: &T{}}}
+	m2 := m1
+	m2["a"], m1["b"].P = &T{}, &T{}
+	_ = m1["b"].P.X
+
+	a := []*T{{P: &T{}}}
+	b := []*T{{P: &T{}}}
+	b[0], a[0].P = &T{}, &T{}
+	_ = a[0].P.X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar2f1")
+}
+
+// TestAstraRound2Finding2StaleContainerCopyInMultiAssign verifies that
+// multi-assignments do not copy stale container or subpath non-nil facts when
+// another LHS slot mutates the source container's backing storage or shared struct.
+func TestAstraRound2Finding2StaleContainerCopyInMultiAssign(t *testing.T) {
+	files := map[string]string{
+		"astrar2f2/astrar2f2.go": `package astrar2f2
+
+type T struct {
+	X int
+	P *T
+}
+
+type Box struct {
+	Items []*T
+}
+
+func elemNilBeforeCopy() {
+	xs := []*T{{}}
+	var ys []*T
+	xs[0], ys = nil, xs
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func copyBeforeElemNil() {
+	xs := []*T{{}}
+	var ys []*T
+	ys, xs[0] = xs, nil
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func elemNilBeforeReslice() {
+	xs := []*T{{}}
+	var ys []*T
+	xs[0], ys = nil, xs[:]
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func aliasElemNilBeforeCopy() {
+	xs := []*T{{}}
+	zs := xs
+	var ys []*T
+	zs[0], ys = nil, xs
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func mapElemNilBeforeCopy() {
+	m := map[int]*T{0: &T{}}
+	var m2 map[int]*T
+	m[0], m2 = nil, m
+	_ = m2[0].X // want "path \"m2\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func mapElemNilBeforeCopyRange() {
+	m := map[int]*T{0: &T{}}
+	var m2 map[int]*T
+	m[0], m2 = nil, m
+	for _, v := range m2 {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}
+
+func mapCopyBeforeElemNilRange() {
+	m := map[int]*T{0: &T{}}
+	var m2 map[int]*T
+	m2, m[0] = m, nil
+	for _, v := range m2 {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}
+
+func arrayElemNilBeforeAddrCopy() {
+	arr := [1]*T{&T{}}
+	var p *[1]*T
+	arr[0], p = nil, &arr
+	_ = p[0].X // want "path \"p\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func arrayElemNilBeforeSliceCopy() {
+	arr := [1]*T{&T{}}
+	var ys []*T
+	arr[0], ys = nil, arr[:]
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func structFieldNilBeforePtrCopy() {
+	a := &T{P: &T{}}
+	var b *T
+	a.P, b = nil, a
+	_ = b.P.X // want "path \"b.P\" is used in this function but never nil-checked"
+}
+
+func elemNilBeforeAppendCopy() {
+	xs := make([]*T, 1, 2)
+	xs[0] = &T{}
+	var ys []*T
+	xs[0], ys = nil, append(xs, &T{})
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func elemNilBeforeStructLitField() {
+	xs := []*T{{}}
+	var b *Box
+	xs[0], b = nil, &Box{Items: xs}
+	_ = b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func siblingNonFreshAppendClobbersCopy() {
+	xs := []*T{{}}
+	var zs, ys []*T
+	zs, ys = append(xs[:0], nil), xs
+	_ = zs
+	_ = ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func safeControls() {
+	// Value array is copied before arr[0] = nil executes.
+	arr := [1]*T{&T{}}
+	var arr2 [1]*T
+	arr[0], arr2 = nil, arr
+	_ = arr2[0].X
+
+	// Reassigning slice header xs does not mutate backing storage copied to ys.
+	xs := []*T{{}}
+	var ys []*T
+	xs, ys = nil, xs
+	_ = ys[0].X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar2f2")
+}
+
+// TestAstraRound2Finding3MapKeyInvalidation verifies complete map-key
+// invalidation across IncDecStmt, indirect pointer writes, closures (including
+// guaranteed non-nil field writes), and clear/copy/subslice writes on embedded arrays.
+func TestAstraRound2Finding3MapKeyInvalidation(t *testing.T) {
+	files := map[string]string{
+		"astrar2f3/astrar2f3.go": `package astrar2f3
+
+type T struct{ X int }
+type K struct{ ID int }
+type Sub struct{ ID int }
+type Outer struct{ Sub Sub }
+type Holder struct{ Key K }
+type PtrK struct{ P *int }
+type Inner struct{ V int }
+type PtrInnerK struct{ P *Inner }
+type ArrK struct{ Arr [2]int }
+type Req struct{ ID int }
+
+func incDecStructField() {
+	var k K
+	m := map[K]*T{}
+	m[k] = &T{}
+	k.ID++
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func incDecStructFieldViaPtr() {
+	var k K
+	pk := &k
+	m := map[K]*T{}
+	m[k] = &T{}
+	pk.ID++
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func incDecIndirectFieldPtr() {
+	var k K
+	m := map[K]*T{}
+	m[k] = &T{}
+	pk := &k.ID
+	(*pk)++
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func addAssignIndirectAndAliasedMapKey() {
+	var k1 K
+	m1 := map[K]*T{}
+	m1[k1] = &T{}
+	pk1 := &k1.ID
+	*pk1 += 1
+	_ = m1[k1].X // want "path \"m1\\[k1\\]\" is used in this function but never nil-checked"
+
+	var k2 K
+	pk2 := &k2
+	m2 := map[K]*T{}
+	m2[k2] = &T{}
+	pk2.ID += 1
+	_ = m2[k2].X // want "path \"m2\\[k2\\]\" is used in this function but never nil-checked"
+
+	var k3 ArrK
+	m3 := map[ArrK]*T{}
+	m3[k3] = &T{}
+	s := k3.Arr[:]
+	s[0] += 1
+	_ = m3[k3].X // want "path \"m3\\[k3\\]\" is used in this function but never nil-checked"
+}
+
+func incDecAliasedPtrSelectorKey(r1, r2 *Req) {
+	if r1 == nil || r2 == nil {
+		return
+	}
+	m := map[int]*T{}
+	m[r1.ID] = &T{}
+	r2.ID++
+	_ = m[r1.ID].X // want "path \"m\\[r1.ID\\]\" is used in this function but never nil-checked"
+}
+
+func incDecIndirectScalarKey() {
+	i := 0
+	pi := &i
+	m := map[int]*T{}
+	m[i] = &T{}
+	(*pi)++
+	_ = m[i].X // want "path \"m\\[i\\]\" is used in this function but never nil-checked"
+}
+
+func incDecArrayKeySubsliceAndNonStable(i int) {
+	var k1 ArrK
+	m1 := map[ArrK]*T{}
+	m1[k1] = &T{}
+	s := k1.Arr[:]
+	s[0]++
+	_ = m1[k1].X // want "path \"m1\\[k1\\]\" is used in this function but never nil-checked"
+
+	var k2 ArrK
+	m2 := map[ArrK]*T{}
+	m2[k2] = &T{}
+	k2.Arr[i+1]++
+	_ = m2[k2].X // want "path \"m2\\[k2\\]\" is used in this function but never nil-checked"
+}
+
+func indirectFieldWrite() {
+	var k K
+	m := map[K]*T{}
+	m[k] = &T{}
+	pk := &k.ID
+	*pk = 1
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func indirectWholeStructWrite() {
+	var k K
+	m := map[K]*T{}
+	m[k] = &T{}
+	pk := &k
+	*pk = K{ID: 1}
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func indirectNestedStructFieldWrite() {
+	var k Outer
+	m := map[Outer]*T{}
+	m[k] = &T{}
+	ps := &k.Sub
+	ps.ID = 2
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func indirectSelectorKeyFieldWrite() {
+	var h Holder
+	m := map[K]*T{}
+	m[h.Key] = &T{}
+	pk := &h.Key.ID
+	*pk = 1
+	_ = m[h.Key].X // want "path \"m\\[h.Key\\]\" is used in this function but never nil-checked"
+}
+
+func indirectArrayElemWrite() {
+	var k ArrK
+	m := map[ArrK]*T{}
+	m[k] = &T{}
+	p := &k.Arr[0]
+	*p = 1
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func closureStructKeyNonNilPtrFieldWrite() {
+	var k PtrK
+	m := map[PtrK]*T{}
+	m[k] = &T{}
+	change := func() { k.P = new(int) }
+	change()
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func closureStructKeyIncDecAndArray() {
+	var k1 K
+	m1 := map[K]*T{}
+	m1[k1] = &T{}
+	c1 := func() { k1.ID++ }
+	c1()
+	_ = m1[k1].X // want "path \"m1\\[k1\\]\" is used in this function but never nil-checked"
+
+	var k2 ArrK
+	m2 := map[ArrK]*T{}
+	m2[k2] = &T{}
+	c2 := func() { k2.Arr[0] = 1 }
+	c2()
+	_ = m2[k2].X // want "path \"m2\\[k2\\]\" is used in this function but never nil-checked"
+
+	var k3 ArrK
+	m3 := map[ArrK]*T{}
+	m3[k3] = &T{}
+	c3 := func() { clear(k3.Arr[:]) }
+	c3()
+	_ = m3[k3].X // want "path \"m3\\[k3\\]\" is used in this function but never nil-checked"
+}
+
+func closureIndirectFieldPtrWrite() {
+	var k1 K
+	m1 := map[K]*T{}
+	m1[k1] = &T{}
+	pk := &k1.ID
+	c1 := func() { *pk = 1 }
+	c1()
+	_ = m1[k1].X // want "path \"m1\\[k1\\]\" is used in this function but never nil-checked"
+
+	var k2 K
+	m2 := map[K]*T{}
+	m2[k2] = &T{}
+	c2 := func() { p := &k2.ID; *p = 1 }
+	c2()
+	_ = m2[k2].X // want "path \"m2\\[k2\\]\" is used in this function but never nil-checked"
+}
+
+func clearEmbeddedArrayField() {
+	var k ArrK
+	k.Arr[0] = 1
+	m := map[ArrK]*T{}
+	m[k] = &T{}
+	clear(k.Arr[:])
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func copyEmbeddedArrayField(src []int) {
+	var k ArrK
+	k.Arr[0] = 1
+	m := map[ArrK]*T{}
+	m[k] = &T{}
+	copy(k.Arr[:], src)
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func subsliceMutateEmbeddedArrayField(src []int) {
+	var k1 ArrK
+	k1.Arr[0] = 1
+	m1 := map[ArrK]*T{}
+	m1[k1] = &T{}
+	s1 := k1.Arr[:]
+	clear(s1)
+	_ = m1[k1].X // want "path \"m1\\[k1\\]\" is used in this function but never nil-checked"
+
+	var k2 ArrK
+	k2.Arr[0] = 1
+	m2 := map[ArrK]*T{}
+	m2[k2] = &T{}
+	s2 := k2.Arr[:]
+	copy(s2, src)
+	_ = m2[k2].X // want "path \"m2\\[k2\\]\" is used in this function but never nil-checked"
+
+	var k3 ArrK
+	k3.Arr[0] = 1
+	m3 := map[ArrK]*T{}
+	m3[k3] = &T{}
+	s3 := k3.Arr[:]
+	s3[0] = 2
+	_ = m3[k3].X // want "path \"m3\\[k3\\]\" is used in this function but never nil-checked"
+}
+
+func nonStableIndexWriteEmbeddedArrayField(i int) {
+	var k ArrK
+	m := map[ArrK]*T{}
+	m[k] = &T{}
+	k.Arr[i+1] = 2
+	_ = m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+
+func safeControls() {
+	// Writing through an unrelated *int pointer must not invalidate un-addr-taken k.
+	var k K
+	m := map[K]*T{}
+	m[k] = &T{}
+	x := 0
+	px := &x
+	*px = 1
+	_ = m[k].X
+
+	// Writing through a pointer to a pointee field does not change the pointer value stored in key.
+	pk := PtrInnerK{P: &Inner{}}
+	mp := map[PtrInnerK]*T{}
+	mp[pk] = &T{}
+	pv := &pk.P.V
+	*pv = 2
+	_ = mp[pk].X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar2f3")
+}
+
+// TestAstraRound2Finding4ClosureAliasedContainerField verifies that a closure
+// replacing a struct slice/map field (or whole struct) invalidates container
+// facts on aliased structs and same-type pointer parameters.
+func TestAstraRound2Finding4ClosureAliasedContainerField(t *testing.T) {
+	files := map[string]string{
+		"astrar2f4/astrar2f4.go": `package astrar2f4
+
+type T struct {
+	X     int
+	Items []*T
+	M     map[int]*T
+}
+
+type Sub struct {
+	Items []*T
+}
+
+type Outer struct {
+	Sub *Sub
+}
+
+func aliasSliceFieldReplacedInClosure() {
+	a := &T{Items: []*T{{}}}
+	b := a
+	reset := func() { a.Items = []*T{nil} }
+	reset()
+	_ = b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func paramAliasSliceFieldReplacedInClosure(a, b *T) {
+	if a == nil || b == nil {
+		return
+	}
+	b.Items = []*T{{}}
+	reset := func() { a.Items = []*T{nil} }
+	reset()
+	_ = b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func nestedAliasSliceFieldReplacedInClosure() {
+	a := &Outer{Sub: &Sub{Items: []*T{{}}}}
+	b := a
+	reset := func() {
+		if a.Sub != nil {
+			a.Sub.Items = []*T{nil}
+		}
+	}
+	reset()
+	_ = b.Sub.Items[0].X // want "path \"b.Sub.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func aliasParentSubReplacedInClosure() {
+	a := &Outer{Sub: &Sub{Items: []*T{{}}}}
+	b := a
+	reset := func() { a.Sub = &Sub{Items: []*T{nil}} }
+	reset()
+	_ = b.Sub.Items[0].X // want "path \"b.Sub.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func aliasMapFieldReplacedInClosure() {
+	a := &T{M: map[int]*T{0: &T{}}}
+	b := a
+	reset := func() { a.M = map[int]*T{0: nil} }
+	reset()
+	_ = b.M[0].X // want "path \"b.M\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func aliasMapFieldReplacedInClosureRange() {
+	a := &T{M: map[int]*T{0: &T{}}}
+	b := a
+	reset := func() { a.M = map[int]*T{0: nil} }
+	reset()
+	for _, v := range b.M {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+}
+
+func aliasWholeStructReplacedInClosure() {
+	a := &T{Items: []*T{{}}}
+	b := a
+	reset := func() { *a = T{Items: []*T{nil}} }
+	reset()
+	_ = b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func safeControls() {
+	// Distinct un-addr-taken local value structs never alias.
+	a := T{Items: []*T{{}}}
+	b := T{Items: []*T{{}}}
+	reset := func() { a.Items = []*T{nil} }
+	reset()
+	_ = b.Items[0].X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar2f4")
+}
+
+// TestAstraRound2Finding5UninvokedFuncLitInInlineRange verifies that uninvoked
+// function literals inside inline slice/map/append literals do not trigger
+// false positives, while invoked IIFEs with side effects are still caught.
+func TestAstraRound2Finding5UninvokedFuncLitInInlineRange(t *testing.T) {
+	files := map[string]string{
+		"astrar2f5/astrar2f5.go": `package astrar2f5
+
+type Task struct {
+	X  int
+	Fn func()
+}
+
+func safeUninvokedFuncLitInlineRange() {
+	for _, t := range []*Task{{X: 1, Fn: func() {}}} {
+		_ = t.X
+	}
+
+	p := &Task{X: 1}
+	for _, t := range []*Task{p, {X: 2, Fn: func() {}}} {
+		_ = t.X
+	}
+
+	for _, t := range map[int]*Task{0: p, 1: {X: 2, Fn: func() {}}} {
+		_ = t.X
+	}
+
+	for _, t := range append([]*Task{}, p, &Task{X: 2, Fn: func() {}}) {
+		_ = t.X
+	}
+
+	for _, fn := range []func(){func() {}} {
+		_ = fn
+	}
+
+	xs := []*Task{p, {X: 2, Fn: func() {}}}
+	_ = xs[0].X
+	_ = xs[1].X
+}
+
+func invokedIIFEInInlineRangeStillCaught() {
+	var p *Task
+	for _, t := range []*Task{p, func() *Task { p = &Task{}; return &Task{} }()} {
+		_ = t.X // want "pointer \"t\" is used in this function but never nil-checked"
+	}
+}
+
+func invokedIIFEInInlineAppendStillCaught() {
+	var p *Task
+	for _, t := range append([]*Task{}, p, func() *Task { p = &Task{}; return &Task{} }()) {
+		_ = t.X // want "pointer \"t\" is used in this function but never nil-checked"
+	}
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar2f5")
 }

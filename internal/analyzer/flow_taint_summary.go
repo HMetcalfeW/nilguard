@@ -56,6 +56,7 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 		subLocalDef:  make(map[*ast.FuncLit]map[types.Object]bool),
 	}
 	var addrVars []types.Object
+	var addrAnyVars []types.Object
 	var syncIIFEPtrUses []types.Object
 	var nestedUsedVars []*types.Var
 	var walk func(lit *ast.FuncLit, inSyncIIFE bool)
@@ -133,14 +134,23 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 			case *ast.UnaryExpr:
 				if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
 					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && (isFlowTrackedMutObj(v) || isUnderlyingStructType(v.Type())) {
-							addrVars = append(addrVars, v)
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !v.IsField() {
+							addrAnyVars = append(addrAnyVars, v)
+							if isFlowTrackedMutObj(v) || isUnderlyingStructType(v.Type()) {
+								addrVars = append(addrVars, v)
+							}
 						}
 					}
 				}
 			case *ast.SelectorExpr:
 				if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
 					addrVars = append(addrVars, obj)
+				} else if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal && len(sel.Index()) == 1 && selectionHasPtrRecv(sel) && !selectionDerefsEmbeddedPtr(sel) {
+					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !v.IsField() && !isPointerType(v.Type()) {
+							addrAnyVars = append(addrAnyVars, v)
+						}
+					}
 				}
 			}
 			return true
@@ -148,6 +158,11 @@ func (f *funcFlow) collectFuncLitTree(root *ast.FuncLit) funcLitTree {
 		tree.postOrder = append(tree.postOrder, lit)
 	}
 	walk(root, f.syncIIFELits[root])
+	for _, v := range addrAnyVars {
+		if !tree.rootLocalDef[v] {
+			f.recordAddrTakenAnyObj(v)
+		}
+	}
 	for _, v := range addrVars {
 		if !tree.rootLocalDef[v] {
 			f.recordAddrTakenObj(v)
@@ -193,7 +208,7 @@ func (f *funcFlow) prescanFuncLitTree(tree *funcLitTree) {
 					}
 					return
 				}
-				if p := f.mutVars.pathOf(id); p.root != nil && !tree.rootLocalDef[p.root] && !p.hasPointerOrMapHop() {
+				if p := f.mutVars.pathOf(id); p.root != nil && p.root != unknownAddrVar && !tree.rootLocalDef[p.root] && !p.hasPointerOrMapHop() {
 					f.recordMutatedOrAddrTakenObj(p.root)
 				}
 			})
@@ -473,9 +488,23 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 	unwrapped := unwrapParen(lhs)
 	if star, isStar := unwrapped.(*ast.StarExpr); isStar {
 		s.indirectStars = append(s.indirectStars, litIndirectStar{star: star, rhs: rhs})
+		if elemType := f.info.TypeOf(star); elemType != nil {
+			tag := "*indirect:" + types.TypeString(types.Unalias(elemType), nil)
+			indP := bareVarPath(unknownAddrVar).appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: tag}, "["+tag+"]", "["+tag+"]", elemType)
+			s.compoundMut.set(f.mutVars.internExactPath(indP))
+		}
 		if baseP, st := decomposePath(f.info, star.X); st == pathOK && !s.rootLocalDefs[baseP.root] {
 			if _, isArr := isArrayPtrType(baseP.typ); isArr {
 				s.addContainerWildcardMut(baseP, false, false, rhs != nil && isNilExpr(f.info, rhs))
+			}
+			if stType, isStruct := derefType(baseP.typ).Underlying().(*types.Struct); isStruct {
+				for fi := range stType.NumFields() {
+					fld := stType.Field(fi)
+					fp := baseP.appendField(fld)
+					if fp.depth <= maxTrackedPathDepth {
+						s.addCompoundMutPath(fp, false, false, false)
+					}
+				}
 			}
 			s.addDerefPrefixMut(baseP)
 		}

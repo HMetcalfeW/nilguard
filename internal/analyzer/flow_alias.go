@@ -531,6 +531,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 	dstPath, srcPath canonPath,
 	in flowState,
 	lhsKilled, allEffects map[types.Object]bool,
+	ms multiAssignScope,
 	out *flowState,
 	ec *evalCtx,
 ) {
@@ -542,6 +543,13 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 	}
 	hardOnly := ec != nil && ec.hardOnly
 	allowAlias := !srcPath.usesAnyObj(lhsKilled)
+
+	subpathStaleFromOtherLHS := func(sp canonPath) bool {
+		if !ms.active() || sp.isValueSubpathFrom(len(srcPath.segs), srcPath.typ) {
+			return false
+		}
+		return f.targetPathClobberedByOtherLHS(ms.allLHS, ms.slot, sp, in, true)
+	}
 
 	copyOne := func(dstPID, srcPID pathID) {
 		if dstPID == srcPID {
@@ -572,7 +580,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 	srcSubs := f.paths.strictSubPaths(srcPath)
 	srcSubs.forEach(func(srcPID pathID) {
 		sp := f.paths.pathOf(srcPID)
-		if sp.usesAnyObj(allEffects) {
+		if sp.usesAnyObj(allEffects) || subpathStaleFromOtherLHS(sp) {
 			return
 		}
 		dp, ok := dstPath.appendSuffix(sp, len(srcPath.segs))
@@ -592,7 +600,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 		dstSubs.forEach(func(dstPID pathID) {
 			dp := f.paths.pathOf(dstPID)
 			sp, ok := srcPath.appendSuffix(dp, len(dstPath.segs))
-			if !ok || sp.usesAnyObj(allEffects) || sp.usesAnyObj(lhsKilled) {
+			if !ok || sp.usesAnyObj(allEffects) || sp.usesAnyObj(lhsKilled) || subpathStaleFromOtherLHS(sp) {
 				return
 			}
 			if srcPID, found := f.paths.lookupPath(sp); found {
@@ -605,7 +613,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 
 	// Copy strict container sub-paths (e.g. shallow struct copy `b := a` copying `a.Items` -> `b.Items`).
 	for srcCIDIdx, sp := range f.containers.paths {
-		if !sp.hasStrictPrefix(srcPath) || sp.usesAnyObj(allEffects) {
+		if !sp.hasStrictPrefix(srcPath) || sp.usesAnyObj(allEffects) || subpathStaleFromOtherLHS(sp) {
 			continue
 		}
 		dp, ok := dstPath.appendSuffix(sp, len(srcPath.segs))
@@ -613,7 +621,11 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 			continue
 		}
 		if dstCID, found := f.containers.lookup(dp); found {
-			out.setContainerFact(dstCID, f.getContainerFact(in, pathID(srcCIDIdx)).clone())
+			fact := f.getContainerFact(in, pathID(srcCIDIdx)).clone()
+			if f.otherLHSMutatesContainerBacking(ms, sp, in, false) {
+				fact.clearElemFacts()
+			}
+			out.setContainerFact(dstCID, fact)
 			if allowAlias && isSliceType(sp.typ) && isSliceType(dp.typ) && pathID(srcCIDIdx) != dstCID {
 				addAliasInMap(&out.sliceAliases, dstCID, pathID(srcCIDIdx), linkU)
 			}
@@ -633,6 +645,7 @@ func (f *funcFlow) propagateSharedStorageWrite(
 	rhs ast.Expr,
 	preAssign flowState,
 	lhsKilled, allEffects map[types.Object]bool,
+	ms multiAssignScope,
 	out *flowState,
 	ec *evalCtx,
 ) {
@@ -655,15 +668,16 @@ func (f *funcFlow) propagateSharedStorageWrite(
 		if mask.isUndemoted() {
 			// Undemoted shared-storage alias: kill strict subpaths & update target.
 			f.killPathPrefix(out, targetPath, ec)
-			if rhs != nil && !targetPath.usesAnyObj(lhsKilled) {
+			if rhs != nil && !targetPath.usesAnyObj(lhsKilled) &&
+				(!ms.active() || !f.targetClobberedByOtherLHS(ms.allLHS, ms.slot, targetPath, preAssign)) {
 				if targetPID, found := f.paths.lookupPath(targetPath); found {
 					f.applyPointerAssignNoAliasWrite(targetPID, rhs, preAssign, lhsKilled, allEffects, out, ec)
 					if hasWrittenPID && targetPID != writtenPID {
 						out.addAlias(targetPID, writtenPID, linkU)
 					}
 				}
-				f.applyRHSCompositeAndContainerInit(targetPath, rhs, preAssign, lhsKilled, allEffects, out, ec)
-				f.copySubPathsForAssign(targetPath, rhs, preAssign, lhsKilled, allEffects, out, ec)
+				f.applyRHSCompositeAndContainerInit(targetPath, rhs, preAssign, lhsKilled, allEffects, ms, out, ec)
+				f.copySubPathsForAssign(targetPath, rhs, preAssign, lhsKilled, allEffects, ms, out, ec)
 			}
 			return
 		}
@@ -1398,6 +1412,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					}
 				}
 				f.invalidateNestedContainersInScope(state, targetP, "", false, canonPath{})
+				f.invalidateIndexKeysForArrayContainer(state, targetP, ec)
 				if hasCID {
 					fact := f.getContainerFact(*state, cid)
 					fact.allElemsHard = false
