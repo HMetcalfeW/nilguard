@@ -18,14 +18,11 @@ func (f *funcFlow) isTrustedCanonPath(p canonPath) bool {
 		return true
 	}
 	// Built-in (*net/http.Request).URL exemption on decomposed canonical paths
-	// (e.g. r.URL.Path, req.URL.Query()).
+	// (e.g. r.URL.Path, req.URL.Query()). Value net/http.Request is NOT trusted.
 	if fld := p.lastField(); fld != nil && fld.Name() == "URL" {
-		if fld.Pkg() != nil && stripVendor(fld.Pkg().Path()) == "net/http" {
-			if parent, ok := p.parentPath(); ok && parent.typ != nil {
-				pkg, name := namedTypePkgAndName(derefType(parent.typ))
-				if pkg == "net/http" && name == "Request" {
-					return true
-				}
+		if fld.Pkg() != nil && stripVendor(fld.Pkg().Path()) == "net/http" && isPointerToNamedType(p.typ, "net/url", "URL") {
+			if parent, ok := p.parentPath(); ok && isPointerToNamedType(parent.typ, "net/http", "Request") {
+				return true
 			}
 		}
 	}
@@ -510,10 +507,10 @@ func (f *funcFlow) buildAndFormatPathDiagnostic(
 func (f *funcFlow) buildAndFormatNonStableDiagnostic(
 	expr ast.Expr,
 	entry nonStableEntry,
-	isPathCat, isMapWrite, hasLitNil, isCovered, hasCheck, elemContainerNilEv bool,
+	isPathCat, isMapWrite, hasLitNil, isCovered, hasCheck, elemContainerNilEv, elemContainerExported bool,
 	contFact containerFact,
 	contDisp string,
-	checkLine int,
+	checkLine, nsWriteLine int,
 ) (string, string) {
 	op := DerefPointer
 	if isMapWrite {
@@ -581,7 +578,7 @@ func (f *funcFlow) buildAndFormatNonStableDiagnostic(
 			ck = CheckNone
 		}
 
-	case elemContainerNilEv:
+	case elemContainerNilEv || elemContainerExported:
 		var slot SlotState
 		if contFact.hasPolicy {
 			slot = contFact.policy.EffectiveSlotState()
@@ -655,6 +652,17 @@ func (f *funcFlow) buildAndFormatNonStableDiagnostic(
 		_ = isPtrIndir
 	}
 
+	sourceLine := checkLine
+	if isCovered && !hasCheck && nsWriteLine > 0 {
+		sourceLine = nsWriteLine
+	}
+	if sourceLine <= 0 {
+		sourceLine = f.lineOf(expr.Pos())
+	}
+	if writeLine == 0 && isCovered && !hasCheck && nsWriteLine > 0 {
+		writeLine = nsWriteLine
+	}
+
 	req := DiagFormatRequest{
 		Target:               entry.display,
 		Op:                   op,
@@ -668,7 +676,7 @@ func (f *funcFlow) buildAndFormatNonStableDiagnostic(
 		Origins:              origins,
 		Tier1Sub:             t1Sub,
 		SourceExpr:           entry.display,
-		SourceLine:           checkLine,
+		SourceLine:           sourceLine,
 		IsPointerIndirection: isStarExpr(expr),
 		Tier3Sub:             t3Sub,
 		Container:            contDisp,

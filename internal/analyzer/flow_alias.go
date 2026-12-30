@@ -1379,7 +1379,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 		// Non-stable map entries on mp are invalidated by delete.
 		if nsIDs := f.nonStable.idsUsingVar(mp.root); !nsIDs.isEmpty() {
 			state.nonStableLitNil.andNot(nsIDs)
-			state.nonStableCovered.andNot(nsIDs)
+			state.clearNonStableCoveredSet(nsIDs)
 		}
 		return
 	}
@@ -1482,7 +1482,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			}
 			if nsIDs := f.nonStable.idsUsingVar(mp.root); !nsIDs.isEmpty() {
 				state.nonStableLitNil.andNot(nsIDs)
-				state.nonStableCovered.andNot(nsIDs)
+				state.clearNonStableCoveredSet(nsIDs)
 			}
 			return
 		}
@@ -1621,7 +1621,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			}
 			if nsIDs := f.nonStable.idsUsingVar(sp.root); !nsIDs.isEmpty() {
 				state.nonStableLitNil.andNot(nsIDs)
-				state.nonStableCovered.andNot(nsIDs)
+				state.clearNonStableCoveredSet(nsIDs)
 			}
 		}
 	}

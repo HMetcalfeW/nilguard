@@ -1333,10 +1333,7 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 				return out
 			}
 			if preAssign.nonStableChecked.has(nsID) || preAssign.nonStableCovered.has(nsID) {
-				out.tier = Tier1Untracked
-				out.tier1Sub = Tier1CopyNonStableExpr
-				out.sourceExpr = entry.display
-				out.sourceLine = f.lineOf(r.Pos())
+				f.applyNonStableCopyTier(&out, nsID, Tier1CopyNonStableExpr, entry.display, r.Pos(), preAssign)
 			}
 		}
 		out.slot = makeSlotFromToken(OriginToken{
@@ -1384,20 +1381,27 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 			}
 			out.hasSlot = true
 			if hasPrior && !isNonNilOut {
-				out.tier = Tier1Untracked
+				sub := Tier1CopyNonStableMap
 				if isTooDeepStable {
-					out.tier1Sub = Tier1CopyDepthGt3
-				} else {
-					out.tier1Sub = Tier1CopyNonStableMap
+					sub = Tier1CopyDepthGt3
 				}
-				out.sourceExpr = formatExprDisplay(f.fset(), r)
-				out.sourceLine = f.lineOf(r.Pos())
+				f.applyNonStableCopyTier(&out, nsID, sub, formatExprDisplay(f.fset(), r), r.Pos(), preAssign)
 			}
 			return out
 		}
 
 		// Non-stable slice/array index xs[i+1].
 		fact := f.evalContainerExprFact(idx.X, preAssign, false)
+		if !fact.hasPolicy {
+			if pol, d, okP := f.evalContainerExprPolicyWithEffects(idx.X, preAssign, fact, nil); okP {
+				fact.policy = pol
+				fact.hasPolicy = true
+				if !fact.hasExportedDepth {
+					fact.exportedDepth = d
+					fact.hasExportedDepth = true
+				}
+			}
+		}
 		if fact.hasPolicy {
 			slot := fact.policy.EffectiveSlotState()
 			if isNonNilOut {
@@ -1429,10 +1433,7 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 					out.slot.LocalNilEv = false
 					out.slot.Unguarded = out.slot.Unguarded.clearLocalNilEv()
 				}
-				out.tier = Tier1Untracked
-				out.tier1Sub = Tier1CopyNonStableExpr
-				out.sourceExpr = entry.display
-				out.sourceLine = f.lineOf(r.Pos())
+				f.applyNonStableCopyTier(&out, nsID, Tier1CopyNonStableExpr, entry.display, r.Pos(), preAssign)
 			}
 		}
 		return out
@@ -1452,10 +1453,7 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 		out.hasSlot = true
 		if nsID, entry, okNS := f.nonStable.lookup(f.info, f.fset(), r); okNS && !entry.usesAnyVar(allEffects) {
 			if preAssign.nonStableChecked.has(nsID) || preAssign.nonStableCovered.has(nsID) {
-				out.tier = Tier1Untracked
-				out.tier1Sub = Tier1CopyNonStableCall
-				out.sourceExpr = entry.display
-				out.sourceLine = f.lineOf(r.Pos())
+				f.applyNonStableCopyTier(&out, nsID, Tier1CopyNonStableCall, entry.display, r.Pos(), preAssign)
 			}
 		}
 		return out
@@ -1497,14 +1495,11 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 		out.hasSlot = true
 		if nsID, entry, okNS := f.nonStable.lookup(f.info, f.fset(), r); okNS && !entry.usesAnyVar(allEffects) {
 			if preAssign.nonStableChecked.has(nsID) || preAssign.nonStableCovered.has(nsID) {
-				out.tier = Tier1Untracked
+				sub := Tier1CopyNonStableExpr
 				if entry.isTooDeep {
-					out.tier1Sub = Tier1CopyDepthGt3
-				} else {
-					out.tier1Sub = Tier1CopyNonStableExpr
+					sub = Tier1CopyDepthGt3
 				}
-				out.sourceExpr = entry.display
-				out.sourceLine = f.lineOf(r.Pos())
+				f.applyNonStableCopyTier(&out, nsID, sub, entry.display, r.Pos(), preAssign)
 			}
 		}
 		return out
@@ -1517,6 +1512,33 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 	}, isNonNilOut)
 	out.hasSlot = true
 	return out
+}
+
+func (f *funcFlow) applyNonStableCopyTier(
+	out *pathPolicyState,
+	nsID pathID,
+	sub Tier1SubKind,
+	srcDisp string,
+	fallbackPos token.Pos,
+	preAssign flowState,
+) {
+	out.tier = Tier1Untracked
+	out.tier1Sub = sub
+	out.sourceExpr = srcDisp
+	hasCheck := preAssign.nonStableChecked.has(nsID)
+	isCovered := preAssign.nonStableCovered.has(nsID)
+	var evPos token.Pos
+	if isCovered && !hasCheck {
+		out.tier1Reason = Tier1ReasonProvenWrite
+		evPos = preAssign.nonStableWritePos(nsID)
+	} else {
+		out.tier1Reason = Tier1ReasonPriorCheck
+		evPos = preAssign.nonStableCheckPos(nsID)
+	}
+	if !evPos.IsValid() {
+		evPos = fallbackPos
+	}
+	out.sourceLine = f.lineOf(evPos)
 }
 
 func (f *funcFlow) rootVarOfExpr(expr ast.Expr) *types.Var {

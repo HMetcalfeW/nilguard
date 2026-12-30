@@ -4,6 +4,8 @@ import (
 	"go/token"
 	"go/types"
 	"testing"
+
+	"golang.org/x/tools/go/analysis/analysistest"
 )
 
 // TestAstraBug1MayAliasContainerAndDescendantInvalidation verifies that
@@ -716,4 +718,421 @@ func TestAstraHelperEdgeCases(t *testing.T) {
 	if ff.otherLHSWrittenObjs(nil, 0) != nil {
 		t.Error("otherLHSWrittenObjs(nil, 0) != nil, want nil")
 	}
+}
+
+// TestAstraPR18OriginPolicyFixes verifies fixes for Codex Astra findings 2, 4,
+// 6, 7, 9, and 10 on PR #18 (findings 1, 3, 5, 8 are covered in pkg_summary_test.go).
+func TestAstraPR18OriginPolicyFixes(t *testing.T) {
+	t.Run("Finding2_MultiReturnClobberedAndOverlappingLHS", func(t *testing.T) {
+		files := map[string]string{
+			"multiclub/p.go": `package multiclub
+
+type S struct {
+	X    int
+	Next *S
+}
+
+func nextPair() (int, *S)         { return 1, &S{X: 1} }
+func pairFirstNonNil() (*S, *S)   { return &S{X: 1}, nil }
+func pairSecondNonNil() (*S, *S)  { return nil, &S{X: 2} }
+func pairBothNonNil() (*S, *S)    { return &S{X: 1}, &S{X: 2} }
+func pairPtrPrefix() (*S, *S)     { return &S{X: 1}, nil }
+func pairSlicePrefix() (*S, []*S) { return &S{X: 1}, nil }
+
+func TestMultiReturnClobber(xs []*S, i, j int, a, b *S) {
+	// Repro 1: i, xs[i] = nextPair() writes old xs[i], NOT new xs[i].
+	i, xs[i] = nextPair()
+	_ = xs[i].X // want "unguarded use of path \"xs\\[i\\]\""
+
+	// Repro 2: p, p = pairFirstNonNil() overwrites slot 0 with nullable slot 1.
+	var p *S
+	p, p = pairFirstNonNil()
+	_ = p.X // want "unguarded use of pointer \"p\""
+
+	// Duplicate parallel assignment p, p = &S{}, nil.
+	var pPar *S
+	pPar, pPar = &S{X: 1}, nil
+	_ = pPar.X // want "unguarded use of pointer \"pPar\" \\(explicit nil\\)"
+
+	// Overlapping constant index xs[0], xs[0] = pairFirstNonNil().
+	xs[0], xs[0] = pairFirstNonNil()
+	_ = xs[0].X // want "unguarded use of path \"xs\\[0\\]\""
+
+	// May-alias variable indices xs[i], xs[j] = pairFirstNonNil().
+	xs[i], xs[j] = pairFirstNonNil()
+	_ = xs[i].X // want "unguarded use of path \"xs\\[i\\]\""
+
+	// Prefix clobber: a.Next, a = pairPtrPrefix().
+	if a != nil {
+		a.Next, a = pairPtrPrefix()
+		if a != nil {
+			_ = a.Next.X // want "unguarded use of path \"a\\.Next\""
+		}
+	}
+
+	// Container prefix clobber: xs[0], xs = pairSlicePrefix().
+	xs[0], xs = pairSlicePrefix()
+	_ = xs[0].X // want "unguarded use of path \"xs\\[0\\]\""
+
+	// Indirect *pp overwrite of address-taken p: p, *pp = pairFirstNonNil().
+	var pAddr *S
+	pp := &pAddr
+	pAddr, *pp = pairFirstNonNil()
+	_ = pAddr.X // want "unguarded use of pointer \"pAddr\""
+
+	// May-alias field overwrite: a.Next, b.Next = pairFirstNonNil().
+	if a != nil && b != nil {
+		a.Next, b.Next = pairFirstNonNil()
+		_ = a.Next.X // want "unguarded use of path \"a\\.Next\""
+	}
+
+	// Positive controls: last slot non-nil or disjoint targets still prove non-nil.
+	var pOK *S
+	pOK, pOK = pairSecondNonNil()
+	_ = pOK.X
+
+	xs[0], xs[1] = pairBothNonNil()
+	_ = xs[0].X
+	_ = xs[1].X
+}
+`,
+		}
+		runFlowPackageBothModes(t, files, "multiclub")
+	})
+
+	t.Run("Finding4_DefaultSubsetOfStrictAndCategories", func(t *testing.T) {
+		files := map[string]string{
+			"subsetstrict/p.go": `package subsetstrict
+
+type Inner struct{ X int }
+type S struct {
+	X    int
+	Next *S
+	M    map[string]*Inner
+}
+type EmbedOuter struct{ *Inner }
+
+func maybeS() *S    { return nil }
+func getBox() *S    { return nil }
+func mutateS(_ **S) {}
+
+// Repro 1: postReportNonNil on unexported param must propagate to q := p identically in default and strict.
+func postReportPropagates(p *S) {
+	_ = p.X // want "unguarded use of pointer \"p\""
+	q := p
+	_ = q.X
+	if q == nil {
+		return
+	}
+}
+
+// Repro 2a: selector chain on unexported param with post-use check on field.
+func selectorChainPostUse(p *S) {
+	_ = p.Next.X // want "unguarded use of pointer \"p\""
+	if p.Next == nil {
+		return
+	}
+}
+
+// Repro 2b: selector chain on unexported param with map lookup suffix.
+func selectorChainMapSuffix(p *S, k string) {
+	_ = p.M[k].X // want "unguarded use of pointer \"p\""
+}
+
+// Repro 2c: embedded pointer selector chain with post-use check on embedded step.
+func embeddedSelectorChain(e *EmbedOuter) {
+	_ = e.X // want "unguarded use of pointer \"e\""
+	if e.Inner == nil {
+		return
+	}
+}
+
+// Repro 2d: non-stable call chain followed by map write.
+func nonStableChainMapWrite() {
+	getBox().M["k"] = &Inner{} // want "unguarded use of pointer \"getBox\\(\\)\""
+}
+
+// Separate statements: once p is postReportNonNil, BOTH modes report NG004 on p.Next.
+func separateStmtPostUse(p *S) {
+	_ = p.X      // want "unguarded use of pointer \"p\""
+	_ = p.Next.X // want "unguarded use of path \"p\\.Next\".*occurs after this use"
+	if p.Next == nil {
+		return
+	}
+}
+
+// Exported param with invalidated prior check via mutating call must report NG004 in BOTH modes.
+func ExportedInvalidatedCheck(p *S) {
+	if p == nil {
+		return
+	}
+	mutateS(&p)
+	_ = p.X // want "possibly unguarded use of pointer \"p\" \\(exported parameter\\): prior nil check"
+}
+
+// Exported param overwritten by default-trusted call after check: NG004 in strict, silent in default (subset).
+func ExportedOverwrittenByCall(p *S) {
+	if p == nil {
+		return
+	}
+	p = maybeS()
+	_ = p.X // want "unguarded use of pointer \"p\" \\(call result\\): prior nil check"
+}
+`,
+		}
+		dir := writeTestFiles(t, files)
+		res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), "subsetstrict")
+		assertWantCategories(t, res[0], files)
+		defSnaps := assertDefaultSubsetOfStrict(t, res[0].Pass, res[0].Diagnostics)
+		// Default mode should report ONLY separateStmtPostUse's p.Next (NG004) and ExportedInvalidatedCheck's p (NG004).
+		if len(defSnaps) != 2 {
+			t.Fatalf("default mode reported %d diagnostics, want 2: %+v", len(defSnaps), defSnaps)
+		}
+		for _, s := range defSnaps {
+			if s.category != CategoryIncompleteGuard {
+				t.Errorf("default diag %+v: got category %q, want %q", s, s.category, CategoryIncompleteGuard)
+			}
+		}
+	})
+
+	t.Run("Finding6_HttpRequestValueNotTrusted", func(t *testing.T) {
+		files := map[string]string{
+			"httpval/p.go": `package httpval
+
+import "net/http"
+
+type WrapVal struct{ http.Request }
+type WrapPtr struct{ *http.Request }
+type ReqPtrAlias = *http.Request
+type ReqValAlias = http.Request
+
+func ExportedValueReq(r http.Request) {
+	_ = r.URL.Host // want "unguarded use of path \"r\\.URL\" \\(field of exported parameter \"r\"\\)"
+}
+
+func ExportedValueReqAlias(r ReqValAlias) {
+	_ = r.URL.Host // want "unguarded use of path \"r\\.URL\" \\(field of exported parameter \"r\"\\)"
+}
+
+func ExportedEmbeddedValueReq(w WrapVal) {
+	_ = w.URL.Host // want "unguarded use of path \"w\\.URL\" \\(field of exported parameter \"w\"\\)"
+}
+
+// Positive controls: *http.Request, alias, and embedded *http.Request stay trusted.
+func ExportedPtrReq(r *http.Request, a ReqPtrAlias, w WrapPtr) {
+	_ = r.URL.Host
+	_ = a.URL.Host
+	_ = w.URL.Host
+}
+`,
+		}
+		dir := writeTestFiles(t, files)
+		for _, strict := range []bool{false, true} {
+			mode := "default"
+			if strict {
+				mode = "strict"
+			}
+			t.Run(mode, func(t *testing.T) {
+				res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "httpval")
+				if len(res[0].Diagnostics) != 3 {
+					t.Fatalf("%s: got %d diagnostics, want 3: %+v", mode, len(res[0].Diagnostics), res[0].Diagnostics)
+				}
+			})
+		}
+
+		// Unexported value http.Request: silent in default, flagged in strict.
+		unexpFiles := map[string]string{
+			"httpvalunexp/p.go": `package httpvalunexp
+
+import "net/http"
+
+func unexportedValueReq(r http.Request) {
+	_ = r.URL.Host // want "unguarded use of path \"r\\.URL\""
+}
+`,
+		}
+		dirU := writeTestFiles(t, unexpFiles)
+		strictRes := analysistest.Run(t, dirU, NewAnalyzer(Config{Strict: true}), "httpvalunexp")
+		defSnaps := assertDefaultSubsetOfStrict(t, strictRes[0].Pass, strictRes[0].Diagnostics)
+		if len(defSnaps) != 0 {
+			t.Fatalf("default unexportedValueReq: got %d diagnostics, want 0: %+v", len(defSnaps), defSnaps)
+		}
+	})
+
+	t.Run("Finding7_SortedFuncComparatorSideEffects", func(t *testing.T) {
+		files := map[string]string{
+			"sortedcmp/p.go": `package sortedcmp
+
+import (
+	"maps"
+	"slices"
+	"strings"
+)
+
+type S struct{ X int }
+
+func reset(mp *map[string]*S) func(string, string) int {
+	if mp != nil {
+		*mp = nil
+	}
+	return strings.Compare
+}
+
+func ResetParamMap(m map[string]*S) {
+	for _, k := range slices.SortedFunc(maps.Keys(m), reset(&m)) {
+		m[k] = &S{X: 1} // want "possibly unguarded write to map \"m\""
+	}
+}
+
+func ResetInitializedLocal() {
+	m := map[string]*S{"a": {X: 1}}
+	for _, k := range slices.SortedFunc(maps.Keys(m), reset(&m)) {
+		m[k] = &S{X: 2} // want "possibly unguarded write to map \"m\""
+	}
+}
+
+func ResetViaIIFEComparator(m map[string]*S) {
+	for _, k := range slices.SortedFunc(maps.Keys(m), func() func(string, string) int {
+		m = nil
+		return strings.Compare
+	}()) {
+		m[k] = &S{X: 3} // want "unguarded write to map \"m\" \\(explicit nil\\)"
+	}
+}
+`,
+		}
+		runFlowPackageBothModes(t, files, "sortedcmp")
+		// Verify ResetParamMap and ResetViaIIFEComparator also report in default mode!
+		dir := writeTestFiles(t, files)
+		res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), "sortedcmp")
+		defSnaps := assertDefaultSubsetOfStrict(t, res[0].Pass, res[0].Diagnostics)
+		if len(defSnaps) != 2 {
+			t.Fatalf("default sortedcmp: got %d diagnostics, want 2 (ResetParamMap + ResetViaIIFEComparator): %+v", len(defSnaps), defSnaps)
+		}
+	})
+
+	t.Run("Finding9_DirectNonStableExportedContainerOrigin", func(t *testing.T) {
+		bothFiles := map[string]string{
+			"nonstableexp/p.go": `package nonstableexp
+
+import "net/http"
+
+type S struct{ X int }
+type Req struct{ Items []*S }
+
+func DirectSliceIndex(xs []*S, i int) {
+	_ = xs[i+1].X // want "unguarded use of path \"xs\\[i\\+1\\]\" \\(element of exported slice parameter \"xs\"\\)"
+}
+
+func DirectArrayIndex(arr [4]*S, i int) {
+	_ = arr[i+1].X // want "unguarded use of path \"arr\\[i\\+1\\]\" \\(element of exported array parameter \"arr\"\\)"
+}
+
+func DirectFieldSliceIndex(req *Req, i int) {
+	if req == nil {
+		return
+	}
+	_ = req.Items[i+1].X // want "unguarded use of path \"req\\.Items\\[i\\+1\\]\" \\(element of field of exported parameter \"req\"\\)"
+}
+
+func DirectResliceIndex(xs []*S, i int) {
+	_ = xs[:2][i+1].X // want "unguarded use of path \"xs\\[:2\\]\\[i\\+1\\]\" \\(element of exported slice parameter \"xs\"\\)"
+}
+
+// Trusted element type remains exempt in both modes.
+func DirectTrustedSliceIndex(reqs []*http.Request, i int) {
+	_ = reqs[i+1].Method
+}
+`,
+		}
+		dir := writeTestFiles(t, bothFiles)
+		for _, strict := range []bool{false, true} {
+			mode := "default"
+			if strict {
+				mode = "strict"
+			}
+			t.Run("exported/"+mode, func(t *testing.T) {
+				res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "nonstableexp")
+				if len(res[0].Diagnostics) != 4 {
+					t.Fatalf("%s: got %d diagnostics, want 4: %+v", mode, len(res[0].Diagnostics), res[0].Diagnostics)
+				}
+			})
+		}
+
+		// Unexported direct non-stable slice index: silent in default, flagged in strict.
+		unexpFiles := map[string]string{
+			"nonstableunexp/p.go": `package nonstableunexp
+
+type S struct{ X int }
+
+func unexportedDirectSliceIndex(xs []*S, i int) {
+	_ = xs[i+1].X // want "unguarded use of path \"xs\\[i\\+1\\]\" \\(element of slice/array\\)"
+}
+`,
+		}
+		dirU := writeTestFiles(t, unexpFiles)
+		strictRes := analysistest.Run(t, dirU, NewAnalyzer(Config{Strict: true}), "nonstableunexp")
+		defSnaps := assertDefaultSubsetOfStrict(t, strictRes[0].Pass, strictRes[0].Diagnostics)
+		if len(defSnaps) != 0 {
+			t.Fatalf("default unexportedDirectSliceIndex: got %d diagnostics, want 0: %+v", len(defSnaps), defSnaps)
+		}
+	})
+
+	t.Run("Finding10_NonStableEvidenceLineAndWording", func(t *testing.T) {
+		files := map[string]string{
+			"nonstablepos/p.go": `package nonstablepos
+
+import "log"
+
+type S struct{ X int }
+type D4 struct{ E *S }
+type D3 struct{ D *D4 }
+type D2 struct{ C *D3 }
+type D1 struct{ B *D2 }
+
+func TestNonStableCitedLines(m map[int]*S, xs []*S, a *D1, i int) {
+	if m == nil || a == nil || a.B == nil || a.B.C == nil || a.B.C.D == nil {
+		return
+	}
+
+	// 1. Direct map write on line 17, deref on line 18 -> must cite prior write at line 17.
+	m[i+1] = &S{X: 1}
+	_ = m[i+1].X // want "possibly unguarded use of non-stable map lookup \"m\\[i\\+1\\]\"; prior write at line 17 may not refer to the same entry"
+
+	// 2. Map check on line 21, deref on line 24 -> must cite prior check at line 21.
+	if m[i+2] == nil {
+		log.Print("nil")
+	}
+	_ = m[i+2].X // want "possibly unguarded use of path \"m\\[i\\+2\\]\" \\(non-stable map lookup\\): prior check at line 21 does not guard this non-stable map lookup"
+
+	// 3. Map write on line 27, copy on line 28, deref on line 29 -> must cite prior write at line 27 (NOT prior check / line 28).
+	m[i+3] = &S{X: 2}
+	vWrite := m[i+3]
+	_ = vWrite.X // want "possibly unguarded use of pointer \"vWrite\" copied from non-stable map lookup \"m\\[i\\+3\\]\"; prior write at line 27 may not refer to the same entry"
+
+	// 4. Map check on line 32, copy on line 33, deref on line 34 -> must cite prior check at line 32 (NOT line 33).
+	if m[i+4] != nil {
+		vCheck := m[i+4]
+		_ = vCheck.X // want "possibly unguarded use of pointer \"vCheck\" copied from non-stable map lookup \"m\\[i\\+4\\]\"; prior check at line 32 may not guard this lookup"
+	}
+
+	// 5. Depth->3 check on line 38, copy on line 39, deref on line 40 -> must cite checked at line 38 (NOT line 39).
+	if a.B.C.D.E != nil {
+		vDeep := a.B.C.D.E
+		_ = vDeep.X // want "possibly unguarded use of pointer \"vDeep\" copied from untracked depth->3 path \"a\\.B\\.C\\.D\\.E\"; nilguard does not track guards on paths deeper than depth 3 \\(checked at line 38\\)"
+	}
+
+	// 6. Non-stable slice write on line 44, direct deref on line 45 -> must cite prior write at line 44.
+	xs[i+1] = &S{X: 3}
+	_ = xs[i+1].X // want "possibly unguarded use of non-stable expression \"xs\\[i\\+1\\]\": prior write at line 44 may not refer to the same element"
+
+	// 7. Non-stable slice write on line 48, copy on line 49, deref on line 50 -> must cite prior write at line 48.
+	xs[i+2] = &S{X: 4}
+	vSlice := xs[i+2]
+	_ = vSlice.X // want "possibly unguarded use of pointer \"vSlice\" copied from non-stable expression \"xs\\[i\\+2\\]\"; prior write at line 48 may not refer to the same element"
+}
+`,
+		}
+		runFlowPackageBothModes(t, files, "nonstablepos")
+	})
 }

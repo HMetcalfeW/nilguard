@@ -354,6 +354,43 @@ func (b *Bad) ShadowedRecv() {
 	}
 }
 
+//nolint:nilguard
+func (b *Bad) GotoBypass(skip bool) int {
+	if skip {
+		goto use
+	}
+	if b == nil {
+		return 0
+	}
+use:
+	return b.X
+}
+
+//nolint:nilguard
+func (b *Bad) GotoInsideGuard(flag bool) int {
+	if b == nil {
+		if flag {
+			goto use
+		}
+		return 0
+	}
+use:
+	return b.X
+}
+
+//nolint:nilguard
+func (b *Bad) GotoPastNotNil(flag bool) int {
+	if flag {
+		goto use
+	}
+	if b != nil {
+		return b.X
+	}
+	return 0
+use:
+	return b.X
+}
+
 func getList() *nameList { return nil }
 
 func PositiveNilSafeCalls(
@@ -438,6 +475,12 @@ func NegativeNilSafeCases(
 	_ = b11.WrongOrderAnd() // want "unguarded use of pointer \"b11\""
 	var b12 *Bad
 	_ = b12.WrongOpOr() // want "unguarded use of pointer \"b12\""
+	var b13 *Bad
+	_ = b13.GotoBypass(true) // want "unguarded use of pointer \"b13\""
+	var b14 *Bad
+	_ = b14.GotoInsideGuard(true) // want "unguarded use of pointer \"b14\""
+	var b15 *Bad
+	_ = b15.GotoPastNotNil(true) // want "unguarded use of pointer \"b15\""
 }
 `,
 	}
@@ -746,6 +789,207 @@ func NegativeNonNilConstructors(cat, c1, c2, c3, c4, c5, c7, c8, c9 *Catalog, m 
 		}
 		t.Run(mode, func(t *testing.T) {
 			analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "nonnilret")
+		})
+	}
+}
+
+func TestPkgSummaryDeferRecoverPtrRecvAndErrorsJoin(t *testing.T) {
+	files := map[string]string{
+		"summaryedge/edge.go": `package summaryedge
+
+import (
+	"errors"
+	"sync"
+)
+
+type S struct{ X int }
+
+func openPair() (*S, error) { return &S{}, nil }
+func swallowPanic()         { _ = recover() }
+
+// Finding 1: deferred named-result mutation and recovered panics MUST NOT be summarized non-nil.
+func deferredClearNamedPtr() (p *S) {
+	defer func() { p = nil }()
+	return &S{}
+}
+
+func deferredClearNamedErr() (err error) {
+	defer func() { err = nil }()
+	return errors.New("boom")
+}
+
+func deferredRecoverNamedPtr() (p *S) {
+	defer func() { _ = recover() }()
+	panic("boom")
+	return &S{}
+}
+
+func deferredRecoverUnnamedPtr() *S {
+	defer func() { _ = recover() }()
+	panic("boom")
+	return &S{}
+}
+
+func deferredHelperRecover() *S {
+	defer swallowPanic()
+	panic("boom")
+	return &S{}
+}
+
+// Positive controls: unnamed result with non-recovering stdlib defer, and named result without defer.
+func safeMutexDefer() *S {
+	var mu sync.Mutex
+	mu.Lock()
+	defer mu.Unlock()
+	return &S{}
+}
+
+func namedNoDefer() (p *S) {
+	return &S{}
+}
+
+// Finding 5: implicit address-taking by pointer-receiver calls on non-pointer locals.
+type DropMap map[int]int
+
+func (m *DropMap) Drop() {
+	if m != nil {
+		*m = nil
+	}
+}
+
+func makeDroppedMap() DropMap {
+	m := DropMap{}
+	m.Drop()
+	return m
+}
+
+func makeDroppedMapMethodVal() DropMap {
+	m := DropMap{}
+	fn := m.Drop
+	fn()
+	return m
+}
+
+// Finding 3: errors.Join with variadic ellipsis MUST NOT be accepted as guaranteed non-nil.
+func wrapJoinEllipsis() error {
+	return errors.Join([]error{nil}...)
+}
+
+func wrapJoinSlice(errs []error) error {
+	return errors.Join(errs...)
+}
+
+// Positive control: non-variadic errors.Join with at least one provably non-nil arg.
+func wrapJoinLiteral() error {
+	return errors.Join(nil, errors.New("guaranteed"))
+}
+
+func CheckSummarySoundness(p1, p2, p3, p4 *S, m1, m2 DropMap, errs []error) {
+	// Positive controls remain summarized non-nil.
+	var ok1 *S
+	if ok1 == nil {
+		ok1 = safeMutexDefer()
+	}
+	_ = ok1.X
+
+	var ok2 *S
+	if ok2 == nil {
+		ok2 = namedNoDefer()
+	}
+	_ = ok2.X
+
+	if r, err := openPair(); true {
+		if err != nil {
+			err = wrapJoinLiteral()
+		}
+		if err == nil {
+			_ = r.X
+		}
+	}
+
+	// Finding 1 negative controls: MUST report in BOTH default and strict modes.
+	if p1 == nil {
+		p1 = deferredClearNamedPtr()
+	}
+	_ = p1.X // want "possibly unguarded use of pointer \"p1\""
+
+	if p2 == nil {
+		p2 = deferredRecoverNamedPtr()
+	}
+	_ = p2.X // want "possibly unguarded use of pointer \"p2\""
+
+	if p3 == nil {
+		p3 = deferredRecoverUnnamedPtr()
+	}
+	_ = p3.X // want "possibly unguarded use of pointer \"p3\""
+
+	if p4 == nil {
+		p4 = deferredHelperRecover()
+	}
+	_ = p4.X // want "possibly unguarded use of pointer \"p4\""
+
+	if r, err := openPair(); true {
+		if err != nil {
+			err = deferredClearNamedErr()
+		}
+		if err == nil {
+			_ = r.X // want "unguarded use of pointer \"r\""
+		}
+	}
+
+	// Finding 5 negative controls: DropMap mutated via pointer-receiver call/method value.
+	if m1 == nil {
+		m1 = makeDroppedMap()
+	}
+	m1[1] = 2 // want "possibly unguarded write to map \"m1\""
+
+	if m2 == nil {
+		m2 = makeDroppedMapMethodVal()
+	}
+	m2[1] = 2 // want "possibly unguarded write to map \"m2\""
+
+	// Finding 3 negative controls: errors.Join with ... ellipsis (direct and via wrappers).
+	if r, err := openPair(); true {
+		if err != nil {
+			err = errors.Join([]error{nil}...)
+		}
+		if err == nil {
+			_ = r.X // want "unguarded use of pointer \"r\""
+		}
+	}
+
+	if r, err := openPair(); true {
+		if err != nil {
+			err = wrapJoinEllipsis()
+		}
+		if err == nil {
+			_ = r.X // want "unguarded use of pointer \"r\""
+		}
+	}
+
+	if r, err := openPair(); true {
+		if err != nil {
+			err = wrapJoinSlice(errs)
+		}
+		if err == nil {
+			_ = r.X // want "unguarded use of pointer \"r\""
+		}
+	}
+}
+`,
+	}
+
+	dir := writeTestFiles(t, files)
+	for _, strict := range []bool{false, true} {
+		mode := "default"
+		if strict {
+			mode = "strict"
+		}
+		t.Run(mode, func(t *testing.T) {
+			res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "summaryedge")
+			if strict {
+				assertDefaultSubsetOfStrict(t, res[0].Pass, res[0].Diagnostics)
+			}
 		})
 	}
 }

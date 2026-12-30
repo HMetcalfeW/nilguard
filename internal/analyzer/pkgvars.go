@@ -515,6 +515,9 @@ func isClosedProvablyNonNilErrExpr(info *types.Info, expr ast.Expr, pkgVars *pkg
 			case pkg == "fmt" && fn.Name() == "Errorf":
 				return true
 			case pkg == "errors" && fn.Name() == "Join":
+				if e.Ellipsis.IsValid() {
+					return false
+				}
 				for _, arg := range e.Args {
 					if isClosedProvablyNonNilErrExpr(info, arg, pkgVars) {
 						return true

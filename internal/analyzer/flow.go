@@ -1472,7 +1472,7 @@ func (f *funcFlow) applyRangeMapBodyProofs(rs *ast.RangeStmt, state *flowState, 
 	// Static AST classification per *ast.RangeStmt: 1 == suppressed, 2 == hard proof, 3 == demoted soft proof.
 	staticKind := f.rangeMapStaticCache[rs]
 	if staticKind == 0 {
-		cmpMutatesMap := cmpArg != nil && f.exprTaintMutatesPath(cmpArg, mp)
+		cmpMutatesMap := cmpArg != nil && (f.exprTaintMutatesPath(cmpArg, mp) || f.exprCanMutatePath(cmpArg, mp) || f.exprHasCallOrRecv(cmpArg))
 		if cmpMutatesMap || f.targetWritesPath(rs.Key, mp) || f.targetWritesPath(rs.Value, mp) ||
 			f.stmtReassignsPrefix(rs.Body, mp) || f.stmtSuppressesRangeTarget(rs.Body, mp) || f.bodyMutatesMapBinding(rs.Body, mp) {
 			staticKind = 1
@@ -2739,17 +2739,112 @@ func (f *funcFlow) lhsSlotClobbered(allLHS []ast.Expr, slot int) bool {
 		return false
 	}
 	l := allLHS[slot]
-	if isBlankIdent(l) || baseIdentOf(l) != nil {
+	if isBlankIdent(l) {
+		return false
+	}
+	if id := baseIdentOf(l); id != nil {
+		lhsObj := f.info.ObjectOf(id)
+		if lhsObj == nil {
+			return false
+		}
+		for j := slot + 1; j < len(allLHS); j++ {
+			other := allLHS[j]
+			if isBlankIdent(other) {
+				continue
+			}
+			uOther := unwrapParen(other)
+			if _, isStar := uOther.(*ast.StarExpr); isStar {
+				if isPackageGlobalVar(lhsObj) || f.addrTakenSet[lhsObj] {
+					return true
+				}
+				continue
+			}
+			if otherID := baseIdentOf(uOther); otherID != nil && f.info.ObjectOf(otherID) == lhsObj {
+				return true
+			}
+		}
 		return false
 	}
 	if star, isStar := unwrapParen(l).(*ast.StarExpr); isStar {
 		baseP, st := resolveTrackedPath(f.info, star.X)
-		return st != pathOK || f.starLHSTargetClobbered(allLHS, slot, baseP)
+		if st != pathOK || f.starLHSTargetClobbered(allLHS, slot, baseP) {
+			return true
+		}
+		for j := slot + 1; j < len(allLHS); j++ {
+			if !isBlankIdent(allLHS[j]) {
+				return true
+			}
+		}
+		return false
 	}
 	if tp, st := decomposePath(f.info, l); st == pathOK {
-		return f.targetClobberedByOtherLHS(allLHS, slot, tp)
+		if f.targetClobberedByOtherLHS(allLHS, slot, tp) {
+			return true
+		}
+		return f.targetOverwrittenByLaterLHS(allLHS, slot, tp)
 	}
 	return true
+}
+
+// targetOverwrittenByLaterLHS reports whether a later LHS slot j > slot in the
+// same multi-assignment writes to the same location as compound path tp (or a
+// may-alias location such as `xs[i], xs[j] = pair()`, `a.P, b.P = pair()`,
+// `xs[0], xs[i+1] = pair()`, or `p.Next, *pp = pair()`).
+func (f *funcFlow) targetOverwrittenByLaterLHS(allLHS []ast.Expr, slot int, tp canonPath) bool {
+	if tp.root == nil || len(tp.segs) == 0 {
+		return false
+	}
+	tpNoPtrHop := !tp.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(tp.root)
+	tpFld := tp.lastField()
+	tpParent, tpHasParent := tp.parentPath()
+	tpIsElem := tp.segs[len(tp.segs)-1].kind != pathSegField
+	for j := slot + 1; j < len(allLHS); j++ {
+		other := allLHS[j]
+		if isBlankIdent(other) {
+			continue
+		}
+		uOther := unwrapParen(other)
+		if _, isStar := uOther.(*ast.StarExpr); isStar {
+			return true
+		}
+		if otherP, st := decomposePath(f.info, uOther); st == pathOK && otherP.root != nil {
+			if tp.equal(otherP) || tp.hasPrefix(otherP) {
+				return true
+			}
+			if tpIsElem && tpHasParent && len(otherP.segs) == len(tp.segs) && otherP.segs[len(otherP.segs)-1].kind != pathSegField {
+				if otherParent, okP := otherP.parentPath(); okP && tpParent.equal(otherParent) {
+					sa := tp.segs[len(tp.segs)-1]
+					sb := otherP.segs[len(otherP.segs)-1]
+					if sa.kind != pathSegConstIdx || sb.kind != pathSegConstIdx || sa.indexKey == sb.indexKey {
+						return true
+					}
+				}
+			}
+			if tpFld != nil && otherP.lastField() == tpFld {
+				if tp.root == otherP.root {
+					return true
+				}
+				otherNoPtrHop := !otherP.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(otherP.root)
+				if tpNoPtrHop && otherNoPtrHop {
+					continue
+				}
+				if tpNoPtrHop && !f.hasAddrTakenValuePrefix(tp) {
+					continue
+				}
+				if otherNoPtrHop && !f.hasAddrTakenValuePrefix(otherP) {
+					continue
+				}
+				return true
+			}
+			continue
+		}
+		if idx, isIdx := uOther.(*ast.IndexExpr); isIdx {
+			if baseP, st := decomposePath(f.info, idx.X); st == pathOK && tp.hasStrictPrefix(baseP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // applyClobberedCompoundWrite applies conservative invalidation for a compound
@@ -2986,18 +3081,17 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 		if nsID, entry, ok := f.nonStable.lookup(f.info, f.fset(), in.lhs); ok {
 			if entry.usesAnyVar(f.otherLHSWrittenObjs(in.allLHS, in.slot)) {
 				out.nonStableLitNil.clear(nsID)
-				out.nonStableCovered.clear(nsID)
+				out.clearNonStableCovered(nsID)
 			} else if isNilExpr(f.info, in.rhs) {
 				out.nonStableLitNil.set(nsID)
-				out.nonStableCovered.clear(nsID)
+				out.clearNonStableCovered(nsID)
 			} else {
 				out.nonStableLitNil.clear(nsID)
 				if ec == nil || !ec.hardOnly {
 					if f.isGuaranteedNonNilExpr(in.rhs) {
-						out.nonStableCovered.set(nsID)
-						out.nonStableChecked.clear(nsID)
+						out.recordNonStableWrite(nsID, in.lhs.Pos())
 					} else {
-						out.nonStableCovered.clear(nsID)
+						out.clearNonStableCovered(nsID)
 					}
 				}
 			}
@@ -3751,7 +3845,7 @@ func (f *funcFlow) applyMultiAssign(
 
 	if r, ok := unwrapped.(*ast.CallExpr); ok {
 		for i, l := range lhs {
-			if isBlankIdent(l) || !f.isGuaranteedNonNilMultiReturnSlot(r, i) {
+			if isBlankIdent(l) || f.lhsSlotClobbered(lhs, i) || !f.isGuaranteedNonNilMultiReturnSlot(r, i) {
 				continue
 			}
 			if p, st := resolveTrackedPath(f.info, l); st == pathOK {
@@ -3967,7 +4061,7 @@ func (f *funcFlow) killPathPrefix(state *flowState, prefix canonPath, ec *evalCt
 	}
 	if nsIDs := f.nonStable.idsUsingVar(prefix.root); !nsIDs.isEmpty() {
 		state.nonStableLitNil.andNot(nsIDs)
-		state.nonStableCovered.andNot(nsIDs)
+		state.clearNonStableCoveredSet(nsIDs)
 	}
 }
 
@@ -3996,7 +4090,7 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 	state.clearOkCompanionPolicy(obj)
 	if nsIDs := f.nonStable.idsUsingVar(obj); !nsIDs.isEmpty() {
 		state.nonStableLitNil.andNot(nsIDs)
-		state.nonStableCovered.andNot(nsIDs)
+		state.clearNonStableCoveredSet(nsIDs)
 	}
 }
 

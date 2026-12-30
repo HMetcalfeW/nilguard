@@ -146,6 +146,9 @@ func isProvablyNonNilErrExprWithSummary(info *types.Info, expr ast.Expr, pkgVars
 		return false
 	}
 	if isPkgFunc(fn, "errors", "Join") {
+		if call.Ellipsis.IsValid() {
+			return false
+		}
 		for _, arg := range call.Args {
 			if isProvablyNonNilErrExprWithSummary(info, arg, pkgVars, summary) {
 				return true
@@ -258,6 +261,9 @@ func isNilSafeMethodDecl(info *types.Info, fd *ast.FuncDecl, fn *types.Func) boo
 	if !ok || recvObj == nil {
 		return false
 	}
+	if bodyHasGoto(fd.Body) {
+		return false
+	}
 
 	stmts := nonEmptyStmts(fd.Body.List)
 	if len(stmts) == 0 {
@@ -281,6 +287,29 @@ func isNilSafeMethodDecl(info *types.Info, fd *ast.FuncDecl, fn *types.Func) boo
 	default:
 		return false
 	}
+}
+
+func bodyHasGoto(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil || found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.GOTO {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func nonEmptyStmts(list []ast.Stmt) []ast.Stmt {
@@ -595,6 +624,8 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 
 	// Walk fd.Body collecting top-level returns and local-variable writes;
 	// inspect nested FuncLits only to disqualify outer locals written or address-taken.
+	hasDefer := false
+	hasRecoveringDefer := false
 	var walk func(node ast.Node, inClosure bool)
 	walk = func(node ast.Node, inClosure bool) {
 		if node == nil {
@@ -608,6 +639,13 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 			case *ast.FuncLit:
 				walk(x.Body, true)
 				return false
+			case *ast.DeferStmt:
+				if !inClosure {
+					hasDefer = true
+					if summaryDeferMayRecover(info, x.Call) {
+						hasRecoveringDefer = true
+					}
+				}
 			case *ast.ReturnStmt:
 				if !inClosure {
 					fi.returns = append(fi.returns, x)
@@ -617,6 +655,26 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 					if id := baseIdentOf(x.X); id != nil {
 						if v, okV := info.ObjectOf(id).(*types.Var); okV && v != nil {
 							fi.disqualVars[v] = true
+						}
+					}
+				}
+			case *ast.SelectorExpr:
+				// Implicit address-taking by pointer-receiver method values/calls on
+				// non-pointer locals (e.g. `type M map[int]int; func (m *M) Drop() { *m = nil }`).
+				if sel := info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal && !selectionDerefsEmbeddedPtr(sel) {
+					if fnObj, okF := sel.Obj().(*types.Func); okF {
+						if recvSig, okS := fnObj.Type().(*types.Signature); okS && recvSig.Recv() != nil {
+							if _, recvIsPtr := types.Unalias(recvSig.Recv().Type()).(*types.Pointer); recvIsPtr {
+								if recvT := info.TypeOf(x.X); recvT != nil {
+									if _, xIsPtr := types.Unalias(recvT).(*types.Pointer); !xIsPtr {
+										if id := baseIdentOf(x.X); id != nil {
+											if v, okV := info.ObjectOf(id).(*types.Var); okV && v != nil {
+												fi.disqualVars[v] = true
+											}
+										}
+									}
+								}
+							}
 						}
 					}
 				}
@@ -643,10 +701,45 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 	}
 	walk(fd.Body, false)
 
+	if hasRecoveringDefer || (hasDefer && fd.Type != nil && hasNamedResults(fd.Type.Results)) {
+		return nil
+	}
 	if len(fi.returns) == 0 {
 		return nil
 	}
 	return fi
+}
+
+func hasNamedResults(results *ast.FieldList) bool {
+	if results == nil {
+		return false
+	}
+	for _, field := range results.List {
+		if len(field.Names) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func summaryDeferMayRecover(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil || !isRealCall(info, call) {
+		return false
+	}
+	fun := unwrapFuncExpr(info, call.Fun)
+	if lit, ok := fun.(*ast.FuncLit); ok {
+		return funcLitCallsRecover(info, lit)
+	}
+	if fn, _ := calleeFunc(info, call); fn != nil {
+		if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil && isInterfaceType(sig.Recv().Type()) {
+			return true
+		}
+		if fn.Pkg() != nil && isNonRecoveringStdlibPkg(stripVendor(fn.Pkg().Path())) {
+			return false
+		}
+		return true
+	}
+	return !isContextCancelFuncType(info.TypeOf(fun))
 }
 
 func disqualExprIdent(info *types.Info, fi *summaryFuncInfo, expr ast.Expr) {
@@ -836,6 +929,9 @@ func isSummaryNonNilExpr(
 			return true
 		}
 		if isErr && isPkgFunc(callee, "errors", "Join") {
+			if e.Ellipsis.IsValid() {
+				return false
+			}
 			for _, arg := range e.Args {
 				if isSummaryNonNilExpr(info, arg, true, nonNilReturnPos, localNonNil) {
 					return true

@@ -526,6 +526,7 @@ type flowState struct {
 	nonStableLitNil       bitSet
 	nonStableCovered      bitSet
 	nonStableChecked      bitSet
+	nonStablePos          map[pathID]nonStablePos
 	aliases               aliasMap
 	sliceAliases          aliasMap
 	containers            containerStateMap
@@ -842,6 +843,7 @@ func (s flowState) clone() flowState {
 		nonStableLitNil:       s.nonStableLitNil.clone(),
 		nonStableCovered:      s.nonStableCovered.clone(),
 		nonStableChecked:      s.nonStableChecked.clone(),
+		nonStablePos:          cloneNonStablePosMap(s.nonStablePos),
 		aliases:               cloneAliasMap(s.aliases),
 		sliceAliases:          cloneAliasMap(s.sliceAliases),
 		containers:            cloneContainerMap(s.containers),
@@ -883,6 +885,7 @@ func (s flowState) equal(other flowState) bool {
 		s.nonStableLitNil.equal(other.nonStableLitNil) &&
 		s.nonStableCovered.equal(other.nonStableCovered) &&
 		s.nonStableChecked.equal(other.nonStableChecked) &&
+		nonStablePosMapsEqual(s.nonStablePos, other.nonStablePos) &&
 		aliasMapsEqual(s.aliases, other.aliases) &&
 		aliasMapsEqual(s.sliceAliases, other.sliceAliases) &&
 		containerMapsEqual(s.containers, other.containers) &&
@@ -982,7 +985,7 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.nonNil.andNot(s.knownNil)
 	s.policyTrusted.andNot(s.knownNil)
 	s.nonStableLitNil = frozen1a.nonStableLitNil.clone()
-	s.nonStableCovered.andNot(s.nonStableLitNil)
+	s.clearNonStableCoveredSet(s.nonStableLitNil)
 	s.aliases = cloneAliasMap(frozen1a.aliases)
 	s.sliceAliases = cloneAliasMap(frozen1a.sliceAliases)
 	clampContainers(&s.containers, frozen1a.containers)
@@ -1808,6 +1811,7 @@ func meetFlowState(a, b flowState) flowState {
 		nonStableLitNil:       nsLitNil,
 		nonStableCovered:      nsCov,
 		nonStableChecked:      nsChk,
+		nonStablePos:          meetNonStablePosMaps(a.nonStablePos, b.nonStablePos, nsChk, nsCov),
 		aliases:               meetAliasMaps(a.aliases, b.aliases),
 		sliceAliases:          meetAliasMaps(a.sliceAliases, b.sliceAliases),
 		containers:            meetContainerMaps(a.containers, b.containers),
@@ -3370,4 +3374,160 @@ func isUnsafeAddrBuiltin(info *types.Info, call *ast.CallExpr) bool {
 	default:
 		return false
 	}
+}
+
+func (s *flowState) recordNonStableCheck(nsID pathID, pos token.Pos) {
+	if s == nil || !s.reachable {
+		return
+	}
+	s.nonStableChecked.set(nsID)
+	pos = normalizePos(pos)
+	if !pos.IsValid() {
+		return
+	}
+	if s.nonStablePos == nil {
+		s.nonStablePos = make(map[pathID]nonStablePos)
+	}
+	cur := s.nonStablePos[nsID]
+	cur.checkPos = pos
+	s.nonStablePos[nsID] = cur
+}
+
+func (s *flowState) recordNonStableWrite(nsID pathID, pos token.Pos) {
+	if s == nil || !s.reachable {
+		return
+	}
+	s.nonStableCovered.set(nsID)
+	s.nonStableChecked.clear(nsID)
+	pos = normalizePos(pos)
+	if !pos.IsValid() {
+		if s.nonStablePos != nil {
+			delete(s.nonStablePos, nsID)
+			if len(s.nonStablePos) == 0 {
+				s.nonStablePos = nil
+			}
+		}
+		return
+	}
+	if s.nonStablePos == nil {
+		s.nonStablePos = make(map[pathID]nonStablePos)
+	}
+	s.nonStablePos[nsID] = nonStablePos{writePos: pos}
+}
+
+func (s *flowState) clearNonStableCovered(nsID pathID) {
+	if s == nil {
+		return
+	}
+	s.nonStableCovered.clear(nsID)
+	if s.nonStablePos == nil {
+		return
+	}
+	cur, ok := s.nonStablePos[nsID]
+	if !ok {
+		return
+	}
+	cur.writePos = token.NoPos
+	if !cur.checkPos.IsValid() {
+		delete(s.nonStablePos, nsID)
+		if len(s.nonStablePos) == 0 {
+			s.nonStablePos = nil
+		}
+		return
+	}
+	s.nonStablePos[nsID] = cur
+}
+
+func (s *flowState) clearNonStableCoveredSet(nsIDs bitSet) {
+	if s == nil || nsIDs.isEmpty() {
+		return
+	}
+	s.nonStableCovered.andNot(nsIDs)
+	if len(s.nonStablePos) == 0 {
+		return
+	}
+	nsIDs.forEach(func(nsID pathID) {
+		cur, ok := s.nonStablePos[nsID]
+		if !ok {
+			return
+		}
+		cur.writePos = token.NoPos
+		if !cur.checkPos.IsValid() {
+			delete(s.nonStablePos, nsID)
+		} else {
+			s.nonStablePos[nsID] = cur
+		}
+	})
+	if len(s.nonStablePos) == 0 {
+		s.nonStablePos = nil
+	}
+}
+
+func (s flowState) nonStableCheckPos(nsID pathID) token.Pos {
+	if s.nonStablePos == nil {
+		return token.NoPos
+	}
+	return s.nonStablePos[nsID].checkPos
+}
+
+func (s flowState) nonStableWritePos(nsID pathID) token.Pos {
+	if s.nonStablePos == nil {
+		return token.NoPos
+	}
+	return s.nonStablePos[nsID].writePos
+}
+
+func cloneNonStablePosMap(m map[pathID]nonStablePos) map[pathID]nonStablePos {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[pathID]nonStablePos, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func nonStablePosMapsEqual(a, b map[pathID]nonStablePos) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func meetNonStablePosMaps(a, b map[pathID]nonStablePos, nsChk, nsCov bitSet) map[pathID]nonStablePos {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	var out map[pathID]nonStablePos
+	merge := func(id pathID, pa, pb nonStablePos) {
+		var res nonStablePos
+		if nsChk.has(id) {
+			res.checkPos = minValidPos(pa.checkPos, pb.checkPos)
+		}
+		if nsCov.has(id) {
+			res.writePos = minValidPos(pa.writePos, pb.writePos)
+		}
+		if !res.checkPos.IsValid() && !res.writePos.IsValid() {
+			return
+		}
+		if out == nil {
+			out = make(map[pathID]nonStablePos)
+		}
+		out[id] = res
+	}
+	for id, pa := range a {
+		merge(id, pa, b[id])
+	}
+	for id, pb := range b {
+		if _, seen := a[id]; !seen {
+			merge(id, nonStablePos{}, pb)
+		}
+	}
+	return out
 }

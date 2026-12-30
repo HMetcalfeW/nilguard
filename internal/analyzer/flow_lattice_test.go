@@ -1571,6 +1571,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"nonStableLitNil":       "non-stable reaching literal-nil bitSet, not a companion/bool link map",
 		"nonStableCovered":      "non-stable coverage bitSet, not a companion/bool link map",
 		"nonStableChecked":      "non-stable check history bitSet, not a companion/bool link map",
+		"nonStablePos":          "non-stable check/write position metadata map, not a companion/bool link map",
 		"aliases":               "must-equal copy-alias partition map, cleared by killPaths/removeAliases, not keyed by companion bool/err",
 		"sliceAliases":          "must-equal slice-header copy-alias map, cleared by killPathPrefix/killVar, not keyed by companion bool/err",
 		"containers":            "per-container element non-nil summary map, not keyed by companion bool/err",
@@ -1622,6 +1623,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"nonStableLitNil":       "enclosingKillSummary never carries non-stable literal-nil facts into nested FuncLits",
 		"nonStableCovered":      "enclosingKillSummary never carries non-stable coverage into nested FuncLits",
 		"nonStableChecked":      "enclosingKillSummary never carries non-stable check history into nested FuncLits",
+		"nonStablePos":          "enclosingKillSummary never carries non-stable check/write positions into nested FuncLits",
 		"aliases":               "enclosingKillSummary never carries copy-alias partitions into nested FuncLits",
 		"sliceAliases":          "enclosingKillSummary never carries slice-header copy-alias partitions into nested FuncLits",
 		"containers":            "enclosingKillSummary never carries container element summaries into nested FuncLits",
@@ -2054,6 +2056,46 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, _ *funcFlow) {
 				if !got.nonStableChecked.has(1) || got.nonStableChecked.has(0) {
 					t.Fatalf("adoptIIFEExitState nonStableChecked = %+v, want bit 1 only", got.nonStableChecked)
+				}
+			},
+		},
+		"nonStablePos": {
+			base:   defaultBase,
+			set:    func(s *flowState) { s.nonStablePos = map[pathID]nonStablePos{hiBitA: {checkPos: token.Pos(10)}} },
+			mutate: func(s *flowState) { s.nonStablePos[hiBitB] = nonStablePos{writePos: token.Pos(20)} },
+			checkMeet: func(t *testing.T) {
+				a := flowState{
+					reachable:        true,
+					nonStableChecked: makeHiSet(0),
+					nonStableCovered: makeHiSet(1),
+					nonStablePos: map[pathID]nonStablePos{
+						0: {checkPos: token.Pos(30)},
+						1: {writePos: token.Pos(15)},
+					},
+				}
+				b := flowState{
+					reachable:        true,
+					nonStableChecked: makeHiSet(0),
+					nonStableCovered: makeHiSet(1),
+					nonStablePos: map[pathID]nonStablePos{
+						0: {checkPos: token.Pos(12)},
+						1: {writePos: token.Pos(25)},
+					},
+				}
+				m := meetFlowState(a, b)
+				if m.nonStablePos[0].checkPos != token.Pos(12) || m.nonStablePos[1].writePos != token.Pos(15) {
+					t.Fatalf("meetFlowState nonStablePos = %+v, want 0.check=12 1.write=15", m.nonStablePos)
+				}
+			},
+			setForRemap: func(s *flowState) { s.nonStablePos = map[pathID]nonStablePos{0: {checkPos: token.Pos(42)}} },
+			verifyRemap: func(t *testing.T, got flowState, _ *funcFlow) {
+				if got.nonStablePos[1].checkPos != token.Pos(42) || got.nonStablePos[0].checkPos != token.NoPos {
+					t.Fatalf("remapStateToSub nonStablePos = %+v, want key 1 checkPos=42", got.nonStablePos)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, _ *funcFlow) {
+				if got.nonStablePos[1].checkPos != token.Pos(42) || got.nonStablePos[0].checkPos != token.NoPos {
+					t.Fatalf("adoptIIFEExitState nonStablePos = %+v, want key 1 checkPos=42", got.nonStablePos)
 				}
 			},
 		},

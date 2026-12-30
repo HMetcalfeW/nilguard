@@ -1795,3 +1795,51 @@ func remapNonStableSet(src bitSet, srcTable, dstTable *nonStableTable, skipVars 
 	})
 	return out
 }
+
+// nonStablePos records the actual source positions of prior non-stable nil
+// checks and proven non-nil writes for an interned non-stable expression ID.
+type nonStablePos struct {
+	checkPos token.Pos
+	writePos token.Pos
+}
+
+func remapNonStablePos(src map[pathID]nonStablePos, srcTable, dstTable *nonStableTable, skipVars map[types.Object]bool, internMissing bool) map[pathID]nonStablePos {
+	if len(src) == 0 || srcTable == nil || dstTable == nil {
+		return nil
+	}
+	var out map[pathID]nonStablePos
+	setPos := func(dstID pathID, p nonStablePos) {
+		p.checkPos = normalizePos(p.checkPos)
+		p.writePos = normalizePos(p.writePos)
+		if !p.checkPos.IsValid() && !p.writePos.IsValid() {
+			return
+		}
+		if out == nil {
+			out = make(map[pathID]nonStablePos, len(src))
+		}
+		cur := out[dstID]
+		cur.checkPos = minValidPos(cur.checkPos, p.checkPos)
+		cur.writePos = minValidPos(cur.writePos, p.writePos)
+		out[dstID] = cur
+	}
+	for id, p := range src {
+		if int(id) >= len(srcTable.entries) {
+			continue
+		}
+		e := srcTable.entries[id]
+		if e.usesAnyVar(skipVars) {
+			continue
+		}
+		if internMissing {
+			setPos(dstTable.internEntry(e), p)
+			continue
+		}
+		for _, dstID := range dstTable.byDisplay[e.display] {
+			if dstTable.entries[dstID].sameVars(e.vars) {
+				setPos(dstID, p)
+				break
+			}
+		}
+	}
+	return out
+}

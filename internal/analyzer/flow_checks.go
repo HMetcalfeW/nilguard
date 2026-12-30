@@ -1511,7 +1511,10 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 		(ck == CheckDominatingInvalidated && !ps.isCheckInvalidated() && ps.tier != Tier2OuterClosureGuard)
 	effectiveNilEv := ps.slot.LocalNilEv || checkInjectedNilEv
 
-	if !ShouldReportInMode(f.cfg.Strict, false, trustedExempt, effectiveNilEv, ps.slot.Unguarded) {
+	// Keep postReportNonNil propagation and selector-chain short-circuiting
+	// identical between default and -strict modes so default-mode diagnostics
+	// are always a strict subset (same position and category) of -strict.
+	if !ShouldReportInMode(true, false, trustedExempt, effectiveNilEv, ps.slot.Unguarded) {
 		return true
 	}
 
@@ -1533,6 +1536,9 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 		if ec != nil && ec.phase1Derefed != nil {
 			ec.phase1Derefed.set(pid)
 		}
+	}
+	if !ShouldReportInMode(f.cfg.Strict, false, trustedExempt, effectiveNilEv, ps.slot.Unguarded) {
+		return false
 	}
 	if ec == nil || !ec.emit || ec.emitter == nil {
 		return false
@@ -1584,9 +1590,11 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	}
 	trustedExempt := f.isTrustedExpr(expr)
 
-	// [R-PATH] Row 0 & concrete container local nil-evidence for non-stable
-	// slice/array indexing `xs[expr]` (never arbitrary map indexing `m[expr]`).
+	// [R-PATH] Row 0 & concrete container local nil-evidence / exported-container
+	// provenance for non-stable slice/array indexing `xs[expr]` (never arbitrary
+	// map indexing `m[expr]`).
 	elemContainerZeroNil := false
+	elemContainerExported := false
 	var contFact containerFact
 	var contDisp string
 	if idx, isIdx := unwrapParen(expr).(*ast.IndexExpr); isIdx && !isMapType(f.info.TypeOf(idx.X)) {
@@ -1598,8 +1606,20 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 		if (ec == nil || !ec.hardOnly) && contFact.allElemsSoft {
 			return true
 		}
+		if !contFact.hasPolicy && (ec == nil || !ec.hardOnly) {
+			if pol, d, okP := f.evalContainerExprPolicyWithEffects(idx.X, *state, contFact, nil); okP {
+				contFact.policy = pol
+				contFact.hasPolicy = true
+				if !contFact.hasExportedDepth {
+					contFact.exportedDepth = d
+					contFact.hasExportedDepth = true
+				}
+			}
+		}
 		if contFact.hasPolicy {
-			elemContainerZeroNil = contFact.policy.EffectiveSlotState().LocalNilEv
+			slot := contFact.policy.EffectiveSlotState()
+			elemContainerZeroNil = slot.LocalNilEv
+			elemContainerExported = slot.Unguarded.HasExportedBoundary()
 		} else if contFact.knownZeroInit {
 			elemContainerZeroNil = true
 		}
@@ -1626,18 +1646,6 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	if trustedExempt && !hasLocalNilEv {
 		return true
 	}
-
-	shouldReport := false
-	if hasLitNil {
-		shouldReport = true
-	} else if entry.isMapLookup || elemContainerZeroNil {
-		shouldReport = !isCovered || f.cfg.Strict
-	} else {
-		shouldReport = f.cfg.Strict
-	}
-	if !shouldReport {
-		return true
-	}
 	if !isFileInPackage(f.pass.Fset, f.fileIndex, pos) || f.suppressAllNoLint {
 		return true
 	}
@@ -1645,6 +1653,18 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 	if f.cfg.DisableNoLint {
 		suppressProp = f.noLint.hasPluginNoLintLine(f.pass.Fset, pos)
 	} else if f.noLint.hasLine(f.pass.Fset, pos) {
+		return false
+	}
+
+	shouldReport := false
+	if hasLitNil {
+		shouldReport = true
+	} else if entry.isMapLookup || elemContainerZeroNil || elemContainerExported {
+		shouldReport = !isCovered || f.cfg.Strict
+	} else {
+		shouldReport = f.cfg.Strict
+	}
+	if !shouldReport {
 		return false
 	}
 	if ec == nil || !ec.emit || ec.emitter == nil {
@@ -1674,8 +1694,18 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 			}
 		}
 	}
+	nsCheckLine := 0
+	nsWriteLine := 0
+	if int(nsID) < len(f.nonStable.entries) {
+		if checkPos := state.nonStableCheckPos(nsID); checkPos.IsValid() {
+			nsCheckLine = f.lineOf(checkPos)
+		}
+		if writePos := state.nonStableWritePos(nsID); writePos.IsValid() {
+			nsWriteLine = f.lineOf(writePos)
+		}
+	}
 	category, message := f.buildAndFormatNonStableDiagnostic(
-		expr, entry, isPathCat, isMapWrite, hasLitNil, isCovered, hasCheck, elemContainerZeroNil, contFact, contDisp, f.lineOf(pos),
+		expr, entry, isPathCat, isMapWrite, hasLitNil, isCovered, hasCheck, elemContainerZeroNil, elemContainerExported, contFact, contDisp, nsCheckLine, nsWriteLine,
 	)
 	f.emitFormattedDiagnostic(ec.emitter, pos, category, message)
 	return false

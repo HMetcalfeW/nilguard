@@ -315,11 +315,11 @@ func (f *funcFlow) tryNilCompareExpr(target, nilCand ast.Expr, op token.Token, w
 			if nsID, _, ok := f.nonStable.lookup(f.info, f.fset(), target); ok {
 				if !hardOnly {
 					if !suppressPrior {
-						eqBranch.nonStableChecked.set(nsID)
-						neqBranch.nonStableChecked.set(nsID)
+						eqBranch.recordNonStableCheck(nsID, target.Pos())
+						neqBranch.recordNonStableCheck(nsID, target.Pos())
 					}
 					neqBranch.nonStableCovered.set(nsID)
-					eqBranch.nonStableCovered.clear(nsID)
+					eqBranch.clearNonStableCovered(nsID)
 				}
 			}
 		}
@@ -1002,7 +1002,7 @@ func (f *funcFlow) recordPriorNilCompare(lhs, rhs ast.Expr, state *flowState, ec
 		t := f.info.TypeOf(target)
 		if isPtrOrMapType(t) && isNilForCompareType(f.info, t, nilCand) {
 			if nsID, _, ok := f.nonStable.lookup(f.info, f.fset(), target); ok {
-				state.nonStableChecked.set(nsID)
+				state.recordNonStableCheck(nsID, target.Pos())
 			}
 			return true
 		}
