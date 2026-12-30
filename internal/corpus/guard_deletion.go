@@ -117,12 +117,17 @@ func (t guardTarget) allPostUsesInvalidated() bool {
 	if len(t.postUses) == 0 {
 		return false
 	}
+	hasUnsuppressed := false
 	for _, u := range t.postUses {
+		if u.suppressed {
+			continue
+		}
+		hasUnsuppressed = true
 		if !u.invalidated {
 			return false
 		}
 	}
-	return true
+	return hasUnsuppressed
 }
 
 func (t guardTarget) matchesDiagTarget(diagTarget string) bool {
@@ -630,9 +635,12 @@ func allPostUsesReportedInBaseline(baseline Report, target guardTarget) bool {
 
 // classifyBaselinePostUses inspects baseline diagnostics against target.postUses
 // and the deleted guard statement itself:
-//   - allReported is true iff every use in target.postUses is covered by a
-//     matching baseline diagnostic (on a target/alias or outer pointer prefix
-//     valid at that specific use position).
+//   - allReported is true iff target.postUses has at least one non-suppressed
+//     use and every non-suppressed use is covered by a matching baseline
+//     diagnostic (on a target/alias or outer pointer prefix valid at that
+//     specific use position). Suppressed uses (//nolint:nilguard) do not require
+//     a baseline diagnostic because a conforming analyzer suppresses them in
+//     both baseline and guard-deleted runs.
 //   - anyUnexplained is true iff at least one baseline-reported post-use is NOT
 //     explained by per-use post-guard invalidation (or outer-prefix masking on
 //     a masked use), OR a baseline diagnostic falls inside the deleted guard
@@ -668,7 +676,11 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		return false, deletionSiteConflict
 	}
 	allReported = true
+	hasUnsuppressed := false
 	for _, use := range target.postUses {
+		if !use.suppressed {
+			hasUnsuppressed = true
+		}
 		useMatches := use.effectiveMatchTargets(target)
 		usePrefixes := use.effectivePrefixTargets(target)
 		hitTarget := false
@@ -687,7 +699,9 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 			checkPos(lineCol{line: use.line, col: use.altCol})
 		}
 		if !hitTarget && !hitPrefix {
-			allReported = false
+			if !use.suppressed {
+				allReported = false
+			}
 			continue
 		}
 		if use.invalidated {
@@ -698,7 +712,7 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		}
 		anyUnexplained = true
 	}
-	return allReported, anyUnexplained || deletionSiteConflict
+	return allReported && hasUnsuppressed, anyUnexplained || deletionSiteConflict
 }
 
 func findGuardTargets(

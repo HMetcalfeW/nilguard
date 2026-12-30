@@ -1398,6 +1398,81 @@ func TestAllPostUsesReportedInBaseline(t *testing.T) {
 			t.Errorf("expected true when baseline matches altCol")
 		}
 	})
+
+	t.Run("excludes suppressed uses from requiring baseline reports while preserving conflicts", func(t *testing.T) {
+		mixedTarget := guardTarget{
+			site:         GuardSite{File: "sample.go", Line: 8, Pointer: "p", Kind: "return"},
+			matchTargets: []string{"p"},
+			baseFile:     "sample.go",
+			postUses: []guardUseLoc{
+				{line: 13, col: 9, invalidated: true},
+				{line: 15, col: 9, suppressed: true},
+			},
+		}
+		if !mixedTarget.allPostUsesInvalidated() {
+			t.Errorf("allPostUsesInvalidated() = false, want true when only non-invalidated use is suppressed")
+		}
+
+		// Explained invalidated branch reported in baseline + suppressed protected branch omitted.
+		invBaseline := Report{
+			Findings: []Finding{
+				{File: "sample.go", Line: 13, Col: 9, Category: nilguard.CategoryUnguardedPointer, Message: `pointer "p" is dereferenced without nil check`},
+			},
+		}
+		allRep, anyUnexp := classifyBaselinePostUses(invBaseline, mixedTarget)
+		if !allRep || anyUnexp {
+			t.Errorf("classifyBaselinePostUses(invalidated + suppressed) = (%v, %v), want (true, false)", allRep, anyUnexp)
+		}
+
+		// Faulty baseline reporting the protected suppressed branch still flags BaselineConflict.
+		faultyBaseline := Report{
+			Findings: []Finding{
+				{File: "sample.go", Line: 13, Col: 9, Category: nilguard.CategoryUnguardedPointer, Message: `pointer "p" is dereferenced without nil check`},
+				{File: "sample.go", Line: 15, Col: 9, Category: nilguard.CategoryUnguardedPointer, Message: `pointer "p" is dereferenced without nil check`},
+			},
+		}
+		allRep, anyUnexp = classifyBaselinePostUses(faultyBaseline, mixedTarget)
+		if !allRep || !anyUnexp {
+			t.Errorf("classifyBaselinePostUses(faulty baseline on suppressed use) = (%v, %v), want (true, true)", allRep, anyUnexp)
+		}
+
+		// Suppressed-only target with an unrelated baseline finding must NOT report allReported=true.
+		supOnlyTarget := guardTarget{
+			site:         GuardSite{File: "sample.go", Line: 8, Pointer: "p", Kind: "return"},
+			matchTargets: []string{"p"},
+			baseFile:     "sample.go",
+			postUses: []guardUseLoc{
+				{line: 15, col: 9, suppressed: true},
+			},
+		}
+		if supOnlyTarget.allPostUsesInvalidated() {
+			t.Errorf("allPostUsesInvalidated() = true for suppressed-only target, want false")
+		}
+		unrelatedBaseline := Report{
+			Findings: []Finding{
+				{File: "sample.go", Line: 99, Col: 1, Category: nilguard.CategoryUnguardedPointer, Message: `pointer "other" is dereferenced without nil check`},
+			},
+		}
+		allRep, anyUnexp = classifyBaselinePostUses(unrelatedBaseline, supOnlyTarget)
+		if allRep || anyUnexp {
+			t.Errorf("classifyBaselinePostUses(suppressed-only + unrelated baseline) = (%v, %v), want (false, false)", allRep, anyUnexp)
+		}
+
+		// Unsuppressed protected branch + suppressed branch with unrelated baseline stays eligible.
+		partialSupTarget := guardTarget{
+			site:         GuardSite{File: "sample.go", Line: 8, Pointer: "p", Kind: "return"},
+			matchTargets: []string{"p"},
+			baseFile:     "sample.go",
+			postUses: []guardUseLoc{
+				{line: 13, col: 9, suppressed: true},
+				{line: 15, col: 9},
+			},
+		}
+		allRep, anyUnexp = classifyBaselinePostUses(unrelatedBaseline, partialSupTarget)
+		if allRep || anyUnexp {
+			t.Errorf("classifyBaselinePostUses(partial suppressed + unrelated baseline) = (%v, %v), want (false, false)", allRep, anyUnexp)
+		}
+	})
 }
 
 func TestExtractDiagnosticTarget(t *testing.T) {

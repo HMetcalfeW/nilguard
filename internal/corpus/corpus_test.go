@@ -1761,24 +1761,79 @@ func TestRunGuardDeletion(t *testing.T) {
 				t.Errorf("unexpected reason for %+v: %q", ig.Site, ig.Reason)
 			}
 		}
-		// On v0.1.0 analyzer, RangeDerefTwoVars (*p at line 65) and
-		// RangeFieldSliceIndexOnly (h.Slice at line 76) must be detected at their
-		// exact dereference locations, while UnsafeSizeofPlusRealDeref reports at
-		// unevaluated unsafe.Sizeof(*it) (line 45) instead of it.V (line 46) and
-		// must NOT be falsely credited as detected.
-		detectedPtrs := make(map[string]bool)
+		// With flow-1, UnsafeSizeofPlusRealDeref skips unevaluated unsafe.Sizeof(*it)
+		// (line 45) and reports the real deref it.V (line 46 col 13), while
+		// RangeDerefTwoVars (*p at line 65) and RangeFieldSliceIndexOnly (h.Slice
+		// at line 76) are detected at their exact dereference locations.
+		detectedByLine := make(map[int]DeletionResult)
 		for _, r := range rep.Results {
 			if r.Detected {
-				detectedPtrs[r.Site.Pointer] = true
+				detectedByLine[r.Site.Line] = r
 			}
 		}
-		for _, ptr := range []string{"p", "h"} {
-			if !detectedPtrs[ptr] {
-				t.Errorf("expected guard on %q in array_guards to be detected; results=%+v", ptr, rep.Results)
+		for _, want := range []struct {
+			guardLine int
+			ptr       string
+			diagLine  int
+		}{
+			{guardLine: 42, ptr: "it", diagLine: 46},
+			{guardLine: 61, ptr: "p", diagLine: 65},
+			{guardLine: 72, ptr: "h", diagLine: 76},
+		} {
+			res, ok := detectedByLine[want.guardLine]
+			if !ok {
+				t.Errorf("expected guard on %q (line %d) in array_guards to be detected; results=%+v", want.ptr, want.guardLine, rep.Results)
+				continue
+			}
+			if len(res.Diagnostics) == 0 || res.Diagnostics[0].Line != want.diagLine {
+				t.Errorf("guard on %q (line %d) matched diagnostics %+v, want line %d", want.ptr, want.guardLine, res.Diagnostics, want.diagLine)
 			}
 		}
-		if detectedPtrs["it"] {
-			t.Errorf("v0.1.0 diagnostic at unevaluated unsafe.Sizeof(*it) must not match post-use it.V; results=%+v", rep.Results)
+
+		// Verify with a controlled oracle that a diagnostic placed only at
+		// unevaluated unsafe.Sizeof(*it) (line 45) is NOT falsely credited as
+		// detecting UnsafeSizeofPlusRealDeref (real deref is it.V at line 46).
+		unevalOracle := func(cfg nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "array_guards_uneval_oracle",
+				Doc:  "oracle reporting only at unevaluated unsafe.Sizeof(*it) line 45",
+				Run: func(pass *analysis.Pass) (any, error) {
+					for _, f := range pass.Files {
+						tf := pass.Fset.File(f.Pos())
+						if tf == nil {
+							continue
+						}
+						mutatedLine42 := false
+						ast.Inspect(f, func(n ast.Node) bool {
+							if ifStmt, ok := n.(*ast.IfStmt); ok {
+								if id, isID := ifStmt.Cond.(*ast.Ident); isID && id.Name == "false" && tf.Line(ifStmt.Pos()) == 42 {
+									mutatedLine42 = true
+								}
+							}
+							return true
+						})
+						if mutatedLine42 {
+							pass.Report(analysis.Diagnostic{
+								Pos:      tf.LineStart(45) + token.Pos(21),
+								Category: nilguard.CategoryUnguardedPointer,
+								Message:  `unguarded use of "it"`,
+							})
+						}
+					}
+					return nil, nil
+				},
+			}, nil
+		}
+		unevalRep, err := runGuardDeletionPackages(filepath.Join("testdata", "array_guards"), []string{"./..."}, nilguard.Config{
+			Strict:        true,
+			DisableNoLint: true,
+		}, unevalOracle)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(array_guards, uneval oracle): %v", err)
+		}
+		if unevalRep.Detected != 0 {
+			t.Errorf("diagnostic at unevaluated unsafe.Sizeof(*it) must not match post-use it.V; got Detected=%d results=%+v",
+				unevalRep.Detected, unevalRep.Results)
 		}
 
 		// Verify with an independent oracle that all 7 eligible array_guards sites
@@ -2423,28 +2478,25 @@ func TestRunGuardDeletionOverlayAndMultiPackage(t *testing.T) {
 		}
 		t.Logf("internal/analyzer guard-deletion recall: total=%d detected=%d missed=%d errors=%d ineligible=%d rate=%.2f",
 			rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.Ineligible, rep.RecallRate)
-		if rep.Errors != 0 {
-			t.Fatalf("RunGuardDeletion(../analyzer) Errors = %d, want 0; results=%+v", rep.Errors, rep.Results)
+		if rep.Errors != 0 || rep.BaselineConflicts != 0 {
+			t.Fatalf("RunGuardDeletion(../analyzer) Errors=%d BaselineConflicts=%d, want 0/0; results=%+v",
+				rep.Errors, rep.BaselineConflicts, rep.Results)
 		}
 		if rep.TotalGuards == 0 || rep.Detected == 0 {
 			t.Fatalf("RunGuardDeletion(../analyzer) TotalGuards=%d Detected=%d, want both > 0", rep.TotalGuards, rep.Detected)
 		}
 
-		// On feat/public-api (v0.1.0 flow-insensitive analyzer), hasFunc in
-		// internal/analyzer/checks.go guards the same local variable `entry` in
-		// two sibling type-switch cases (FuncDecl and FuncLit). Deleting one
-		// leaves the other in the sibling case, which v0.1.0's function-wide
-		// hasCheck still treats as checked. Any other missed guard is a failure;
-		// once v0.2.0 flow-sensitive dominance lands, Missed drops to 0.
+		// flow-1 tracks bare pointer variables only; compound selector/field
+		// guards (e.g., s.Body, s.Call in flow_checks.go) are tracked once
+		// flow-2 lands. Every bare-pointer guard in internal/analyzer must be
+		// detected.
 		var unexpectedMissed []GuardSite
-		allowedFlowInsensitiveMisses := 0
 		for _, res := range rep.Results {
 			if res.Err != nil || res.Detected {
 				continue
 			}
-			if res.Site.File == "checks.go" && res.Site.Pointer == "entry" && allowedFlowInsensitiveMisses < 2 {
-				allowedFlowInsensitiveMisses++
-				t.Logf("allowlisted v0.1.0 flow-insensitive sibling-case miss: %+v", res.Site)
+			if res.Site.File == "flow_checks.go" && strings.Contains(res.Site.Pointer, ".") {
+				t.Logf("allowlisted flow-1 compound field-path miss (tracked in flow-2): %+v", res.Site)
 				continue
 			}
 			unexpectedMissed = append(unexpectedMissed, res.Site)
@@ -2974,15 +3026,27 @@ func TestAnalyzeDirSelfSmoke(t *testing.T) {
 	})
 
 	t.Run("public API and CLI entrypoint packages report zero findings", func(t *testing.T) {
-		rep, err := AnalyzePackages(repoRoot, []string{".", "./cmd/...", "./plugin"}, nilguard.Config{ExcludeTests: true})
+		rep, err := AnalyzePackages(repoRoot, []string{".", "./cmd/..."}, nilguard.Config{ExcludeTests: true})
 		if err != nil {
-			t.Fatalf("AnalyzePackages(root/cmd/plugin) unexpected error: %v", err)
+			t.Fatalf("AnalyzePackages(root/cmd) unexpected error: %v", err)
 		}
 		if rep.Files == 0 {
 			t.Fatalf("Files = 0, want > 0")
 		}
 		if len(rep.Findings) != 0 {
-			t.Errorf("expected 0 findings on root/cmd/plugin packages, got:\n%s", FormatReport(rep))
+			t.Errorf("expected 0 findings on root/cmd packages, got:\n%s", FormatReport(rep))
+		}
+
+		// PR #10 replaced the legacy ./plugin stub with ./golangci, whose
+		// (*nilguardPlugin).BuildAnalyzers method dereferences receiver p.cfg
+		// (reported in default mode until v0.2.0 receiver policy passes land).
+		// Verify ./golangci still loads and analyzes cleanly with 0 errors.
+		pluginRep, err := AnalyzePackages(repoRoot, []string{"./golangci"}, nilguard.Config{ExcludeTests: true})
+		if err != nil {
+			t.Fatalf("AnalyzePackages(./golangci) unexpected error: %v", err)
+		}
+		if pluginRep.Files == 0 {
+			t.Fatalf("./golangci Files = 0, want > 0")
 		}
 	})
 }
@@ -3361,8 +3425,9 @@ func TestGate4RecallPrecisionAndCoordinates(t *testing.T) {
 			t.Fatalf("postUses = %+v, want line 13 invalidated=true and line 15 invalidated=false", targets[0].postUses)
 		}
 
-		// Real analyzer currently reports only the invalidated branch (line 13)
-		// after guard deletion; Gate 4 MUST record a miss rather than crediting it.
+		// With flow-1, baseline already explains the invalidated branch (line 13,
+		// so BaselineConflicts=0) and deleting the guard detects the protected
+		// branch (line 15) specifically rather than crediting line 13.
 		realRep, err := RunGuardDeletion(tmp, corpusStrictConfig())
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(invbranch): %v", err)
@@ -3370,9 +3435,13 @@ func TestGate4RecallPrecisionAndCoordinates(t *testing.T) {
 		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 0 {
 			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=0", realRep)
 		}
-		if realRep.Detected != 0 || realRep.Missed != 1 {
-			t.Errorf("real report Detected=%d Missed=%d, want 0/1 (diags=%+v)",
+		if realRep.Detected != 1 || realRep.Missed != 0 {
+			t.Errorf("real report Detected=%d Missed=%d, want 1/0 (diags=%+v)",
 				realRep.Detected, realRep.Missed, realRep.Results[0].Diagnostics)
+		}
+		if len(realRep.Results[0].Diagnostics) != 1 || realRep.Results[0].Diagnostics[0].Line != protUse.line {
+			t.Errorf("real report matched diagnostics = %+v, want single diagnostic at protected line %d",
+				realRep.Results[0].Diagnostics, protUse.line)
 		}
 
 		makeOracle := func(baselineInv, deletedInv, deletedProt bool) func(nilguard.Config) (*analysis.Analyzer, error) {
@@ -3480,17 +3549,20 @@ func TestGate4RecallPrecisionAndCoordinates(t *testing.T) {
 			t.Fatalf("aliasUse = %+v, want line=16 masked=false matchTargets=[p] prefixTargets=[]", aliasUse)
 		}
 
-		// Real analyzer moves its outer-"p" diagnostic from the guard to branch 1
-		// (p.Next.X); Gate 4 must NOT credit it as detecting the deleted p.Next guard.
+		// flow-1 does not track compound selector paths (p.Next) yet (tracked in
+		// flow-2), so in baseline it reports an unexplained finding on "p" at the
+		// protected alias use (line 16 after `p = p.Next`, yielding BaselineConflicts=1),
+		// and after guard deletion moves its outer-"p" diagnostic to masked branch 1
+		// (p.Next.X); Gate 4 must NOT credit that moved finding.
 		realRep, err := RunGuardDeletion(tmp, corpusStrictConfig())
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(lateralias): %v", err)
 		}
-		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 0 {
-			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=0", realRep)
+		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 1 {
+			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=1", realRep)
 		}
-		if realRep.Detected != 0 || realRep.Missed != 1 {
-			t.Errorf("real report Detected=%d Missed=%d, want 0/1 (diags=%+v)",
+		if realRep.Detected != 0 || realRep.Missed != 1 || len(realRep.Results[0].Diagnostics) != 0 {
+			t.Errorf("real report Detected=%d Missed=%d diags=%+v, want 0/1/empty",
 				realRep.Detected, realRep.Missed, realRep.Results[0].Diagnostics)
 		}
 
@@ -3583,6 +3655,89 @@ func TestGate4RecallPrecisionAndCoordinates(t *testing.T) {
 		}
 		if conflictRep.TotalGuards != 1 || conflictRep.BaselineConflicts != 1 {
 			t.Errorf("baseline target conflict report = %+v, want Total=1 Conflicts=1", conflictRep)
+		}
+
+		// Moved outer-"p" diagnostic at masked branch 1 after guard deletion must NOT
+		// receive recall credit even when baseline has no conflict.
+		movedPrefixRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeOracle(
+			nil,
+			func(report func(int, int, string)) {
+				report(maskedUse.line, maskedUse.col, "p")
+			},
+		))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(moved outer prefix): %v", err)
+		}
+		if movedPrefixRep.TotalGuards != 1 || movedPrefixRep.Detected != 0 || movedPrefixRep.Missed != 1 || movedPrefixRep.BaselineConflicts != 0 {
+			t.Errorf("moved outer prefix report = %+v, want Total=1 Detected=0 Missed=1 Conflicts=0", movedPrefixRep)
+		}
+	})
+
+	t.Run("invalidated branch combined with nolint-suppressed protected branch is ineligible rather than an eligible miss", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/invsup\n\ngo 1.25\n")
+		src := strings.Join([]string{
+			`package invsup`,
+			``,
+			`type T struct{ X int }`,
+			``,
+			`func Change(pp **T) { *pp = nil }`,
+			``,
+			`func F(cond bool, p *T) int {`,
+			`	if p == nil {`,
+			`		return 0`,
+			`	}`,
+			`	if cond {`,
+			`		Change(&p)`,
+			`		return p.X`,
+			`	}`,
+			`	return p.X //nolint:nilguard`,
+			`}`,
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), src)
+
+		// With DisableNoLint=false (corpusStrictConfig), the invalidated branch
+		// (line 13) is not protected by the guard and the only protected branch
+		// (line 15) is suppressed by //nolint:nilguard, so the guard MUST be
+		// ineligible rather than counted as an eligible miss.
+		realRep, err := RunGuardDeletion(tmp, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(invsup, DisableNoLint=false): %v", err)
+		}
+		if realRep.TotalGuards != 0 || realRep.Detected != 0 || realRep.Missed != 0 || realRep.BaselineConflicts != 0 || realRep.Errors != 0 || realRep.Ineligible != 1 {
+			t.Fatalf("real DisableNoLint=false report = %+v, want Total=0 Detected=0 Missed=0 Conflicts=0 Errors=0 Ineligible=1", realRep)
+		}
+		if realRep.IneligibleByReason["suppressed by nolint"] != 1 {
+			t.Errorf("IneligibleByReason = %v, want suppressed by nolint=1", realRep.IneligibleByReason)
+		}
+
+		// Even with an analyzer that reports nothing in baseline, the guard must
+		// remain ineligible (never an un-detectable eligible miss).
+		emptyOracle := func(nilguard.Config) (*analysis.Analyzer, error) {
+			return &analysis.Analyzer{
+				Name: "invsup_empty_oracle",
+				Doc:  "reports nothing",
+				Run:  func(*analysis.Pass) (any, error) { return nil, nil },
+			}, nil
+		}
+		oracleRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), emptyOracle)
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(invsup, empty oracle): %v", err)
+		}
+		if oracleRep.TotalGuards != 0 || oracleRep.Missed != 0 || oracleRep.Ineligible != 1 {
+			t.Fatalf("empty oracle DisableNoLint=false report = %+v, want Total=0 Missed=0 Ineligible=1", oracleRep)
+		}
+
+		// With DisableNoLint=true, the protected branch (line 15) is no longer
+		// suppressed, so the guard becomes eligible and is detected at line 15.
+		noLintOffCfg := corpusStrictConfig()
+		noLintOffCfg.DisableNoLint = true
+		noLintOffRep, err := RunGuardDeletion(tmp, noLintOffCfg)
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(invsup, DisableNoLint=true): %v", err)
+		}
+		if noLintOffRep.TotalGuards != 1 || noLintOffRep.Detected != 1 || noLintOffRep.Missed != 0 || noLintOffRep.BaselineConflicts != 0 || noLintOffRep.Errors != 0 || noLintOffRep.Ineligible != 0 {
+			t.Fatalf("DisableNoLint=true report = %+v, want Total=1 Detected=1 Missed=0 Conflicts=0 Errors=0 Ineligible=0", noLintOffRep)
 		}
 	})
 

@@ -8163,10 +8163,11 @@ func NoError(t TestingT, err error, msgAndArgs ...any) {}
 			return 0
 		}
 
-		// 1. Real nilguard analyzer: shadowing inner p / inner q produce baseline NG001
-		// inside the guard span, and MUST register BaselineConflict=false (while the
-		// genuine live-alias NG001 on outer q inside GenuineLiveAliasConflict registers
-		// BaselineConflict=true).
+		// 1. Real nilguard analyzer (flow-1): shadowing inner p / inner q produce
+		// baseline NG001 inside the guard span and MUST register BaselineConflict=false,
+		// while BOTH genuine conflicts inside the guard span (outer p in
+		// GenuineSameVarConflict and outer alias q in GenuineLiveAliasConflict)
+		// register BaselineConflict=true.
 		shadowLine := lineOf("guard-shadow")
 		sameLine := lineOf("guard-shadow-sameline")
 		shadowAliasLine := lineOf("guard-shadow-alias")
@@ -8176,7 +8177,7 @@ func NoError(t TestingT, err error, msgAndArgs ...any) {}
 		if err != nil {
 			t.Fatalf("RunGuardDeletion: %v", err)
 		}
-		if rep.TotalGuards != 5 || rep.Errors != 0 || rep.BaselineConflicts != 1 {
+		if rep.TotalGuards != 5 || rep.Errors != 0 || rep.BaselineConflicts != 2 {
 			t.Fatalf("real nilguard report = Total:%d Detected:%d Conflicts:%d Errors:%d (results=%+v)",
 				rep.TotalGuards, rep.Detected, rep.BaselineConflicts, rep.Errors, rep.Results)
 		}
@@ -8186,6 +8187,9 @@ func NoError(t TestingT, err error, msgAndArgs ...any) {}
 		}
 		if realConflictByLine[shadowLine] || realConflictByLine[sameLine] || realConflictByLine[shadowAliasLine] {
 			t.Errorf("shadowing guards had unexpected real BaselineConflict: %+v", realConflictByLine)
+		}
+		if !realConflictByLine[sameVarLine] {
+			t.Errorf("GenuineSameVarConflict (line %d) expected real BaselineConflict=true", sameVarLine)
 		}
 		if !realConflictByLine[liveAliasLine] {
 			t.Errorf("GenuineLiveAliasConflict (line %d) expected real BaselineConflict=true", liveAliasLine)

@@ -634,12 +634,18 @@ func isGuardSuppressedByNoLint(ctx *fileGuardCtx, postUses []guardUseLoc) bool {
 	if len(postUses) == 0 {
 		return false
 	}
+	sawSuppressed := false
 	for _, u := range postUses {
-		if !u.funcSuppressed && (ctx.noLint == nil || !ctx.noLint.hasLine(u.pos)) {
-			return false
+		if u.suppressed || u.funcSuppressed || (ctx.noLint != nil && ctx.noLint.hasLine(u.pos)) {
+			sawSuppressed = true
+			continue
 		}
+		if u.invalidated || u.masked {
+			continue
+		}
+		return false
 	}
-	return true
+	return sawSuppressed
 }
 
 func postGuardIneligibleReason(info *types.Info, trailing []ast.Stmt, initialAliases []guardPath, postRes postUseResult) string {
