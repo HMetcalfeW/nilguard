@@ -776,17 +776,21 @@ func isPackageScopeVar(v *types.Var) bool {
 }
 
 // guardUseLoc records the source location of an unprotected post-guard
-// dereference or nil-map write for baseline-diagnostic and nolint filtering.
+// dereference or nil-map write for baseline-diagnostic, recall-matching, and
+// nolint filtering.
 type guardUseLoc struct {
 	pos            token.Pos
 	line           int
 	col            int
-	altCol         int // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
+	altCol         int      // optional alternate column on the same line (e.g., RangeStmt X vs `for`)
+	matchTargets   []string // canonical/display names and live aliases valid at this use
+	prefixTargets  []string // outer pointer prefix names (and their live aliases) valid at this use
 	panicking      bool
 	unconditional  bool
 	masked         bool
 	maskedBy       string
 	invalidated    bool
+	suppressed     bool
 	funcSuppressed bool
 	viaBackEdge    bool
 }
@@ -1087,24 +1091,4 @@ func (t *fileNoLintTracker) hasFunc(n ast.Node) bool {
 	default:
 		return false
 	}
-}
-
-// collectPrefixTargetNames returns all display/canonical target names of strict
-// pointer prefixes of p, used for baseline chain-dedup masking checks.
-func (p guardPath) prefixTargetNames() []string {
-	prefixes := p.strictPointerPrefixes()
-	if len(prefixes) == 0 {
-		return nil
-	}
-	var names []string
-	seen := make(map[string]bool, len(prefixes)*2)
-	for _, pref := range prefixes {
-		for _, n := range pref.matchTargets() {
-			if n != "" && !seen[n] {
-				seen[n] = true
-				names = append(names, n)
-			}
-		}
-	}
-	return names
 }

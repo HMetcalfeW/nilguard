@@ -501,15 +501,13 @@ func collectPostGuardUses(
 		activeLoops = make(map[ast.Node]bool)
 	}
 	c := &postUseCollector{
-		ctx:               ctx,
-		target:            target,
-		initFacts:         facts,
-		curScope:          ctx.funcScope,
-		activeLoops:       activeLoops,
-		currentFrameIdx:   len(ctx.enclosingFrames) - 1,
-		inFuncSuppressed:  ctx.funcSuppressed,
-		usedMatchTargets:  slices.Clone(target.matchTargets()),
-		usedPrefixTargets: slices.Clone(target.prefixTargetNames()),
+		ctx:              ctx,
+		target:           target,
+		initFacts:        facts,
+		curScope:         ctx.funcScope,
+		activeLoops:      activeLoops,
+		currentFrameIdx:  len(ctx.enclosingFrames) - 1,
+		inFuncSuppressed: ctx.funcSuppressed,
 	}
 	c.collectStmtList(trailing, true, state)
 	if len(ctx.enclosingFrames) > 0 {
@@ -1357,7 +1355,11 @@ func (c *postUseCollector) collectRangeArrayTarget(s *ast.RangeStmt, dominates b
 			continue
 		}
 		if isPanickingArrayRange(info, s, a.path) {
-			c.recordAliasUse(a, s.Pos(), s.X.Pos(), true, true, dominates)
+			usedPath := a.path
+			if gp, st := resolveGuardPath(info, s.X); st == pathOK && gp.equal(a.path) {
+				usedPath = gp
+			}
+			c.recordAliasUse(a, usedPath, state, s.Pos(), s.X.Pos(), true, true, dominates)
 			matched = true
 		}
 	}
@@ -1543,7 +1545,7 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 							c.noteStoppedAliasUse(a)
 							continue
 						}
-						c.recordAliasUse(a, idx.Pos(), idx.Lbrack, true, true, dominates)
+						c.recordAliasUse(a, mapPath, state, idx.Pos(), idx.Lbrack, true, true, dominates)
 					}
 					if c.shouldStopCollecting(dominates, state) {
 						return true
@@ -1649,7 +1651,7 @@ func (c *postUseCollector) collectSimpleStmt(stmt ast.Stmt, dominates bool, stat
 						c.noteStoppedAliasUse(a)
 						continue
 					}
-					c.recordAliasUse(a, idx.Pos(), idx.Lbrack, true, true, dominates)
+					c.recordAliasUse(a, mapPath, state, idx.Pos(), idx.Lbrack, true, true, dominates)
 				}
 				if c.shouldStopCollecting(dominates, state) {
 					return true
@@ -2657,12 +2659,7 @@ func (c *postUseCollector) collectExprWithCalled(
 				if !a.path.isMap {
 					for _, ev := range events {
 						if ev.path.equal(a.path) {
-							for _, mt := range ev.path.matchTargets() {
-								if mt != "" && !slices.Contains(c.usedMatchTargets, mt) {
-									c.usedMatchTargets = append(c.usedMatchTargets, mt)
-								}
-							}
-							c.recordAliasUse(a, x.Pos(), x.Sel.Pos(), ev.panicking, localUncond, dominates)
+							c.recordAliasUse(a, ev.path, state, x.Pos(), x.Sel.Pos(), ev.panicking, localUncond, dominates)
 							matched = true
 							matchedAny = true
 							break
@@ -2717,7 +2714,11 @@ func (c *postUseCollector) collectExprWithCalled(
 					continue
 				}
 				if exprMatchesPath(info, x.X, a.path) {
-					c.recordAliasUse(a, x.Pos(), unwrapParens(x.X).Pos(), true, localUncond, dominates)
+					usedPath := a.path
+					if gp, st := resolveGuardPath(info, x.X); st == pathOK && gp.equal(a.path) {
+						usedPath = gp
+					}
+					c.recordAliasUse(a, usedPath, state, x.Pos(), unwrapParens(x.X).Pos(), true, localUncond, dominates)
 					matchedAny = true
 				}
 			}
@@ -2755,7 +2756,11 @@ func (c *postUseCollector) collectExprWithCalled(
 					continue
 				}
 				if exprMatchesPath(info, x.X, a.path) {
-					c.recordAliasUse(a, x.Pos(), x.Lbrack, true, localUncond, dominates)
+					usedPath := a.path
+					if gp, st := resolveGuardPath(info, x.X); st == pathOK && gp.equal(a.path) {
+						usedPath = gp
+					}
+					c.recordAliasUse(a, usedPath, state, x.Pos(), x.Lbrack, true, localUncond, dominates)
 					matchedAny = true
 				}
 			}
@@ -2788,7 +2793,11 @@ func (c *postUseCollector) collectExprWithCalled(
 					continue
 				}
 				if exprMatchesPath(info, x.X, a.path) {
-					c.recordAliasUse(a, x.Pos(), x.Lbrack, true, localUncond, dominates)
+					usedPath := a.path
+					if gp, st := resolveGuardPath(info, x.X); st == pathOK && gp.equal(a.path) {
+						usedPath = gp
+					}
+					c.recordAliasUse(a, usedPath, state, x.Pos(), x.Lbrack, true, localUncond, dominates)
 					matchedAny = true
 				}
 			}
@@ -3368,8 +3377,62 @@ func (c *postUseCollector) allStrictPointerPrefixesSafeInPostState(gp guardPath,
 	return true
 }
 
+func (c *postUseCollector) collectUseTargetNames(
+	alias *trackedAlias,
+	usedPath guardPath,
+	state *postFlowState,
+) (matchTargets, prefixTargets []string) {
+	addMatch := func(p guardPath) {
+		for _, mt := range p.matchTargets() {
+			if mt != "" && !slices.Contains(matchTargets, mt) {
+				matchTargets = append(matchTargets, mt)
+			}
+		}
+	}
+	addMatch(alias.path)
+	if usedPath.root != nil {
+		addMatch(usedPath)
+	}
+	if state != nil {
+		aliasID := c.ctx.paths.intern(alias.path)
+		for _, pid := range expandEqPathsWithPrefixes(c.ctx.paths, state.eqAliases, aliasID) {
+			if gp := c.ctx.paths.get(pid); gp.root != nil {
+				addMatch(gp)
+			}
+		}
+	}
+
+	addPrefix := func(p guardPath) {
+		for _, pt := range p.matchTargets() {
+			if pt != "" && !slices.Contains(matchTargets, pt) && !slices.Contains(prefixTargets, pt) {
+				prefixTargets = append(prefixTargets, pt)
+			}
+		}
+	}
+	addPrefixesForPath := func(p guardPath) {
+		for _, pref := range p.strictPointerPrefixes() {
+			addPrefix(pref)
+			if state != nil {
+				prefID := c.ctx.paths.intern(pref)
+				for _, pid := range expandEqPathsWithPrefixes(c.ctx.paths, state.eqAliases, prefID) {
+					if gp := c.ctx.paths.get(pid); gp.root != nil {
+						addPrefix(gp)
+					}
+				}
+			}
+		}
+	}
+	addPrefixesForPath(alias.path)
+	if usedPath.root != nil {
+		addPrefixesForPath(usedPath)
+	}
+	return matchTargets, prefixTargets
+}
+
 func (c *postUseCollector) recordAliasUse(
 	alias *trackedAlias,
+	usedPath guardPath,
+	state *postFlowState,
 	pos token.Pos,
 	altPos token.Pos,
 	panicking bool,
@@ -3390,26 +3453,31 @@ func (c *postUseCollector) recordAliasUse(
 			altCol = altPosn.Column
 		}
 	}
+	useMatchTargets, usePrefixTargets := c.collectUseTargetNames(alias, usedPath, state)
+	suppressed := !c.ctx.disableNoLint && (c.inFuncSuppressed || (c.ctx.noLint != nil && c.ctx.noLint.hasLine(pos)))
 	c.directUseRecorded = true
 	c.out = append(c.out, guardUseLoc{
 		pos:            pos,
 		line:           posn.Line,
 		col:            posn.Column,
 		altCol:         altCol,
+		matchTargets:   useMatchTargets,
+		prefixTargets:  usePrefixTargets,
 		panicking:      panicking,
 		unconditional:  dominates && localUncond,
 		masked:         masked,
 		maskedBy:       maskedBy,
 		invalidated:    alias.invalidated,
+		suppressed:     suppressed,
 		funcSuppressed: c.inFuncSuppressed,
 		viaBackEdge:    c.inLoopBackEdge,
 	})
-	for _, mt := range alias.path.matchTargets() {
+	for _, mt := range useMatchTargets {
 		if mt != "" && !slices.Contains(c.usedMatchTargets, mt) {
 			c.usedMatchTargets = append(c.usedMatchTargets, mt)
 		}
 	}
-	for _, pt := range alias.path.prefixTargetNames() {
+	for _, pt := range usePrefixTargets {
 		if pt != "" && !slices.Contains(c.usedPrefixTargets, pt) {
 			c.usedPrefixTargets = append(c.usedPrefixTargets, pt)
 		}

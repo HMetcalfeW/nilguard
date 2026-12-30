@@ -631,7 +631,8 @@ func allPostUsesReportedInBaseline(baseline Report, target guardTarget) bool {
 // classifyBaselinePostUses inspects baseline diagnostics against target.postUses
 // and the deleted guard statement itself:
 //   - allReported is true iff every use in target.postUses is covered by a
-//     matching baseline diagnostic (on target/alias or an outer pointer prefix).
+//     matching baseline diagnostic (on a target/alias or outer pointer prefix
+//     valid at that specific use position).
 //   - anyUnexplained is true iff at least one baseline-reported post-use is NOT
 //     explained by per-use post-guard invalidation (or outer-prefix masking on
 //     a masked use), OR a baseline diagnostic falls inside the deleted guard
@@ -646,8 +647,11 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		line int
 		col  int
 	}
-	targetCovered := make(map[lineCol]bool)
-	prefixCovered := make(map[lineCol]bool)
+	type baselineDiag struct {
+		msg    string
+		target string
+	}
+	byPos := make(map[lineCol][]baselineDiag)
 	deletionSiteConflict := false
 	for _, bf := range baseline.Findings {
 		if _, ok := normalizeTargetFile(bf.File, target); !ok {
@@ -655,24 +659,33 @@ func classifyBaselinePostUses(baseline Report, target guardTarget) (allReported,
 		}
 		diagTarget := extractDiagnosticTarget(bf.Message)
 		lc := lineCol{line: bf.Line, col: bf.Col}
-		if target.matchesDiagTarget(diagTarget) {
-			targetCovered[lc] = true
-		} else if slices.Contains(target.prefixTargets, diagTarget) {
-			prefixCovered[lc] = true
-		}
+		byPos[lc] = append(byPos[lc], baselineDiag{msg: bf.Message, target: diagTarget})
 		if !deletionSiteConflict && target.inGuardSpan(bf.Line, bf.Col) && target.matchesGuardSiteFinding(bf.Line, bf.Col, diagTarget) {
 			deletionSiteConflict = true
 		}
 	}
-	if len(target.postUses) == 0 || (len(targetCovered) == 0 && len(prefixCovered) == 0) {
+	if len(target.postUses) == 0 || len(byPos) == 0 {
 		return false, deletionSiteConflict
 	}
 	allReported = true
 	for _, use := range target.postUses {
-		lc := lineCol{line: use.line, col: use.col}
-		altLC := lineCol{line: use.line, col: use.altCol}
-		hitTarget := targetCovered[lc] || (use.altCol > 0 && targetCovered[altLC])
-		hitPrefix := prefixCovered[lc] || (use.altCol > 0 && prefixCovered[altLC])
+		useMatches := use.effectiveMatchTargets(target)
+		usePrefixes := use.effectivePrefixTargets(target)
+		hitTarget := false
+		hitPrefix := false
+		checkPos := func(lc lineCol) {
+			for _, bd := range byPos[lc] {
+				if matchesTargetNames(bd.msg, bd.target, useMatches) {
+					hitTarget = true
+				} else if len(usePrefixes) > 0 && matchesTargetNames(bd.msg, bd.target, usePrefixes) {
+					hitPrefix = true
+				}
+			}
+		}
+		checkPos(lineCol{line: use.line, col: use.col})
+		if use.altCol > 0 {
+			checkPos(lineCol{line: use.line, col: use.altCol})
+		}
 		if !hitTarget && !hitPrefix {
 			allReported = false
 			continue
@@ -2634,11 +2647,14 @@ func evaluateGuardDeletionWithSources(
 ) DeletionResult {
 	res := DeletionResult{Site: target.site}
 
-	mutated := mutateGuardCond(src, target)
+	mutated, edits := mutateGuardCondWithEdits(src, target)
 	report, err := analyzeMutatedTarget(target, mutated, sources, cfg, analyzer)
 	if err != nil {
 		res.Err = err
 		return res
+	}
+	if len(edits) > 0 {
+		remapMutatedReport(&report, target, edits)
 	}
 
 	diff := DiffReports(baseline, report)
@@ -2796,20 +2812,86 @@ func goVersionForPkg(pkg *packages.Package) string {
 	return v
 }
 
-// mutateGuardCond replaces the guard condition with `false` and inserts
+// sourceEdit records a single same-line byte-length change introduced by
+// guard-condition mutation so mutated diagnostic columns can be mapped back
+// to original source coordinates before diffing against baseline or matching
+// recorded post-guard uses.
+type sourceEdit struct {
+	line     int // 1-based line number (unchanged by guard mutation)
+	mutStart int // 1-based column in mutated source where replacement/insertion begins
+	mutEnd   int // 1-based column in mutated source immediately after replacement/insertion
+	delta    int // mutLen - origLen
+}
+
+func lineColAtOffset(src []byte, off int) (line, col int) {
+	line = 1
+	lineStart := 0
+	limit := min(max(0, off), len(src))
+	for i := range limit {
+		if src[i] == '\n' {
+			line++
+			lineStart = i + 1
+		}
+	}
+	return line, limit - lineStart + 1
+}
+
+func remapMutatedCol(line, col int, edits []sourceEdit) int {
+	if col <= 0 {
+		return col
+	}
+	for i := len(edits) - 1; i >= 0; i-- {
+		e := edits[i]
+		if e.line != line {
+			continue
+		}
+		if col >= e.mutEnd {
+			col -= e.delta
+		} else if col >= e.mutStart {
+			col = e.mutStart
+		}
+	}
+	return col
+}
+
+func remapMutatedReport(report *Report, target guardTarget, edits []sourceEdit) {
+	if report == nil || len(edits) == 0 || len(report.Findings) == 0 {
+		return
+	}
+	changed := false
+	for i := range report.Findings {
+		if _, ok := normalizeTargetFile(report.Findings[i].File, target); !ok {
+			continue
+		}
+		origCol := remapMutatedCol(report.Findings[i].Line, report.Findings[i].Col, edits)
+		if origCol != report.Findings[i].Col {
+			report.Findings[i].Col = origCol
+			changed = true
+		}
+	}
+	if changed {
+		sortFindings(report.Findings)
+	}
+}
+
+// mutateGuardCondWithEdits replaces the guard condition with `false`, inserts
 // `_ = <var>; ` for local variables referenced by the guard path inside the
-// dead `if false { ... }` body so copy-alias and sub-path guards
-// (`q := p; if q == nil { return }; _ = p.X`, `r := req; if r.User == nil {
-// return }; _ = req.User.Name`) never fail type-checking with "declared and
-// not used" while preserving all line numbers and all subsequent offsets.
-func mutateGuardCond(src []byte, target guardTarget) []byte {
-	mutated := replaceCondWithFalse(src, target.condStart, target.condEnd)
+// dead `if false { ... }` body so copy-alias and sub-path guards never fail
+// type-checking with "declared and not used", and returns all same-line
+// length-changing edits so mutated diagnostic columns can be mapped back to
+// original source coordinates.
+func mutateGuardCondWithEdits(src []byte, target guardTarget) ([]byte, []sourceEdit) {
+	mutated, condEdit, hasCondEdit := replaceCondWithFalseWithEdit(src, target.condStart, target.condEnd)
+	var edits []sourceEdit
+	if hasCondEdit {
+		edits = append(edits, condEdit)
+	}
 	if len(target.keepAliveVars) == 0 || target.bodyLbraceOffset < 0 {
-		return mutated
+		return mutated, edits
 	}
 	ins := target.bodyLbraceOffset + 1 + (len(mutated) - len(src))
 	if ins <= 0 || ins > len(mutated) {
-		return mutated
+		return mutated, edits
 	}
 	var kb strings.Builder
 	for _, v := range target.keepAliveVars {
@@ -2818,22 +2900,34 @@ func mutateGuardCond(src []byte, target guardTarget) []byte {
 		kb.WriteString("; ")
 	}
 	keep := kb.String()
+	insLine, insCol := lineColAtOffset(mutated, ins)
+	edits = append(edits, sourceEdit{
+		line:     insLine,
+		mutStart: insCol,
+		mutEnd:   insCol + len(keep),
+		delta:    len(keep),
+	})
 	out := make([]byte, 0, len(mutated)+len(keep))
 	out = append(out, mutated[:ins]...)
 	out = append(out, keep...)
 	out = append(out, mutated[ins:]...)
-	return out
+	return out, edits
 }
 
 // replaceCondWithFalse overwrites only src[condStart:condEnd] with space-padded
 // "false" so variables and imports referenced in the guard body remain used
 // while preserving exact line numbers and column offsets throughout the file.
 func replaceCondWithFalse(src []byte, condStart, condEnd int) []byte {
+	out, _, _ := replaceCondWithFalseWithEdit(src, condStart, condEnd)
+	return out
+}
+
+func replaceCondWithFalseWithEdit(src []byte, condStart, condEnd int) ([]byte, sourceEdit, bool) {
 	const repl = "false"
 	start := max(0, condStart)
 	end := min(len(src), condEnd)
 	if start >= end {
-		return slices.Clone(src)
+		return slices.Clone(src), sourceEdit{}, false
 	}
 
 	region := src[start:end]
@@ -2846,13 +2940,19 @@ func replaceCondWithFalse(src []byte, condStart, condEnd int) []byte {
 			for i := start + len(repl); i < end; i++ {
 				out[i] = ' '
 			}
-			return out
+			return out, sourceEdit{}, false
 		}
+		line, col := lineColAtOffset(src, start)
 		var b []byte
 		b = append(b, src[:start]...)
 		b = append(b, repl...)
 		b = append(b, src[end:]...)
-		return b
+		return b, sourceEdit{
+			line:     line,
+			mutStart: col,
+			mutEnd:   col + len(repl),
+			delta:    len(repl) - (end - start),
+		}, true
 	}
 
 	// Multi-line condition: blank non-newline bytes on earlier lines and place
@@ -2871,9 +2971,10 @@ func replaceCondWithFalse(src []byte, condStart, condEnd int) []byte {
 		for i := lastLineStart + len(repl); i < end; i++ {
 			out[i] = ' '
 		}
-		return out
+		return out, sourceEdit{}, false
 	}
 
+	line, col := lineColAtOffset(src, lastLineStart)
 	out := make([]byte, 0, len(src)+len(repl))
 	out = append(out, src[:start]...)
 	for i := start; i < lastLineStart; i++ {
@@ -2885,7 +2986,46 @@ func replaceCondWithFalse(src []byte, condStart, condEnd int) []byte {
 	}
 	out = append(out, repl...)
 	out = append(out, src[end:]...)
-	return out
+	return out, sourceEdit{
+		line:     line,
+		mutStart: col,
+		mutEnd:   col + len(repl),
+		delta:    len(repl) - lastLineLen,
+	}, true
+}
+
+func (u guardUseLoc) matchesPos(line, col int) bool {
+	return u.line == line && (u.col == col || (u.altCol > 0 && u.altCol == col))
+}
+
+func (u guardUseLoc) effectiveMatchTargets(target guardTarget) []string {
+	if len(u.matchTargets) > 0 {
+		return u.matchTargets
+	}
+	if len(target.matchTargets) > 0 {
+		return target.matchTargets
+	}
+	if target.site.Pointer != "" {
+		return []string{target.site.Pointer}
+	}
+	return nil
+}
+
+func (u guardUseLoc) effectivePrefixTargets(target guardTarget) []string {
+	if len(u.matchTargets) > 0 || len(u.prefixTargets) > 0 {
+		return u.prefixTargets
+	}
+	return target.prefixTargets
+}
+
+func isAfterGuard(target guardTarget, line, col int) bool {
+	if target.guardSpan.endLine > 0 {
+		if line != target.guardSpan.endLine {
+			return line > target.guardSpan.endLine
+		}
+		return col >= target.guardSpan.endCol
+	}
+	return line > target.site.Line
 }
 
 func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget) []Finding {
@@ -2919,20 +3059,13 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 		if _, existed := baselineLocs[loc]; existed {
 			continue
 		}
-		matchedUse, ok := findMatchingPostUse(target, f.Line, f.Col)
-		if !ok {
-			continue
-		}
 		if f.Line > target.funcEndLine {
-			continue
-		}
-		if !matchedUse.viaBackEdge && f.Line <= target.site.Line {
 			continue
 		}
 		if inExcludedNestedLitSpan(target.nestedLitSpans, target.allowedLitSpans, f.Line, f.Col) {
 			continue
 		}
-		if !matchesGuardTarget(f.Message, diagTarget, target) {
+		if !matchesProtectedPostUse(target, f.Line, f.Col, f.Message, diagTarget) {
 			continue
 		}
 		f.File = normFile
@@ -2941,25 +3074,47 @@ func matchDeletionFindings(baseline Report, diff DiffReport, target guardTarget)
 	return matched
 }
 
-func findMatchingPostUse(target guardTarget, line, col int) (guardUseLoc, bool) {
+func matchesProtectedPostUse(target guardTarget, line, col int, msg, diagTarget string) bool {
 	for _, use := range target.postUses {
-		if use.line == line && (use.col == col || (use.altCol > 0 && use.altCol == col)) {
-			return use, true
+		if !use.matchesPos(line, col) {
+			continue
+		}
+		if use.invalidated || use.masked || use.suppressed {
+			continue
+		}
+		if !use.viaBackEdge && !isAfterGuard(target, line, col) {
+			continue
+		}
+		if matchesTargetNames(msg, diagTarget, use.effectiveMatchTargets(target)) {
+			return true
 		}
 	}
-	return guardUseLoc{}, false
+	return false
 }
 
-func matchesGuardTarget(msg, diagTarget string, target guardTarget) bool {
+func matchesTargetNames(msg, diagTarget string, candidates []string) bool {
 	if diagTarget != "" {
-		return target.matchesDiagTarget(diagTarget)
+		return slices.Contains(candidates, diagTarget)
 	}
-	for _, cand := range target.matchTargets {
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
 		if strings.Contains(msg, fmt.Sprintf("%q", cand)) || strings.Contains(msg, `"`+cand+`"`) {
 			return true
 		}
 	}
-	return strings.Contains(msg, fmt.Sprintf("%q", target.site.Pointer))
+	return false
+}
+
+func matchesGuardTarget(msg, diagTarget string, target guardTarget) bool {
+	if len(target.matchTargets) > 0 {
+		return matchesTargetNames(msg, diagTarget, target.matchTargets)
+	}
+	if target.site.Pointer == "" {
+		return false
+	}
+	return matchesTargetNames(msg, diagTarget, []string{target.site.Pointer})
 }
 
 // extractDiagnosticTarget extracts the first double-quoted identifier or path

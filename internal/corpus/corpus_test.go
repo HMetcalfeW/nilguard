@@ -2987,11 +2987,24 @@ func TestAnalyzeDirSelfSmoke(t *testing.T) {
 	})
 }
 
+// corpusStrictConfig returns the canonical strict analyzer configuration shared
+// by Gate 5b (-strict audit sampling) and Gate 4 (guard-deletion recall),
+// keeping DisableNoLint=false so suppressed-only guards are excluded from the
+// Gate 4 denominator.
+func corpusStrictConfig() nilguard.Config {
+	return nilguard.Config{
+		ExcludeTests:     true,
+		IncludeGenerated: false,
+		Strict:           true,
+	}
+}
+
 // TestOptInLocalCorpus runs default, strict, and guard-deletion recall across
 // the pinned open-source corpus when NILGUARD_CORPUS_DIR is set.
-// Recommended invocation with an extended timeout for large repos:
+// Recommended invocation with an extended timeout for large repos (passing
+// -count=1 so Go's test cache never replays stale external-checkout results):
 //
-//	NILGUARD_CORPUS_DIR=/path/to/corpus go test -v -timeout=30m -run TestOptInLocalCorpus ./internal/corpus
+//	NILGUARD_CORPUS_DIR=/path/to/corpus go test -count=1 -v -timeout=30m -run TestOptInLocalCorpus ./internal/corpus
 func TestOptInLocalCorpus(t *testing.T) {
 	corpusRoot := strings.TrimSpace(os.Getenv("NILGUARD_CORPUS_DIR"))
 	if corpusRoot == "" {
@@ -3090,7 +3103,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 			defaultReports = append(defaultReports, &repCopy)
 			t.Log("default:\n" + FormatReport(defaultRep))
 
-			strictCfg := nilguard.Config{ExcludeTests: true, Strict: true}
+			strictCfg := corpusStrictConfig()
 			strictRep, err := AnalyzePackagesWithOptions(repoDir, spec.Packages, AnalyzeOptions{
 				Repo:   spec.Name,
 				Commit: spec.Commit,
@@ -3103,8 +3116,7 @@ func TestOptInLocalCorpus(t *testing.T) {
 			strictReports = append(strictReports, &strictCopy)
 			t.Log("strict:\n" + FormatReport(strictRep))
 
-			recallCfg := nilguard.Config{ExcludeTests: true, Strict: true, DisableNoLint: true}
-			recallRep, err := RunGuardDeletionPackages(repoDir, spec.Packages, recallCfg)
+			recallRep, err := RunGuardDeletionPackages(repoDir, spec.Packages, strictCfg)
 			if err != nil {
 				t.Fatalf("RunGuardDeletionPackages(%s, %v) failed: %v", spec.Name, spec.Packages, err)
 			}
@@ -3307,6 +3319,544 @@ func TestOptInLocalCorpus(t *testing.T) {
 		}
 		t.Logf("Gate 5b (-strict) sample (seed=%d): sampled=%d / total=%d strict findings across %d repos (%d non-empty LOC, %.2f KLOC); byRepo=%v%s",
 			Gate5bSampleSeed, len(sample), totalFindings, len(strictReports), totalLOC, float64(totalLOC)/1000.0, byRepo, worksheet.String())
+	})
+}
+
+func TestGate4RecallPrecisionAndCoordinates(t *testing.T) {
+	t.Run("invalidated branch finding is not credited for recall while protected branch is", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/invbranch\n\ngo 1.25\n")
+		src := strings.Join([]string{
+			`package invbranch`,
+			``,
+			`type T struct{ X int }`,
+			``,
+			`func Change(pp **T) { *pp = nil }`,
+			``,
+			`func F(cond bool, p *T) int {`,
+			`	if p == nil {`,
+			`		return 0`,
+			`	}`,
+			`	if cond {`,
+			`		Change(&p)`,
+			`		return p.X`,
+			`	}`,
+			`	return p.X`,
+			`}`,
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), src)
+
+		// Verify post-use classification distinguishes invalidated branch (line 13)
+		// from protected branch (line 15).
+		targets, _, _, err := findGuardTargets(tmp, []string{"./..."}, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		if len(targets) != 1 || len(targets[0].postUses) != 2 {
+			t.Fatalf("targets = %+v, want 1 target with 2 postUses", targets)
+		}
+		invUse := targets[0].postUses[0]
+		protUse := targets[0].postUses[1]
+		if invUse.line != 13 || !invUse.invalidated || protUse.line != 15 || protUse.invalidated {
+			t.Fatalf("postUses = %+v, want line 13 invalidated=true and line 15 invalidated=false", targets[0].postUses)
+		}
+
+		// Real analyzer currently reports only the invalidated branch (line 13)
+		// after guard deletion; Gate 4 MUST record a miss rather than crediting it.
+		realRep, err := RunGuardDeletion(tmp, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(invbranch): %v", err)
+		}
+		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 0 {
+			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=0", realRep)
+		}
+		if realRep.Detected != 0 || realRep.Missed != 1 {
+			t.Errorf("real report Detected=%d Missed=%d, want 0/1 (diags=%+v)",
+				realRep.Detected, realRep.Missed, realRep.Results[0].Diagnostics)
+		}
+
+		makeOracle := func(baselineInv, deletedInv, deletedProt bool) func(nilguard.Config) (*analysis.Analyzer, error) {
+			return func(nilguard.Config) (*analysis.Analyzer, error) {
+				return &analysis.Analyzer{
+					Name: "invbranch_oracle",
+					Doc:  "controlled oracle for invalidated vs protected branch",
+					Run: func(pass *analysis.Pass) (any, error) {
+						for _, f := range pass.Files {
+							tf := pass.Fset.File(f.Pos())
+							if tf == nil {
+								continue
+							}
+							mutated := false
+							ast.Inspect(f, func(n ast.Node) bool {
+								if ifStmt, ok := n.(*ast.IfStmt); ok {
+									if id, ok := ifStmt.Cond.(*ast.Ident); ok && id.Name == "false" {
+										mutated = true
+									}
+								}
+								return true
+							})
+							reportAt := func(line, col int) {
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(line) + token.Pos(col-1),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `pointer "p" is dereferenced without nil check`,
+								})
+							}
+							if !mutated && baselineInv {
+								reportAt(invUse.line, invUse.col)
+							}
+							if mutated {
+								if deletedInv || baselineInv {
+									reportAt(invUse.line, invUse.col)
+								}
+								if deletedProt {
+									reportAt(protUse.line, protUse.col)
+								}
+							}
+						}
+						return nil, nil
+					},
+				}, nil
+			}
+		}
+
+		// Isolated added finding on invalidated branch must give a miss.
+		missRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeOracle(false, true, false))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(isolated invalidated): %v", err)
+		}
+		if missRep.TotalGuards != 1 || missRep.Detected != 0 || missRep.Missed != 1 || missRep.BaselineConflicts != 0 {
+			t.Errorf("isolated invalidated report = %+v, want Total=1 Detected=0 Missed=1 Conflicts=0", missRep)
+		}
+
+		// Baseline finding on invalidated branch stays explained (no BaselineConflict)
+		// and added finding on protected branch gives a detection.
+		hitRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeOracle(true, false, true))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(protected branch): %v", err)
+		}
+		if hitRep.TotalGuards != 1 || hitRep.Detected != 1 || hitRep.Missed != 0 || hitRep.BaselineConflicts != 0 {
+			t.Errorf("protected branch report = %+v, want Total=1 Detected=1 Missed=0 Conflicts=0", hitRep)
+		}
+	})
+
+	t.Run("later alias branch does not credit masked outer prefix finding and matches per-use names", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/lateralias\n\ngo 1.25\n")
+		src := strings.Join([]string{
+			`package lateralias`,
+			``,
+			`type Node struct {`,
+			`	Next *Node`,
+			`	X    int`,
+			`}`,
+			``,
+			`func F(cond bool, p *Node) int {`,
+			`	if p.Next == nil {`,
+			`		return 0`,
+			`	}`,
+			`	if cond {`,
+			`		return p.Next.X`,
+			`	}`,
+			`	p = p.Next`,
+			`	return p.X`,
+			`}`,
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), src)
+
+		targets, _, _, err := findGuardTargets(tmp, []string{"./..."}, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		if len(targets) != 1 || len(targets[0].postUses) != 2 {
+			t.Fatalf("targets = %+v, want 1 target with 2 postUses", targets)
+		}
+		maskedUse := targets[0].postUses[0]
+		aliasUse := targets[0].postUses[1]
+		if maskedUse.line != 13 || !maskedUse.masked || !slices.Contains(maskedUse.matchTargets, "p.Next") || slices.Contains(maskedUse.matchTargets, "p") || !slices.Contains(maskedUse.prefixTargets, "p") {
+			t.Fatalf("maskedUse = %+v, want line=13 masked=true matchTargets=[p.Next] prefixTargets=[p]", maskedUse)
+		}
+		if aliasUse.line != 16 || aliasUse.masked || !slices.Contains(aliasUse.matchTargets, "p") || slices.Contains(aliasUse.matchTargets, "p.Next") || len(aliasUse.prefixTargets) != 0 {
+			t.Fatalf("aliasUse = %+v, want line=16 masked=false matchTargets=[p] prefixTargets=[]", aliasUse)
+		}
+
+		// Real analyzer moves its outer-"p" diagnostic from the guard to branch 1
+		// (p.Next.X); Gate 4 must NOT credit it as detecting the deleted p.Next guard.
+		realRep, err := RunGuardDeletion(tmp, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(lateralias): %v", err)
+		}
+		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 0 {
+			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=0", realRep)
+		}
+		if realRep.Detected != 0 || realRep.Missed != 1 {
+			t.Errorf("real report Detected=%d Missed=%d, want 0/1 (diags=%+v)",
+				realRep.Detected, realRep.Missed, realRep.Results[0].Diagnostics)
+		}
+
+		makeOracle := func(baseFn, mutFn func(report func(line, col int, target string))) func(nilguard.Config) (*analysis.Analyzer, error) {
+			return func(nilguard.Config) (*analysis.Analyzer, error) {
+				return &analysis.Analyzer{
+					Name: "lateralias_oracle",
+					Doc:  "controlled oracle for per-use alias and prefix matching",
+					Run: func(pass *analysis.Pass) (any, error) {
+						for _, f := range pass.Files {
+							tf := pass.Fset.File(f.Pos())
+							if tf == nil {
+								continue
+							}
+							mutated := false
+							ast.Inspect(f, func(n ast.Node) bool {
+								if ifStmt, ok := n.(*ast.IfStmt); ok {
+									if id, ok := ifStmt.Cond.(*ast.Ident); ok && id.Name == "false" {
+										mutated = true
+									}
+								}
+								return true
+							})
+							report := func(line, col int, target string) {
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(line) + token.Pos(col-1),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `pointer "` + target + `" is dereferenced without nil check`,
+								})
+							}
+							if !mutated {
+								if baseFn != nil {
+									baseFn(report)
+								}
+							} else if mutFn != nil {
+								mutFn(report)
+							}
+						}
+						return nil, nil
+					},
+				}, nil
+			}
+		}
+
+		// Baseline outer-"p" on masked branch 1 is explained (no BaselineConflict),
+		// and added "p" on protected branch 2 detects the guard.
+		okRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeOracle(
+			func(report func(int, int, string)) {
+				report(maskedUse.line, maskedUse.col, "p")
+			},
+			func(report func(int, int, string)) {
+				report(maskedUse.line, maskedUse.col, "p")
+				report(aliasUse.line, aliasUse.col, "p")
+			},
+		))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(valid alias detection): %v", err)
+		}
+		if okRep.TotalGuards != 1 || okRep.Detected != 1 || okRep.Missed != 0 || okRep.BaselineConflicts != 0 {
+			t.Errorf("valid alias detection report = %+v, want Total=1 Detected=1 Missed=0 Conflicts=0", okRep)
+		}
+
+		// Added "p.Next" at branch 1 (masked) or at branch 2 (stale after p = p.Next)
+		// must NOT receive recall credit.
+		staleRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeOracle(
+			nil,
+			func(report func(int, int, string)) {
+				report(maskedUse.line, maskedUse.col, "p.Next")
+				report(aliasUse.line, aliasUse.col, "p.Next")
+			},
+		))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(masked+stale): %v", err)
+		}
+		if staleRep.TotalGuards != 1 || staleRep.Detected != 0 || staleRep.Missed != 1 || staleRep.BaselineConflicts != 0 {
+			t.Errorf("masked+stale report = %+v, want Total=1 Detected=0 Missed=1 Conflicts=0", staleRep)
+		}
+
+		// Baseline "p.Next" (guarded target, not outer prefix) at branch 1 must trigger BaselineConflict.
+		conflictRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeOracle(
+			func(report func(int, int, string)) {
+				report(maskedUse.line, maskedUse.col, "p.Next")
+			},
+			func(report func(int, int, string)) {
+				report(maskedUse.line, maskedUse.col, "p.Next")
+			},
+		))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(baseline target conflict): %v", err)
+		}
+		if conflictRep.TotalGuards != 1 || conflictRep.BaselineConflicts != 1 {
+			t.Errorf("baseline target conflict report = %+v, want Total=1 Conflicts=1", conflictRep)
+		}
+	})
+
+	t.Run("alias that stops referring to guarded value is excluded from per-use valid names", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/stalealias\n\ngo 1.25\n")
+		src := strings.Join([]string{
+			`package stalealias`,
+			``,
+			`type T struct{ X int }`,
+			``,
+			`func CopyReassigned(p, other *T) int {`,
+			`	if p == nil {`,
+			`		return 0`,
+			`	}`,
+			`	q := p`,
+			`	q = other`,
+			`	_ = q`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func OrigReassigned(p, other *T) int {`,
+			`	if p == nil {`,
+			`		return 0`,
+			`	}`,
+			`	q := p`,
+			`	p = other`,
+			`	_ = p`,
+			`	return q.X`,
+			`}`,
+			``,
+			`func CondCopyReassigned(cond bool, p, other *T) int {`,
+			`	if p == nil {`,
+			`		return 0`,
+			`	}`,
+			`	q := p`,
+			`	if cond {`,
+			`		q = other`,
+			`	}`,
+			`	_ = q`,
+			`	return p.X`,
+			`}`,
+			``,
+			`func CondCopyReassignedNonNil(cond bool, p *T) int {`,
+			`	if p == nil {`,
+			`		return 0`,
+			`	}`,
+			`	q := p`,
+			`	if cond {`,
+			`		q = &T{X: 1}`,
+			`	}`,
+			`	_ = q`,
+			`	return p.X`,
+			`}`,
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), src)
+
+		targets, _, _, err := findGuardTargets(tmp, []string{"./..."}, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("findGuardTargets: %v", err)
+		}
+		if len(targets) != 4 {
+			t.Fatalf("len(targets) = %d, want 4 (%+v)", len(targets), targets)
+		}
+		want := []struct {
+			guardLine int
+			useLine   int
+			valid     string
+			stale     string
+		}{
+			{guardLine: 6, useLine: 12, valid: "p", stale: "q"},
+			{guardLine: 16, useLine: 22, valid: "q", stale: "p"},
+			{guardLine: 26, useLine: 34, valid: "p", stale: "q"},
+			{guardLine: 38, useLine: 46, valid: "p", stale: "q"},
+		}
+		useByGuardLine := make(map[int]guardUseLoc, 4)
+		for i, tc := range want {
+			gt := targets[i]
+			if gt.site.Line != tc.guardLine || len(gt.postUses) != 1 {
+				t.Fatalf("targets[%d] = line %d postUses=%+v, want line %d with 1 postUse", i, gt.site.Line, gt.postUses, tc.guardLine)
+			}
+			u := gt.postUses[0]
+			if u.line != tc.useLine {
+				t.Fatalf("guard line %d use line = %d, want %d", tc.guardLine, u.line, tc.useLine)
+			}
+			if !slices.Contains(u.matchTargets, tc.valid) || slices.Contains(u.matchTargets, tc.stale) {
+				t.Errorf("guard line %d use.matchTargets = %v, want %q present and stale %q absent",
+					tc.guardLine, u.matchTargets, tc.valid, tc.stale)
+			}
+			useByGuardLine[tc.guardLine] = u
+		}
+
+		makeAliasOracle := func(emitStale, emitInBaseline bool) func(nilguard.Config) (*analysis.Analyzer, error) {
+			return func(nilguard.Config) (*analysis.Analyzer, error) {
+				return &analysis.Analyzer{
+					Name: "stalealias_oracle",
+					Doc:  "emits either stale or valid target names at each post-use",
+					Run: func(pass *analysis.Pass) (any, error) {
+						for _, f := range pass.Files {
+							tf := pass.Fset.File(f.Pos())
+							if tf == nil {
+								continue
+							}
+							mutatedLines := make(map[int]bool)
+							ast.Inspect(f, func(n ast.Node) bool {
+								if ifStmt, ok := n.(*ast.IfStmt); ok {
+									if id, ok := ifStmt.Cond.(*ast.Ident); ok && id.Name == "false" {
+										mutatedLines[tf.Line(ifStmt.Pos())] = true
+									}
+								}
+								return true
+							})
+							for _, tc := range want {
+								if !emitInBaseline && !mutatedLines[tc.guardLine] {
+									continue
+								}
+								u := useByGuardLine[tc.guardLine]
+								name := tc.valid
+								if emitStale {
+									name = tc.stale
+								}
+								pass.Report(analysis.Diagnostic{
+									Pos:      tf.LineStart(u.line) + token.Pos(u.col-1),
+									Category: nilguard.CategoryUnguardedPointer,
+									Message:  `pointer "` + name + `" is dereferenced without nil check`,
+								})
+							}
+						}
+						return nil, nil
+					},
+				}, nil
+			}
+		}
+
+		staleRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeAliasOracle(true, false))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(stale): %v", err)
+		}
+		if staleRep.TotalGuards != 4 || staleRep.Detected != 0 || staleRep.Missed != 4 || staleRep.BaselineConflicts != 0 {
+			t.Errorf("stale alias oracle report = %+v, want Total=4 Detected=0 Missed=4 Conflicts=0", staleRep)
+		}
+
+		// Stale alias diagnostics present in baseline must neither mark guards
+		// ineligible nor trigger false BaselineConflicts.
+		staleBaseRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeAliasOracle(true, true))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(stale baseline): %v", err)
+		}
+		if staleBaseRep.TotalGuards != 4 || staleBaseRep.Detected != 0 || staleBaseRep.Missed != 4 || staleBaseRep.BaselineConflicts != 0 || staleBaseRep.Ineligible != 0 {
+			t.Errorf("stale baseline oracle report = %+v, want Total=4 Detected=0 Missed=4 Conflicts=0 Ineligible=0", staleBaseRep)
+		}
+
+		validRep, err := runGuardDeletionPackages(tmp, []string{"./..."}, corpusStrictConfig(), makeAliasOracle(false, false))
+		if err != nil {
+			t.Fatalf("runGuardDeletionPackages(valid): %v", err)
+		}
+		if validRep.TotalGuards != 4 || validRep.Detected != 4 || validRep.Missed != 0 || validRep.BaselineConflicts != 0 {
+			t.Errorf("valid alias oracle report = %+v, want Total=4 Detected=4 Missed=0 Conflicts=0", validRep)
+		}
+	})
+
+	t.Run("Gate 4 strict config excludes suppressed-only guards", func(t *testing.T) {
+		cfg := corpusStrictConfig()
+		if !cfg.Strict || !cfg.ExcludeTests || cfg.IncludeGenerated || cfg.DisableNoLint {
+			t.Fatalf("corpusStrictConfig() = %+v, want Strict=true ExcludeTests=true IncludeGenerated=false DisableNoLint=false", cfg)
+		}
+		rep, err := RunGuardDeletion(filepath.Join("testdata", "nolint_guard"), cfg)
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(nolint_guard, corpusStrictConfig()): %v", err)
+		}
+		if rep.TotalGuards != 0 || rep.Detected != 0 || rep.Missed != 0 || rep.Errors != 0 || rep.Ineligible != 1 {
+			t.Fatalf("suppressed-only report = %+v, want Total=0 Detected=0 Missed=0 Errors=0 Ineligible=1", rep)
+		}
+		if rep.IneligibleByReason["suppressed by nolint"] != 1 {
+			t.Errorf("IneligibleByReason = %v, want suppressed by nolint=1", rep.IneligibleByReason)
+		}
+	})
+
+	t.Run("same-line guarded use is detected with restored original coordinates", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestFile(t, filepath.Join(tmp, "go.mod"), "module example.com/sameline\n\ngo 1.25\n")
+		lineSingle := `func A(p *T) int {if p == nil {return 0}; return p.X}`
+		lineWithBaseline := `func B(p, q *T) int {if p == nil {return 0}; return p.X + q.X}`
+		lineShortMulti := `nil {return 0}; return p.X`
+		src := strings.Join([]string{
+			`package sameline`,
+			``,
+			`type T struct{ X int }`,
+			``,
+			lineSingle,
+			``,
+			lineWithBaseline,
+			``,
+			`func C(p *T) int {`,
+			`	if p ==`,
+			lineShortMulti,
+			`}`,
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(tmp, "sample.go"), src)
+
+		rep, err := RunGuardDeletion(tmp, corpusStrictConfig())
+		if err != nil {
+			t.Fatalf("RunGuardDeletion(sameline): %v", err)
+		}
+		if rep.TotalGuards != 3 || rep.Detected != 3 || rep.Missed != 0 || rep.Errors != 0 || rep.BaselineConflicts != 0 {
+			t.Fatalf("sameline report = Total:%d Detected:%d Missed:%d Errors:%d Conflicts:%d; results=%+v",
+				rep.TotalGuards, rep.Detected, rep.Missed, rep.Errors, rep.BaselineConflicts, rep.Results)
+		}
+
+		wantColSingle := strings.Index(lineSingle, "p.X") + 1
+		wantColBaseline := strings.Index(lineWithBaseline, "p.X") + 1
+		wantColShortMulti := strings.Index(lineShortMulti, "p.X") + 1
+		wantByGuardLine := map[int]struct {
+			diagLine int
+			diagCol  int
+		}{
+			5:  {diagLine: 5, diagCol: wantColSingle},
+			7:  {diagLine: 7, diagCol: wantColBaseline},
+			10: {diagLine: 11, diagCol: wantColShortMulti},
+		}
+		for _, res := range rep.Results {
+			want, ok := wantByGuardLine[res.Site.Line]
+			if !ok {
+				t.Fatalf("unexpected guard site %+v", res.Site)
+			}
+			if len(res.Diagnostics) != 1 {
+				t.Fatalf("guard line %d Diagnostics = %+v, want exactly 1 restored diagnostic", res.Site.Line, res.Diagnostics)
+			}
+			d := res.Diagnostics[0]
+			if d.Line != want.diagLine || (d.Col != want.diagCol && d.Col != want.diagCol+2) {
+				t.Errorf("guard line %d diag = %d:%d, want %d:%d (or %d:%d)",
+					res.Site.Line, d.Line, d.Col, want.diagLine, want.diagCol, want.diagLine, want.diagCol+2)
+			}
+		}
+
+		// Direct unit checks for remapMutatedCol, remapMutatedReport, replaceCondWithFalseWithEdit,
+		// and isAfterGuard edge cases.
+		shortSrc := []byte("if x {return 0}; return x.X\n")
+		mutShort, shortEdit, hasEdit := replaceCondWithFalseWithEdit(shortSrc, 3, 4)
+		if !hasEdit || string(mutShort) != "if false {return 0}; return x.X\n" || shortEdit.delta != 4 {
+			t.Fatalf("replaceCondWithFalseWithEdit(short) = (%q, %+v, %v)", string(mutShort), shortEdit, hasEdit)
+		}
+		if got := remapMutatedCol(1, 0, []sourceEdit{shortEdit}); got != 0 {
+			t.Errorf("remapMutatedCol(col=0) = %d, want 0", got)
+		}
+		if got := remapMutatedCol(1, shortEdit.mutStart+1, []sourceEdit{shortEdit}); got != shortEdit.mutStart {
+			t.Errorf("remapMutatedCol(inside edit) = %d, want %d", got, shortEdit.mutStart)
+		}
+		if got := remapMutatedCol(2, 20, []sourceEdit{shortEdit}); got != 20 {
+			t.Errorf("remapMutatedCol(other line) = %d, want 20", got)
+		}
+		reportCopy := Report{
+			Findings: []Finding{
+				{File: "other.go", Line: 1, Col: 29, Message: `pointer "x"`},
+				{File: "a.go", Line: 1, Col: 29, Message: `pointer "x"`},
+			},
+		}
+		remapMutatedReport(&reportCopy, guardTarget{site: GuardSite{File: "a.go"}, baseFile: "a.go"}, []sourceEdit{shortEdit})
+		if reportCopy.Findings[0].File != "a.go" || reportCopy.Findings[0].Col != 25 || reportCopy.Findings[1].Col != 29 {
+			t.Errorf("remapMutatedReport() = %+v, want a.go:1:25 and other.go:1:29", reportCopy.Findings)
+		}
+		spanTarget := guardTarget{
+			site:      GuardSite{File: "a.go", Line: 5, Pointer: "p"},
+			guardSpan: posSpan{startLine: 5, startCol: 20, endLine: 5, endCol: 42},
+		}
+		if isAfterGuard(spanTarget, 5, 41) {
+			t.Errorf("isAfterGuard(inside guardSpan) = true, want false")
+		}
+		if !isAfterGuard(spanTarget, 5, 42) {
+			t.Errorf("isAfterGuard(at guardSpan.endCol) = false, want true")
+		}
+		if !isAfterGuard(spanTarget, 6, 1) {
+			t.Errorf("isAfterGuard(next line) = false, want true")
+		}
 	})
 }
 
