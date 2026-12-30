@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -21,9 +22,30 @@ import (
 // Analyzer is the default nilguard analysis pass entrypoint.
 var Analyzer = NewAnalyzer(DefaultConfig())
 
+type analysisScope struct {
+	targetFile string
+	targetLine int
+}
+
 // NewAnalyzer returns a fresh *analysis.Analyzer initialized from cfg with its
 // own isolated CLI flag bindings.
 func NewAnalyzer(cfg Config) *analysis.Analyzer {
+	return newAnalyzerWithScope(cfg, analysisScope{})
+}
+
+// NewScopedAnalyzer returns a fresh *analysis.Analyzer that builds full-package
+// summaries and package-variable facts across every file in pass.Files, while
+// running per-function flow analysis only on top-level functions containing
+// targetLine in targetFile. Used internally by internal/corpus guard-deletion
+// recall to avoid re-analyzing unmodified functions on each deleted guard.
+func NewScopedAnalyzer(cfg Config, targetFile string, targetLine int) *analysis.Analyzer {
+	return newAnalyzerWithScope(cfg, analysisScope{
+		targetFile: filepath.Clean(targetFile),
+		targetLine: targetLine,
+	})
+}
+
+func newAnalyzerWithScope(cfg Config, scope analysisScope) *analysis.Analyzer {
 	runCfg := Config{
 		ExcludeTests:     cfg.ExcludeTests,
 		IncludeGenerated: cfg.IncludeGenerated,
@@ -40,7 +62,7 @@ func NewAnalyzer(cfg Config) *analysis.Analyzer {
 			inspect.Analyzer,
 		},
 		Run: func(pass *analysis.Pass) (any, error) {
-			return run(pass, runCfg)
+			return run(pass, runCfg, scope)
 		},
 	}
 
@@ -134,9 +156,29 @@ func parseTrustedTypes(s string) ([]string, error) {
 	return out, nil
 }
 
+func matchesScopeFile(pass *analysis.Pass, f *ast.File, targetFile, resolvedTarget string) bool {
+	if f == nil || pass.Fset == nil {
+		return false
+	}
+	tf := pass.Fset.File(f.Pos())
+	if tf == nil {
+		return false
+	}
+	clean := filepath.Clean(tf.Name())
+	if clean == targetFile {
+		return true
+	}
+	if resolvedTarget != "" {
+		if rf, err := filepath.EvalSymlinks(clean); err == nil && filepath.Clean(rf) == resolvedTarget {
+			return true
+		}
+	}
+	return false
+}
+
 // run retrieves the precomputed inspector, analyzes each function body in the
 // package, and emits all resulting diagnostics in deterministic sorted order.
-func run(pass *analysis.Pass, cfg Config) (any, error) {
+func run(pass *analysis.Pass, cfg Config, scope analysisScope) (any, error) {
 	ins := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
 	noLint := buildNoLintIndex(pass)
@@ -156,9 +198,18 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 		enclosingEntries := make(map[*ast.FuncLit]*closureEntrySeed)
 		handledIIFEs := make(map[*ast.FuncLit]bool)
 		var out []pendingDiagnostic
+		funcDepth := 0
 		curIns.Nodes(nodeFilter, func(n ast.Node, push bool) bool {
 			if !push {
+				funcDepth--
 				return false
+			}
+			if scope.targetLine > 0 && funcDepth == 0 {
+				startLine := pass.Fset.Position(n.Pos()).Line
+				endLine := pass.Fset.Position(n.End()).Line
+				if scope.targetLine < startLine || scope.targetLine > endLine {
+					return false
+				}
 			}
 			if cfg.ExcludeTests && isTestFile(pass.Fset, n.Pos()) {
 				return false
@@ -172,12 +223,16 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 					// Synthesized cmd/cgo IIFEs are walked as part of their enclosing
 					// function; keep descending so user-written closures in call args
 					// are still visited independently.
+					funcDepth++
 					return true
 				}
 				if descend, handled := handledIIFEs[fl]; handled {
 					// Direct synchronous IIFEs are emitted inline under their
 					// call-site state; descend into reachable IIFEs so nested
 					// non-IIFE closures are still analyzed independently.
+					if descend {
+						funcDepth++
+					}
 					return descend
 				}
 			}
@@ -217,21 +272,45 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 			for lit, descend := range res.handledIIFEs {
 				handledIIFEs[lit] = descend
 			}
+			funcDepth++
 			return true
 		})
 		return out
 	}
 
+	filesToAnalyze := pass.Files
+	if scope.targetFile != "" {
+		resolvedTarget := ""
+		if rt, err := filepath.EvalSymlinks(scope.targetFile); err == nil {
+			resolvedTarget = filepath.Clean(rt)
+		}
+		var matched []*ast.File
+		for _, f := range pass.Files {
+			if matchesScopeFile(pass, f, scope.targetFile, resolvedTarget) {
+				matched = append(matched, f)
+			}
+		}
+		filesToAnalyze = matched
+	}
+
 	var pending []pendingDiagnostic
-	workers := min(runtime.GOMAXPROCS(0), len(pass.Files))
-	if workers <= 1 {
+	workers := min(runtime.GOMAXPROCS(0), len(filesToAnalyze))
+	if scope.targetFile != "" {
+		tc := newFlowTypeCaches()
+		tc.trusted = trusted
+		tc.pkgSummary = pkgSummary
+		tc.pkgVars = pkgVars
+		if len(filesToAnalyze) > 0 {
+			pending = analyzeInspector(inspector.New(filesToAnalyze), tc)
+		}
+	} else if workers <= 1 {
 		tc := newFlowTypeCaches()
 		tc.trusted = trusted
 		tc.pkgSummary = pkgSummary
 		tc.pkgVars = pkgVars
 		pending = analyzeInspector(ins, tc)
 	} else {
-		perFile := make([][]pendingDiagnostic, len(pass.Files))
+		perFile := make([][]pendingDiagnostic, len(filesToAnalyze))
 		var nextIdx atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
@@ -244,10 +323,10 @@ func run(pass *analysis.Pass, cfg Config) (any, error) {
 				tc.pkgVars = pkgVars
 				for {
 					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(pass.Files) {
+					if idx >= len(filesToAnalyze) {
 						return
 					}
-					f := pass.Files[idx]
+					f := filesToAnalyze[idx]
 					if f == nil {
 						continue
 					}

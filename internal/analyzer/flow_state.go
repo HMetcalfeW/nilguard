@@ -410,6 +410,7 @@ func (h holderState) taintAt(k holderKey) holderTaint {
 type errorsAsSubRestore struct {
 	hardProvenNonNil      bool
 	policyTrusted         bool
+	defaultOnlyTrusted    bool
 	knownNil              bool
 	postReportNonNil      bool
 	priorNilCheck         bool
@@ -436,15 +437,16 @@ func (sr errorsAsSubRestore) hardProjection() errorsAsSubRestore {
 // subsequent branch on the stored bool result restores those facts on the false
 // (!ok) edge (or true edge when stored through negation).
 type errorsAsRestore struct {
-	target           pathID
-	onTrue           bool
-	hardProvenNonNil bool
-	policyTrusted    bool
-	knownNil         bool
-	postReportNonNil bool
-	priorNilCheck    bool
-	subPaths         map[pathID]errorsAsSubRestore
-	savedAliases     aliasMap
+	target             pathID
+	onTrue             bool
+	hardProvenNonNil   bool
+	policyTrusted      bool
+	defaultOnlyTrusted bool
+	knownNil           bool
+	postReportNonNil   bool
+	priorNilCheck      bool
+	subPaths           map[pathID]errorsAsSubRestore
+	savedAliases       aliasMap
 }
 
 func (r errorsAsRestore) isEmpty() bool {
@@ -476,6 +478,7 @@ func (r errorsAsRestore) equal(other errorsAsRestore) bool {
 	if r.target != other.target || r.onTrue != other.onTrue ||
 		r.hardProvenNonNil != other.hardProvenNonNil ||
 		r.policyTrusted != other.policyTrusted ||
+		r.defaultOnlyTrusted != other.defaultOnlyTrusted ||
 		r.knownNil != other.knownNil ||
 		r.postReportNonNil != other.postReportNonNil ||
 		r.priorNilCheck != other.priorNilCheck ||
@@ -534,6 +537,8 @@ type flowState struct {
 	pathPolicy            pathPolicyMap
 	errLinks              map[types.Object]bitSet
 	errNotNilLinks        map[types.Object]bitSet
+	defaultErrLinks       map[types.Object]bitSet
+	defaultErrNotNilLinks map[types.Object]bitSet
 	okLinks               map[types.Object]bitSet
 	falseOkLinks          map[types.Object]bitSet
 	defaultOkLinks        map[types.Object]bitSet
@@ -854,6 +859,8 @@ func (s flowState) clone() flowState {
 		pathPolicy:            clonePathPolicyMap(s.pathPolicy),
 		errLinks:              cloneLinkMap(s.errLinks),
 		errNotNilLinks:        cloneLinkMap(s.errNotNilLinks),
+		defaultErrLinks:       cloneLinkMap(s.defaultErrLinks),
+		defaultErrNotNilLinks: cloneLinkMap(s.defaultErrNotNilLinks),
 		okLinks:               cloneLinkMap(s.okLinks),
 		falseOkLinks:          cloneLinkMap(s.falseOkLinks),
 		defaultOkLinks:        cloneLinkMap(s.defaultOkLinks),
@@ -899,6 +906,8 @@ func (s flowState) equal(other flowState) bool {
 		pathPolicyMapsEqual(s.pathPolicy, other.pathPolicy) &&
 		linkMapsEqual(s.errLinks, other.errLinks) &&
 		linkMapsEqual(s.errNotNilLinks, other.errNotNilLinks) &&
+		linkMapsEqual(s.defaultErrLinks, other.defaultErrLinks) &&
+		linkMapsEqual(s.defaultErrNotNilLinks, other.defaultErrNotNilLinks) &&
 		linkMapsEqual(s.okLinks, other.okLinks) &&
 		linkMapsEqual(s.falseOkLinks, other.falseOkLinks) &&
 		linkMapsEqual(s.defaultOkLinks, other.defaultOkLinks) &&
@@ -1347,7 +1356,7 @@ func (f *funcFlow) promoteErrLink(s *flowState, obj types.Object) {
 }
 
 func promoteErrLinkWithFlow(f *funcFlow, s *flowState, obj types.Object) {
-	if s == nil || !s.reachable || s.errLinks == nil {
+	if s == nil || !s.reachable {
 		return
 	}
 	if bs, ok := s.errLinks[obj]; ok {
@@ -1357,6 +1366,13 @@ func promoteErrLinkWithFlow(f *funcFlow, s *flowState, obj types.Object) {
 			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
+	if bs, ok := s.defaultErrLinks[obj]; ok {
+		targets := bs.clone()
+		targets.andNot(s.knownNil)
+		targets.forEach(func(pid pathID) {
+			propagateDefaultOnlyTrustedWithFlow(f, s, pid)
+		})
+	}
 }
 
 func (s *flowState) promoteErrLink(obj types.Object) {
@@ -1364,7 +1380,7 @@ func (s *flowState) promoteErrLink(obj types.Object) {
 }
 
 func (f *funcFlow) promoteErrNotNilLink(s *flowState, obj types.Object) {
-	if s == nil || !s.reachable || s.errNotNilLinks == nil {
+	if s == nil || !s.reachable {
 		return
 	}
 	if bs, ok := s.errNotNilLinks[obj]; ok {
@@ -1372,6 +1388,13 @@ func (f *funcFlow) promoteErrNotNilLink(s *flowState, obj types.Object) {
 		targets.andNot(s.knownNil)
 		targets.forEach(func(pid pathID) {
 			propagatePolicyTrustedWithFlow(f, s, pid)
+		})
+	}
+	if bs, ok := s.defaultErrNotNilLinks[obj]; ok {
+		targets := bs.clone()
+		targets.andNot(s.knownNil)
+		targets.forEach(func(pid pathID) {
+			propagateDefaultOnlyTrustedWithFlow(f, s, pid)
 		})
 	}
 }
@@ -1482,6 +1505,24 @@ func (s *flowState) addErrNotNilLink(errObj types.Object, pid pathID) {
 	bs := s.errNotNilLinks[errObj]
 	bs.set(pid)
 	s.errNotNilLinks[errObj] = bs
+}
+
+func (s *flowState) addDefaultErrLink(errObj types.Object, pid pathID) {
+	if s.defaultErrLinks == nil {
+		s.defaultErrLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.defaultErrLinks[errObj]
+	bs.set(pid)
+	s.defaultErrLinks[errObj] = bs
+}
+
+func (s *flowState) addDefaultErrNotNilLink(errObj types.Object, pid pathID) {
+	if s.defaultErrNotNilLinks == nil {
+		s.defaultErrNotNilLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.defaultErrNotNilLinks[errObj]
+	bs.set(pid)
+	s.defaultErrNotNilLinks[errObj] = bs
 }
 
 func (s *flowState) addOkLink(okObj types.Object, pid pathID) {
@@ -1605,7 +1646,11 @@ func (s *flowState) applyErrorsAsRestore(r errorsAsRestore, hardOnly bool) {
 		s.postReportNonNil.clear(r.target)
 		s.knownNil.set(r.target)
 	} else if !hardOnly && r.policyTrusted {
-		s.setPolicyTrustedNonNil(r.target)
+		if r.defaultOnlyTrusted {
+			s.setDefaultOnlyTrustedNonNil(r.target)
+		} else {
+			s.setPolicyTrustedNonNil(r.target)
+		}
 	}
 	if !hardOnly {
 		if r.postReportNonNil {
@@ -1633,7 +1678,11 @@ func (s *flowState) applyErrorsAsRestore(r errorsAsRestore, hardOnly bool) {
 			s.postReportNonNil.clear(pid)
 			s.knownNil.set(pid)
 		} else if !hardOnly && sr.policyTrusted {
-			s.setPolicyTrustedNonNil(pid)
+			if sr.defaultOnlyTrusted {
+				s.setDefaultOnlyTrustedNonNil(pid)
+			} else {
+				s.setPolicyTrustedNonNil(pid)
+			}
 		}
 		if !hardOnly {
 			if sr.postReportNonNil {
@@ -1885,6 +1934,8 @@ func meetFlowState(a, b flowState) flowState {
 		pathPolicy:            meetPathPolicyMaps(a.pathPolicy, b.pathPolicy, a.nonNil, b.nonNil, a.knownNil, b.knownNil),
 		errLinks:              meetLinkMaps(a.errLinks, b.errLinks, aProven, bProven, nil, nil),
 		errNotNilLinks:        meetLinkMaps(a.errNotNilLinks, b.errNotNilLinks, aProven, bProven, nil, nil),
+		defaultErrLinks:       meetLinkMaps(a.defaultErrLinks, b.defaultErrLinks, aProven, bProven, nil, nil),
+		defaultErrNotNilLinks: meetLinkMaps(a.defaultErrNotNilLinks, b.defaultErrNotNilLinks, aProven, bProven, nil, nil),
 		okLinks:               meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
 		falseOkLinks:          meetLinkMaps(a.falseOkLinks, b.falseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
 		defaultOkLinks:        meetLinkMaps(a.defaultOkLinks, b.defaultOkLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
@@ -2387,6 +2438,7 @@ func clampErrorsAsRestores(dst *map[types.Object]errorsAsRestore, frozen map[typ
 			merged.priorNilCheck = sr.priorNilCheck
 			if !merged.hardProvenNonNil && !merged.knownNil {
 				merged.policyTrusted = sr.policyTrusted
+				merged.defaultOnlyTrusted = sr.policyTrusted && sr.defaultOnlyTrusted
 			}
 			for pid, subSR := range sr.subPaths {
 				fSub := merged.subPaths[pid]
@@ -2397,6 +2449,7 @@ func clampErrorsAsRestores(dst *map[types.Object]errorsAsRestore, frozen map[typ
 				fSub.hasSavedPolicy = subSR.hasSavedPolicy
 				if !fSub.hardProvenNonNil && !fSub.knownNil {
 					fSub.policyTrusted = subSR.policyTrusted || subSR.hardProvenNonNil
+					fSub.defaultOnlyTrusted = subSR.policyTrusted && subSR.defaultOnlyTrusted && !subSR.hardProvenNonNil
 				}
 				if !fSub.isEmpty() {
 					if merged.subPaths == nil {
@@ -2463,6 +2516,7 @@ func meetErrorsAsRestores(a, b map[types.Object]errorsAsRestore) map[types.Objec
 		aNN := rA.hardProvenNonNil || rA.policyTrusted
 		bNN := rB.hardProvenNonNil || rB.policyTrusted
 		pt := aNN && bNN && !hard
+		dot := pt && (rA.defaultOnlyTrusted || rB.defaultOnlyTrusted)
 		kn := rA.knownNil && rB.knownNil
 		pr := rA.postReportNonNil && rB.postReportNonNil
 		prior := rA.priorNilCheck || rB.priorNilCheck
@@ -2476,9 +2530,11 @@ func meetErrorsAsRestores(a, b map[types.Object]errorsAsRestore) map[types.Objec
 			sANN := sA.hardProvenNonNil || sA.policyTrusted
 			sBNN := sB.hardProvenNonNil || sB.policyTrusted
 			sPT := sANN && sBNN && !sHard
+			sDOT := sPT && (sA.defaultOnlyTrusted || sB.defaultOnlyTrusted)
 			sm := errorsAsSubRestore{
 				hardProvenNonNil:      sHard,
 				policyTrusted:         sPT,
+				defaultOnlyTrusted:    sDOT,
 				knownNil:              sA.knownNil && sB.knownNil,
 				postReportNonNil:      sA.postReportNonNil && sB.postReportNonNil,
 				priorNilCheck:         sA.priorNilCheck || sB.priorNilCheck,
@@ -2500,15 +2556,16 @@ func meetErrorsAsRestores(a, b map[types.Object]errorsAsRestore) map[types.Objec
 			}
 		}
 		m := errorsAsRestore{
-			target:           rA.target,
-			onTrue:           rA.onTrue,
-			hardProvenNonNil: hard,
-			policyTrusted:    pt,
-			knownNil:         kn,
-			postReportNonNil: pr,
-			priorNilCheck:    prior,
-			subPaths:         subOut,
-			savedAliases:     meetAliasMaps(rA.savedAliases, rB.savedAliases),
+			target:             rA.target,
+			onTrue:             rA.onTrue,
+			hardProvenNonNil:   hard,
+			policyTrusted:      pt,
+			defaultOnlyTrusted: dot,
+			knownNil:           kn,
+			postReportNonNil:   pr,
+			priorNilCheck:      prior,
+			subPaths:           subOut,
+			savedAliases:       meetAliasMaps(rA.savedAliases, rB.savedAliases),
 		}
 		if m.isEmpty() {
 			continue
@@ -2626,10 +2683,12 @@ func clearPolicyTrustedInErrorsAsRestores(m *map[types.Object]errorsAsRestore, p
 		changed := false
 		if r.target == pid && r.policyTrusted {
 			r.policyTrusted = false
+			r.defaultOnlyTrusted = false
 			changed = true
 		}
 		if sr, ok := r.subPaths[pid]; ok && sr.policyTrusted {
 			sr.policyTrusted = false
+			sr.defaultOnlyTrusted = false
 			changed = true
 			if sr.isEmpty() {
 				delete(r.subPaths, pid)

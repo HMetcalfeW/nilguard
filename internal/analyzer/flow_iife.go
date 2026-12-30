@@ -61,6 +61,9 @@ func (f *funcFlow) getIIFEEntry(lit *ast.FuncLit) *iifeCacheEntry {
 	for _, obj := range f.addrTakenObjs {
 		sub.recordAddrTakenObj(obj)
 	}
+	for obj := range f.addrTakenAnySet {
+		sub.recordAddrTakenAnyObj(obj)
+	}
 	for obj := range f.closureWrittenSet {
 		sub.recordClosureWrittenObj(obj)
 	}
@@ -1827,7 +1830,8 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 		if !hardOnly {
 			if id := baseIdentOf(arg); id != nil && id.Name != "_" {
 				if argObj := f.info.ObjectOf(id); argObj != nil && !paramSet[argObj] &&
-					(!outerState.errLinks[argObj].isEmpty() || !outerState.errNotNilLinks[argObj].isEmpty()) {
+					(!outerState.errLinks[argObj].isEmpty() || !outerState.errNotNilLinks[argObj].isEmpty() ||
+						!outerState.defaultErrLinks[argObj].isEmpty() || !outerState.defaultErrNotNilLinks[argObj].isEmpty()) {
 					if errCompanionParams == nil {
 						errCompanionParams = make(map[types.Object][]types.Object)
 					}
@@ -1915,6 +1919,8 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 		}
 		forwardErrLinks(outerState.errLinks, &subEntry.errLinks)
 		forwardErrLinks(outerState.errNotNilLinks, &subEntry.errNotNilLinks)
+		forwardErrLinks(outerState.defaultErrLinks, &subEntry.defaultErrLinks)
+		forwardErrLinks(outerState.defaultErrNotNilLinks, &subEntry.defaultErrNotNilLinks)
 	}
 	for keyObj, targets := range boolCompanionParams {
 		if _, ok := outerState.infeasibleTrueBools[keyObj]; ok {
@@ -1968,6 +1974,8 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		pathPolicy:            remapPathPolicyMap(outer.pathPolicy, f.paths, sub.paths, nil, true),
 		errLinks:              remapLinkMap(outer.errLinks, f.paths, sub.paths, nil, true),
 		errNotNilLinks:        remapLinkMap(outer.errNotNilLinks, f.paths, sub.paths, nil, true),
+		defaultErrLinks:       remapLinkMap(outer.defaultErrLinks, f.paths, sub.paths, nil, true),
+		defaultErrNotNilLinks: remapLinkMap(outer.defaultErrNotNilLinks, f.paths, sub.paths, nil, true),
 		okLinks:               remapLinkMap(outer.okLinks, f.paths, sub.paths, nil, true),
 		falseOkLinks:          remapLinkMap(outer.falseOkLinks, f.paths, sub.paths, nil, true),
 		defaultOkLinks:        remapLinkMap(outer.defaultOkLinks, f.paths, sub.paths, nil, true),
@@ -2005,6 +2013,8 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 		pathPolicy:            remapPathPolicyMap(exit.pathPolicy, sub.paths, f.paths, localDefs, false),
 		errLinks:              remapLinkMap(exit.errLinks, sub.paths, f.paths, localDefs, false),
 		errNotNilLinks:        remapLinkMap(exit.errNotNilLinks, sub.paths, f.paths, localDefs, false),
+		defaultErrLinks:       remapLinkMap(exit.defaultErrLinks, sub.paths, f.paths, localDefs, false),
+		defaultErrNotNilLinks: remapLinkMap(exit.defaultErrNotNilLinks, sub.paths, f.paths, localDefs, false),
 		okLinks:               remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false),
 		falseOkLinks:          remapLinkMap(exit.falseOkLinks, sub.paths, f.paths, localDefs, false),
 		defaultOkLinks:        remapLinkMap(exit.defaultOkLinks, sub.paths, f.paths, localDefs, false),

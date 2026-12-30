@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 )
 
 func compareHolderKey(a, b holderKey) int {
@@ -378,10 +379,309 @@ func (f *funcFlow) killIndirectWrite(lhs, rhs ast.Expr, state *flowState, ec *ev
 	f.killIndirectWriteWithAddrState(lhs, rhs, *state, nil, state, ec, killed)
 }
 
-func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState flowState, rhsMutated map[types.Object]bool, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
-	if len(f.addrTakenObjs) == 0 {
+func (f *funcFlow) typeHasAddrTakenOverlap(t, elemType types.Type, ancestorAddrTaken bool, seen map[*types.Struct]bool) bool {
+	if t == nil || elemType == nil {
+		return false
+	}
+	if ancestorAddrTaken && sameUnderlyingType(t, elemType) {
+		return true
+	}
+	u := types.Unalias(t).Underlying()
+	switch x := u.(type) {
+	case *types.Array:
+		return f.typeHasAddrTakenOverlap(x.Elem(), elemType, ancestorAddrTaken, seen)
+	case *types.Struct:
+		if seen[x] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[x] = true
+		for i := range x.NumFields() {
+			fld := x.Field(i)
+			fldAddr := ancestorAddrTaken || (f.cMeta != nil && f.cMeta.addrTakenFields[fld])
+			if f.typeHasAddrTakenOverlap(fld.Type(), elemType, fldAddr, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pathIndexKeyMayAliasIndirectWrite reports whether an indirect pointer write
+// `*p = ...` of element type elemType may mutate an index/map-key variable or
+// value subfield referenced by op (e.g. `pk := &k.ID; *pk = 1` or `pk := &k; *pk = K{...}`
+// invalidating `m[k]`, or `pi := &i; *pi = 1` invalidating `m[i]`/`xs[i]`).
+func (f *funcFlow) pathIndexKeyMayAliasIndirectWrite(op canonPath, elemType types.Type) bool {
+	if elemType == nil || op.root == nil {
+		return false
+	}
+	for _, seg := range op.segs {
+		if seg.indexVar == nil {
+			continue
+		}
+		rootAddrTaken := isPackageGlobalVar(seg.indexVar) || f.addrTakenSet[seg.indexVar] || f.addrTakenAnySet[seg.indexVar]
+		rootElemAddr := f.cMeta != nil && (f.cMeta.elemAddrTakenRoot[seg.indexVar] || f.cMeta.elementAliased[seg.indexVar])
+		switch seg.kind {
+		case pathSegVarIdx:
+			if !rootAddrTaken && !rootElemAddr {
+				continue
+			}
+			if f.typeHasAddrTakenOverlap(seg.indexVar.Type(), elemType, true, nil) {
+				return true
+			}
+		case pathSegSelKey:
+			hasPtrHop := isPointerType(seg.indexVar.Type())
+			addrTaken := rootAddrTaken
+			if addrTaken && sameUnderlyingType(seg.indexVar.Type(), elemType) {
+				return true
+			}
+			for i, sf := range seg.indexFields {
+				if sf == nil {
+					continue
+				}
+				if (hasPtrHop || rootAddrTaken || rootElemAddr) && f.cMeta != nil && f.cMeta.addrTakenFields[sf] {
+					addrTaken = true
+				}
+				isLast := i == len(seg.indexFields)-1
+				if isLast {
+					if (hasPtrHop || addrTaken || rootElemAddr) && f.typeHasAddrTakenOverlap(sf.Type(), elemType, true, nil) {
+						return true
+					}
+				} else if (hasPtrHop || addrTaken) && sameUnderlyingType(sf.Type(), elemType) {
+					return true
+				}
+				if isPtrOrMapType(sf.Type()) || isSliceType(sf.Type()) {
+					hasPtrHop = true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) killIndirectIndexKeyWrite(elemType types.Type, state *flowState, ec *evalCtx) {
+	if elemType == nil || state == nil || !state.reachable {
 		return
 	}
+	if f.paths != nil && len(f.paths.byIndexVar) > 0 {
+		var affected bitSet
+		for _, pids := range f.paths.byIndexVar {
+			for _, pid := range pids {
+				if !affected.has(pid) && f.pathIndexKeyMayAliasIndirectWrite(f.paths.pathOf(pid), elemType) {
+					affected.set(pid)
+				}
+			}
+		}
+		if !affected.isEmpty() {
+			f.mayAliasInvalidatePathsFull(state, affected, ec)
+		}
+	}
+	if f.containers != nil && (len(state.containers) > 0 || len(state.sliceAliases) > 0) {
+		for cidIdx, cp := range f.containers.paths {
+			if f.pathIndexKeyMayAliasIndirectWrite(cp, elemType) {
+				f.clearContainerAllElems(state, pathID(cidIdx))
+			}
+		}
+	}
+}
+
+func structHasField(st *types.Struct, fld *types.Var) bool {
+	if st == nil || fld == nil {
+		return false
+	}
+	for i := range st.NumFields() {
+		if st.Field(i) == fld {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) pathMayAliasIndirectFieldWrite(cand canonPath, elemType types.Type) bool {
+	if f == nil || f.cMeta == nil || len(f.cMeta.addrTakenFields) == 0 || elemType == nil || cand.root == nil {
+		return false
+	}
+	for i, seg := range cand.segs {
+		if seg.kind != pathSegField || seg.field == nil {
+			continue
+		}
+		if !f.cMeta.addrTakenFields[seg.field] || !sameUnderlyingType(seg.field.Type(), elemType) {
+			continue
+		}
+		if i == 0 && f.isUnescapedFreshLocalPtr(cand.root) {
+			continue
+		}
+		if isPackageGlobalVar(cand.root) || cand.hasPointerHopBeforeSeg(i) || f.addrTakenSet[cand.root] || f.addrTakenAnySet[cand.root] {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) pathMayAliasIndirectStructWrite(cand canonPath, elemType types.Type) bool {
+	if f == nil || elemType == nil || cand.root == nil {
+		return false
+	}
+	stType, isStruct := types.Unalias(elemType).Underlying().(*types.Struct)
+	if !isStruct {
+		return false
+	}
+	for i, seg := range cand.segs {
+		if seg.kind != pathSegField || seg.field == nil || !structHasField(stType, seg.field) {
+			continue
+		}
+		if i == 0 && f.isUnescapedFreshLocalPtr(cand.root) {
+			continue
+		}
+		if isPackageGlobalVar(cand.root) || cand.hasPointerHopBeforeSeg(i) || f.addrTakenSet[cand.root] || f.addrTakenAnySet[cand.root] {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) containerHasElemAddrTaken(cp canonPath) bool {
+	if f == nil || f.cMeta == nil || len(f.cMeta.elemAddrTakenRoot) == 0 || cp.root == nil {
+		return false
+	}
+	if f.cMeta.elemAddrTakenRoot[cp.root] {
+		return true
+	}
+	if f.containers != nil {
+		if cid, okC := f.containers.lookup(cp); okC {
+			for otherIdx, otherP := range f.containers.paths {
+				if otherCID := pathID(otherIdx); otherCID != cid && f.cMeta.elemAddrTakenRoot[otherP.root] && f.derivedBacking(cid, otherCID) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) pathMayAliasIndirectElemWrite(cand canonPath, elemType types.Type) bool {
+	if f == nil || f.cMeta == nil || len(f.cMeta.elemAddrTakenRoot) == 0 || elemType == nil || cand.root == nil {
+		return false
+	}
+	for k := 1; k <= len(cand.segs); k++ {
+		if cand.segs[k-1].kind == pathSegField || cand.segs[k-1].isMapIndex {
+			continue
+		}
+		parent := cand.prefixAt(k - 1)
+		if containerFamily(parent.typ) == 1 && sameUnderlyingType(containerElemType(parent.typ), elemType) && f.containerHasElemAddrTaken(parent) {
+			return true
+		}
+	}
+	return false
+}
+
+// killIndirectFieldAndElemWrites invalidates tracked paths and containers whose
+// field, enclosing struct, or slice/array element may be overwritten by an
+// indirect pointer write `*p = ...` of type elemType (e.g. `p := &a.Items; *p = []*T{nil}`).
+func (f *funcFlow) killIndirectFieldAndElemWrites(elemType types.Type, guaranteedNonNil, includeWholeStruct bool, state *flowState, ec *evalCtx) {
+	if elemType == nil || state == nil || !state.reachable {
+		return
+	}
+	hardOnly := ec != nil && ec.hardOnly
+	hasFieldMatch := f.cMeta != nil && len(f.cMeta.addrTakenFields) > 0
+	var stType *types.Struct
+	if includeWholeStruct {
+		stType, _ = types.Unalias(elemType).Underlying().(*types.Struct)
+	}
+	hasElemMatch := f.cMeta != nil && len(f.cMeta.elemAddrTakenRoot) > 0
+	if !hasFieldMatch && stType == nil && !hasElemMatch {
+		return
+	}
+	if f.paths != nil {
+		var direct, full bitSet
+		for i := range f.paths.len() {
+			pid := pathID(i)
+			cand := f.paths.pathOf(pid)
+			if cand.root == nil {
+				continue
+			}
+			matchedDirect := false
+			matchedFull := false
+			if hasFieldMatch {
+				for segIdx, seg := range cand.segs {
+					if seg.kind != pathSegField || seg.field == nil {
+						continue
+					}
+					if !f.cMeta.addrTakenFields[seg.field] || !sameUnderlyingType(seg.field.Type(), elemType) {
+						continue
+					}
+					if segIdx == 0 && f.isUnescapedFreshLocalPtr(cand.root) {
+						continue
+					}
+					if isPackageGlobalVar(cand.root) || cand.hasPointerHopBeforeSeg(segIdx) || f.addrTakenSet[cand.root] || f.addrTakenAnySet[cand.root] {
+						if segIdx == len(cand.segs)-1 {
+							matchedDirect = true
+						} else {
+							matchedFull = true
+						}
+					}
+				}
+			}
+			if !matchedFull && stType != nil && f.pathMayAliasIndirectStructWrite(cand, elemType) {
+				matchedFull = true
+			}
+			if !matchedFull && hasElemMatch && f.pathMayAliasIndirectElemWrite(cand, elemType) {
+				if !cand.isBare() && cand.isSliceOrArrayIndex() && sameUnderlyingType(cand.typ, elemType) {
+					matchedDirect = true
+				} else {
+					matchedFull = true
+				}
+			}
+			if matchedFull {
+				full.set(pid)
+			} else if matchedDirect {
+				if guaranteedNonNil {
+					direct.set(pid)
+				} else {
+					full.set(pid)
+				}
+			}
+		}
+		if !direct.isEmpty() {
+			if !hardOnly {
+				state.demoteEscapedProven(direct, false)
+			} else {
+				state.nonNil.andNot(direct)
+				state.policyTrusted.andNot(direct)
+			}
+			direct.forEach(func(pid pathID) {
+				state.clearKnownNilOnPossibleNonNilWrite(pid)
+				state.removeAliases(singleBit(pid))
+			})
+		}
+		if !full.isEmpty() {
+			f.mayAliasInvalidatePathsFull(state, full, ec)
+		}
+	}
+	if f.containers != nil && (len(state.containers) > 0 || len(state.sliceAliases) > 0) {
+		for cidIdx, cp := range f.containers.paths {
+			if cp.root == nil {
+				continue
+			}
+			if (hasFieldMatch && f.pathMayAliasIndirectFieldWrite(cp, elemType)) ||
+				(stType != nil && f.pathMayAliasIndirectStructWrite(cp, elemType)) {
+				f.clearContainerAllElems(state, pathID(cidIdx))
+				continue
+			}
+			if hasElemMatch && containerFamily(cp.typ) == 1 && sameUnderlyingType(containerElemType(cp.typ), elemType) && f.containerHasElemAddrTaken(cp) {
+				if guaranteedNonNil {
+					f.demoteContainer(state, pathID(cidIdx), hardOnly, true)
+				} else {
+					f.clearContainerAllElems(state, pathID(cidIdx))
+				}
+			}
+		}
+	}
+}
+
+func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState flowState, rhsMutated map[types.Object]bool, state *flowState, ec *evalCtx, killed map[types.Object]bool) {
 	star, ok := unwrapParen(lhs).(*ast.StarExpr)
 	if !ok {
 		return
@@ -390,8 +690,13 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 	if elemType == nil {
 		return
 	}
-	hardOnly := ec != nil && ec.hardOnly
 	rhsHardNonNil := rhs != nil && f.isGuaranteedNonNilExpr(rhs)
+	f.killIndirectIndexKeyWrite(elemType, state, ec)
+	f.killIndirectFieldAndElemWrites(elemType, rhsHardNonNil, false, state, ec)
+	if len(f.addrTakenObjs) == 0 {
+		return
+	}
+	hardOnly := ec != nil && ec.hardOnly
 	rhsSoftNonNil := false
 	if !rhsHardNonNil && rhs != nil && addrState.reachable {
 		if srcID := unwrapPtrIdentForCopy(f.info, rhs); srcID != nil {
@@ -455,6 +760,7 @@ func (f *funcFlow) killIndirectWriteWithAddrState(lhs, rhs ast.Expr, addrState f
 				}
 			}
 			delete(state.errLinks, obj)
+			delete(state.defaultErrLinks, obj)
 			return
 		}
 		f.killVar(state, obj, ec)
@@ -717,8 +1023,7 @@ func (f *funcFlow) killCallAddrEffects(call *ast.CallExpr, state *flowState, ec 
 					cf.knownZeroInit = false
 					pol := f.effectiveContainerPolicy(cid, *state).Clone()
 					ApplyOpaqueTargetTriggerC(&pol, ContainerImprecisionMutatingCall, call.Pos(), f.lineOf(call.Pos()), cp.display)
-					cf.policy = pol
-					cf.hasPolicy = true
+					cf.setPolicy(pol)
 					state.setContainerFact(cid, cf)
 				}
 			}
@@ -982,6 +1287,7 @@ func (f *funcFlow) demoteErrorsAsSet(bs bitSet, state *flowState, ec *evalCtx, r
 			f.demoteErrorsAsTarget(state, pid, ec)
 		}
 		delete(state.errLinks, obj)
+		delete(state.defaultErrLinks, obj)
 	})
 }
 
@@ -1020,6 +1326,7 @@ func (f *funcFlow) clearKnownNilSet(bs bitSet, state *flowState, ec *evalCtx, re
 			}
 		}
 		delete(state.errLinks, obj)
+		delete(state.defaultErrLinks, obj)
 	})
 }
 
@@ -1102,8 +1409,7 @@ func (f *funcFlow) killMutatedSet(mut bitSet, state *flowState, ec *evalCtx, rec
 					cf.knownZeroInit = false
 					pol := f.effectiveContainerPolicy(cid, *state).Clone()
 					ApplyOpaqueTargetTriggerC(&pol, ContainerImprecisionMutatingCall, fallbackPos, f.lineOf(fallbackPos), cp.display)
-					cf.policy = pol
-					cf.hasPolicy = true
+					cf.setPolicy(pol)
 					state.setContainerFact(cid, cf)
 				}
 			}
@@ -1160,18 +1466,173 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 		f.clearMayAliasInvalidatedPaths(state, desc, ec)
 	}
 
+	// 0. `*indirect:<type>` sentinel from an indirect `*p = ...` write inside a closure.
+	if last.kind == pathSegConstIdx && strings.HasPrefix(last.indexKey, "*indirect:") {
+		f.killIndirectIndexKeyWrite(p.typ, state, ec)
+		f.killIndirectFieldAndElemWrites(p.typ, guaranteedNonNil, true, state, ec)
+		return
+	}
+
+	// 0b. Synthetic pointer-based struct-field write (`<unknownAddr>.<fld>`)
+	// through a closure-local alias or closure parameter (`c := a; c.Items = ...`,
+	// `p := &k; p.ID++`, `func(c *T) { c.Items = ... }`).
+	if p.root == unknownAddrVar && last.kind == pathSegField && last.field != nil {
+		fld := last.field
+		var fieldAliases bitSet
+		f.paths.pathsWithField(fld).forEach(func(pid pathID) {
+			cand := f.paths.pathOf(pid)
+			if cand.root == nil {
+				return
+			}
+			if f.pathIndexKeyMayAliasFieldWrite(cand, fld, p, false, false) {
+				fieldAliases.set(pid)
+				return
+			}
+			if !f.fieldWriteMayAliasTarget(p, fld, cand) {
+				return
+			}
+			if guaranteedNonNil && !isErrorsAs && cand.lastField() == fld {
+				weakUpdatePaths(singleBit(pid), true, false, false, "")
+			} else {
+				fieldAliases.set(pid)
+			}
+		})
+		weakUpdatePaths(fieldAliases, false, false, false, "")
+		if len(state.containers) > 0 || len(state.sliceAliases) > 0 {
+			for cidIdx, cp := range f.containers.paths {
+				if cp.root == nil {
+					continue
+				}
+				if f.pathIndexKeyMayAliasFieldWrite(cp, fld, p, false, false) ||
+					f.fieldWriteMayAliasTarget(p, fld, cp) {
+					cid := pathID(cidIdx)
+					f.clearContainerAllElems(state, cid)
+					f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, false, isLitNil, writePos, ec)
+				}
+			}
+		}
+		return
+	}
+
+	// 0c. Synthetic container element write / delete / clear / copy through a
+	// closure-local/param slice/map alias or dereferenced container pointer
+	// (`s := k.A[:]; s[0]++`, `(*p)[0] = nil`, `s := xs; s[0] = nil`).
+	if p.root == unknownAddrVar && last.kind == pathSegConstIdx &&
+		(strings.HasPrefix(last.indexKey, "*elem:") || strings.HasPrefix(last.indexKey, "*elem-del:")) {
+		delOnly := strings.HasPrefix(last.indexKey, "*elem-del:")
+		contType := p.typ
+		if f.containers != nil {
+			for cidIdx, cp := range f.containers.paths {
+				if !f.derefContainerMayAlias(contType, cp) {
+					continue
+				}
+				cid := pathID(cidIdx)
+				if cp.isMap {
+					if !delOnly {
+						fact := f.getContainerFact(*state, cid).clone()
+						preAll := fact.allElemsHard || fact.allElemsSoft
+						fact.allElemsHard = false
+						fact.allElemsKnownNil = false
+						if guaranteedNonNil && !hardOnly {
+							fact.allElemsSoft = preAll
+						} else {
+							fact.allElemsSoft = false
+						}
+						fact.normalize()
+						state.setContainerFact(cid, fact)
+						f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, guaranteedNonNil, isLitNil, writePos, ec)
+					}
+					var direct, descendants bitSet
+					f.paths.pathsInContainer(cp).forEach(func(pid pathID) {
+						ep := f.paths.pathOf(pid)
+						if len(ep.segs) == len(cp.segs)+1 {
+							direct.set(pid)
+						} else {
+							descendants.set(pid)
+						}
+					})
+					if delOnly {
+						weakUpdatePaths(direct, false, true, true, cp.display)
+					} else {
+						weakUpdatePaths(direct, guaranteedNonNil, true, false, cp.display)
+					}
+					invalidateDescendantPaths(descendants, true, cp.display)
+					f.invalidateNestedContainersInScope(state, cp, "", false, canonPath{})
+					continue
+				}
+				fact := f.getContainerFact(*state, cid).clone()
+				preAll := fact.allElemsHard || fact.allElemsSoft
+				fact.allElemsHard = false
+				fact.allElemsKnownNil = false
+				if guaranteedNonNil && !hardOnly {
+					fact.softInitConst.union(fact.initConst)
+					fact.allElemsSoft = preAll
+				} else {
+					fact.allElemsSoft = false
+					fact.softInitConst = bitSet{}
+				}
+				fact.initConst = bitSet{}
+				if isLitNil {
+					fact.knownZeroInit = true
+				}
+				fact.normalize()
+				state.setContainerFact(cid, fact)
+				f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, true, guaranteedNonNil, isLitNil, writePos, ec)
+				var direct, descendants bitSet
+				f.paths.pathsInContainer(cp).forEach(func(pid pathID) {
+					ep := f.paths.pathOf(pid)
+					if len(ep.segs) == len(cp.segs)+1 {
+						direct.set(pid)
+					} else {
+						descendants.set(pid)
+					}
+				})
+				weakUpdatePaths(direct, guaranteedNonNil, true, false, cp.display)
+				invalidateDescendantPaths(descendants, true, cp.display)
+				f.invalidateNestedContainersInScope(state, cp, "", false, canonPath{})
+				f.invalidateIndexKeysForArrayContainer(state, cp, ec)
+			}
+		}
+		return
+	}
+
 	// 1. `*deref` sentinel (`*s.ptr = ...`, `s.ptr.Reset()`, `load(s.ptr)`).
 	if last.kind == pathSegConstIdx && last.indexKey == "*deref" {
 		baseP := p.prefixAt(len(p.segs) - 1)
-		subs := f.paths.strictSubPaths(baseP)
-		f.onClosureWritePathsPolicy(state, subs, false, false, false, false, "", writePos, ec)
-		f.killPaths(state, subs, ec)
-		for cidIdx, cp := range f.containers.paths {
-			if cp.hasStrictPrefix(baseP) {
-				cid := pathID(cidIdx)
-				f.clearContainerAllElems(state, cid)
-				f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, false, false, writePos, ec)
+		killDerefBase := func(bp canonPath) {
+			subs := f.paths.strictSubPaths(bp)
+			f.onClosureWritePathsPolicy(state, subs, false, false, false, false, "", writePos, ec)
+			f.killPaths(state, subs, ec)
+			var keyDeps bitSet
+			for _, pid := range f.paths.byIndexVar[bp.root] {
+				if f.paths.pathOf(pid).usesStrictIndexKeyPrefix(bp) {
+					keyDeps.set(pid)
+				}
 			}
+			if !keyDeps.isEmpty() {
+				f.onClosureWritePathsPolicy(state, keyDeps, false, false, false, false, "", writePos, ec)
+				f.mayAliasInvalidatePathsFull(state, keyDeps, ec)
+			}
+			for cidIdx, cp := range f.containers.paths {
+				if cp.hasStrictPrefix(bp) || cp.usesStrictIndexKeyPrefix(bp) {
+					cid := pathID(cidIdx)
+					f.clearContainerAllElems(state, cid)
+					f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, false, false, writePos, ec)
+				}
+			}
+		}
+		killDerefBase(baseP)
+		if basePID, okB := f.paths.lookupPath(baseP); okB && len(state.aliases) > 0 {
+			var aliasBases []canonPath
+			state.forEachAlias(basePID, func(otherPID pathID, _ linkDemoteMask) {
+				aliasBases = append(aliasBases, f.paths.pathOf(otherPID))
+			})
+			for _, ab := range aliasBases {
+				killDerefBase(ab)
+			}
+		}
+		if isPointerType(baseP.typ) {
+			f.killIndirectIndexKeyWrite(derefType(baseP.typ), state, ec)
 		}
 		return
 	}
@@ -1310,6 +1771,7 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 				invalidateDescendantPaths(exactDesc, false, cp.display)
 				invalidateDescendantPaths(broadDesc, true, cp.display)
 				f.invalidateNestedContainersInScope(state, cp, constKey, exactConst && constKey != "", canonPath{})
+				f.invalidateIndexKeysForArrayContainer(state, cp, ec)
 			}
 
 			cid, hasCID := f.containers.lookup(contP)
@@ -1448,19 +1910,27 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 	}
 
 	// 5. General compound struct-field path write (`s.conn = rhs`, `box.Ptr = rhs`, `boxes[*].Ptr = rhs`, `errors.As(err, &s.target)`).
-	var matching bitSet
+	var directMatching, keyMatching bitSet
 	for i := range f.paths.len() {
 		pid := pathID(i)
 		cand := f.paths.pathOf(pid)
 		if cand.root == nil {
 			continue
 		}
-		if pathMatchesWithWildcardPrefix(p, cand) || cand.usesIndexKeyPrefix(p) {
-			matching.set(pid)
+		if pathMatchesWithWildcardPrefix(p, cand) {
+			directMatching.set(pid)
+		} else if cand.usesIndexKeyPrefix(p) {
+			// Changing a map/slice key field (even to a guaranteed non-nil value
+			// like `k.P = new(int)` or via `errors.As`) changes the key itself
+			// and MUST always fully invalidate the indexed path.
+			keyMatching.set(pid)
 		}
 	}
+	if !keyMatching.isEmpty() {
+		f.mayAliasInvalidatePathsFull(state, keyMatching, ec)
+	}
 	if isErrorsAs {
-		matching.forEach(func(pid pathID) {
+		directMatching.forEach(func(pid pathID) {
 			cand := f.paths.pathOf(pid)
 			if len(cand.segs) == len(p.segs) {
 				f.demoteErrorsAsTarget(state, pid, ec)
@@ -1470,7 +1940,7 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 		})
 	} else {
 		var exactMatches, subMatches bitSet
-		matching.forEach(func(pid pathID) {
+		directMatching.forEach(func(pid pathID) {
 			cand := f.paths.pathOf(pid)
 			if len(cand.segs) == len(p.segs) {
 				exactMatches.set(pid)
@@ -1481,34 +1951,89 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 		weakUpdatePaths(exactMatches, guaranteedNonNil, false, false, "")
 		weakUpdatePaths(subMatches, false, false, false, "")
 	}
-	// Reset any containers nested under p (`s.items = ...`).
+	// Reset any containers nested under or keyed by p (`s.items = ...`, `k.P = ...`).
 	for cidIdx, cp := range f.containers.paths {
-		if pathMatchesWithWildcardPrefix(p, cp) {
+		if pathMatchesWithWildcardPrefix(p, cp) || cp.usesIndexKeyPrefix(p) {
 			cid := pathID(cidIdx)
 			f.clearContainerAllElems(state, cid)
 			f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, false, isLitNil, writePos, ec)
 		}
 	}
-	// Propagate across live pointer/slice prefix aliases and field-aliasing candidates.
+	// Propagate across live pointer/map/slice prefix aliases and field-aliasing candidates.
+	invalidateRebased := func(rebased canonPath) {
+		var exact, subs bitSet
+		f.paths.pathsDependingOnPrefix(rebased).forEach(func(pid pathID) {
+			if f.paths.pathOf(pid).equal(rebased) {
+				exact.set(pid)
+			} else {
+				subs.set(pid)
+			}
+		})
+		weakUpdatePaths(exact, guaranteedNonNil && !isErrorsAs, false, false, "")
+		weakUpdatePaths(subs, false, false, false, "")
+		for cidIdx, cp := range f.containers.paths {
+			if cp.hasPrefix(rebased) || cp.usesIndexKeyPrefix(rebased) {
+				cid := pathID(cidIdx)
+				f.clearContainerAllElems(state, cid)
+				f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, false, isLitNil, writePos, ec)
+			}
+		}
+	}
 	for _, pref := range p.strictTrackedPrefixes() {
 		if !pref.isPtr && !pref.isMap {
 			continue
 		}
 		if prefPID, ok := f.paths.lookupPath(pref); ok && len(state.aliases) > 0 {
 			startSeg := len(pref.segs)
+			var aliasBases []canonPath
 			state.forEachAlias(prefPID, func(aliasBasePID pathID, _ linkDemoteMask) {
-				aliasBase := f.paths.pathOf(aliasBasePID)
-				if rebased, okR := aliasBase.appendSuffix(p, startSeg); okR {
-					weakUpdatePaths(f.paths.pathsDependingOnPrefix(rebased), guaranteedNonNil && !isErrorsAs, false, false, "")
-				}
+				aliasBases = append(aliasBases, f.paths.pathOf(aliasBasePID))
 			})
+			for _, aliasBase := range aliasBases {
+				if rebased, okR := aliasBase.appendSuffix(p, startSeg); okR {
+					invalidateRebased(rebased)
+				}
+			}
+		}
+	}
+	if len(state.sliceAliases) > 0 {
+		for k := range len(p.segs) {
+			if p.segs[k].kind == pathSegField || p.segs[k].isMapIndex {
+				continue
+			}
+			pref := p.prefixAt(k)
+			if !isSliceType(pref.typ) {
+				continue
+			}
+			prefCID, okC := f.containers.lookup(pref)
+			if !okC {
+				continue
+			}
+			var aliasSlices []canonPath
+			forEachAliasInMap(state.sliceAliases, prefCID, func(otherCID pathID, _ linkDemoteMask) {
+				aliasSlices = append(aliasSlices, f.containers.pathOf(otherCID))
+			})
+			for _, aliasSlice := range aliasSlices {
+				if rebased, okR := aliasSlice.appendSuffix(p, k); okR {
+					invalidateRebased(rebased)
+				}
+			}
 		}
 	}
 	if fld := p.lastField(); fld != nil {
+		writtenNoPtrHop := !p.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(p.root)
+		writtenNonAliasingVal := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(p)
 		var fieldAliases bitSet
 		f.paths.pathsWithField(fld).forEach(func(pid pathID) {
 			cand := f.paths.pathOf(pid)
-			if cand.root == nil || matching.has(pid) || !f.fieldWriteMayAliasTarget(p, fld, cand) {
+			if cand.root == nil || directMatching.has(pid) || keyMatching.has(pid) {
+				return
+			}
+			if f.pathIndexKeyMayAliasFieldWrite(cand, fld, p, writtenNoPtrHop, writtenNonAliasingVal) {
+				fieldAliases.set(pid)
+				return
+			}
+			if !f.fieldWriteMayAliasTarget(p, fld, cand) {
 				return
 			}
 			if guaranteedNonNil && !isErrorsAs && cand.lastField() == fld {
@@ -1518,6 +2043,20 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 			}
 		})
 		weakUpdatePaths(fieldAliases, false, false, false, "")
+
+		if len(state.containers) > 0 || len(state.sliceAliases) > 0 {
+			for cidIdx, cp := range f.containers.paths {
+				if cp.root == nil || pathMatchesWithWildcardPrefix(p, cp) || cp.usesIndexKeyPrefix(p) {
+					continue
+				}
+				if f.pathIndexKeyMayAliasFieldWrite(cp, fld, p, writtenNoPtrHop, writtenNonAliasingVal) ||
+					f.fieldWriteMayAliasTarget(p, fld, cp) {
+					cid := pathID(cidIdx)
+					f.clearContainerAllElems(state, cid)
+					f.applyClosureContainerTriggerE(state, cid, cp.display, -1, false, false, false, isLitNil, writePos, ec)
+				}
+			}
+		}
 	}
 }
 
@@ -1882,8 +2421,9 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 		len(f.closureReturnAddrs) > 0 ||
 		len(f.closureReturnAddrRefs) > 0
 	if !hasParent && !hasLocal {
-		if len(f.recoverVars) > 0 || len(f.nonRecoverVars) > 0 || len(f.unsafeFuncVars) > 0 || len(f.mutatedOrAddrTakenObjs) > 0 {
+		if len(f.addrTakenAnySet) > 0 || len(f.recoverVars) > 0 || len(f.nonRecoverVars) > 0 || len(f.unsafeFuncVars) > 0 || len(f.mutatedOrAddrTakenObjs) > 0 {
 			return flowState{}, &enclosingKillSummary{
+				addrTakenAny:           cloneObjBoolMap(f.addrTakenAnySet),
 				recoverVars:            cloneObjBoolMap(f.recoverVars),
 				nonRecoverVars:         cloneObjBoolMap(f.nonRecoverVars),
 				unsafeFuncVars:         cloneObjBoolMap(f.unsafeFuncVars),
@@ -2046,6 +2586,7 @@ func (f *funcFlow) computeFlowInsensitiveHolders(body *ast.BlockStmt, parentKill
 		refKeys:                f.refKeys,
 		starKeys:               f.starKeys,
 		addrTakenObjs:          slices.Clone(f.addrTakenObjs),
+		addrTakenAny:           cloneObjBoolMap(f.addrTakenAnySet),
 		exactAddrLocals:        exactAddrLocals,
 		holderState:            st.holderState,
 		recoverVars:            cloneObjBoolMap(f.recoverVars),

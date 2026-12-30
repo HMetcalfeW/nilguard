@@ -580,7 +580,7 @@ func (f *funcFlow) buildAndFormatNonStableDiagnostic(
 
 	case elemContainerNilEv || elemContainerExported:
 		var slot SlotState
-		if contFact.hasPolicy {
+		if contFact.hasPolicy() {
 			slot = contFact.policy.EffectiveSlotState()
 		} else {
 			slot = makeSlotFromToken(OriginToken{
@@ -641,7 +641,7 @@ func (f *funcFlow) buildAndFormatNonStableDiagnostic(
 			if isCovered && !hasCheck {
 				t1Sub = Tier1DirectWrittenExprProven
 			}
-		} else if contFact.hasPolicy || contFact.branchMergeLine > 0 {
+		} else if contFact.hasPolicy() || contFact.branchMergeLine > 0 {
 			var tmpPS pathPolicyState
 			f.applyContainerImprecisionToPath(&tmpPS, contFact, contDisp, -1, false)
 			tier = tmpPS.tier

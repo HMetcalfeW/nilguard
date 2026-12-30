@@ -566,6 +566,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 	dstPath, srcPath canonPath,
 	in flowState,
 	lhsKilled, allEffects map[types.Object]bool,
+	ms multiAssignScope,
 	out *flowState,
 	ec *evalCtx,
 ) {
@@ -577,6 +578,16 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 	}
 	hardOnly := ec != nil && ec.hardOnly
 	allowAlias := !srcPath.usesAnyObj(lhsKilled)
+
+	subpathStaleFromOtherLHS := func(sp canonPath) bool {
+		if !ms.active() || sp.isValueSubpathFrom(len(srcPath.segs), srcPath.typ) {
+			return false
+		}
+		if f.targetPathClobberedByOtherLHS(ms.allLHS, ms.slot, sp, in, true) {
+			return true
+		}
+		return f.targetPathClobberedByOtherRHSAppend(ms, sp, in)
+	}
 
 	copyOne := func(dstPID, srcPID pathID) {
 		if dstPID == srcPID {
@@ -611,7 +622,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 	srcSubs := f.paths.strictSubPaths(srcPath)
 	srcSubs.forEach(func(srcPID pathID) {
 		sp := f.paths.pathOf(srcPID)
-		if sp.usesAnyObj(allEffects) {
+		if sp.usesAnyObj(allEffects) || subpathStaleFromOtherLHS(sp) {
 			return
 		}
 		dp, ok := dstPath.appendSuffix(sp, len(srcPath.segs))
@@ -631,7 +642,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 		dstSubs.forEach(func(dstPID pathID) {
 			dp := f.paths.pathOf(dstPID)
 			sp, ok := srcPath.appendSuffix(dp, len(dstPath.segs))
-			if !ok || sp.usesAnyObj(allEffects) || sp.usesAnyObj(lhsKilled) {
+			if !ok || sp.usesAnyObj(allEffects) || sp.usesAnyObj(lhsKilled) || subpathStaleFromOtherLHS(sp) {
 				return
 			}
 			if srcPID, found := f.paths.lookupPath(sp); found {
@@ -644,7 +655,7 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 
 	// Copy strict container sub-paths (e.g. shallow struct copy `b := a` copying `a.Items` -> `b.Items`).
 	for srcCIDIdx, sp := range f.containers.paths {
-		if !sp.hasStrictPrefix(srcPath) || sp.usesAnyObj(allEffects) {
+		if !sp.hasStrictPrefix(srcPath) || sp.usesAnyObj(allEffects) || subpathStaleFromOtherLHS(sp) {
 			continue
 		}
 		dp, ok := dstPath.appendSuffix(sp, len(srcPath.segs))
@@ -652,7 +663,9 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 			continue
 		}
 		if dstCID, found := f.containers.lookup(dp); found {
-			out.setContainerFact(dstCID, f.getContainerFact(in, pathID(srcCIDIdx)).clone())
+			fact := f.getContainerFact(in, pathID(srcCIDIdx)).clone()
+			f.adjustCopiedContainerFactForMultiAssign(&fact, ms, sp, in, hardOnly, false, 0)
+			out.setContainerFact(dstCID, fact)
 			if allowAlias && isSliceType(sp.typ) && isSliceType(dp.typ) && pathID(srcCIDIdx) != dstCID {
 				addAliasInMap(&out.sliceAliases, dstCID, pathID(srcCIDIdx), linkU)
 			}
@@ -672,6 +685,7 @@ func (f *funcFlow) propagateSharedStorageWrite(
 	rhs ast.Expr,
 	preAssign flowState,
 	lhsKilled, allEffects map[types.Object]bool,
+	ms multiAssignScope,
 	out *flowState,
 	ec *evalCtx,
 ) {
@@ -694,15 +708,16 @@ func (f *funcFlow) propagateSharedStorageWrite(
 		if mask.isUndemoted() {
 			// Undemoted shared-storage alias: kill strict subpaths & update target.
 			f.killPathPrefix(out, targetPath, ec)
-			if rhs != nil && !targetPath.usesAnyObj(lhsKilled) {
+			if rhs != nil && !targetPath.usesAnyObj(lhsKilled) &&
+				(!ms.active() || !f.targetClobberedByOtherLHS(ms.allLHS, ms.slot, targetPath, preAssign)) {
 				if targetPID, found := f.paths.lookupPath(targetPath); found {
 					f.applyPointerAssignNoAliasWrite(targetPID, rhs, preAssign, lhsKilled, allEffects, out, ec)
 					if hasWrittenPID && targetPID != writtenPID {
 						out.addAlias(targetPID, writtenPID, linkU)
 					}
 				}
-				f.applyRHSCompositeAndContainerInit(targetPath, rhs, preAssign, lhsKilled, allEffects, out, ec)
-				f.copySubPathsForAssign(targetPath, rhs, preAssign, lhsKilled, allEffects, out, ec)
+				f.applyRHSCompositeAndContainerInit(targetPath, rhs, preAssign, lhsKilled, allEffects, ms, out, ec)
+				f.copySubPathsForAssign(targetPath, rhs, preAssign, lhsKilled, allEffects, ms, out, ec)
 			}
 			return
 		}
@@ -1070,7 +1085,11 @@ func (f *funcFlow) applyRangeCopyAlias(rs *ast.RangeStmt, state *flowState, ec *
 			state.setPolicyTrustedNonNil(vPID)
 		}
 	} else if (ec == nil || !ec.hardOnly) && state.nonNil.has(elemPID) && !state.knownNil.has(vPID) {
-		state.setPolicyTrustedNonNil(vPID)
+		if state.defaultOnlyTrusted.has(elemPID) {
+			state.setDefaultOnlyTrustedNonNil(vPID)
+		} else {
+			state.setPolicyTrustedNonNil(vPID)
+		}
 	}
 }
 
@@ -1289,10 +1308,6 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 		return
 	}
 	if isBuiltinCall(f.info, call, "delete") && len(call.Args) == 2 {
-		mp, st := resolveTrackedPath(f.info, call.Args[0])
-		if st != pathOK || !mp.isMap {
-			return
-		}
 		var exactKeySeg pathSeg
 		hasExactKey := false
 		constKey := ""
@@ -1365,6 +1380,22 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 				})
 			}
 		}
+		mp, st := resolveTrackedPath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0]))
+		if st != pathOK || !mp.isMap {
+			if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isMapType(contType) && f.containers != nil {
+				for _, cp := range f.containers.paths {
+					if !cp.isMap || !f.derefContainerMayAlias(contType, cp) {
+						continue
+					}
+					applyDeleteOnMap(cp, false)
+					if nsIDs := f.nonStable.idsUsingVar(cp.root); !nsIDs.isEmpty() {
+						state.nonStableLitNil.andNot(nsIDs)
+						state.nonStableCovered.andNot(nsIDs)
+					}
+				}
+			}
+			return
+		}
 		applyDeleteOnMap(mp, true)
 		if mPID, ok := f.paths.lookupPath(mp); ok {
 			state.forEachAlias(mPID, func(otherPID pathID, mask linkDemoteMask) {
@@ -1412,10 +1443,6 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 		arg := call.Args[0]
 		t := f.info.TypeOf(arg)
 		if isMapType(t) {
-			mp, st := resolveTrackedPath(f.info, arg)
-			if st != pathOK || !mp.isMap {
-				return
-			}
 			clearMap := func(targetMap canonPath, direct bool) {
 				f.invalidateNestedContainersInScope(state, targetMap, "", false, canonPath{})
 				affected := f.paths.pathsInContainer(targetMap)
@@ -1460,12 +1487,28 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					state.transferredPriorCheck.andNot(affected)
 				}
 			}
+			mp, st := resolveTrackedPath(f.info, unwrapSharedMapConvExpr(f.info, arg))
+			if st != pathOK || !mp.isMap {
+				if _, contType, _, okD := extractDerefContainerBase(f.info, arg); okD && isMapType(contType) && f.containers != nil {
+					for _, cp := range f.containers.paths {
+						if !cp.isMap || !f.derefContainerMayAlias(contType, cp) {
+							continue
+						}
+						clearMap(cp, false)
+						if nsIDs := f.nonStable.idsUsingVar(cp.root); !nsIDs.isEmpty() {
+							state.nonStableLitNil.andNot(nsIDs)
+							state.nonStableCovered.andNot(nsIDs)
+						}
+					}
+				}
+				return
+			}
 			clearMap(mp, true)
 			if mCID, okC := f.containers.lookup(mp); okC {
 				// Direct clear(m) resets map container state to Empty-init (allElemsHard = true).
 				emptyPol := NewContainerPolicyState(OriginSet{})
 				ApplyCompleteOverwriteTriggerD(&emptyPol, false, OriginSet{})
-				state.setContainerFact(mCID, containerFact{allElemsHard: true, knownLen: -1, policy: emptyPol, hasPolicy: ec == nil || !ec.hardOnly})
+				state.setContainerFact(mCID, containerFact{allElemsHard: true, knownLen: -1, policy: containerPolicyPtr(emptyPol, ec == nil || !ec.hardOnly)})
 			}
 			if mPID, ok := f.paths.lookupPath(mp); ok {
 				state.forEachAlias(mPID, func(otherPID pathID, mask linkDemoteMask) {
@@ -1511,10 +1554,6 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			return
 		}
 		if isSliceType(t) {
-			sp, partial, okS := unwrapSharedSliceTarget(f.info, arg)
-			if !okS {
-				return
-			}
 			hardOnly := ec != nil && ec.hardOnly
 			applyClearOnSlice := func(targetP canonPath, directFull bool) {
 				preLen := -1
@@ -1569,6 +1608,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					}
 				}
 				f.invalidateNestedContainersInScope(state, targetP, "", false, canonPath{})
+				f.invalidateIndexKeysForArrayContainer(state, targetP, ec)
 				if hasCID {
 					fact := f.getContainerFact(*state, cid)
 					fact.allElemsHard = false
@@ -1592,7 +1632,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 							AssignPos:  call.Pos(),
 						})
 						if directFull {
-							pol.ElemSlots = [MaxTrackedContainerSlots]SlotState{}
+							pol.ClearElemSlots()
 							pol.ElemSlotSet = 0
 						} else {
 							pol.Tier4Imprecision = pol.Tier4Imprecision.Join(Tier4Imprecision{
@@ -1603,11 +1643,27 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 								ContainerDisp: targetP.display,
 							})
 						}
-						fact.policy = pol
-						fact.hasPolicy = true
+						fact.setPolicy(pol)
 					}
 					state.setContainerFact(cid, fact)
 				}
+			}
+
+			sp, partial, okS := unwrapSharedSliceTarget(f.info, arg)
+			if !okS {
+				if _, contType, _, okD := extractDerefContainerBase(f.info, arg); okD && isSliceType(contType) && f.containers != nil {
+					for _, cp := range f.containers.paths {
+						if !f.derefContainerMayAlias(contType, cp) {
+							continue
+						}
+						applyClearOnSlice(cp, false)
+						if nsIDs := f.nonStable.idsUsingVar(cp.root); !nsIDs.isEmpty() {
+							state.nonStableLitNil.andNot(nsIDs)
+							state.nonStableCovered.andNot(nsIDs)
+						}
+					}
+				}
+				return
 			}
 
 			applyClearOnSlice(sp, !partial)

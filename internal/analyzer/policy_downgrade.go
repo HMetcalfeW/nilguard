@@ -50,6 +50,12 @@ func (s SlotState) Equal(other SlotState) bool {
 
 // Join computes the monotone semilattice join (||, Union, Union) of s and other.
 func (s SlotState) Join(other SlotState) SlotState {
+	if s.IsEmpty() {
+		return other
+	}
+	if other.IsEmpty() {
+		return s
+	}
 	return SlotState{
 		LocalNilEv: s.LocalNilEv || other.LocalNilEv,
 		Unguarded:  JoinOriginSets(s.Unguarded, other.Unguarded),
@@ -63,6 +69,9 @@ func (s SlotState) Join(other SlotState) SlotState {
 // preserving ExportedBoundary origins, OriginDefaultElement, and other concrete
 // origins ([R-COPY]).
 func DowngradeLocalNil(s SlotState) SlotState {
+	if s.IsEmpty() {
+		return SlotState{}
+	}
 	return SlotState{
 		LocalNilEv: false,
 		Unguarded:  s.Unguarded.withoutMask(literalOrZeroLocalNilMask).clearLocalNilEv(),
@@ -291,11 +300,44 @@ func (ci ContainerImprecision) ResolveForIndex(idx int, isConst bool) (Container
 type ContainerPolicyState struct {
 	ElemInitNilEv      bool
 	ElemInitOrigins    OriginSet
-	ElemSlots          [MaxTrackedContainerSlots]SlotState
+	elemSlots          *[MaxTrackedContainerSlots]SlotState
 	ElemSlotSet        uint16
 	ElemOverflow       SlotState
 	ClosureImprecision ClosureImprecision
 	Tier4Imprecision   Tier4Imprecision
+}
+
+// ElemSlot returns the tracked slot state at constant index idx (0..15).
+func (c ContainerPolicyState) ElemSlot(idx int) SlotState {
+	if c.elemSlots == nil || idx < 0 || idx >= MaxTrackedContainerSlots {
+		return SlotState{}
+	}
+	return c.elemSlots[idx]
+}
+
+// SetElemSlot sets the tracked slot state at constant index idx (0..15).
+func (c *ContainerPolicyState) SetElemSlot(idx int, s SlotState) {
+	if c == nil || idx < 0 || idx >= MaxTrackedContainerSlots {
+		return
+	}
+	if s.IsEmpty() {
+		if c.elemSlots != nil {
+			c.elemSlots[idx] = SlotState{}
+		}
+		return
+	}
+	if c.elemSlots == nil {
+		c.elemSlots = new([MaxTrackedContainerSlots]SlotState)
+	}
+	c.elemSlots[idx] = s
+}
+
+// ClearElemSlots clears all tracked constant-index slots.
+func (c *ContainerPolicyState) ClearElemSlots() {
+	if c == nil {
+		return
+	}
+	c.elemSlots = nil
 }
 
 // NewContainerPolicyState returns the clean initial entry baseline for a slice,
@@ -313,21 +355,59 @@ func NewContainerPolicyState(entryOrigins OriginSet) ContainerPolicyState {
 
 // Clone returns an independent copy of c.
 func (c ContainerPolicyState) Clone() ContainerPolicyState {
-	out := c
-	out.ElemInitOrigins = c.ElemInitOrigins.Clone()
-	for i := range out.ElemSlots {
-		out.ElemSlots[i] = c.ElemSlots[i].Clone()
+	c.ClosureImprecision.Scope = c.ClosureImprecision.Scope.Canonical()
+	if c.elemSlots != nil {
+		cp := *c.elemSlots
+		c.elemSlots = &cp
 	}
-	out.ElemOverflow = c.ElemOverflow.Clone()
-	out.ClosureImprecision.Scope = c.ClosureImprecision.Scope.Canonical()
-	return out
+	return c
 }
 
 // Equal reports whether c and other represent identical Phase-2 container states.
 func (c ContainerPolicyState) Equal(other ContainerPolicyState) bool {
+	if c.ElemInitNilEv != other.ElemInitNilEv ||
+		c.ElemSlotSet != other.ElemSlotSet ||
+		c.ElemInitOrigins != other.ElemInitOrigins ||
+		c.ElemOverflow != other.ElemOverflow ||
+		c.Tier4Imprecision != other.Tier4Imprecision {
+		return false
+	}
 	c.ClosureImprecision.Scope = c.ClosureImprecision.Scope.Canonical()
 	other.ClosureImprecision.Scope = other.ClosureImprecision.Scope.Canonical()
-	return c == other
+	if c.ClosureImprecision != other.ClosureImprecision {
+		return false
+	}
+	if c.elemSlots == other.elemSlots {
+		return true
+	}
+	if c.elemSlots == nil {
+		if other.elemSlots == nil {
+			return true
+		}
+		for i := range other.elemSlots {
+			if !other.elemSlots[i].IsEmpty() {
+				return false
+			}
+		}
+		return true
+	}
+	if other.elemSlots == nil {
+		for i := range c.elemSlots {
+			if !c.elemSlots[i].IsEmpty() {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range c.elemSlots {
+		if c.elemSlots[i].IsEmpty() && other.elemSlots[i].IsEmpty() {
+			continue
+		}
+		if c.elemSlots[i] != other.elemSlots[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Imprecision returns the paired (ClosureWrite, Tier4) ContainerImprecision.
@@ -347,8 +427,14 @@ func (c ContainerPolicyState) Join(other ContainerPolicyState) ContainerPolicySt
 	out.ElemInitNilEv = c.ElemInitNilEv || other.ElemInitNilEv
 	out.ElemInitOrigins = JoinOriginSets(c.ElemInitOrigins, other.ElemInitOrigins)
 	out.ElemSlotSet = joinElemSlotSets(c, other)
-	for i := range out.ElemSlots {
-		out.ElemSlots[i] = c.ElemSlots[i].Join(other.ElemSlots[i])
+	if c.elemSlots != nil || other.elemSlots != nil {
+		for i := range MaxTrackedContainerSlots {
+			a := c.ElemSlot(i)
+			b := other.ElemSlot(i)
+			if !a.IsEmpty() || !b.IsEmpty() {
+				out.SetElemSlot(i, a.Join(b))
+			}
+		}
 	}
 	out.ElemOverflow = c.ElemOverflow.Join(other.ElemOverflow)
 	ensureDefaultElemOrigin(&out.ElemOverflow)
@@ -385,8 +471,12 @@ func (c ContainerPolicyState) ElemInitSlot() SlotState {
 // for non-constant indexing xs[i] and range reads ([R-COPY]).
 func (c ContainerPolicyState) EffectiveSlotState() SlotState {
 	res := c.ElemInitSlot().Join(c.ElemOverflow)
-	for i := range c.ElemSlots {
-		res = res.Join(c.ElemSlots[i])
+	if c.elemSlots != nil {
+		for i := range c.elemSlots {
+			if !c.elemSlots[i].IsEmpty() {
+				res = res.Join(c.elemSlots[i])
+			}
+		}
 	}
 	ensureDefaultElemOrigin(&res)
 	return res
@@ -400,7 +490,7 @@ func (c ContainerPolicyState) SlotAt(idx int) SlotState {
 	if idx < 0 || idx >= MaxTrackedContainerSlots {
 		return c.EffectiveSlotState()
 	}
-	res := c.ElemSlots[idx].Join(c.ElemOverflow)
+	res := c.ElemSlot(idx).Join(c.ElemOverflow)
 	if c.ElemSlotSet&(uint16(1)<<uint(idx)) == 0 {
 		res = res.Join(c.ElemInitSlot())
 	}
@@ -420,7 +510,7 @@ func (c *ContainerPolicyState) SetConstSlot(idx int, rhs SlotState) {
 		c.ElemOverflow = c.ElemOverflow.Join(rhs)
 		return
 	}
-	c.ElemSlots[idx] = rhs.Clone()
+	c.SetElemSlot(idx, rhs.Clone())
 	c.ElemSlotSet |= uint16(1) << uint(idx)
 }
 
@@ -431,9 +521,13 @@ func (c *ContainerPolicyState) UniversalFold() {
 	if c == nil {
 		return
 	}
-	for i := range c.ElemSlots {
-		c.ElemOverflow = c.ElemOverflow.Join(c.ElemSlots[i])
-		c.ElemSlots[i] = SlotState{}
+	if c.elemSlots != nil {
+		for i := range c.elemSlots {
+			if !c.elemSlots[i].IsEmpty() {
+				c.ElemOverflow = c.ElemOverflow.Join(c.elemSlots[i])
+			}
+		}
+		c.elemSlots = nil
 	}
 	c.ElemSlotSet = 0
 	ensureDefaultElemOrigin(&c.ElemOverflow)
@@ -452,8 +546,12 @@ func ApplyLoopExitTriggerA(c *ContainerPolicyState, loopBodyWritten SlotState, h
 	}
 	c.ElemInitNilEv = false
 	c.ElemInitOrigins = OriginSet{}
-	for i := range c.ElemSlots {
-		c.ElemSlots[i] = DowngradeLocalNil(c.ElemSlots[i])
+	if c.elemSlots != nil {
+		for i := range c.elemSlots {
+			if !c.elemSlots[i].IsEmpty() {
+				c.elemSlots[i] = DowngradeLocalNil(c.elemSlots[i])
+			}
+		}
 	}
 	c.ElemOverflow = DowngradeLocalNil(c.ElemOverflow)
 	ensureDefaultElemOrigin(&c.ElemOverflow)
@@ -477,8 +575,12 @@ func ApplyFullCopyTriggerB(dst *ContainerPolicyState, src ContainerPolicyState, 
 	if exactHeader {
 		dst.ElemInitNilEv = false
 		dst.ElemInitOrigins = OriginSet{}
-		for i := range dst.ElemSlots {
-			dst.ElemSlots[i] = DowngradeLocalNil(dst.ElemSlots[i])
+		if dst.elemSlots != nil {
+			for i := range dst.elemSlots {
+				if !dst.elemSlots[i].IsEmpty() {
+					dst.elemSlots[i] = DowngradeLocalNil(dst.elemSlots[i])
+				}
+			}
 		}
 		dst.ElemOverflow = DowngradeLocalNil(dst.ElemOverflow)
 	}
@@ -523,7 +625,7 @@ func ApplyCompleteOverwriteTriggerD(c *ContainerPolicyState, initNilEv bool, ini
 	}
 	c.ElemInitNilEv = initNilEv
 	c.ElemInitOrigins = initOrigins.Clone()
-	c.ElemSlots = [MaxTrackedContainerSlots]SlotState{}
+	c.elemSlots = nil
 	c.ElemSlotSet = 0
 	c.ElemOverflow = DefaultElemSlotState()
 	c.ClosureImprecision = ClosureImprecision{}
@@ -589,8 +691,12 @@ func ApplyClosureElemWriteTriggerE(c *ContainerPolicyState, rhs SlotState, pos t
 	default:
 		c.ElemInitNilEv = false
 		c.ElemInitOrigins = OriginSet{}
-		for i := range c.ElemSlots {
-			c.ElemSlots[i] = DowngradeLocalNil(c.ElemSlots[i])
+		if c.elemSlots != nil {
+			for i := range c.elemSlots {
+				if !c.elemSlots[i].IsEmpty() {
+					c.elemSlots[i] = DowngradeLocalNil(c.elemSlots[i])
+				}
+			}
 		}
 		c.ElemOverflow = DowngradeLocalNil(c.ElemOverflow)
 		ensureDefaultElemOrigin(&c.ElemOverflow)
@@ -613,10 +719,10 @@ func applyScopedClosureWrite(c *ContainerPolicyState, rhs SlotState, scope Closu
 	for mask := scope.SlotMask; mask != 0; mask &= mask - 1 {
 		idx := bits.TrailingZeros16(mask)
 		if scope.WritesNil {
-			c.ElemSlots[idx] = c.ElemSlots[idx].Join(nilSlot)
+			c.SetElemSlot(idx, c.ElemSlot(idx).Join(nilSlot))
 			continue
 		}
-		c.ElemSlots[idx] = DowngradeLocalNil(c.ElemSlots[idx]).Join(rhs)
+		c.SetElemSlot(idx, DowngradeLocalNil(c.ElemSlot(idx)).Join(rhs))
 		c.ElemSlotSet |= uint16(1) << uint(idx)
 	}
 }

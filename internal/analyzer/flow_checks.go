@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"strings"
 
 	"golang.org/x/tools/go/cfg"
 )
@@ -83,11 +84,19 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			case *ast.UnaryExpr:
 				if x.Op == token.AND && !f.errorsAsAddrExprs[x] {
 					if id := baseIdentOf(x.X); id != nil && id.Name != "_" {
-						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && (isFlowTrackedMutObj(v) || isUnderlyingStructType(v.Type())) {
-							f.recordAddrTakenObj(v)
+						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && !v.IsField() {
+							f.recordAddrTakenAnyObj(v)
+							if isFlowTrackedMutObj(v) || isUnderlyingStructType(v.Type()) {
+								f.recordAddrTakenObj(v)
+							}
 						}
-					} else if tp, st := decomposePath(f.info, x.X); st == pathOK && tp.root != nil && !tp.hasPointerOrMapHop() {
-						f.recordMutatedOrAddrTakenObj(tp.root)
+					} else {
+						if v := valueAddrTakenRoot(f.info, x.X); v != nil {
+							f.recordAddrTakenAnyObj(v)
+						}
+						if tp, st := decomposePath(f.info, x.X); st == pathOK && tp.root != nil && !tp.hasPointerOrMapHop() {
+							f.recordMutatedOrAddrTakenObj(tp.root)
+						}
 					}
 					fv.markAddrTaken(x.X)
 					if t := f.info.TypeOf(x.X); t != nil && (f.canHoldClosure(t) || f.canHoldAddr(t)) {
@@ -116,6 +125,10 @@ func (f *funcFlow) prescan(body *ast.BlockStmt) {
 			case *ast.SelectorExpr:
 				if obj := f.implicitPtrRecvAddrObj(x); obj != nil {
 					f.recordAddrTakenObj(obj)
+				} else if sel := f.info.Selections[x]; sel != nil && sel.Kind() == types.MethodVal && selectionHasPtrRecv(sel) && !selectionDerefsEmbeddedPtr(sel) && !isPointerType(f.info.TypeOf(x.X)) {
+					if v := valueAddrTakenRoot(f.info, x.X); v != nil {
+						f.recordAddrTakenAnyObj(v)
+					}
 				}
 				f.prescanSelector(x, false)
 			case *ast.Ident:
@@ -384,6 +397,22 @@ func (f *funcFlow) prescanCompositeLitStruct(dstPath canonPath, cl *ast.Composit
 	}
 	if isContainerType(t) {
 		f.containers.intern(dstPath)
+		if isMapType(t) && dstPath.depth+1 <= maxTrackedPathDepth {
+			elemType := containerElemType(dstPath.typ)
+			if isPtrOrMapType(elemType) {
+				for _, elt := range cl.Elts {
+					kv, isKV := elt.(*ast.KeyValueExpr)
+					if !isKV {
+						continue
+					}
+					if seg, srcK, canonK, okK := resolveStableIndex(f.info, kv.Key, true); okK && seg.kind == pathSegConstIdx {
+						seg.isMapIndex = true
+						ep := dstPath.appendSeg(seg, "["+srcK+"]", "["+canonK+"]", elemType)
+						f.paths.internPath(ep)
+					}
+				}
+			}
+		}
 		return
 	}
 	st, ok := derefType(t).Underlying().(*types.Struct)
@@ -655,8 +684,22 @@ func (f *funcFlow) recordMutatedOrAddrTakenObj(obj types.Object) {
 	f.mutatedOrAddrTakenObjs[obj] = true
 }
 
+func (f *funcFlow) recordAddrTakenAnyObj(obj types.Object) {
+	if obj == nil {
+		return
+	}
+	if f.addrTakenAnySet == nil {
+		f.addrTakenAnySet = make(map[types.Object]bool)
+	}
+	f.addrTakenAnySet[obj] = true
+}
+
 func (f *funcFlow) recordAddrTakenObj(obj types.Object) {
-	if obj == nil || f.addrTakenSet[obj] {
+	if obj == nil {
+		return
+	}
+	f.recordAddrTakenAnyObj(obj)
+	if f.addrTakenSet[obj] {
 		return
 	}
 	f.addrTakenSet[obj] = true
@@ -1197,10 +1240,40 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 	if last.kind == pathSegConstIdx && last.indexKey == "*litnil" {
 		return false
 	}
+	// Sentinel `*indirect:<type>` from an indirect write `*p = ...` inside a closure.
+	if last.kind == pathSegConstIdx && strings.HasPrefix(last.indexKey, "*indirect:") {
+		return f.pathIndexKeyMayAliasIndirectWrite(target, mp.typ) ||
+			f.pathMayAliasIndirectFieldWrite(target, mp.typ) ||
+			f.pathMayAliasIndirectStructWrite(target, mp.typ) ||
+			f.pathMayAliasIndirectElemWrite(target, mp.typ)
+	}
+	// Synthetic pointer-based struct-field write (`<unknownAddr>.<fld>`) through a
+	// closure-local alias or closure parameter.
+	if mp.root == unknownAddrVar && last.kind == pathSegField && last.field != nil {
+		fld := last.field
+		return f.fieldWriteMayAliasTarget(mp, fld, target) ||
+			f.pathIndexKeyMayAliasFieldWrite(target, fld, mp, false, false)
+	}
+	// Synthetic container element write (`*elem:<type>` / `*elem-del:<type>`) through
+	// a closure-local/param slice/map alias or dereferenced container pointer.
+	if mp.root == unknownAddrVar && last.kind == pathSegConstIdx &&
+		(strings.HasPrefix(last.indexKey, "*elem:") || strings.HasPrefix(last.indexKey, "*elem-del:")) {
+		if f.containers != nil {
+			for _, cp := range f.containers.paths {
+				if f.derefContainerMayAlias(mp.typ, cp) && (target.hasStrictPrefix(cp) || f.elemWriteMayMutateIndexKey(cp, target)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	// Sentinel `*deref` on prefix baseP (`*s.ptr = ...`, `s.ptr.Reset()`, `load(s.ptr)`).
 	if last.kind == pathSegConstIdx && last.indexKey == "*deref" {
 		baseP := mp.prefixAt(len(mp.segs) - 1)
-		return target.hasStrictPrefix(baseP) || target.usesStrictIndexKeyPrefix(baseP)
+		if target.hasStrictPrefix(baseP) || target.usesStrictIndexKeyPrefix(baseP) {
+			return true
+		}
+		return isPointerType(baseP.typ) && f.pathIndexKeyMayAliasIndirectWrite(target, derefType(baseP.typ))
 	}
 	// Sentinel `*del:<constKey>` on map prefix (`delete(m, k)`, `clear(m)`).
 	if last.kind == pathSegConstIdx && last.isMapIndex && len(last.indexKey) >= 5 && last.indexKey[:5] == "*del:" {
@@ -1214,7 +1287,7 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 		if last.isMapIndex {
 			return f.mapElementMutationAffects(contP, "", target)
 		}
-		return f.sliceElementMutationAffects(contP, "", target)
+		return f.sliceElementMutationAffects(contP, "", target) || f.elemWriteMayMutateIndexKey(contP, target)
 	}
 	// Exact or wildcard-prefixed compound path write (`s.conn = ...`, `xs[0] = ...`, `m[k] = ...`, `boxes[*].Ptr = ...`).
 	if pathMatchesWithWildcardPrefix(mp, target) || target.usesIndexKeyPrefix(mp) {
@@ -1237,13 +1310,20 @@ func (f *funcFlow) mutPathAffectsTarget(mp, target canonPath) bool {
 			if last.kind == pathSegConstIdx {
 				constKey = last.indexKey
 			}
-			if f.sliceElementMutationAffects(contP, constKey, target) {
+			if f.sliceElementMutationAffects(contP, constKey, target) || f.elemWriteMayMutateIndexKey(contP, target) {
 				return true
 			}
 		}
 	}
-	if fld := mp.lastField(); fld != nil && f.fieldWriteMayAliasTarget(mp, fld, target) {
-		return true
+	if fld := mp.lastField(); fld != nil {
+		if f.fieldWriteMayAliasTarget(mp, fld, target) {
+			return true
+		}
+		mpNoPtr := !mp.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(mp.root)
+		mpNonAliasing := mpNoPtr && !f.hasAddrTakenValuePrefix(mp)
+		if f.pathIndexKeyMayAliasFieldWrite(target, fld, mp, mpNoPtr, mpNonAliasing) {
+			return true
+		}
 	}
 	return false
 }
@@ -1321,8 +1401,9 @@ func (f *funcFlow) fieldWriteMayAliasTarget(writtenPath canonPath, fld *types.Va
 	if fld == nil || target.root == nil {
 		return false
 	}
-	writtenNoPtrHop := !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
-	writtenNonAliasingVal := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath)
+	writtenNoPtrHop := writtenPath.root != unknownAddrVar && !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
+	writtenNonAliasing := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath)
+	writtenFreshUnescapedPtr := writtenPath.root != unknownAddrVar && len(writtenPath.segs) == 1 && f.isUnescapedFreshLocalPtr(writtenPath.root)
 	for i, seg := range target.segs {
 		if seg.kind != pathSegField || seg.field != fld {
 			continue
@@ -1334,10 +1415,13 @@ func (f *funcFlow) fieldWriteMayAliasTarget(writtenPath canonPath, fld *types.Va
 			}
 			continue
 		}
-		if writtenNonAliasingVal {
+		if writtenNonAliasing || writtenFreshUnescapedPtr {
+			return false
+		}
+		if i == 0 && f.isUnescapedFreshLocalPtr(target.root) {
 			continue
 		}
-		otherNoPtrHop := !sub.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(sub.root)
+		otherNoPtrHop := !target.hasPointerHopBeforeSeg(i) && !isPackageGlobalVar(target.root)
 		if writtenNoPtrHop && otherNoPtrHop {
 			continue
 		}
@@ -1609,17 +1693,16 @@ func (f *funcFlow) checkNonStableUse(expr ast.Expr, pos token.Pos, state *flowSt
 		if (ec == nil || !ec.hardOnly) && contFact.allElemsSoft {
 			return true
 		}
-		if !contFact.hasPolicy && (ec == nil || !ec.hardOnly) {
+		if !contFact.hasPolicy() && (ec == nil || !ec.hardOnly) {
 			if pol, d, okP := f.evalContainerExprPolicyWithEffects(idx.X, *state, contFact, nil); okP {
-				contFact.policy = pol
-				contFact.hasPolicy = true
+				contFact.setPolicy(pol)
 				if !contFact.hasExportedDepth {
 					contFact.exportedDepth = d
 					contFact.hasExportedDepth = true
 				}
 			}
 		}
-		if contFact.hasPolicy {
+		if contFact.hasPolicy() {
 			slot := contFact.policy.EffectiveSlotState()
 			elemContainerZeroNil = slot.LocalNilEv
 			elemContainerExported = slot.Unguarded.HasExportedBoundary()
@@ -1877,13 +1960,37 @@ func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool
 	}
 
 	if !isRealCall(f.info, call) {
-		if isBuiltinCall(f.info, call, "delete") && len(call.Args) == 2 {
-			if mp, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0])); st == pathOK {
-				constKey := ""
-				if seg, _, _, okK := resolveStableIndex(f.info, call.Args[1], true); okK && seg.kind == pathSegConstIdx {
-					constKey = seg.indexKey
+		derefMatchesPath := func(contType types.Type, constKey string, isMap bool) bool {
+			if f.containers == nil {
+				return false
+			}
+			for _, cp := range f.containers.paths {
+				if isMap && !cp.isMap {
+					continue
 				}
+				if !f.derefContainerMayAlias(contType, cp) {
+					continue
+				}
+				if isMap {
+					if f.mapElementMutationAffects(cp, constKey, p) {
+						return true
+					}
+				} else if f.sliceElementMutationAffects(cp, "", p) {
+					return true
+				}
+			}
+			return false
+		}
+		if isBuiltinCall(f.info, call, "delete") && len(call.Args) == 2 {
+			constKey := ""
+			if seg, _, _, okK := resolveStableIndex(f.info, call.Args[1], true); okK && seg.kind == pathSegConstIdx {
+				constKey = seg.indexKey
+			}
+			if mp, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0])); st == pathOK {
 				return f.mapElementMutationAffects(mp, constKey, p)
+			}
+			if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isMapType(contType) {
+				return derefMatchesPath(contType, constKey, true)
 			}
 			return false
 		}
@@ -1892,8 +1999,13 @@ func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool
 				if mp, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0])); st == pathOK {
 					return f.mapElementMutationAffects(mp, "", p)
 				}
+				if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isMapType(contType) {
+					return derefMatchesPath(contType, "", true)
+				}
 			} else if sp, _, okS := unwrapSharedSliceTarget(f.info, call.Args[0]); okS {
 				return f.sliceElementMutationAffects(sp, "", p)
+			} else if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isSliceType(contType) {
+				return derefMatchesPath(contType, "", false)
 			}
 			return false
 		}
@@ -1901,10 +2013,16 @@ func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool
 			if dstP, _, okD := unwrapSharedSliceTarget(f.info, call.Args[0]); okD {
 				return f.sliceElementMutationAffects(dstP, "", p)
 			}
+			if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isSliceType(contType) {
+				return derefMatchesPath(contType, "", false)
+			}
 			return false
 		}
 		if isBuiltinCall(f.info, call, "append") && len(call.Args) >= 2 && !isProvablyFreshAppendBase(f.info, call.Args[0]) {
-			if baseP, _, okB := unwrapSharedSliceTarget(f.info, call.Args[0]); okB {
+			if baseP, partial, okB := unwrapSharedSliceTarget(f.info, call.Args[0]); okB {
+				if partial && f.sliceElementMutationAffects(baseP, "", p) {
+					return true
+				}
 				// Non-fresh append mutates derivedBacking / speculativeExternalAlias containers
 				// (and out-of-bounds elements if assigned back, where AssignStmt already checks LHS).
 				if f.cMeta != nil {
@@ -1917,6 +2035,8 @@ func (f *funcFlow) callTargetsCompoundPath(call *ast.CallExpr, p canonPath) bool
 						}
 					}
 				}
+			} else if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isSliceType(contType) {
+				return derefMatchesPath(contType, "", false)
 			}
 		}
 		return false

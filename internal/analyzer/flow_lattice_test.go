@@ -1632,6 +1632,8 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"pathPolicy":            "enclosingKillSummary never carries Phase-2 pathPolicy annotations into nested FuncLits",
 		"errLinks":              "enclosingKillSummary never carries errLinks into nested FuncLits",
 		"errNotNilLinks":        "enclosingKillSummary never carries errNotNilLinks into nested FuncLits",
+		"defaultErrLinks":       "enclosingKillSummary never carries defaultErrLinks into nested FuncLits",
+		"defaultErrNotNilLinks": "enclosingKillSummary never carries defaultErrNotNilLinks into nested FuncLits",
 		"okLinks":               "enclosingKillSummary never carries okLinks into nested FuncLits",
 		"falseOkLinks":          "enclosingKillSummary never carries falseOkLinks into nested FuncLits",
 		"defaultOkLinks":        "enclosingKillSummary never carries defaultOkLinks into nested FuncLits",
@@ -2136,59 +2138,52 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"pathPolicy": {
 			base: defaultBase,
 			set: func(s *flowState) {
-				s.pathPolicy = pathPolicyMap{
-					hiBitA: {
-						slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
-						hasSlot: true,
-					},
-				}
+				s.setPathPolicy(hiBitA, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+					hasSlot: true,
+				})
 			},
 			mutate: func(s *flowState) {
-				s.pathPolicy[hiBitB] = pathPolicyState{
+				s.setPathPolicy(hiBitB, pathPolicyState{
 					slot:    makeSlotFromToken(OriginToken{Kind: OriginLocalVar, Depth: ExportedDepthInf}, false),
 					hasSlot: true,
-				}
+				})
 			},
 			checkMeet: func(t *testing.T) {
-				a := flowState{
-					reachable: true,
-					pathPolicy: pathPolicyMap{
-						0: {
-							slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
-							hasSlot: true,
-						},
-					},
-				}
-				b := flowState{
-					reachable: true,
-					pathPolicy: pathPolicyMap{
-						0: {
-							slot:    makeSlotFromToken(OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, LocalNilEv: true}, false),
-							hasSlot: true,
-						},
-					},
-				}
+				a := flowState{reachable: true}
+				a.setPathPolicy(0, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+					hasSlot: true,
+				})
+				b := flowState{reachable: true}
+				b.setPathPolicy(0, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, LocalNilEv: true}, false),
+					hasSlot: true,
+				})
 				m := meetFlowState(a, b)
-				ps, ok := m.pathPolicy[0]
+				ps, ok := m.getPathPolicy(0)
 				if !ok || !ps.slot.LocalNilEv || !ps.slot.Unguarded.Has(OriginExportedParam) || !ps.slot.Unguarded.Has(OriginExplicitNilAssign) {
 					t.Fatalf("meetFlowState pathPolicy[0] = %+v, want joined LocalNilEv and origins", ps)
 				}
 			},
 			setForRemap: func(s *flowState) {
-				s.pathPolicy = pathPolicyMap{
-					0: {
-						slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
-						hasSlot: true,
-					},
-				}
+				s.setPathPolicy(0, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+					hasSlot: true,
+				})
 			},
 			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
-				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.pathPolicy[id].slot.Unguarded.Has(OriginExportedParam) {
+				id, ok := sub.paths.lookupVar(vPtr)
+				ps, _ := got.getPathPolicy(id)
+				if !ok || id != 1 || !ps.slot.Unguarded.Has(OriginExportedParam) {
 					t.Fatalf("remapStateToSub pathPolicy = %+v, want OriginExportedParam at id %d", got.pathPolicy, id)
 				}
 			},
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
-				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.pathPolicy[id].slot.Unguarded.Has(OriginExportedParam) || got.pathPolicy[0].hasSlot {
+				id, ok := outer.paths.lookupVar(vPtr)
+				ps, _ := got.getPathPolicy(id)
+				ps0, _ := got.getPathPolicy(0)
+				if !ok || id != 1 || !ps.slot.Unguarded.Has(OriginExportedParam) || ps0.hasSlot {
 					t.Fatalf("adoptIIFEExitState pathPolicy = %+v, want OriginExportedParam at id %d only", got.pathPolicy, id)
 				}
 			},
@@ -2246,6 +2241,62 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.errNotNilLinks[vErr].has(id) || got.errNotNilLinks[vErr].has(0) {
 					t.Fatalf("adoptIIFEExitState errNotNilLinks = %+v, want bit %d only", got.errNotNilLinks, id)
+				}
+			},
+		},
+		"defaultErrLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultErrLinks = map[types.Object]bitSet{vErr: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultErrLinks[vErr]
+				bs.set(hiBitB)
+				s.defaultErrLinks[vErr] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultErrLinks: map[types.Object]bitSet{vErr: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultErrLinks: map[types.Object]bitSet{vErr: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultErrLinks[vErr].has(0) || !m.defaultErrLinks[vErr].has(1) {
+					t.Fatalf("meetFlowState defaultErrLinks = %+v, want {0,1}", m.defaultErrLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultErrLinks = map[types.Object]bitSet{vErr: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrLinks[vErr].has(id) {
+					t.Fatalf("remapStateToSub defaultErrLinks = %+v, want bit %d", got.defaultErrLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrLinks[vErr].has(id) || got.defaultErrLinks[vErr].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultErrLinks = %+v, want bit %d only", got.defaultErrLinks, id)
+				}
+			},
+		},
+		"defaultErrNotNilLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultErrNotNilLinks = map[types.Object]bitSet{vErr: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultErrNotNilLinks[vErr]
+				bs.set(hiBitB)
+				s.defaultErrNotNilLinks[vErr] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultErrNotNilLinks: map[types.Object]bitSet{vErr: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultErrNotNilLinks: map[types.Object]bitSet{vErr: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultErrNotNilLinks[vErr].has(0) || !m.defaultErrNotNilLinks[vErr].has(1) {
+					t.Fatalf("meetFlowState defaultErrNotNilLinks = %+v, want {0,1}", m.defaultErrNotNilLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultErrNotNilLinks = map[types.Object]bitSet{vErr: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrNotNilLinks[vErr].has(id) {
+					t.Fatalf("remapStateToSub defaultErrNotNilLinks = %+v, want bit %d", got.defaultErrNotNilLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrNotNilLinks[vErr].has(id) || got.defaultErrNotNilLinks[vErr].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultErrNotNilLinks = %+v, want bit %d only", got.defaultErrNotNilLinks, id)
 				}
 			},
 		},
@@ -2907,7 +2958,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			} else {
 				linkKey := vOk
-				if fieldName == "errLinks" || fieldName == "errNotNilLinks" {
+				if fieldName == "errLinks" || fieldName == "errNotNilLinks" || fieldName == "defaultErrLinks" || fieldName == "defaultErrNotNilLinks" {
 					linkKey = vErr
 				}
 				hasTarget := fieldName != "infeasibleTrueBools" && fieldName != "infeasibleFalseBools"

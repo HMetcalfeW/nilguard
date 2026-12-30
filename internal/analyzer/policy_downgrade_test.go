@@ -393,7 +393,7 @@ func TestContainerPolicyStateAndTriggers(t *testing.T) {
 
 		// UniversalFold folds ElemSlots into ElemOverflow, zeroes ElemSlots/ElemSlotSet, and widens finite ClosureWriteScope to All.
 		c.UniversalFold()
-		if c.ElemSlotSet != 0 || !c.ElemSlots[0].IsEmpty() {
+		if c.ElemSlotSet != 0 || !c.ElemSlot(0).IsEmpty() {
 			t.Fatal("UniversalFold did not clear ElemSlots and ElemSlotSet")
 		}
 		if !c.ElemOverflow.Unguarded.Has(OriginCallResult) {

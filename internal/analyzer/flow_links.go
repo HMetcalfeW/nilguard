@@ -27,10 +27,12 @@ type boolLinkPair struct {
 // linkMaps returns the authoritative list of companion/bool link maps on s.
 // Every clearing, masking, demoting, copying, and forwarding path routes
 // through this registry so adding a new link map cannot silently drift.
-func (s *flowState) linkMaps() [14]linkMapEntry {
-	return [14]linkMapEntry{
+func (s *flowState) linkMaps() [16]linkMapEntry {
+	return [16]linkMapEntry{
 		{m: &s.errLinks, flags: linkMapNonNil},
 		{m: &s.errNotNilLinks, flags: linkMapNonNil},
+		{m: &s.defaultErrLinks, flags: linkMapNonNil},
+		{m: &s.defaultErrNotNilLinks, flags: linkMapNonNil},
 		{m: &s.okLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapPosBool},
 		{m: &s.falseOkLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapNegBool},
 		{m: &s.defaultOkLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapPosBool},

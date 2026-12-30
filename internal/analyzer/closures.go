@@ -36,14 +36,17 @@ type closurePostWriteInfo struct {
 // namedDeferResultPlan captures the 3-step [R-DEFER] (valState, errState)
 // evaluation for one named pointer/map result variable of an enclosing function.
 type namedDeferResultPlan struct {
-	uncondHardNonNil  bool
-	uncondSoftNonNil  bool
-	uncondKnownNil    bool
-	unlockOnErrNil    bool
-	unlockOnErrNotNil bool
-	exitSlot          SlotState
-	unstableErrLine   int
-	unstableErrName   string
+	uncondHardNonNil          bool
+	uncondSoftNonNil          bool
+	uncondDefaultOnly         bool
+	uncondKnownNil            bool
+	unlockOnErrNil            bool
+	unlockOnErrNilDefaultOnly bool
+	unlockOnErrNotNil         bool
+	unlockOnErrNotNilDefault  bool
+	exitSlot                  SlotState
+	unstableErrLine           int
+	unstableErrName           string
 }
 
 // namedDeferSeed carries evaluated named-result plans for a deferred closure.
@@ -1808,6 +1811,7 @@ func (f *funcFlow) buildNamedDeferSeed(
 		// Unconditional join over ALL exits.
 		allHard := true
 		allSoft := true
+		anyDefaultOnly := false
 		allKN := true
 		for _, ex := range exits {
 			if !ex.state1a.isHardProvenNonNil(pid) {
@@ -1815,6 +1819,8 @@ func (f *funcFlow) buildNamedDeferSeed(
 			}
 			if !ex.state1b.nonNil.has(pid) {
 				allSoft = false
+			} else if ex.state1b.defaultOnlyTrusted.has(pid) {
+				anyDefaultOnly = true
 			}
 			if !ex.state1a.knownNil.has(pid) {
 				allKN = false
@@ -1834,10 +1840,11 @@ func (f *funcFlow) buildNamedDeferSeed(
 			reseedSlotIfNeeded(&joinedExitSlot)
 		}
 		plan := namedDeferResultPlan{
-			uncondHardNonNil: allHard,
-			uncondSoftNonNil: !allHard && allSoft,
-			uncondKnownNil:   allKN && !allHard && !allSoft,
-			exitSlot:         joinedExitSlot,
+			uncondHardNonNil:  allHard,
+			uncondSoftNonNil:  !allHard && allSoft,
+			uncondDefaultOnly: !allHard && allSoft && anyDefaultOnly,
+			uncondKnownNil:    allKN && !allHard && !allSoft,
+			exitSlot:          joinedExitSlot,
 		}
 		if errObj != nil && !errStable {
 			errWritePos, _ := f.findFirstWriteInfoInNode(body, errObj)
@@ -1848,33 +1855,48 @@ func (f *funcFlow) buildNamedDeferSeed(
 		// Step 1 + Step 2 under reliable dominating err == nil and err != nil.
 		if errStable {
 			okErrNil := true
+			errNilDefaultOnly := false
 			for _, ex := range exits {
 				if ex.errProvNonNil {
 					continue
 				}
 				if ex.state1b.nonNil.has(pid) {
+					strictErrProven := (!ex.state1a.knownNil.has(pid) && ex.state1b.errLinks[errObj].has(pid)) || ex.retLinkedNamed[obj]
+					if ex.state1b.defaultOnlyTrusted.has(pid) && !strictErrProven {
+						errNilDefaultOnly = true
+					}
 					continue
 				}
 				if (!ex.state1a.knownNil.has(pid) && ex.state1b.errLinks[errObj].has(pid)) || ex.retLinkedNamed[obj] {
+					continue
+				}
+				if !ex.state1a.knownNil.has(pid) && ex.state1b.defaultErrLinks[errObj].has(pid) {
+					errNilDefaultOnly = true
 					continue
 				}
 				okErrNil = false
 				break
 			}
 			plan.unlockOnErrNil = okErrNil
+			plan.unlockOnErrNilDefaultOnly = okErrNil && errNilDefaultOnly
 
 			okErrNotNil := true
+			errNotNilDefaultOnly := false
 			for _, ex := range exits {
 				if ex.errProvNil {
 					continue
 				}
 				if ex.state1b.nonNil.has(pid) {
+					if ex.state1b.defaultOnlyTrusted.has(pid) {
+						errNotNilDefaultOnly = true
+					}
 					continue
 				}
 				okErrNotNil = false
 				break
 			}
 			plan.unlockOnErrNotNil = okErrNotNil
+			plan.unlockOnErrNotNilDefault = okErrNotNil && errNotNilDefaultOnly
 			if okErrNil || okErrNotNil {
 				// Do not seed knownNil when one err polarity unlocks pid (e.g. every
 				// exit returns `nil, sentinel` so `err == nil` has 0 remaining exits
@@ -2471,16 +2493,28 @@ func (f *funcFlow) applyClosureEntrySeed(seed *closureEntrySeed, entryState *flo
 			if plan.uncondHardNonNil {
 				entryState.setProvenNonNil(pid)
 			} else if plan.uncondSoftNonNil {
-				entryState.setPolicyTrustedNonNil(pid)
+				if plan.uncondDefaultOnly {
+					entryState.setDefaultOnlyTrustedNonNil(pid)
+				} else {
+					entryState.setPolicyTrustedNonNil(pid)
+				}
 			} else if plan.uncondKnownNil {
 				entryState.knownNil.set(pid)
 			}
 			if seed.namedDefer.errObj != nil {
 				if plan.unlockOnErrNil {
-					entryState.addErrLink(seed.namedDefer.errObj, pid)
+					if plan.unlockOnErrNilDefaultOnly {
+						entryState.addDefaultErrLink(seed.namedDefer.errObj, pid)
+					} else {
+						entryState.addErrLink(seed.namedDefer.errObj, pid)
+					}
 				}
 				if plan.unlockOnErrNotNil {
-					entryState.addErrNotNilLink(seed.namedDefer.errObj, pid)
+					if plan.unlockOnErrNotNilDefault {
+						entryState.addDefaultErrNotNilLink(seed.namedDefer.errObj, pid)
+					} else {
+						entryState.addErrNotNilLink(seed.namedDefer.errObj, pid)
+					}
 				}
 			}
 		}

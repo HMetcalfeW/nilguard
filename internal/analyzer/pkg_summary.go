@@ -177,6 +177,39 @@ type summaryFuncInfo struct {
 	disqualVars map[*types.Var]bool
 }
 
+// CollectNilSafeReceiverMethods returns the set of same-package pointer-receiver
+// methods (keyed by fn.Origin()) proven nil-safe by leading receiver guards.
+// Used internally by internal/corpus to classify calls to proven nil-safe
+// methods as non-panicking operations.
+func CollectNilSafeReceiverMethods(info *types.Info, files []*ast.File) map[*types.Func]bool {
+	if info == nil || len(files) == 0 {
+		return nil
+	}
+	out := make(map[*types.Func]bool)
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || fd.Name == nil {
+				continue
+			}
+			fn, ok := info.Defs[fd.Name].(*types.Func)
+			if !ok || fn == nil {
+				continue
+			}
+			if isNilSafeMethodDecl(info, fd, fn) {
+				out[fn.Origin()] = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // buildPkgSummary scans all function and method declarations in pass.Files to
 // compute nil-safe pointer-receiver methods and guaranteed non-nil return
 // positions via a deterministic least fixed-point.

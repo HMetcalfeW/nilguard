@@ -15,6 +15,30 @@ func relativeSuffixOrRoot(srcKey, k holderKey) string {
 	return ""
 }
 
+func forEachHolderPrefix(cur holderKey, fn func(prefix holderKey, rel string)) {
+	if cur.root == nil {
+		return
+	}
+	fn(holderKey{root: cur.root}, cur.fields)
+	if cur.fields == "" {
+		return
+	}
+	for i := 0; i < len(cur.fields); i++ {
+		if cur.fields[i] == '.' {
+			fn(holderKey{root: cur.root, fields: cur.fields[:i]}, cur.fields[i+1:])
+		}
+	}
+	fn(cur, "")
+}
+
+func groupHolderKeysByRoot(m map[holderKey]bitSet) map[types.Object][]holderKey {
+	byRoot := make(map[types.Object][]holderKey, len(m))
+	for k := range m {
+		byRoot[k.root] = append(byRoot[k.root], k)
+	}
+	return byRoot
+}
+
 func (f *funcFlow) expandAliasedTargets(key holderKey, state flowState) []holderKey {
 	if key.isZero() {
 		return nil
@@ -27,11 +51,11 @@ func (f *funcFlow) expandAliasedTargets(key holderKey, state flowState) []holder
 	seen := map[holderKey]bool{key: true}
 	for i := 0; i < len(out); i++ {
 		cur := out[i]
-		for aliasKey, aliasTargets := range state.holderAliases {
-			if !aliasKey.isPrefixOf(cur) {
-				continue
+		forEachHolderPrefix(cur, func(prefix holderKey, rel string) {
+			aliasTargets, ok := state.holderAliases[prefix]
+			if !ok {
+				return
 			}
-			rel := aliasKey.relativeSuffix(cur)
 			aliasTargets.forEach(func(refID pathID) {
 				baseKey, ok := f.refKeys.keyOf(refID)
 				if !ok || baseKey.isZero() {
@@ -43,7 +67,7 @@ func (f *funcFlow) expandAliasedTargets(key holderKey, state flowState) []holder
 					out = append(out, expanded)
 				}
 			})
-		}
+		})
 	}
 	return out
 }
@@ -61,43 +85,63 @@ func (f *funcFlow) expandAliasedReadTargets(key holderKey, state flowState) []ho
 	if len(state.holderAliases) == 0 {
 		return []holderKey{key}
 	}
+	var byRoot map[types.Object][]holderKey
+	if len(state.holderAliases) > 8 {
+		byRoot = groupHolderKeysByRoot(state.holderAliases)
+	}
 	out := []holderKey{key}
 	seen := map[holderKey]bool{key: true}
+	visitTargets := func(aliasTargets bitSet, rel string) {
+		aliasTargets.forEach(func(refID pathID) {
+			baseKey, ok := f.refKeys.keyOf(refID)
+			if !ok || baseKey.isZero() {
+				return
+			}
+			expanded := baseKey.join(rel)
+			if !seen[expanded] {
+				seen[expanded] = true
+				out = append(out, expanded)
+			}
+		})
+	}
 	for i := 0; i < len(out); i++ {
 		cur := out[i]
+		if byRoot != nil {
+			for _, aliasKey := range byRoot[cur.root] {
+				switch {
+				case aliasKey.isPrefixOf(cur):
+					visitTargets(state.holderAliases[aliasKey], aliasKey.relativeSuffix(cur))
+				case cur.isPrefixOf(aliasKey):
+					visitTargets(state.holderAliases[aliasKey], "")
+				}
+			}
+			continue
+		}
 		for aliasKey, aliasTargets := range state.holderAliases {
-			var rel string
 			switch {
 			case aliasKey.isPrefixOf(cur):
-				rel = aliasKey.relativeSuffix(cur)
+				visitTargets(aliasTargets, aliasKey.relativeSuffix(cur))
 			case cur.isPrefixOf(aliasKey):
-				rel = ""
-			default:
-				continue
+				visitTargets(aliasTargets, "")
 			}
-			aliasTargets.forEach(func(refID pathID) {
-				baseKey, ok := f.refKeys.keyOf(refID)
-				if !ok || baseKey.isZero() {
-					return
-				}
-				expanded := baseKey.join(rel)
-				if !seen[expanded] {
-					seen[expanded] = true
-					out = append(out, expanded)
-				}
-			})
 		}
 	}
 	return out
 }
 
 func (f *funcFlow) collectAliasedHolderTaint(state flowState, query holderKey, out *holderTaint) {
+	if !state.hasClosureTaint() {
+		return
+	}
 	for _, q := range f.expandAliasedReadTargets(query, state) {
 		state.collectOverlappingHolderTaint(q, out)
 	}
 }
 
 func (f *funcFlow) collectAliasedAddrHolders(state flowState, query holderKey, out *bitSet) {
+	if len(state.addrHolders) == 0 {
+		return
+	}
 	for _, q := range f.expandAliasedReadTargets(query, state) {
 		state.collectOverlappingAddrHolders(q, out)
 	}
@@ -324,9 +368,22 @@ func (f *funcFlow) materializeAndDetachIncomingAliases(state *flowState, prefixe
 	}
 	var adds []materializedAdd
 
+	hasTaint := state.hasClosureTaint()
+	hasAddrs := len(state.addrHolders) > 0
+	expandedCache := make(map[holderKey][]holderKey)
+	expandCached := func(k holderKey) []holderKey {
+		if res, ok := expandedCache[k]; ok {
+			return res
+		}
+		res := f.expandAliasedTargets(k, *state)
+		expandedCache[k] = res
+		return res
+	}
+	aliasesByRoot := groupHolderKeysByRoot(state.holderAliases)
+
 	for _, e := range edges {
 		var snap holderSubtree
-		for _, q := range f.expandAliasedTargets(e.targetKey, *state) {
+		for _, q := range expandCached(e.targetKey) {
 			if !isCleared(q) {
 				if q != e.aliasKey {
 					var bs bitSet
@@ -335,13 +392,16 @@ func (f *funcFlow) materializeAndDetachIncomingAliases(state *flowState, prefixe
 				}
 				continue
 			}
-			collectHolderSubtree(*state, q, true, true, &snap)
+			if hasTaint || hasAddrs {
+				collectHolderSubtree(*state, q, hasTaint, hasAddrs, &snap)
+			}
 		}
 
-		for k, bs := range state.holderAliases {
+		for _, k := range aliasesByRoot[e.targetKey.root] {
 			if !e.targetKey.isPrefixOf(k) {
 				continue
 			}
+			bs := state.holderAliases[k]
 			rel := e.targetKey.relativeSuffix(k)
 			dst := e.aliasKey.join(rel)
 			var kept bitSet
@@ -363,19 +423,23 @@ func (f *funcFlow) materializeAndDetachIncomingAliases(state *flowState, prefixe
 					}
 					return
 				}
-				for _, tr := range f.expandAliasedTargets(refKey, *state) {
+				for _, tr := range expandCached(refKey) {
 					if !isCleared(tr) {
 						if tr != dst {
 							kept.set(f.refKeys.internKey(tr))
 						}
 						continue
 					}
-					var trTaint holderTaint
-					state.collectOverlappingHolderTaint(tr, &trTaint)
-					snap.addTaint(rel, trTaint)
-					var trAddrs bitSet
-					state.collectOverlappingAddrHolders(tr, &trAddrs)
-					snap.addAddrs(rel, trAddrs)
+					if hasTaint {
+						var trTaint holderTaint
+						state.collectOverlappingHolderTaint(tr, &trTaint)
+						snap.addTaint(rel, trTaint)
+					}
+					if hasAddrs {
+						var trAddrs bitSet
+						state.collectOverlappingAddrHolders(tr, &trAddrs)
+						snap.addAddrs(rel, trAddrs)
+					}
 				}
 			})
 			snap.addAliases(rel, kept)
@@ -575,18 +639,38 @@ func (f *funcFlow) collectCompositeLitSubtree(
 		}
 		if srcKey, srcExact, idxExprs, hasPath := f.holderPathOf(unwrapped); hasPath && len(idxExprs) == 0 {
 			elemType := f.info.TypeOf(unwrapped)
-			wantTaint := elemType == nil || f.canHoldClosure(elemType)
-			wantAddrs := elemType == nil || f.canHoldAddr(elemType)
+			wantTaint := (elemType == nil || f.canHoldClosure(elemType)) && state.hasClosureTaint()
+			wantAddrs := (elemType == nil || f.canHoldAddr(elemType)) && len(state.addrHolders) > 0
+			var aliasesByRoot map[types.Object][]holderKey
+			if len(state.holderAliases) > 8 {
+				aliasesByRoot = groupHolderKeysByRoot(state.holderAliases)
+			}
 			for _, q := range f.expandAliasedTargets(srcKey, state) {
-				collectHolderSubtreeAt(state, q, suffix, elemFlatten, wantTaint, wantAddrs, snap)
-				for k, bs := range state.holderAliases {
-					if k.overlaps(q) {
-						if filtered := f.filterClearedAliases(bs, clearedPrefixes); !filtered.isEmpty() {
-							dstSuffix := suffix
-							if !elemFlatten {
-								dstSuffix = joinHolderSuffix(suffix, relativeSuffixOrRoot(q, k))
+				if wantTaint || wantAddrs {
+					collectHolderSubtreeAt(state, q, suffix, elemFlatten, wantTaint, wantAddrs, snap)
+				}
+				if aliasesByRoot != nil {
+					for _, k := range aliasesByRoot[q.root] {
+						if k.overlaps(q) {
+							if filtered := f.filterClearedAliases(state.holderAliases[k], clearedPrefixes); !filtered.isEmpty() {
+								dstSuffix := suffix
+								if !elemFlatten {
+									dstSuffix = joinHolderSuffix(suffix, relativeSuffixOrRoot(q, k))
+								}
+								snap.addAliases(dstSuffix, filtered)
 							}
-							snap.addAliases(dstSuffix, filtered)
+						}
+					}
+				} else {
+					for k, bs := range state.holderAliases {
+						if k.overlaps(q) {
+							if filtered := f.filterClearedAliases(bs, clearedPrefixes); !filtered.isEmpty() {
+								dstSuffix := suffix
+								if !elemFlatten {
+									dstSuffix = joinHolderSuffix(suffix, relativeSuffixOrRoot(q, k))
+								}
+								snap.addAliases(dstSuffix, filtered)
+							}
 						}
 					}
 				}
@@ -689,14 +773,30 @@ func (f *funcFlow) snapshotExprHolders(expr ast.Expr, state flowState, clearedPr
 	}
 	if srcKey, _, idxExprs, ok := f.holderPathOf(peeled); ok && len(idxExprs) == 0 {
 		valType := f.info.TypeOf(peeled)
-		wantTaint := valType == nil || f.canHoldClosure(valType)
-		wantAddrs := valType == nil || f.canHoldAddr(valType)
+		wantTaint := (valType == nil || f.canHoldClosure(valType)) && state.hasClosureTaint()
+		wantAddrs := (valType == nil || f.canHoldAddr(valType)) && len(state.addrHolders) > 0
+		var aliasesByRoot map[types.Object][]holderKey
+		if len(state.holderAliases) > 8 {
+			aliasesByRoot = groupHolderKeysByRoot(state.holderAliases)
+		}
 		for _, q := range f.expandAliasedTargets(srcKey, state) {
-			collectHolderSubtreeAt(state, q, "", false, wantTaint, wantAddrs, &snap)
-			for k, bs := range state.holderAliases {
-				if k.overlaps(q) {
-					if filtered := f.filterClearedAliases(bs, clearedPrefixes); !filtered.isEmpty() {
-						snap.addAliases(relativeSuffixOrRoot(q, k), filtered)
+			if wantTaint || wantAddrs {
+				collectHolderSubtreeAt(state, q, "", false, wantTaint, wantAddrs, &snap)
+			}
+			if aliasesByRoot != nil {
+				for _, k := range aliasesByRoot[q.root] {
+					if k.overlaps(q) {
+						if filtered := f.filterClearedAliases(state.holderAliases[k], clearedPrefixes); !filtered.isEmpty() {
+							snap.addAliases(relativeSuffixOrRoot(q, k), filtered)
+						}
+					}
+				}
+			} else {
+				for k, bs := range state.holderAliases {
+					if k.overlaps(q) {
+						if filtered := f.filterClearedAliases(bs, clearedPrefixes); !filtered.isEmpty() {
+							snap.addAliases(relativeSuffixOrRoot(q, k), filtered)
+						}
 					}
 				}
 			}
@@ -724,6 +824,9 @@ func (f *funcFlow) writeHolderSubtree(lhs ast.Expr, snap holderSubtree, out *flo
 	}
 	if clearExact && exact {
 		f.clearHolderSubtree(out, dstKey)
+	}
+	if len(snap.taints) == 0 && len(snap.addrs) == 0 && len(snap.aliases) == 0 {
+		return
 	}
 	lhsType := f.lhsTargetType(lhs)
 	aliasedBases := f.expandAliasedTargets(dstKey, *out)

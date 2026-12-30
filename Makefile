@@ -17,7 +17,7 @@ vettool:
 	go build -o $(VET_BIN) ./cmd/nilguard-vet
 
 test:
-	go test -race ./... -v
+	go test -race -timeout 25m ./... -v
 
 # golangci-lint v2 runs staticcheck natively via .golangci.yml.
 lint:

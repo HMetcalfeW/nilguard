@@ -119,7 +119,10 @@ func (p *pathPolicyState) clearActiveTier() {
 	p.carriedFallThroughCond = Tier5SubAuto
 }
 
-type pathPolicyMap map[pathID]pathPolicyState
+// pathPolicyMap stores immutable *pathPolicyState entries keyed by pathID so
+// cloning flowState copies only 8-byte pointers and unchanged entries share
+// storage across CFG edges and fixpoint iterations.
+type pathPolicyMap map[pathID]*pathPolicyState
 
 func clonePathPolicyMap(m pathPolicyMap) pathPolicyMap {
 	if len(m) == 0 {
@@ -127,7 +130,7 @@ func clonePathPolicyMap(m pathPolicyMap) pathPolicyMap {
 	}
 	out := make(pathPolicyMap, len(m))
 	for k, v := range m {
-		if !v.isEmpty() {
+		if v != nil && !v.isEmpty() {
 			out[k] = v
 		}
 	}
@@ -142,7 +145,14 @@ func pathPolicyMapsEqual(a, b pathPolicyMap) bool {
 		return false
 	}
 	for k, vA := range a {
-		if vB, ok := b[k]; !ok || !vA.equal(vB) {
+		vB, ok := b[k]
+		if !ok {
+			return false
+		}
+		if vA == vB {
+			continue
+		}
+		if vA == nil || vB == nil || !vA.equal(*vB) {
 			return false
 		}
 	}
@@ -410,30 +420,70 @@ func meetPathPolicyStates(a, b pathPolicyState, aNonNil, bNonNil, aKnownNil, bKn
 	return out
 }
 
+func meetPathPolicyEntry(aPtr, bPtr *pathPolicyState, aNonNil, bNonNil, aKnownNil, bKnownNil bool) *pathPolicyState {
+	if aPtr != nil && aPtr == bPtr && aNonNil == bNonNil && aKnownNil == bKnownNil {
+		if aNonNil {
+			if (aPtr.hasSlot || aPtr.slot.Retained.IsEmpty()) &&
+				!aPtr.slot.LocalNilEv && aPtr.slot.Unguarded.IsEmpty() && !aPtr.hasMultiRD &&
+				aPtr.tier == TierAuto && aPtr.writePos == token.NoPos && aPtr.writeLine == 0 &&
+				aPtr.tier4Sel == 0 && aPtr.tier3Sub == Tier3SubAuto && aPtr.tier5Sub == Tier5SubAuto &&
+				!aPtr.tier5Paired && aPtr.tier6Sub == Tier6SubAuto && aPtr.prefixBase == "" &&
+				aPtr.containerDisp == "" && aPtr.companionName == "" && aPtr.sourceExpr == "" &&
+				aPtr.sourceLine == 0 && aPtr.tier1Sub == Tier1SubDefault &&
+				aPtr.tier1Reason == Tier1ReasonPriorCheck && aPtr.carriedCheckLine == 0 &&
+				!aPtr.isCarriedEnclosingCheck && aPtr.carriedFallThroughCond == Tier5SubAuto {
+				return aPtr
+			}
+		} else if (aPtr.hasSlot || aPtr.slot.IsEmpty()) &&
+			(aPtr.tier != Tier5BranchOrFallThrough || aPtr.tier5Sub != Tier5SubProvenNil || aKnownNil) &&
+			(!aPtr.slot.LocalNilEv || !aPtr.hasMultiRD || aPtr.tier != TierAuto) {
+			return aPtr
+		}
+	}
+	var a, b pathPolicyState
+	if aPtr != nil {
+		a = *aPtr
+	}
+	if bPtr != nil {
+		b = *bPtr
+	}
+	m := meetPathPolicyStates(a, b, aNonNil, bNonNil, aKnownNil, bKnownNil)
+	if m.isEmpty() {
+		return nil
+	}
+	if aPtr != nil && m.equal(*aPtr) {
+		return aPtr
+	}
+	if bPtr != nil && m.equal(*bPtr) {
+		return bPtr
+	}
+	cp := m
+	return &cp
+}
+
 func meetPathPolicyMaps(a, b pathPolicyMap, aNonNil, bNonNil, aKnownNil, bKnownNil bitSet) pathPolicyMap {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
 	}
 	var out pathPolicyMap
-	seen := make(map[pathID]struct{}, len(a)+len(b))
-	for k := range a {
-		seen[k] = struct{}{}
-	}
-	for k := range b {
-		seen[k] = struct{}{}
-	}
-	for pid := range seen {
-		m := meetPathPolicyStates(
-			a[pid],
-			b[pid],
-			aNonNil.has(pid),
-			bNonNil.has(pid),
-			aKnownNil.has(pid),
-			bKnownNil.has(pid),
-		)
-		if !m.isEmpty() {
+	for pid, vA := range a {
+		vB := b[pid]
+		m := meetPathPolicyEntry(vA, vB, aNonNil.has(pid), bNonNil.has(pid), aKnownNil.has(pid), bKnownNil.has(pid))
+		if m != nil {
 			if out == nil {
-				out = make(pathPolicyMap)
+				out = make(pathPolicyMap, max(len(a), len(b)))
+			}
+			out[pid] = m
+		}
+	}
+	for pid, vB := range b {
+		if _, ok := a[pid]; ok {
+			continue
+		}
+		m := meetPathPolicyEntry(nil, vB, aNonNil.has(pid), bNonNil.has(pid), aKnownNil.has(pid), bKnownNil.has(pid))
+		if m != nil {
+			if out == nil {
+				out = make(pathPolicyMap, max(len(a), len(b)))
 			}
 			out[pid] = m
 		}
@@ -447,7 +497,7 @@ func remapPathPolicyMap(src pathPolicyMap, srcTable, dstTable *pathTable, skipOb
 	}
 	var out pathPolicyMap
 	for srcID, ps := range src {
-		if ps.isEmpty() {
+		if ps == nil || ps.isEmpty() {
 			continue
 		}
 		if len(skipObjs) > 0 {
@@ -462,10 +512,10 @@ func remapPathPolicyMap(src pathPolicyMap, srcTable, dstTable *pathTable, skipOb
 			continue
 		}
 		if out == nil {
-			out = make(pathPolicyMap)
+			out = make(pathPolicyMap, len(src))
 		}
 		if cur, exists := out[dstID]; exists {
-			out[dstID] = meetPathPolicyStates(cur, ps, false, false, false, false)
+			out[dstID] = meetPathPolicyEntry(cur, ps, false, false, false, false)
 		} else {
 			out[dstID] = ps
 		}
@@ -478,7 +528,10 @@ func (s *flowState) getPathPolicy(pid pathID) (pathPolicyState, bool) {
 		return pathPolicyState{}, false
 	}
 	ps, ok := s.pathPolicy[pid]
-	return ps, ok
+	if !ok || ps == nil {
+		return pathPolicyState{}, false
+	}
+	return *ps, true
 }
 
 func (s *flowState) setPathPolicy(pid pathID, ps pathPolicyState) {
@@ -493,18 +546,22 @@ func (s *flowState) setPathPolicy(pid pathID, ps pathPolicyState) {
 	}
 	if s.pathPolicy == nil {
 		s.pathPolicy = make(pathPolicyMap)
+	} else if cur := s.pathPolicy[pid]; cur != nil && cur.equal(ps) {
+		return
 	}
-	s.pathPolicy[pid] = ps
+	cp := ps
+	s.pathPolicy[pid] = &cp
 }
 
 func (s *flowState) onSetNonNilPolicy(pid pathID) {
 	if len(s.pathPolicy) == 0 {
 		return
 	}
-	ps, ok := s.pathPolicy[pid]
-	if !ok {
+	cur, ok := s.pathPolicy[pid]
+	if !ok || cur == nil {
 		return
 	}
+	ps := *cur
 	ps.slot.LocalNilEv = false
 	ps.slot.Unguarded = OriginSet{}
 	ps.hasMultiRD = false
@@ -525,10 +582,11 @@ func (s *flowState) onRevokeNonNilReseed(pid pathID) {
 	if len(s.pathPolicy) == 0 {
 		return
 	}
-	ps, ok := s.pathPolicy[pid]
-	if !ok {
+	cur, ok := s.pathPolicy[pid]
+	if !ok || cur == nil {
 		return
 	}
+	ps := *cur
 	reseedSlotIfNeeded(&ps.slot)
 	s.setPathPolicy(pid, ps)
 }
@@ -537,16 +595,27 @@ func (s *flowState) clampPathPolicyToPhase1a(frozen1a flowState) {
 	if len(s.pathPolicy) == 0 {
 		return
 	}
-	for pid, ps := range s.pathPolicy {
+	for pid, cur := range s.pathPolicy {
+		if cur == nil {
+			continue
+		}
 		if s.nonNil.has(pid) {
+			ps := *cur
 			ps.slot.LocalNilEv = false
 			ps.slot.Unguarded = OriginSet{}
 			ps.hasMultiRD = false
 			ps.clearActiveTier()
-			s.pathPolicy[pid] = ps
-		} else if frozen1a.knownNil.has(pid) && (ps.slot.Unguarded.IsEmpty() && !ps.slot.Retained.IsEmpty() || !ps.slot.LocalNilEv) {
+			if !ps.equal(*cur) {
+				cp := ps
+				s.pathPolicy[pid] = &cp
+			}
+		} else if frozen1a.knownNil.has(pid) && (cur.slot.Unguarded.IsEmpty() && !cur.slot.Retained.IsEmpty() || !cur.slot.LocalNilEv) {
+			ps := *cur
 			reseedSlotIfNeeded(&ps.slot)
-			s.pathPolicy[pid] = ps
+			if !ps.equal(*cur) {
+				cp := ps
+				s.pathPolicy[pid] = &cp
+			}
 		}
 	}
 }
@@ -563,7 +632,8 @@ func (s *flowState) maskBackEdgeChecksPolicy(cleared, masked bitSet) {
 		return
 	}
 	cleared.forEach(func(pid pathID) {
-		if ps, ok := s.pathPolicy[pid]; ok {
+		if cur, ok := s.pathPolicy[pid]; ok && cur != nil {
+			ps := *cur
 			ps.checkBits &^= chkTransValid | chkTransInval
 			if masked.has(pid) {
 				if ps.checkBits&chkDirectValid != 0 {
@@ -587,7 +657,8 @@ func (s *flowState) restoreLoopExitChecksPolicy(restored bitSet) {
 		return
 	}
 	restored.forEach(func(pid pathID) {
-		if ps, ok := s.pathPolicy[pid]; ok {
+		if cur, ok := s.pathPolicy[pid]; ok && cur != nil {
+			ps := *cur
 			if ps.checkBits&chkMaskedValid != 0 {
 				ps.checkBits = (ps.checkBits &^ chkMaskedValid) | chkDirectValid
 			}
@@ -748,8 +819,7 @@ func (f *funcFlow) seedEntryPolicy(state *flowState) {
 				fact := f.getContainerFact(*state, cid)
 				fact.exportedDepth = ExportedDepthInf
 				fact.hasExportedDepth = true
-				fact.policy = NewContainerPolicyState(OriginSet{})
-				fact.hasPolicy = true
+				fact.setPolicy(NewContainerPolicyState(OriginSet{}))
 				state.setContainerFact(cid, fact)
 			}
 			continue
@@ -762,13 +832,11 @@ func (f *funcFlow) seedEntryPolicy(state *flowState) {
 				fact.allElemsKnownNil = true
 				pol := NewContainerPolicyState(OriginSet{})
 				ApplyCompleteOverwriteTriggerD(&pol, true, OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, ri.pos))
-				fact.policy = pol
-				fact.hasPolicy = true
+				fact.setPolicy(pol)
 			} else {
 				pol := NewContainerPolicyState(OriginSet{})
 				ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
-				fact.policy = pol
-				fact.hasPolicy = true
+				fact.setPolicy(pol)
 			}
 			fact.exportedDepth = ExportedDepthInf
 			fact.hasExportedDepth = true
@@ -802,8 +870,7 @@ func (f *funcFlow) seedEntryPolicy(state *flowState) {
 				AssignPos: ri.pos,
 			})
 		}
-		fact.policy = NewContainerPolicyState(entryOrigins)
-		fact.hasPolicy = true
+		fact.setPolicy(NewContainerPolicyState(entryOrigins))
 		state.setContainerFact(cid, fact)
 	}
 
@@ -962,8 +1029,8 @@ func (f *funcFlow) seedEntryPolicy(state *flowState) {
 
 func (f *funcFlow) effectiveContainerPolicy(cid pathID, state flowState) ContainerPolicyState {
 	fact := f.getContainerFact(state, cid)
-	if fact.hasPolicy {
-		return fact.policy
+	if fact.policy != nil {
+		return *fact.policy
 	}
 	return NewContainerPolicyState(OriginSet{})
 }
@@ -1038,7 +1105,7 @@ func (f *funcFlow) effectivePathPolicy(pid pathID, state flowState) pathPolicySt
 				} else {
 					slot = pol.EffectiveSlotState()
 				}
-				if !fact.hasPolicy && fact.knownZeroInit {
+				if !fact.hasPolicy() && fact.knownZeroInit {
 					zTok := OriginToken{
 						Kind:       OriginZeroValueLocal,
 						Depth:      ExportedDepthInf,
@@ -1127,10 +1194,10 @@ func (f *funcFlow) effectivePathPolicy(pid pathID, state flowState) pathPolicySt
 }
 
 func (f *funcFlow) applyContainerImprecisionToPath(ps *pathPolicyState, fact containerFact, defaultDisp string, idx int, isConst bool) {
-	if !fact.hasPolicy && fact.branchMergeLine == 0 {
+	if !fact.hasPolicy() && fact.branchMergeLine == 0 {
 		return
 	}
-	if fact.hasPolicy {
+	if fact.hasPolicy() {
 		if kind, line, disp, ok := fact.policy.Imprecision().ResolveForIndex(idx, isConst); ok {
 			if disp == "" {
 				disp = defaultDisp
@@ -1394,17 +1461,16 @@ func (f *funcFlow) evalExprPolicy(rhs ast.Expr, assignPos token.Pos, preAssign f
 
 		// Non-stable slice/array index xs[i+1].
 		fact := f.evalContainerExprFact(idx.X, preAssign, false)
-		if !fact.hasPolicy {
+		if !fact.hasPolicy() {
 			if pol, d, okP := f.evalContainerExprPolicyWithEffects(idx.X, preAssign, fact, nil); okP {
-				fact.policy = pol
-				fact.hasPolicy = true
+				fact.setPolicy(pol)
 				if !fact.hasExportedDepth {
 					fact.exportedDepth = d
 					fact.hasExportedDepth = true
 				}
 			}
 		}
-		if fact.hasPolicy {
+		if fact.hasPolicy() {
 			slot := fact.policy.EffectiveSlotState()
 			if isNonNilOut {
 				slot.LocalNilEv = false
@@ -1890,10 +1956,12 @@ func (s *flowState) clearOkCompanionPolicy(okObj types.Object) {
 	if okObj == nil || len(s.pathPolicy) == 0 {
 		return
 	}
-	for pid, ps := range s.pathPolicy {
-		if ps.okCompanion == okObj {
+	for pid, cur := range s.pathPolicy {
+		if cur != nil && cur.okCompanion == okObj {
+			ps := *cur
 			ps.okCompanion = nil
-			s.pathPolicy[pid] = ps
+			cp := ps
+			s.pathPolicy[pid] = &cp
 		}
 	}
 }
@@ -1904,32 +1972,40 @@ func (f *funcFlow) onOkIdentBranchPolicy(okObj types.Object, pos token.Pos, when
 	}
 	line := f.lineOf(pos)
 	if whenTrue != nil && whenTrue.reachable {
-		for pid, ps := range whenTrue.pathPolicy {
-			if ps.okCompanion != okObj {
+		for pid, cur := range whenTrue.pathPolicy {
+			if cur == nil || cur.okCompanion != okObj {
 				continue
 			}
 			// On ok == true: in default mode nonNil is promoted via okLinks; in -strict
 			// mode comma-ok map lookups and type assertions clear LocalNilEv while keeping
 			// their concrete origin in Unguarded so -strict still reports NG001/NG002.
-			if !whenTrue.nonNil.has(pid) && !ps.slot.Unguarded.Has(OriginCallResult) {
+			if !whenTrue.nonNil.has(pid) && !cur.slot.Unguarded.Has(OriginCallResult) {
+				ps := *cur
 				ps.slot.LocalNilEv = false
 				ps.slot.Unguarded = ps.slot.Unguarded.clearLocalNilEv()
-				whenTrue.pathPolicy[pid] = ps
+				if !ps.equal(*cur) {
+					cp := ps
+					whenTrue.pathPolicy[pid] = &cp
+				}
 			}
 		}
 	}
 	if whenFalse != nil && whenFalse.reachable {
-		for pid, ps := range whenFalse.pathPolicy {
-			if ps.okCompanion != okObj || whenFalse.nonNil.has(pid) {
+		for pid, cur := range whenFalse.pathPolicy {
+			if cur == nil || cur.okCompanion != okObj || whenFalse.nonNil.has(pid) {
 				continue
 			}
-			if ps.tier == TierAuto || ps.tier >= Tier5BranchOrFallThrough {
+			if cur.tier == TierAuto || cur.tier >= Tier5BranchOrFallThrough {
+				ps := *cur
 				ps.clearActiveTier()
 				ps.tier = Tier5BranchOrFallThrough
 				ps.tier5Sub = Tier5SubNotOkFallThrough
 				ps.writePos = pos
 				ps.writeLine = line
-				whenFalse.pathPolicy[pid] = ps
+				if !ps.equal(*cur) {
+					cp := ps
+					whenFalse.pathPolicy[pid] = &cp
+				}
 			}
 		}
 	}
@@ -1947,8 +2023,7 @@ func (f *funcFlow) applyZeroValuePolicy(fieldPath canonPath, fldType types.Type,
 			fact := f.getContainerFact(*out, cid)
 			pol := NewContainerPolicyState(OriginSet{})
 			ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
-			fact.policy = pol
-			fact.hasPolicy = true
+			fact.setPolicy(pol)
 			out.setContainerFact(cid, fact)
 		}
 		return
@@ -1976,8 +2051,7 @@ func (f *funcFlow) applyZeroValuePolicy(fieldPath canonPath, fldType types.Type,
 			fact := f.getContainerFact(*out, cid)
 			pol := NewContainerPolicyState(OriginSet{})
 			ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
-			fact.policy = pol
-			fact.hasPolicy = true
+			fact.setPolicy(pol)
 			out.setContainerFact(cid, fact)
 		}
 		return
@@ -1991,8 +2065,7 @@ func (f *funcFlow) applyZeroValuePolicy(fieldPath canonPath, fldType types.Type,
 			} else {
 				ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
 			}
-			fact.policy = pol
-			fact.hasPolicy = true
+			fact.setPolicy(pol)
 			out.setContainerFact(cid, fact)
 		}
 		return
@@ -2134,7 +2207,7 @@ func (f *funcFlow) applyRangeBodyPolicy(rs *ast.RangeStmt, preState flowState, s
 	if vPID, okV := f.paths.lookupVar(vObj); okV {
 		isNonNil = state.nonNil.has(vPID)
 		var slot SlotState
-		if fact.hasPolicy {
+		if fact.hasPolicy() {
 			slot = fact.policy.EffectiveSlotState()
 		} else if fact.knownZeroInit {
 			slot = makeSlotFromToken(OriginToken{
@@ -2512,33 +2585,45 @@ func (f *funcFlow) onDispatchImplicitEdges(blk *cfg.Block, preState flowState, e
 	}
 	if len(blk.Succs) == 2 && blk.Succs[1] != nil && blk.Succs[1].Kind == cfg.KindIfDone &&
 		edges[0].reachable && edges[1].reachable {
-		for pid, ps1 := range edges[1].pathPolicy {
-			prePS := preState.pathPolicy[pid]
+		for pid, cur1 := range edges[1].pathPolicy {
+			if cur1 == nil {
+				continue
+			}
+			var prePS pathPolicyState
+			if prePtr := preState.pathPolicy[pid]; prePtr != nil {
+				prePS = *prePtr
+			}
 			if edges[0].nonNil.has(pid) && !edges[1].nonNil.has(pid) {
-				if ps1.tier == Tier5BranchOrFallThrough &&
-					(ps1.tier5Sub == Tier5SubProvenNil ||
-						ps1.tier5Sub == Tier5SubDirectErrNotNil ||
-						ps1.tier5Sub == Tier5SubNotOkFallThrough ||
-						ps1.tier5Sub == Tier5SubNotErrorsAsFallThrough) {
+				if cur1.tier == Tier5BranchOrFallThrough &&
+					(cur1.tier5Sub == Tier5SubProvenNil ||
+						cur1.tier5Sub == Tier5SubDirectErrNotNil ||
+						cur1.tier5Sub == Tier5SubNotOkFallThrough ||
+						cur1.tier5Sub == Tier5SubNotErrorsAsFallThrough) {
+					ps1 := *cur1
 					ps1.clearActiveTier()
 					ps1.tier = Tier8BranchMerge
-					edges[1].pathPolicy[pid] = ps1
-				} else if ps1.tier == Tier4MayAlias && !preState.nonNil.has(pid) {
+					cp := ps1
+					edges[1].pathPolicy[pid] = &cp
+				} else if cur1.tier == Tier4MayAlias && !preState.nonNil.has(pid) {
 					// Unified superseding rule (3): positive-guard branch merge on Tier 4 target -> Tier 8.
-					if ps1.checkBits > prePS.checkBits {
+					if cur1.checkBits > prePS.checkBits {
+						ps1 := *cur1
 						ps1.clearActiveTier()
 						ps1.tier = Tier8BranchMerge
-						edges[1].pathPolicy[pid] = ps1
+						cp := ps1
+						edges[1].pathPolicy[pid] = &cp
 					}
 				}
 			} else if !edges[0].nonNil.has(pid) && !edges[1].nonNil.has(pid) &&
-				ps1.tier == Tier5BranchOrFallThrough && ps1.tier5Sub == Tier5SubNotOkFallThrough &&
+				cur1.tier == Tier5BranchOrFallThrough && cur1.tier5Sub == Tier5SubNotOkFallThrough &&
 				(prePS.tier != Tier5BranchOrFallThrough || prePS.tier5Sub != Tier5SubNotOkFallThrough) {
 				// Positive `if ok { ... }` with no `else` in -strict mode: neither edge proves
 				// non-nil, and there is no explicit `!ok` fall-through body.
+				ps1 := *cur1
 				ps1.clearActiveTier()
 				mergeDiagTierMeta(&ps1, prePS)
-				edges[1].pathPolicy[pid] = ps1
+				cp := ps1
+				edges[1].pathPolicy[pid] = &cp
 			}
 		}
 	}
@@ -2844,8 +2929,7 @@ func (f *funcFlow) applyPopulationLoopExitOnEdge(src, dst *cfg.Block, state *flo
 				ContainerDisp: site.container.display,
 			})
 		}
-		fact.policy = pol
-		fact.hasPolicy = true
+		fact.setPolicy(pol)
 		fact.branchMergeLine = 0
 		fact.branchMergePos = token.NoPos
 		state.setContainerFact(cid, fact)
@@ -2889,7 +2973,7 @@ func (f *funcFlow) evalContainerExprPolicyWithEffects(expr ast.Expr, preState fl
 
 	switch x := r.(type) {
 	case *ast.CompositeLit:
-		blockAll := allEffects == nil && exprContainsFuncLit(x)
+		blockAll := allEffects == nil && exprHasSideEffectCallOrRecv(f.info, x)
 		pol := NewContainerPolicyState(OriginSet{})
 		if isMapType(t) {
 			for _, elt := range x.Elts {
@@ -2947,7 +3031,7 @@ func (f *funcFlow) evalContainerExprPolicyWithEffects(expr ast.Expr, preState fl
 		}
 
 	case *ast.SliceExpr:
-		srcFact := f.evalContainerExprFactWithEffects(x.X, preState, false, allEffects)
+		srcFact := f.evalContainerExprFactScoped(x.X, preState, false, allEffects, multiAssignScope{}, false)
 		srcPol, srcD, _ := f.evalContainerExprPolicyWithEffects(x.X, preState, srcFact, allEffects)
 		pol := srcPol.Clone()
 		pol.UniversalFold()
@@ -2987,15 +3071,15 @@ func (f *funcFlow) evalContainerExprPolicyWithEffects(expr ast.Expr, preState fl
 			return NewContainerPolicyState(OriginSet{}), ExportedDepthInf, true
 		}
 		if isBuiltinCall(f.info, x, "append") && len(x.Args) >= 1 {
-			blockAll := allEffects == nil && exprContainsFuncLit(x)
-			baseFact := f.evalContainerExprFactWithEffects(x.Args[0], preState, false, allEffects)
+			blockAll := allEffects == nil && exprHasSideEffectCallOrRecv(f.info, x)
+			baseFact := f.evalContainerExprFactScoped(x.Args[0], preState, false, allEffects, multiAssignScope{}, false)
 			basePol, baseD, _ := f.evalContainerExprPolicyWithEffects(x.Args[0], preState, baseFact, allEffects)
 			if len(x.Args) == 1 {
 				return basePol, baseD, true
 			}
 			pol := basePol.Clone()
 			if x.Ellipsis.IsValid() && len(x.Args) == 2 {
-				otherFact := f.evalContainerExprFactWithEffects(x.Args[1], preState, false, allEffects)
+				otherFact := f.evalContainerExprFactScoped(x.Args[1], preState, false, allEffects, multiAssignScope{}, false)
 				otherPol, otherD, _ := f.evalContainerExprPolicyWithEffects(x.Args[1], preState, otherFact, allEffects)
 				pol.UniversalFold()
 				otherCopy := otherPol.Clone()
@@ -3020,7 +3104,7 @@ func (f *funcFlow) evalContainerExprPolicyWithEffects(expr ast.Expr, preState fl
 			return pol, baseD, true
 		}
 		if tv, ok := f.info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
-			srcFact := f.evalContainerExprFactWithEffects(x.Args[0], preState, false, allEffects)
+			srcFact := f.evalContainerExprFactScoped(x.Args[0], preState, false, allEffects, multiAssignScope{}, false)
 			srcPol, srcD, _ := f.evalContainerExprPolicyWithEffects(x.Args[0], preState, srcFact, allEffects)
 			pol := srcPol.Clone()
 			if outFact.knownLen < 0 || outFact.knownLen > MaxTrackedContainerSlots || srcFact.knownLen < 0 || srcFact.knownLen > MaxTrackedContainerSlots {
@@ -3037,7 +3121,7 @@ func (f *funcFlow) evalContainerExprPolicyWithEffects(expr ast.Expr, preState fl
 			if cf.hasExportedDepth {
 				d = cf.exportedDepth
 			}
-			if cf.hasPolicy {
+			if cf.hasPolicy() {
 				return cf.policy.Clone(), d, true
 			}
 		}
@@ -3419,8 +3503,7 @@ func (f *funcFlow) applyClosureContainerTriggerE(
 	}
 	line := f.lineOf(sitePos)
 	ApplyClosureElemWriteTriggerE(&pol, rhsSlot, sitePos, line, disp, scope)
-	fact.policy = pol
-	fact.hasPolicy = true
+	fact.setPolicy(pol)
 	state.setContainerFact(targetCID, fact)
 }
 
