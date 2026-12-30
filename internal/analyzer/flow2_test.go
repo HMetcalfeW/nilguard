@@ -1762,7 +1762,7 @@ func A() int {
 	i := 0
 	xs[i] = []*T{{}}
 	i = 1
-	return xs[i][0].X // want "path \"xs\\[i\\]\\[0\\]\" is used in this function but never nil-checked"
+	return xs[i][0].X // want "possibly unguarded use of path \"xs\\[i\\]\\[0\\]\" \\(local variable\\): \"xs\\[i\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 27\\); re-check for nil before dereferencing"
 }
 
 func B() int {
@@ -1771,46 +1771,46 @@ func B() int {
 	if p == nil {
 		return 0
 	}
-	return p.S[0].X // want "path \"p\\.S\\[0\\]\" is used in this function but never nil-checked"
+	return p.S[0].X // want "unguarded use of path \"p\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"p\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func C() int {
 	var x T
 	x.S = []*T{{}}
 	x = T{S: []*T{nil}}
-	return x.S[0].X // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+	return x.S[0].X // want "unguarded use of path \"x\\.S\\[0\\]\" \\(explicit nil\\): no nil check on \"x\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func DVal() int {
 	var x T
 	x.S = []*T{{}}
 	x = getValBox()
-	return x.S[0].X // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+	return x.S[0].X // want "unguarded use of path \"x\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"x\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func KillPathPrefixStructAndKey() int {
 	var w Wrap
 	w.Sub.S = []*T{{}}
 	w.Sub = getValBox()
-	sum := w.Sub.S[0].X // want "path \"w\\.Sub\\.S\\[0\\]\" is used in this function but never nil-checked"
+	sum := w.Sub.S[0].X // want "unguarded use of path \"w\\.Sub\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"w\\.Sub\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	m := map[string][]*T{"a": {{}}, "b": {nil}}
 	k := Key{ID: "a"}
 	m[k.ID] = []*T{{}}
 	k.ID = "b"
-	sum += m[k.ID][0].X // want "path \"m\\[k\\.ID\\]\\[0\\]\" is used in this function but never nil-checked"
+	sum += m[k.ID][0].X // want "possibly unguarded use of path \"m\\[k\\.ID\\]\\[0\\]\" \\(local variable\\): \"m\\[k\\.ID\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 63\\); re-check for nil before dereferencing"
 
 	xs := [][]*T{{{}}, {nil}}
 	i := 0
 	xs[i] = []*T{{}}
 	i++
-	sum += xs[i][0].X // want "path \"xs\\[i\\]\\[0\\]\" is used in this function but never nil-checked"
+	sum += xs[i][0].X // want "possibly unguarded use of path \"xs\\[i\\]\\[0\\]\" \\(local variable\\): \"xs\\[i\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 69\\); re-check for nil before dereferencing"
 
 	xs2 := [][]*T{{{}}, {nil}}
 	j := 0
 	xs2[j] = []*T{{}}
 	func(q *T, _ int) {
-		sum += q.X // want "pointer \"q\" is used in this function but never nil-checked"
+		sum += q.X // want "possibly unguarded use of pointer \"q\" \\(local variable\\): \"q\" may be nil before dereference \\(possible aliasing write at line 75\\); re-check for nil before dereferencing"
 	}(xs2[j][0], func() int { j = 1; return 0 }())
 
 	return sum
@@ -1832,6 +1832,11 @@ func PositiveControls() int {
 		}
 		runFlowPackageBothModes(t, bothModesFiles, "killcont")
 
+		// In default mode, same-package getNilBox() is summarized as non-nil
+		// (pkg_summary), getMaybeNilBox(ok) has default-trusted call-result
+		// origin, and after killVar/killPathPrefix clears stale container facts
+		// on x.S and w.Sub.S, x.S[0] and w.Sub.S[0] have default-trusted
+		// element-of-slice/array origin (0 diagnostics).
 		derefRebindDefault := map[string]string{
 			"killcontderef/killcontderef.go": `package killcontderef
 
@@ -1848,23 +1853,47 @@ func getNilBox() *T {
 	return &T{S: []*T{nil}}
 }
 
+func getMaybeNilBox(ok bool) *T {
+	if !ok {
+		return nil
+	}
+	return &T{S: []*T{nil}}
+}
+
 func D() int {
 	var x T
 	x.S = []*T{{}}
 	x = *getNilBox()
-	return x.S[0].X // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+	return x.S[0].X
 }
 
 func DPrefix() int {
 	var w Wrap
 	w.Sub.S = []*T{{}}
 	w.Sub = *getNilBox()
-	return w.Sub.S[0].X // want "path \"w\\.Sub\\.S\\[0\\]\" is used in this function but never nil-checked"
+	return w.Sub.S[0].X
+}
+
+func DOpaque(ok bool) int {
+	var x T
+	x.S = []*T{{}}
+	x = *getMaybeNilBox(ok)
+	return x.S[0].X
+}
+
+func DPrefixOpaque(ok bool) int {
+	var w Wrap
+	w.Sub.S = []*T{{}}
+	w.Sub = *getMaybeNilBox(ok)
+	return w.Sub.S[0].X
 }
 `,
 		}
 		runFlowPackage(t, derefRebindDefault, "killcontderef", DefaultConfig())
 
+		// In -strict mode, same-package getNilBox() stays proven non-nil while
+		// killVar/killPathPrefix still clear stale container facts on x.S and
+		// w.Sub.S; nullable getMaybeNilBox(ok) flags both the deref and element.
 		derefRebindStrict := map[string]string{
 			"killcontderefstrict/killcontderefstrict.go": `package killcontderefstrict
 
@@ -1881,18 +1910,39 @@ func getNilBox() *T {
 	return &T{S: []*T{nil}}
 }
 
+func getMaybeNilBox(ok bool) *T {
+	if !ok {
+		return nil
+	}
+	return &T{S: []*T{nil}}
+}
+
 func D() int {
 	var x T
 	x.S = []*T{{}}
-	x = *getNilBox() // want "pointer \"getNilBox\\(\\)\" is used in this function but never nil-checked"
-	return x.S[0].X  // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+	x = *getNilBox()
+	return x.S[0].X // want "unguarded use of path \"x\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"x\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func DPrefix() int {
 	var w Wrap
 	w.Sub.S = []*T{{}}
-	w.Sub = *getNilBox() // want "pointer \"getNilBox\\(\\)\" is used in this function but never nil-checked"
-	return w.Sub.S[0].X  // want "path \"w\\.Sub\\.S\\[0\\]\" is used in this function but never nil-checked"
+	w.Sub = *getNilBox()
+	return w.Sub.S[0].X // want "unguarded use of path \"w\\.Sub\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"w\\.Sub\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
+}
+
+func DOpaque(ok bool) int {
+	var x T
+	x.S = []*T{{}}
+	x = *getMaybeNilBox(ok) // want "unguarded use of pointer \"getMaybeNilBox\\(ok\\)\" \\(call result\\): no nil check dominates this use; check for nil before dereferencing"
+	return x.S[0].X         // want "unguarded use of path \"x\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"x\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
+}
+
+func DPrefixOpaque(ok bool) int {
+	var w Wrap
+	w.Sub.S = []*T{{}}
+	w.Sub = *getMaybeNilBox(ok) // want "unguarded use of pointer \"getMaybeNilBox\\(ok\\)\" \\(call result\\): no nil check dominates this use; check for nil before dereferencing"
+	return w.Sub.S[0].X         // want "unguarded use of path \"w\\.Sub\\.S\\[0\\]\" \\(element of slice/array\\): no nil check on \"w\\.Sub\\.S\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 `,
 		}
@@ -1923,14 +1973,14 @@ func mutate() int {
 
 func fMap(k string) {
 	m := map[string]*T{"x": {}, k: nil}
-	_ = m["x"].X // want "path \"m\\[\\\\\"x\\\\\"\\]\" is used in this function but never nil-checked"
+	_ = m["x"].X // want "unguarded use of path \"m\\[\\\\\"x\\\\\"\\]\" \\(map lookup\\): no nil check on \"m\\[\\\\\"x\\\\\"\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func fMapReverse(k string) {
 	m := map[string]*T{"x": nil, k: {}}
 	if m["x"] != nil {
 		var p *T
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 }
 
@@ -1950,47 +2000,47 @@ func fMapControls(k string) {
 
 func fCall(s []*T, a, b []int) {
 	v := s[next():next()]
-	_ = v[0].X // want "path \"v\\[0\\]\" is used in this function but never nil-checked"
+	_ = v[0].X // want "unguarded use of path \"v\\[0\\]\" \\(element of slice/array\\): no nil check on \"v\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	s0 := make([]*T, 0, 1)
 	v0 := s0[next():next()]
-	_ = v0[0].X // want "path \"v0\\[0\\]\" is used in this function but never nil-checked"
+	_ = v0[0].X // want "unguarded use of path \"v0\\[0\\]\" \\(element of slice/array\\): no nil check on \"v0\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	vCopy := s[copy(a, b):copy(a, b)]
-	_ = vCopy[0].X // want "path \"vCopy\\[0\\]\" is used in this function but never nil-checked"
+	_ = vCopy[0].X // want "unguarded use of path \"vCopy\\[0\\]\" \\(element of slice/array\\): no nil check on \"vCopy\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func fRecv(s []*T, ch <-chan int) {
 	v := s[<-ch:<-ch]
-	_ = v[0].X // want "path \"v\\[0\\]\" is used in this function but never nil-checked"
+	_ = v[0].X // want "unguarded use of path \"v\\[0\\]\" \\(element of slice/array\\): no nil check on \"v\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func fSpareCap(k int, u uint, idx []int, kp *int, cfg *T, anyVal any) {
 	s := make([]*T, 0, 1)
 	t := s[:1]
-	_ = t[0].X // want "path \"t\\[0\\]\" is used in this function but never nil-checked"
+	_ = t[0].X // want "unguarded use of path \"t\\[0\\]\" \\(element of slice/array\\): no nil check on \"t\\[0\\]\" dominates this use; check for nil before dereferencing"
 	for _, v := range t {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of pointer \"v\" \\(range element\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 
 	s2 := make([]*T, 0, 2)
 	s2 = append(s2, &T{})
 	t2 := s2[:2]
-	_ = t2[1].X // want "path \"t2\\[1\\]\" is used in this function but never nil-checked"
+	_ = t2[1].X // want "unguarded use of path \"t2\\[1\\]\" \\(element of slice/array\\): no nil check on \"t2\\[1\\]\" dominates this use; check for nil before dereferencing"
 
 	s3 := make([]*T, 0, 1)
 	t3 := s3[:cap(s3)]
-	_ = t3[0].X // want "path \"t3\\[0\\]\" is used in this function but never nil-checked"
+	_ = t3[0].X // want "unguarded use of path \"t3\\[0\\]\" \\(element of slice/array\\): no nil check on \"t3\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	vCallBase := getSlice()[k:k]
-	_ = vCallBase[0].X // want "path \"vCallBase\\[0\\]\" is used in this function but never nil-checked"
+	_ = vCallBase[0].X // want "unguarded use of path \"vCallBase\\[0\\]\" \\(element of slice/array\\): no nil check on \"vCallBase\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	s4 := make([]*T, 0, 1)
 	vMutLo := s4[mutate():len(s4)]
-	_ = vMutLo[0].X // want "path \"vMutLo\\[0\\]\" is used in this function but never nil-checked"
+	_ = vMutLo[0].X // want "unguarded use of path \"vMutLo\\[0\\]\" \\(element of slice/array\\): no nil check on \"vMutLo\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	vTypeAssert := s[anyVal.(int):anyVal.(int)]
-	_ = vTypeAssert[0].X // want "path \"vTypeAssert\\[0\\]\" is used in this function but never nil-checked"
+	_ = vTypeAssert[0].X // want "unguarded use of path \"vTypeAssert\\[0\\]\" \\(element of slice/array\\): no nil check on \"vTypeAssert\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	// Positive controls: pure identical bounds and in-bounds reslice after append.
 	if kp != nil && cfg != nil {
@@ -2039,7 +2089,7 @@ func fMapSoftDemote(src map[string]*T, k string) {
 	_ = m["x"].X
 	if m["x"] == nil {
 		var p *T
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 }
 `,
@@ -2057,10 +2107,10 @@ func fMapSoftDemoteStrict(src map[string]*T, k string) {
 		return
 	}
 	m := map[string]*T{"x": {}, k: soft}
-	_ = m["x"].X // want "path \"m\\[\\\\\"x\\\\\"\\]\" has a nil check that may not cover this use"
+	_ = m["x"].X // want "unguarded use of path \"m\\[\\\\\"x\\\\\"\\]\" \\(map lookup\\): nil check at line 12 occurs after this use; move the nil check before the dereference"
 	if m["x"] == nil {
 		var p *T
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 }
 `,
@@ -2087,24 +2137,24 @@ type Q struct {
 
 func fBuiltin() {
 	var p *T
-	_ = len([1]int{len(p.S)}) // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = len([1]int{len(p.S)}) // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 
 	var p2 *T
-	_ = cap([1]int{len(p2.S)}) // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = cap([1]int{len(p2.S)}) // want "unguarded use of pointer \"p2\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 
 	var p3 *T
-	_ = len([1]int{min(p3.X, 1)}) // want "pointer \"p3\" is used in this function but never nil-checked"
+	_ = len([1]int{min(p3.X, 1)}) // want "unguarded use of pointer \"p3\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 }
 
 func fRange() {
 	var p *T
-	for range [1]int{len(p.S)} { // want "pointer \"p\" is used in this function but never nil-checked"
+	for range [1]int{len(p.S)} { // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 }
 
 func fRangePtr() {
 	var p *T
-	for range &[1]int{len(p.S)} { // want "pointer \"p\" is used in this function but never nil-checked"
+	for range &[1]int{len(p.S)} { // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 }
 
@@ -2144,17 +2194,17 @@ func fGood() {
 
 func fBad() {
 	var q *Q
-	for _, v := range q.Z { // want "pointer \"q\" is used in this function but never nil-checked"
+	for _, v := range q.Z { // want "unguarded use of pointer \"q\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 		_ = v
 	}
 	var q2 *Q
-	for _, _ = range q2.Z { // want "pointer \"q2\" is used in this function but never nil-checked"
+	for _, _ = range q2.Z { // want "unguarded use of pointer \"q2\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 	var q3 *Q
-	for _, _ = range q3.A { // want "pointer \"q3\" is used in this function but never nil-checked"
+	for _, _ = range q3.A { // want "unguarded use of pointer \"q3\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 	var p *T
-	for _, _ = range p.A { // want "pointer \"p\" is used in this function but never nil-checked"
+	for _, _ = range p.A { // want "unguarded use of pointer \"p\" \\(zero-initialized local\\): no nil check dominates this use; check for nil before dereferencing"
 	}
 }
 `,
