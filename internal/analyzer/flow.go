@@ -3337,14 +3337,19 @@ func (f *funcFlow) killPathPrefix(state *flowState, prefix canonPath, ec *evalCt
 		return
 	}
 	f.killPaths(state, f.paths.pathsDependingOnPrefix(prefix), ec)
-	if len(state.sliceAliases) > 0 {
+	if len(state.containers) > 0 || len(state.sliceAliases) > 0 {
 		var killedCIDs bitSet
 		for cidIdx, cp := range f.containers.paths {
 			if cp.hasPrefix(prefix) || cp.usesIndexKeyPrefix(prefix) {
-				killedCIDs.set(pathID(cidIdx))
+				cid := pathID(cidIdx)
+				killedCIDs.set(cid)
+				delete(state.containers, cid)
 			}
 		}
-		if !killedCIDs.isEmpty() {
+		if len(state.containers) == 0 {
+			state.containers = nil
+		}
+		if !killedCIDs.isEmpty() && len(state.sliceAliases) > 0 {
 			removeAliasesInMap(&state.sliceAliases, killedCIDs)
 		}
 	}
@@ -3359,14 +3364,19 @@ func (f *funcFlow) killVar(state *flowState, obj types.Object, ec *evalCtx) {
 		ec.recordedMut[obj] = true
 	}
 	f.killPaths(state, f.paths.pathsDependingOnVar(obj), ec)
-	if len(state.sliceAliases) > 0 {
+	if len(state.containers) > 0 || len(state.sliceAliases) > 0 {
 		var killedCIDs bitSet
 		for cidIdx, cp := range f.containers.paths {
 			if cp.root == obj || cp.usesIndexVar(obj) {
-				killedCIDs.set(pathID(cidIdx))
+				cid := pathID(cidIdx)
+				killedCIDs.set(cid)
+				delete(state.containers, cid)
 			}
 		}
-		if !killedCIDs.isEmpty() {
+		if len(state.containers) == 0 {
+			state.containers = nil
+		}
+		if !killedCIDs.isEmpty() && len(state.sliceAliases) > 0 {
 			removeAliasesInMap(&state.sliceAliases, killedCIDs)
 		}
 	}

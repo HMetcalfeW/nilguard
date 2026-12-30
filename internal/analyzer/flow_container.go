@@ -1961,6 +1961,7 @@ func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit
 	if isMapType(f.info.TypeOf(cl)) {
 		allHard := true
 		allSoft := true
+		var seededConstPIDs bitSet
 		for _, elt := range cl.Elts {
 			kv, ok := elt.(*ast.KeyValueExpr)
 			if !ok {
@@ -1980,6 +1981,10 @@ func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit
 				if isPtrOrMapType(elemType) && dstPath.depth+1 <= maxTrackedPathDepth {
 					ep := dstPath.appendSeg(seg, "["+srcK+"]", "["+canonK+"]", elemType)
 					if pid, okP := f.paths.lookupPath(ep); okP {
+						seededConstPIDs.set(pid)
+						out.nonNil.clear(pid)
+						out.policyTrusted.clear(pid)
+						out.knownNil.clear(pid)
 						if g1a {
 							out.setProvenNonNil(pid)
 						} else if !hardOnly && g1b {
@@ -1989,6 +1994,25 @@ func (f *funcFlow) applyContainerLitInit(dstPath canonPath, cl *ast.CompositeLit
 						}
 					}
 				}
+			} else if !seededConstPIDs.isEmpty() {
+				// A later non-constant key may equal any earlier constant key
+				// in the same literal and overwrite its value in source order.
+				valMayBeNonNil := !isNilExpr(f.info, kv.Value)
+				seededConstPIDs.forEach(func(pid pathID) {
+					if valMayBeNonNil {
+						out.knownNil.clear(pid)
+					}
+					if !g1a {
+						if !hardOnly && g1b {
+							if out.isHardProvenNonNil(pid) {
+								out.policyTrusted.set(pid)
+							}
+						} else {
+							out.nonNil.clear(pid)
+							out.policyTrusted.clear(pid)
+						}
+					}
+				})
 			}
 		}
 		if hasCID {
@@ -2324,6 +2348,39 @@ func (f *funcFlow) evalContainerExprFact(expr ast.Expr, preState flowState, hard
 	return f.defaultContainerFactForType(t)
 }
 
+// isPureSliceBoundExpr reports whether expr is a pure, deterministic,
+// side-effect-free expression suitable for checking whether syntactically
+// identical slice bounds `s[lo:hi]` always evaluate to equal integers.
+func isPureSliceBoundExpr(info *types.Info, expr ast.Expr) bool {
+	if info == nil || expr == nil {
+		return false
+	}
+	switch e := unwrapParen(expr).(type) {
+	case *ast.BasicLit, *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		return isPureSliceBoundExpr(info, e.X)
+	case *ast.IndexExpr:
+		return isPureSliceBoundExpr(info, e.X) && isPureSliceBoundExpr(info, e.Index)
+	case *ast.StarExpr:
+		return isPureSliceBoundExpr(info, e.X)
+	case *ast.UnaryExpr:
+		return e.Op != token.ARROW && isPureSliceBoundExpr(info, e.X)
+	case *ast.BinaryExpr:
+		return isPureSliceBoundExpr(info, e.X) && isPureSliceBoundExpr(info, e.Y)
+	case *ast.CallExpr:
+		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() {
+			return len(e.Args) == 1 && isPureSliceBoundExpr(info, e.Args[0])
+		}
+		if (isBuiltinCall(info, e, "len") || isBuiltinCall(info, e, "cap")) && len(e.Args) == 1 {
+			return isPureSliceBoundExpr(info, e.Args[0])
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func (f *funcFlow) applyResliceContainerInit(dstCID pathID, sl *ast.SliceExpr, preAssign flowState, out *flowState, hardOnly bool) {
 	out.setContainerFact(dstCID, f.evalResliceContainerFact(sl, preAssign, hardOnly))
 }
@@ -2353,9 +2410,14 @@ func (f *funcFlow) evalResliceContainerFact(sl *ast.SliceExpr, preAssign flowSta
 		}
 	}
 
-	// Empty reslice: s[:0], s[0:0], s[k:k].
+	// Empty reslice: s[:0], s[0:0], s[k:k] (pure bounds with no calls or
+	// channel receives elsewhere in the slice expression).
 	isEmptyReslice := (hasLo && hasHi && loConst == hiConst) ||
-		(sl.Low != nil && sl.High != nil && formatExprDisplay(f.fset(), sl.Low) != "" && formatExprDisplay(f.fset(), sl.Low) == formatExprDisplay(f.fset(), sl.High))
+		(sl.Low != nil && sl.High != nil &&
+			isPureSliceBoundExpr(f.info, sl.Low) && isPureSliceBoundExpr(f.info, sl.High) &&
+			!exprContainsCallOrRecv(f.info, sl.X) && !exprContainsCallOrRecv(f.info, sl.Max) &&
+			formatExprDisplay(f.fset(), sl.Low) != "" &&
+			formatExprDisplay(f.fset(), sl.Low) == formatExprDisplay(f.fset(), sl.High))
 	if isEmptyReslice {
 		return containerFact{allElemsHard: true, knownLen: 0}
 	}
@@ -2370,7 +2432,8 @@ func (f *funcFlow) evalResliceContainerFact(sl *ast.SliceExpr, preAssign flowSta
 			safe = true
 		}
 	}
-	if !safe && st == pathOK && sl.High != nil {
+	if !safe && st == pathOK && sl.High != nil &&
+		!exprContainsCallOrRecv(f.info, sl.Low) && !exprContainsCallOrRecv(f.info, sl.Max) {
 		if lenArg, ok := extractLenArg(f.info, sl.High); ok {
 			if lp, stL := decomposePath(f.info, lenArg); stL == pathOK && lp.equal(srcP) {
 				safe = true

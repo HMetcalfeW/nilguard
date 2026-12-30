@@ -665,28 +665,30 @@ func isUnevaluatedLenCapCall(info *types.Info, call *ast.CallExpr) bool {
 	return !exprContainsCallOrRecv(info, arg)
 }
 
-// isNonPanickingArrayRange reports whether rs is a Go-spec / gc-verified
-// non-panicking range over an array or pointer-to-array operand ([R-DEREF]):
-//   - Direct *[N]T: non-panicking iff N == 0, Value == nil, or Value == "_".
-//   - Dereferenced [N]T (e.g., p.Arr or *p): non-panicking iff Value == nil.
-//   - Never non-panicking if rs.X contains a call or channel receive.
+// isNonPanickingArrayRange reports whether rs is a Go-spec unevaluated range
+// over an array or pointer-to-array operand: at most one iteration variable
+// (rs.Value == nil), array or pointer-to-array type, and rs.X contains no
+// channel receives or non-constant function/builtin calls (i.e. len(rs.X) is
+// constant). When rs.Value != nil, rs.X is evaluated (so derefs inside rs.X
+// such as `q.Z` are checked), while panickingArrayPtrRangeX separately checks
+// whether ranging also dereferences the resulting `*[N]T` pointer itself.
 func isNonPanickingArrayRange(info *types.Info, rs *ast.RangeStmt) bool {
-	if info == nil || rs == nil || rs.X == nil {
-		return false
-	}
-	if exprContainsCallOrRecv(info, rs.X) {
+	if info == nil || rs == nil || rs.X == nil || rs.Value != nil {
 		return false
 	}
 	t := info.TypeOf(rs.X)
-	if arrLen, ok := isArrayPtrType(t); ok {
-		return arrLen == 0 || rs.Value == nil || isBlankIdent(rs.Value)
+	_, isArr := isArrayType(t)
+	_, isArrPtr := isArrayPtrType(t)
+	if !isArr && !isArrPtr {
+		return false
 	}
-	if _, ok := isArrayType(t); ok {
-		return rs.Value == nil
-	}
-	return false
+	return !exprContainsCallOrRecv(info, rs.X)
 }
 
+// exprContainsCallOrRecv reports whether expr contains any channel receive or
+// non-constant function/builtin call (matching the Go spec condition under
+// which len(x)/cap(x) on arrays or array pointers, and single-variable
+// `for range x` over arrays or array pointers, evaluate x at runtime).
 func exprContainsCallOrRecv(info *types.Info, expr ast.Expr) bool {
 	if expr == nil {
 		return false
@@ -700,13 +702,22 @@ func exprContainsCallOrRecv(info *types.Info, expr ast.Expr) bool {
 		case *ast.FuncLit:
 			return false
 		case *ast.CallExpr:
-			if isUnsafeNoEvalCall(info, x) {
-				return false
+			if info != nil {
+				if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
+					// Type conversion T(e) is not a call; still inspect e.
+					return true
+				}
+				if isUnsafeNoEvalCall(info, x) {
+					return false
+				}
+				if tv, ok := info.Types[x]; ok && tv.Value != nil {
+					// Constant builtin call (e.g. len(p.A), cap(arr), min(1, 2)):
+					// does not force evaluation of an enclosing len/cap/range.
+					return false
+				}
 			}
-			if isRealCall(info, x) {
-				found = true
-				return false
-			}
+			found = true
+			return false
 		case *ast.UnaryExpr:
 			if x.Op == token.ARROW {
 				found = true

@@ -1717,3 +1717,444 @@ func containerFreshAppendAndRangeBranches(
 	}
 	runFlowPackageBothModes(t, files, "carboncov")
 }
+
+// TestAstraFlow2CrashRegressions verifies fixes for the three crash-reproduced
+// Astra review findings:
+//  1. killPathPrefix and killVar clear stale state.containers entries on prefix,
+//     variable, and index-key rebindings.
+//  2. Map composite literals invalidate earlier constant keys on later
+//     non-constant keys; reslices reject non-pure bounds (calls/receives) for
+//     empty-reslice checks and never inherit allElemsHard past knownLen.
+//  3. len/cap and array/array-pointer range expressions follow Go spec
+//     evaluation rules for non-constant builtin calls and two-variable ranges.
+func TestAstraFlow2CrashRegressions(t *testing.T) {
+	t.Run("kill_path_prefix_and_var_clears_containers", func(t *testing.T) {
+		bothModesFiles := map[string]string{
+			"killcont/killcont.go": `package killcont
+
+type T struct {
+	X int
+	S []*T
+}
+
+type Wrap struct {
+	Sub T
+}
+
+type Key struct {
+	ID string
+}
+
+func getNilBox() *T {
+	return &T{S: []*T{nil}}
+}
+
+func getValBox() T {
+	return T{S: []*T{nil}}
+}
+
+func A() int {
+	xs := [][]*T{{{}}, {nil}}
+	i := 0
+	xs[i] = []*T{{}}
+	i = 1
+	return xs[i][0].X // want "path \"xs\\[i\\]\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func B() int {
+	p := &T{S: []*T{{}}}
+	p = getNilBox()
+	if p == nil {
+		return 0
+	}
+	return p.S[0].X // want "path \"p\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func C() int {
+	var x T
+	x.S = []*T{{}}
+	x = T{S: []*T{nil}}
+	return x.S[0].X // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func DVal() int {
+	var x T
+	x.S = []*T{{}}
+	x = getValBox()
+	return x.S[0].X // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func KillPathPrefixStructAndKey() int {
+	var w Wrap
+	w.Sub.S = []*T{{}}
+	w.Sub = getValBox()
+	sum := w.Sub.S[0].X // want "path \"w\\.Sub\\.S\\[0\\]\" is used in this function but never nil-checked"
+
+	m := map[string][]*T{"a": {{}}, "b": {nil}}
+	k := Key{ID: "a"}
+	m[k.ID] = []*T{{}}
+	k.ID = "b"
+	sum += m[k.ID][0].X // want "path \"m\\[k\\.ID\\]\\[0\\]\" is used in this function but never nil-checked"
+
+	xs := [][]*T{{{}}, {nil}}
+	i := 0
+	xs[i] = []*T{{}}
+	i++
+	sum += xs[i][0].X // want "path \"xs\\[i\\]\\[0\\]\" is used in this function but never nil-checked"
+
+	xs2 := [][]*T{{{}}, {nil}}
+	j := 0
+	xs2[j] = []*T{{}}
+	func(q *T, _ int) {
+		sum += q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	}(xs2[j][0], func() int { j = 1; return 0 }())
+
+	return sum
+}
+
+func PositiveControls() int {
+	xs := [][]*T{{{}}, {nil}}
+	i := 0
+	xs[i] = []*T{{}}
+	sum := xs[i][0].X
+
+	var x T
+	x.S = []*T{{}}
+	x = T{S: []*T{{}}}
+	sum += x.S[0].X
+	return sum
+}
+`,
+		}
+		runFlowPackageBothModes(t, bothModesFiles, "killcont")
+
+		derefRebindDefault := map[string]string{
+			"killcontderef/killcontderef.go": `package killcontderef
+
+type T struct {
+	X int
+	S []*T
+}
+
+type Wrap struct {
+	Sub T
+}
+
+func getNilBox() *T {
+	return &T{S: []*T{nil}}
+}
+
+func D() int {
+	var x T
+	x.S = []*T{{}}
+	x = *getNilBox()
+	return x.S[0].X // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func DPrefix() int {
+	var w Wrap
+	w.Sub.S = []*T{{}}
+	w.Sub = *getNilBox()
+	return w.Sub.S[0].X // want "path \"w\\.Sub\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+`,
+		}
+		runFlowPackage(t, derefRebindDefault, "killcontderef", DefaultConfig())
+
+		derefRebindStrict := map[string]string{
+			"killcontderefstrict/killcontderefstrict.go": `package killcontderefstrict
+
+type T struct {
+	X int
+	S []*T
+}
+
+type Wrap struct {
+	Sub T
+}
+
+func getNilBox() *T {
+	return &T{S: []*T{nil}}
+}
+
+func D() int {
+	var x T
+	x.S = []*T{{}}
+	x = *getNilBox() // want "pointer \"getNilBox\\(\\)\" is used in this function but never nil-checked"
+	return x.S[0].X  // want "path \"x\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func DPrefix() int {
+	var w Wrap
+	w.Sub.S = []*T{{}}
+	w.Sub = *getNilBox() // want "pointer \"getNilBox\\(\\)\" is used in this function but never nil-checked"
+	return w.Sub.S[0].X  // want "path \"w\\.Sub\\.S\\[0\\]\" is used in this function but never nil-checked"
+}
+`,
+		}
+		runFlowPackage(t, derefRebindStrict, "killcontderefstrict", Config{Strict: true})
+	})
+
+	t.Run("map_lit_non_const_keys_and_reslice_bounds", func(t *testing.T) {
+		files := map[string]string{
+			"mapreslice/mapreslice.go": `package mapreslice
+
+type T struct{ X int }
+
+var counter int
+
+func next() int {
+	v := counter
+	counter++
+	return v
+}
+
+func getSlice() []*T {
+	return []*T{nil}
+}
+
+func mutate() int {
+	return 0
+}
+
+func fMap(k string) {
+	m := map[string]*T{"x": {}, k: nil}
+	_ = m["x"].X // want "path \"m\\[\\\\\"x\\\\\"\\]\" is used in this function but never nil-checked"
+}
+
+func fMapReverse(k string) {
+	m := map[string]*T{"x": nil, k: {}}
+	if m["x"] != nil {
+		var p *T
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func fMapControls(k string) {
+	m1 := map[string]*T{k: nil, "x": {}}
+	_ = m1["x"].X
+
+	m2 := map[string]*T{"x": {}, k: {}}
+	_ = m2["x"].X
+
+	m3 := map[string]*T{"x": nil, k: nil}
+	if m3["x"] != nil {
+		var p *T
+		_ = p.X
+	}
+}
+
+func fCall(s []*T, a, b []int) {
+	v := s[next():next()]
+	_ = v[0].X // want "path \"v\\[0\\]\" is used in this function but never nil-checked"
+
+	s0 := make([]*T, 0, 1)
+	v0 := s0[next():next()]
+	_ = v0[0].X // want "path \"v0\\[0\\]\" is used in this function but never nil-checked"
+
+	vCopy := s[copy(a, b):copy(a, b)]
+	_ = vCopy[0].X // want "path \"vCopy\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func fRecv(s []*T, ch <-chan int) {
+	v := s[<-ch:<-ch]
+	_ = v[0].X // want "path \"v\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func fSpareCap(k int, u uint, idx []int, kp *int, cfg *T, anyVal any) {
+	s := make([]*T, 0, 1)
+	t := s[:1]
+	_ = t[0].X // want "path \"t\\[0\\]\" is used in this function but never nil-checked"
+	for _, v := range t {
+		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+	}
+
+	s2 := make([]*T, 0, 2)
+	s2 = append(s2, &T{})
+	t2 := s2[:2]
+	_ = t2[1].X // want "path \"t2\\[1\\]\" is used in this function but never nil-checked"
+
+	s3 := make([]*T, 0, 1)
+	t3 := s3[:cap(s3)]
+	_ = t3[0].X // want "path \"t3\\[0\\]\" is used in this function but never nil-checked"
+
+	vCallBase := getSlice()[k:k]
+	_ = vCallBase[0].X // want "path \"vCallBase\\[0\\]\" is used in this function but never nil-checked"
+
+	s4 := make([]*T, 0, 1)
+	vMutLo := s4[mutate():len(s4)]
+	_ = vMutLo[0].X // want "path \"vMutLo\\[0\\]\" is used in this function but never nil-checked"
+
+	vTypeAssert := s[anyVal.(int):anyVal.(int)]
+	_ = vTypeAssert[0].X // want "path \"vTypeAssert\\[0\\]\" is used in this function but never nil-checked"
+
+	// Positive controls: pure identical bounds and in-bounds reslice after append.
+	if kp != nil && cfg != nil {
+		v1 := s[k:k]
+		_ = v1[0].X
+		v2 := s[len(s):len(s)]
+		_ = v2[0].X
+		v3 := s[k+1:k+1]
+		_ = v3[0].X
+		v4 := s[int(u):int(u)]
+		_ = v4[0].X
+		v5 := s[idx[0]:idx[0]]
+		_ = v5[0].X
+		v6 := s[*kp:*kp]
+		_ = v6[0].X
+		v7 := s[-k:-k]
+		_ = v7[0].X
+		v8 := s[cfg.X:cfg.X]
+		_ = v8[0].X
+	}
+
+	sOk := make([]*T, 0, 1)
+	sOk = append(sOk, &T{})
+	tOk := sOk[:1]
+	_ = tOk[0].X
+}
+`,
+		}
+		runFlowPackageBothModes(t, files, "mapreslice")
+	})
+
+	t.Run("map_lit_non_const_soft_demotion", func(t *testing.T) {
+		files := map[string]string{
+			"mapsoft/mapsoft.go": `package mapsoft
+
+type T struct{ X int }
+
+func fMapSoftDemote(src map[string]*T, k string) {
+	soft, ok := src["a"]
+	if !ok {
+		return
+	}
+	m := map[string]*T{"x": {}, k: soft}
+	// In default mode soft is policyTrusted so m["x"] is demoted to soft (covered),
+	// while its hard proof is cleared so m["x"] == nil is NOT pruned.
+	_ = m["x"].X
+	if m["x"] == nil {
+		var p *T
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+`,
+		}
+		runFlowPackage(t, files, "mapsoft", DefaultConfig())
+
+		strictFiles := map[string]string{
+			"mapsoftstrict/mapsoftstrict.go": `package mapsoftstrict
+
+type T struct{ X int }
+
+func fMapSoftDemoteStrict(src map[string]*T, k string) {
+	soft, ok := src["a"]
+	if !ok {
+		return
+	}
+	m := map[string]*T{"x": {}, k: soft}
+	_ = m["x"].X // want "path \"m\\[\\\\\"x\\\\\"\\]\" has a nil check that may not cover this use"
+	if m["x"] == nil {
+		var p *T
+		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+`,
+		}
+		runFlowPackage(t, strictFiles, "mapsoftstrict", Config{Strict: true})
+	})
+
+	t.Run("len_and_range_array_eval_semantics", func(t *testing.T) {
+		files := map[string]string{
+			"arrayeval/arrayeval.go": `package arrayeval
+
+import "unsafe"
+
+type T struct {
+	X int
+	S []int
+	A [1]int
+}
+
+type Q struct {
+	Z *[0]int
+	A *[1]int
+}
+
+func fBuiltin() {
+	var p *T
+	_ = len([1]int{len(p.S)}) // want "pointer \"p\" is used in this function but never nil-checked"
+
+	var p2 *T
+	_ = cap([1]int{len(p2.S)}) // want "pointer \"p2\" is used in this function but never nil-checked"
+
+	var p3 *T
+	_ = len([1]int{min(p3.X, 1)}) // want "pointer \"p3\" is used in this function but never nil-checked"
+}
+
+func fRange() {
+	var p *T
+	for range [1]int{len(p.S)} { // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func fRangePtr() {
+	var p *T
+	for range &[1]int{len(p.S)} { // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+
+func fGood() {
+	var p *T
+	_ = len(p.A)
+	_ = cap(p.A)
+	_ = len([1]int{len(p.A)})
+	_ = len([1]int{int(p.X)})
+	_ = len([1]int{int(unsafe.Sizeof(p.X))})
+	_ = len([1]int{min(1, 2)})
+	for range p.A {
+	}
+	for i := range p.A {
+		_ = i
+	}
+	var q *Q
+	for range q.Z {
+	}
+	for i := range q.Z {
+		_ = i
+	}
+	var z *[0]int
+	for _, v := range z {
+		_ = v
+	}
+	var a *[1]int
+	for _, _ = range a {
+	}
+	q2 := &Q{}
+	for _, v := range q2.Z {
+		_ = v
+	}
+	for _, _ = range q2.A {
+	}
+}
+
+func fBad() {
+	var q *Q
+	for _, v := range q.Z { // want "pointer \"q\" is used in this function but never nil-checked"
+		_ = v
+	}
+	var q2 *Q
+	for _, _ = range q2.Z { // want "pointer \"q2\" is used in this function but never nil-checked"
+	}
+	var q3 *Q
+	for _, _ = range q3.A { // want "pointer \"q3\" is used in this function but never nil-checked"
+	}
+	var p *T
+	for _, _ = range p.A { // want "pointer \"p\" is used in this function but never nil-checked"
+	}
+}
+`,
+		}
+		runFlowPackageBothModes(t, files, "arrayeval")
+	})
+}

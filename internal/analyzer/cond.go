@@ -1074,6 +1074,22 @@ func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 		if deps := f.paths.pathsDependingOnVar(obj); !deps.isEmpty() {
 			argState.clearPathsLinks(deps)
 		}
+		if len(argState.containers) > 0 || len(argState.sliceAliases) > 0 {
+			var killedCIDs bitSet
+			for cidIdx, cp := range f.containers.paths {
+				if cp.root == obj || cp.usesIndexVar(obj) {
+					cid := pathID(cidIdx)
+					killedCIDs.set(cid)
+					delete(argState.containers, cid)
+				}
+			}
+			if len(argState.containers) == 0 {
+				argState.containers = nil
+			}
+			if !killedCIDs.isEmpty() && len(argState.sliceAliases) > 0 {
+				removeAliasesInMap(&argState.sliceAliases, killedCIDs)
+			}
+		}
 		argState.clearKeyLinks(obj)
 	}
 }
