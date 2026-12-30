@@ -261,18 +261,18 @@ func isNilSafeMethodDecl(info *types.Info, fd *ast.FuncDecl, fn *types.Func) boo
 	if !ok || recvObj == nil {
 		return false
 	}
-	if bodyHasGoto(fd.Body) {
-		return false
-	}
-
 	stmts := nonEmptyStmts(fd.Body.List)
 	if len(stmts) == 0 {
 		return false
 	}
 
-	// Skip leading statements that do not reference recvObj at all.
+	// Skip leading statements that do not reference recvObj at all, rejecting
+	// any goto before the guard that could jump past it.
 	idx := 0
 	for idx < len(stmts) && !nodeRefsObj(info, stmts[idx], recvObj) {
+		if nodeHasGoto(stmts[idx]) {
+			return false
+		}
 		idx++
 	}
 	if idx >= len(stmts) {
@@ -289,12 +289,12 @@ func isNilSafeMethodDecl(info *types.Info, fd *ast.FuncDecl, fn *types.Func) boo
 	}
 }
 
-func bodyHasGoto(body *ast.BlockStmt) bool {
-	if body == nil {
+func nodeHasGoto(node ast.Node) bool {
+	if node == nil {
 		return false
 	}
 	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
+	ast.Inspect(node, func(n ast.Node) bool {
 		if n == nil || found {
 			return false
 		}
@@ -328,12 +328,12 @@ func isNilSafeLeadingIf(info *types.Info, ifStmt *ast.IfStmt, trailing []ast.Stm
 	}
 	// Pattern A1a: `if r == nil { ...; return ... }` (or `if r == nil || ... { ...; return ... }`).
 	if isRecvNilGuardCondition(info, ifStmt.Cond, recvObj, true) {
-		return blockAlwaysReturns(ifStmt.Body) && !nodeMayDerefObj(info, ifStmt.Body, recvObj)
+		return blockAlwaysReturns(ifStmt.Body) && !nodeHasGoto(ifStmt.Body) && !nodeMayDerefObj(info, ifStmt.Body, recvObj)
 	}
 	// Pattern A1b: `if r != nil { ... }` covering the body (with safe optional else & trailing stmts)
 	// or `if r != nil { ... } else { ...; return ... }`.
 	if isRecvNilGuardCondition(info, ifStmt.Cond, recvObj, false) {
-		if ifStmt.Else != nil && nodeMayDerefObj(info, ifStmt.Else, recvObj) {
+		if ifStmt.Else != nil && (nodeHasGoto(ifStmt.Else) || nodeMayDerefObj(info, ifStmt.Else, recvObj)) {
 			return false
 		}
 		if ifStmt.Else != nil && stmtAlwaysReturns(ifStmt.Else) {
@@ -622,10 +622,9 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 		disqualFieldList(fd.Type.Results)
 	}
 
-	// Walk fd.Body collecting top-level returns and local-variable writes;
+	// Walk fd.Body collecting top-level returns, defers, and local-variable writes;
 	// inspect nested FuncLits only to disqualify outer locals written or address-taken.
-	hasDefer := false
-	hasRecoveringDefer := false
+	var deferCalls []*ast.CallExpr
 	var walk func(node ast.Node, inClosure bool)
 	walk = func(node ast.Node, inClosure bool) {
 		if node == nil {
@@ -641,10 +640,7 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 				return false
 			case *ast.DeferStmt:
 				if !inClosure {
-					hasDefer = true
-					if summaryDeferMayRecover(info, x.Call) {
-						hasRecoveringDefer = true
-					}
+					deferCalls = append(deferCalls, x.Call)
 				}
 			case *ast.ReturnStmt:
 				if !inClosure {
@@ -701,8 +697,14 @@ func collectSummaryFuncInfo(info *types.Info, fd *ast.FuncDecl, fn *types.Func) 
 	}
 	walk(fd.Body, false)
 
-	if hasRecoveringDefer || (hasDefer && fd.Type != nil && hasNamedResults(fd.Type.Results)) {
+	hasDefer := len(deferCalls) > 0
+	if hasDefer && fd.Type != nil && hasNamedResults(fd.Type.Results) {
 		return nil
+	}
+	for _, dc := range deferCalls {
+		if summaryDeferMayRecover(info, fi, dc) {
+			return nil
+		}
 	}
 	if len(fi.returns) == 0 {
 		return nil
@@ -722,7 +724,7 @@ func hasNamedResults(results *ast.FieldList) bool {
 	return false
 }
 
-func summaryDeferMayRecover(info *types.Info, call *ast.CallExpr) bool {
+func summaryDeferMayRecover(info *types.Info, fi *summaryFuncInfo, call *ast.CallExpr) bool {
 	if info == nil || call == nil || !isRealCall(info, call) {
 		return false
 	}
@@ -739,7 +741,23 @@ func summaryDeferMayRecover(info *types.Info, call *ast.CallExpr) bool {
 		}
 		return true
 	}
-	return !isContextCancelFuncType(info.TypeOf(fun))
+	return !isSafeSummaryContextCancelVar(info, fi, fun)
+}
+
+func isSafeSummaryContextCancelVar(info *types.Info, fi *summaryFuncInfo, expr ast.Expr) bool {
+	if info == nil || fi == nil || expr == nil {
+		return false
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	v, ok := info.Uses[id].(*types.Var)
+	if !ok || v == nil || isPackageGlobalVar(v) || fi.disqualVars[v] {
+		return false
+	}
+	writes := fi.localWrites[v]
+	return len(writes) == 1 && writes[0].multi && writes[0].slot == 1 && isContextCancelCall(info, writes[0].expr)
 }
 
 func disqualExprIdent(info *types.Info, fi *summaryFuncInfo, expr ast.Expr) {

@@ -1135,6 +1135,7 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 			} else {
 				state.nonNil.andNot(affected)
 				state.policyTrusted.andNot(affected)
+				state.defaultOnlyTrusted.andNot(affected)
 			}
 			affected.forEach(func(pid pathID) {
 				state.clearKnownNilOnPossibleNonNilWrite(pid)

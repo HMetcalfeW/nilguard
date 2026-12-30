@@ -1591,6 +1591,115 @@ func (f *funcFlow) speculativeExternalAlias(a, b pathID) bool {
 	return sameUnderlyingType(containerElemType(pa.typ), containerElemType(pb.typ))
 }
 
+// containerParentsMayAlias reports whether container paths pParent and oParent
+// share or may alias backing storage in preAssign, and whether they share the
+// exact same index/key origin (sameHeader == true for identical containers,
+// maps, or undemoted live slice/array-pointer aliases; sameHeader == false for
+// derivedBacking reslices such as ys := xs[1:] or speculative external slices
+// where distinct constant indices can alias).
+func (f *funcFlow) containerParentsMayAlias(pParent, oParent canonPath, preAssign flowState) (mayAlias bool, sameHeader bool) {
+	if pParent.root == nil || oParent.root == nil {
+		return false, false
+	}
+	if pParent.equal(oParent) {
+		return true, true
+	}
+	if !compatibleContainers(pParent, oParent) {
+		return false, false
+	}
+	if pParent.isMap && oParent.isMap {
+		if pPID, okP := f.paths.lookupPath(pParent); okP {
+			if oPID, okO := f.paths.lookupPath(oParent); okO && len(preAssign.aliases) > 0 {
+				if _, exists := preAssign.aliases[makeAliasPair(pPID, oPID)]; exists {
+					return true, true
+				}
+			}
+		}
+		cidA, okA := f.containers.lookup(pParent)
+		cidB, okB := f.containers.lookup(oParent)
+		if okA && okB && (f.derivedBacking(cidA, cidB) || f.speculativeExternalAlias(cidA, cidB)) {
+			return true, true
+		}
+		if f.mayEqualContainerPath(pParent, oParent) {
+			return true, true
+		}
+		if fld := pParent.lastField(); fld != nil && oParent.lastField() == fld && f.fieldWriteMayAliasTarget(oParent, fld, pParent) {
+			return true, true
+		}
+		return false, false
+	}
+	cidA, okA := f.containers.lookup(pParent)
+	cidB, okB := f.containers.lookup(oParent)
+	if okA && okB && len(preAssign.sliceAliases) > 0 {
+		if mask, exists := preAssign.sliceAliases[makeAliasPair(cidA, cidB)]; exists {
+			return true, mask.isUndemoted()
+		}
+	}
+	if _, isArrPtrA := isArrayPtrType(pParent.typ); isArrPtrA {
+		if _, isArrPtrB := isArrayPtrType(oParent.typ); isArrPtrB {
+			if pPID, okP := f.paths.lookupPath(pParent); okP {
+				if oPID, okO := f.paths.lookupPath(oParent); okO && len(preAssign.aliases) > 0 {
+					if mask, exists := preAssign.aliases[makeAliasPair(pPID, oPID)]; exists {
+						return true, mask.isUndemoted()
+					}
+				}
+			}
+		}
+	}
+	if okA && okB && f.derivedBacking(cidA, cidB) {
+		return true, false
+	}
+	_, isValArrA := isArrayType(pParent.typ)
+	_, isValArrB := isArrayType(oParent.typ)
+	if isValArrA && isValArrB {
+		if sameRootDisjointValuePaths(pParent, oParent) {
+			return false, false
+		}
+		aNoPtr := !pParent.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(pParent.root)
+		bNoPtr := !oParent.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(oParent.root)
+		if pParent.root != oParent.root && ((aNoPtr && bNoPtr) || (aNoPtr && !f.hasAddrTakenValuePrefix(pParent)) || (bNoPtr && !f.hasAddrTakenValuePrefix(oParent))) {
+			return false, false
+		}
+	}
+	if okA && okB && f.speculativeExternalAlias(cidA, cidB) {
+		return true, false
+	}
+	if f.mayEqualContainerPath(pParent, oParent) {
+		return true, false
+	}
+	if fld := pParent.lastField(); fld != nil && oParent.lastField() == fld && f.fieldWriteMayAliasTarget(oParent, fld, pParent) {
+		return true, false
+	}
+	return false, false
+}
+
+// containerElemWriteMayAlias reports whether element paths aElem and bElem
+// (each ending in a slice/array/map index segment) may refer to the same
+// backing element in preAssign.
+func (f *funcFlow) containerElemWriteMayAlias(aElem, bElem canonPath, preAssign flowState) bool {
+	if len(aElem.segs) == 0 || len(bElem.segs) == 0 {
+		return false
+	}
+	sa := aElem.segs[len(aElem.segs)-1]
+	sb := bElem.segs[len(bElem.segs)-1]
+	if sa.kind == pathSegField || sb.kind == pathSegField {
+		return false
+	}
+	aParent, okA := aElem.parentPath()
+	bParent, okB := bElem.parentPath()
+	if !okA || !okB {
+		return false
+	}
+	mayAlias, sameHeader := f.containerParentsMayAlias(aParent, bParent, preAssign)
+	if !mayAlias {
+		return false
+	}
+	if sameHeader && sa.kind == pathSegConstIdx && sb.kind == pathSegConstIdx && sa.indexKey != sb.indexKey {
+		return false
+	}
+	return true
+}
+
 func (f *funcFlow) isPhase0FreshLocalContainer(p canonPath) bool {
 	if p.root == nil || f.cMeta == nil || !p.isBare() {
 		return false
@@ -2162,6 +2271,48 @@ func (f *funcFlow) isGuaranteedNonNilLitElem(
 	return false
 }
 
+func (f *funcFlow) isDefaultOnlyTrustedLitElem(
+	expr ast.Expr,
+	state flowState,
+	blockedObjs map[types.Object]bool,
+	blockAllStatePaths bool,
+) bool {
+	if expr == nil || blockAllStatePaths || isGuaranteedNonNilExpr(f.info, expr) {
+		return false
+	}
+	if p, st := resolveTrackedPath(f.info, expr); st == pathOK && !p.usesAnyObj(blockedObjs) {
+		if pid, ok := f.paths.lookupPath(p); ok {
+			return state.defaultOnlyTrusted.has(pid)
+		}
+	}
+	return false
+}
+
+func (f *funcFlow) isStrictNonNilLitElem(
+	expr ast.Expr,
+	state flowState,
+	blockedObjs map[types.Object]bool,
+	blockAllStatePaths bool,
+) bool {
+	return f.isGuaranteedNonNilLitElem(expr, state, false, blockedObjs, blockAllStatePaths) &&
+		!f.isDefaultOnlyTrustedLitElem(expr, state, blockedObjs, blockAllStatePaths)
+}
+
+func (f *funcFlow) isStrictNonNilRHS(rhs ast.Expr, state flowState) bool {
+	if !f.isGuaranteedNonNilRHS(rhs, state, false) {
+		return false
+	}
+	if f.isGuaranteedNonNilExpr(rhs) {
+		return true
+	}
+	if p, st := resolveTrackedPath(f.info, rhs); st == pathOK {
+		if pid, ok := f.paths.lookupPath(p); ok && state.defaultOnlyTrusted.has(pid) {
+			return false
+		}
+	}
+	return true
+}
+
 func (f *funcFlow) isKnownNilLitElem(
 	expr ast.Expr,
 	state flowState,
@@ -2209,10 +2360,11 @@ func (f *funcFlow) applyContainerLitInit(
 			}
 			g1a := f.isGuaranteedNonNilLitElem(kv.Value, preAssign, true, allEffects, blockAll)
 			g1b := g1a || (!hardOnly && f.isGuaranteedNonNilLitElem(kv.Value, preAssign, false, allEffects, blockAll))
+			g1bStrict := g1a || (!hardOnly && f.isStrictNonNilLitElem(kv.Value, preAssign, allEffects, blockAll))
 			if !g1a {
 				allHard = false
 			}
-			if !g1b {
+			if !g1bStrict {
 				allSoft = false
 			}
 			if seg, srcK, canonK, okK := resolveStableIndex(f.info, kv.Key, true); okK && seg.kind == pathSegConstIdx {
@@ -2224,11 +2376,16 @@ func (f *funcFlow) applyContainerLitInit(
 						seededConstPIDs.set(pid)
 						out.nonNil.clear(pid)
 						out.policyTrusted.clear(pid)
+						out.defaultOnlyTrusted.clear(pid)
 						out.knownNil.clear(pid)
 						if g1a {
 							out.setProvenNonNil(pid)
 						} else if !hardOnly && g1b {
-							out.setPolicyTrustedNonNil(pid)
+							if f.isDefaultOnlyTrustedLitElem(kv.Value, preAssign, allEffects, blockAll) {
+								out.setDefaultOnlyTrustedNonNil(pid)
+							} else {
+								out.setPolicyTrustedNonNil(pid)
+							}
 						} else if isNilExpr(f.info, kv.Value) {
 							out.knownNil.set(pid)
 						}
@@ -2238,6 +2395,7 @@ func (f *funcFlow) applyContainerLitInit(
 				// A later non-constant key may equal any earlier constant key
 				// in the same literal and overwrite its value in source order.
 				valMayBeNonNil := !isNilExpr(f.info, kv.Value)
+				isDefOnly := !hardOnly && g1b && f.isDefaultOnlyTrustedLitElem(kv.Value, preAssign, allEffects, blockAll)
 				seededConstPIDs.forEach(func(pid pathID) {
 					if valMayBeNonNil {
 						out.knownNil.clear(pid)
@@ -2247,9 +2405,13 @@ func (f *funcFlow) applyContainerLitInit(
 							if out.isHardProvenNonNil(pid) {
 								out.policyTrusted.set(pid)
 							}
+							if isDefOnly && out.nonNil.has(pid) {
+								out.defaultOnlyTrusted.set(pid)
+							}
 						} else {
 							out.nonNil.clear(pid)
 							out.policyTrusted.clear(pid)
+							out.defaultOnlyTrusted.clear(pid)
 						}
 					}
 				})
@@ -2308,6 +2470,7 @@ func (f *funcFlow) applyContainerLitInit(
 
 		g1a := f.isGuaranteedNonNilLitElem(valExpr, preAssign, true, allEffects, blockAll)
 		g1b := g1a || (!hardOnly && f.isGuaranteedNonNilLitElem(valExpr, preAssign, false, allEffects, blockAll))
+		g1bStrict := g1a || (!hardOnly && f.isStrictNonNilLitElem(valExpr, preAssign, allEffects, blockAll))
 		isKN := f.isKnownNilLitElem(valExpr, preAssign, allEffects, blockAll)
 		if !isKN {
 			allKnownNil = false
@@ -2319,7 +2482,7 @@ func (f *funcFlow) applyContainerLitInit(
 			}
 		} else {
 			allHard = false
-			if g1b {
+			if g1bStrict {
 				if idx < 64 {
 					initSoft.set(pathID(idx))
 				}
@@ -2338,7 +2501,11 @@ func (f *funcFlow) applyContainerLitInit(
 				if g1a {
 					out.setProvenNonNil(pid)
 				} else if !hardOnly && g1b {
-					out.setPolicyTrustedNonNil(pid)
+					if f.isDefaultOnlyTrustedLitElem(valExpr, preAssign, allEffects, blockAll) {
+						out.setDefaultOnlyTrustedNonNil(pid)
+					} else {
+						out.setPolicyTrustedNonNil(pid)
+					}
 				} else if isNilExpr(f.info, valExpr) {
 					out.knownNil.set(pid)
 				}
@@ -2480,7 +2647,7 @@ func (f *funcFlow) evalContainerExprFactWithEffects(expr ast.Expr, preState flow
 					continue
 				}
 				g1a := f.isGuaranteedNonNilLitElem(kv.Value, preState, true, allEffects, blockAll)
-				g1b := g1a || (!hardOnly && f.isGuaranteedNonNilLitElem(kv.Value, preState, false, allEffects, blockAll))
+				g1b := g1a || (!hardOnly && f.isStrictNonNilLitElem(kv.Value, preState, allEffects, blockAll))
 				if !g1a {
 					allHard = false
 				}
@@ -2515,7 +2682,7 @@ func (f *funcFlow) evalContainerExprFactWithEffects(expr ast.Expr, preState flow
 			}
 			curIdx = idx + 1
 			g1a := f.isGuaranteedNonNilLitElem(valExpr, preState, true, allEffects, blockAll)
-			g1b := g1a || (!hardOnly && f.isGuaranteedNonNilLitElem(valExpr, preState, false, allEffects, blockAll))
+			g1b := g1a || (!hardOnly && f.isStrictNonNilLitElem(valExpr, preState, allEffects, blockAll))
 			isKN := f.isKnownNilLitElem(valExpr, preState, allEffects, blockAll)
 			if !isKN {
 				allKnownNil = false
@@ -2863,7 +3030,7 @@ func (f *funcFlow) evalAppendContainerFactWithEffects(call *ast.CallExpr, preAss
 	hasNil := baseFact.knownZeroInit
 	for j, arg := range call.Args[1:] {
 		g1a := f.isGuaranteedNonNilLitElem(arg, preAssign, true, allEffects, blockAll)
-		g1b := g1a || (!hardOnly && f.isGuaranteedNonNilLitElem(arg, preAssign, false, allEffects, blockAll))
+		g1b := g1a || (!hardOnly && f.isStrictNonNilLitElem(arg, preAssign, allEffects, blockAll))
 		isKN := f.isKnownNilLitElem(arg, preAssign, allEffects, blockAll)
 		if !g1a {
 			allHard = false
@@ -2925,7 +3092,7 @@ func (f *funcFlow) applyContainerElementWrite(
 	cid, hasCID := f.containers.lookup(parent)
 	hardOnly := ec != nil && ec.hardOnly
 	g1a := f.isGuaranteedNonNilRHS(rhs, preAssign, true)
-	g1b := g1a || (!hardOnly && f.isGuaranteedNonNilRHS(rhs, preAssign, false))
+	g1b := g1a || (!hardOnly && f.isStrictNonNilRHS(rhs, preAssign))
 	isLitNil := isNilExpr(f.info, rhs)
 	isKN1a := isLitNil
 	if !isKN1a {
@@ -3443,19 +3610,19 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 	writtenNoPtrHop := !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
 	writtenNonAliasingVal := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath)
 
-	ownSegMayAlias := func(op canonPath) bool {
-		if op.root == writtenPath.root {
-			return true
+	ownSegMayAlias := func(sub canonPath) bool {
+		if sub.root == writtenPath.root {
+			return !sameRootDisjointValuePaths(sub, writtenPath)
 		}
 		if writtenNonAliasingVal {
 			return false
 		}
-		otherNoPtrHop := !op.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(op.root)
+		otherNoPtrHop := !sub.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(sub.root)
 		if writtenNoPtrHop && otherNoPtrHop {
 			// Two distinct local value-struct variables never share storage directly.
 			return false
 		}
-		otherNonAliasingVal := otherNoPtrHop && !f.hasAddrTakenValuePrefix(op)
+		otherNonAliasingVal := otherNoPtrHop && !f.hasAddrTakenValuePrefix(sub)
 		return !otherNonAliasingVal
 	}
 
@@ -3477,6 +3644,9 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 			hasOwnLast := false
 			for i, seg := range op.segs {
 				if seg.kind == pathSegField && seg.field == fld {
+					if !ownSegMayAlias(op.prefixAt(i + 1)) {
+						continue
+					}
 					if i == len(op.segs)-1 {
 						hasOwnLast = true
 					} else {
@@ -3485,9 +3655,6 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 				}
 			}
 			if !hasOwnLast && !hasOwnIntermediate {
-				return
-			}
-			if !ownSegMayAlias(op) {
 				return
 			}
 			if hasOwnLast && !hasOwnIntermediate {
@@ -3511,13 +3678,13 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 				continue
 			}
 			hasOwnField := false
-			for _, seg := range cp.segs {
-				if seg.kind == pathSegField && seg.field == fld {
+			for i, seg := range cp.segs {
+				if seg.kind == pathSegField && seg.field == fld && ownSegMayAlias(cp.prefixAt(i+1)) {
 					hasOwnField = true
 					break
 				}
 			}
-			if hasOwnField && ownSegMayAlias(cp) {
+			if hasOwnField {
 				f.clearContainerAllElems(out, pathID(cidIdx))
 			}
 		}
@@ -4046,6 +4213,7 @@ func (f *funcFlow) applyPkgTargetedPath(tp canonPath, state *flowState, ec *eval
 		state.demoteAliases(pids, linkT)
 		state.nonNil.andNot(pids)
 		state.policyTrusted.andNot(pids)
+		state.defaultOnlyTrusted.andNot(pids)
 		state.postReportNonNil.andNot(pids)
 		state.knownNil.andNot(pids)
 		state.inBounds.andNot(pids)

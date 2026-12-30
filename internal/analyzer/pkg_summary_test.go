@@ -251,6 +251,31 @@ func (a *Allocation) DoubleNegatedReturn() bool {
 	return !!(a != nil && !a.Empty)
 }
 
+func (a *Allocation) SafeAfterGuard(flag bool) int {
+	if a == nil {
+		return 0
+	}
+	if flag {
+		goto done
+	}
+	_ = a.Name
+done:
+	return len(a.Name)
+}
+
+func (a *Allocation) SafeElseReturnGoto(flag bool) int {
+	if a != nil {
+		if flag {
+			goto done
+		}
+		_ = a.Name
+	} else {
+		return 0
+	}
+done:
+	return len(a.Name)
+}
+
 type Editor struct{ Val int }
 
 func (e *Editor) toEval() int {
@@ -391,6 +416,20 @@ use:
 	return b.X
 }
 
+//nolint:nilguard
+func (b *Bad) GotoInElseReturn(flag bool) int {
+	if b != nil {
+		return b.X
+	} else {
+		if flag {
+			goto use
+		}
+		return 0
+	}
+use:
+	return b.X
+}
+
 func getList() *nameList { return nil }
 
 func PositiveNilSafeCalls(
@@ -417,6 +456,8 @@ func PositiveNilSafeCalls(
 	a.RightConjGuard(true)
 	_ = a.NegatedReturn()
 	_ = a.DoubleNegatedReturn()
+	_ = a.SafeAfterGuard(true)
+	_ = a.SafeElseReturnGoto(true)
 	_ = gb.Has()
 
 	if n != nil {
@@ -481,6 +522,8 @@ func NegativeNilSafeCases(
 	_ = b14.GotoInsideGuard(true) // want "unguarded use of pointer \"b14\""
 	var b15 *Bad
 	_ = b15.GotoPastNotNil(true) // want "unguarded use of pointer \"b15\""
+	var b16 *Bad
+	_ = b16.GotoInElseReturn(true) // want "unguarded use of pointer \"b16\""
 }
 `,
 	}
@@ -798,14 +841,21 @@ func TestPkgSummaryDeferRecoverPtrRecvAndErrorsJoin(t *testing.T) {
 		"summaryedge/edge.go": `package summaryedge
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 type S struct{ X int }
 
-func openPair() (*S, error) { return &S{}, nil }
-func swallowPanic()         { _ = recover() }
+func openPair() (*S, error)            { return &S{}, nil }
+func swallowPanic()                    { _ = recover() }
+func overwriteCancel(c *context.CancelFunc) {
+	if c != nil {
+		*c = func() { _ = recover() }
+	}
+}
 
 // Finding 1: deferred named-result mutation and recovered panics MUST NOT be summarized non-nil.
 func deferredClearNamedPtr() (p *S) {
@@ -836,11 +886,61 @@ func deferredHelperRecover() *S {
 	return &S{}
 }
 
-// Positive controls: unnamed result with non-recovering stdlib defer, and named result without defer.
+func deferredCustomCancelFuncRecover() *S {
+	var cancel context.CancelFunc = func() { _ = recover() }
+	defer cancel()
+	panic("boom")
+	return &S{}
+}
+
+func deferredParamCancelFunc(cancel context.CancelFunc) *S {
+	defer cancel()
+	panic("boom")
+	return &S{}
+}
+
+func deferredReassignedCancelFunc(ctx context.Context) *S {
+	_, cancel := context.WithCancel(ctx)
+	cancel = func() { _ = recover() }
+	defer cancel()
+	panic("boom")
+	return &S{}
+}
+
+func deferredAddrTakenCancelFunc(ctx context.Context) *S {
+	_, cancel := context.WithCancel(ctx)
+	overwriteCancel(&cancel)
+	defer cancel()
+	panic("boom")
+	return &S{}
+}
+
+func deferredClosureMutCancelFunc(ctx context.Context) *S {
+	_, cancel := context.WithCancel(ctx)
+	func() { cancel = func() { _ = recover() } }()
+	defer cancel()
+	panic("boom")
+	return &S{}
+}
+
+// Positive controls: unnamed result with non-recovering stdlib defer,
+// genuine context.WithCancel/WithTimeout defer, and named result without defer.
 func safeMutexDefer() *S {
 	var mu sync.Mutex
 	mu.Lock()
 	defer mu.Unlock()
+	return &S{}
+}
+
+func safeContextCancelDefer(ctx context.Context) *S {
+	_, cancel := context.WithCancel(ctx)
+	defer cancel()
+	return &S{}
+}
+
+func safeContextTimeoutDefer(ctx context.Context) *S {
+	_, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
 	return &S{}
 }
 
@@ -884,7 +984,7 @@ func wrapJoinLiteral() error {
 	return errors.Join(nil, errors.New("guaranteed"))
 }
 
-func CheckSummarySoundness(p1, p2, p3, p4 *S, m1, m2 DropMap, errs []error) {
+func CheckSummarySoundness(p1, p2, p3, p4, p5, p6, p7, p8, p9 *S, m1, m2 DropMap, errs []error, ctx context.Context, cancel context.CancelFunc) {
 	// Positive controls remain summarized non-nil.
 	var ok1 *S
 	if ok1 == nil {
@@ -897,6 +997,18 @@ func CheckSummarySoundness(p1, p2, p3, p4 *S, m1, m2 DropMap, errs []error) {
 		ok2 = namedNoDefer()
 	}
 	_ = ok2.X
+
+	var ok3 *S
+	if ok3 == nil {
+		ok3 = safeContextCancelDefer(ctx)
+	}
+	_ = ok3.X
+
+	var ok4 *S
+	if ok4 == nil {
+		ok4 = safeContextTimeoutDefer(ctx)
+	}
+	_ = ok4.X
 
 	if r, err := openPair(); true {
 		if err != nil {
@@ -927,6 +1039,31 @@ func CheckSummarySoundness(p1, p2, p3, p4 *S, m1, m2 DropMap, errs []error) {
 		p4 = deferredHelperRecover()
 	}
 	_ = p4.X // want "possibly unguarded use of pointer \"p4\""
+
+	if p5 == nil {
+		p5 = deferredCustomCancelFuncRecover()
+	}
+	_ = p5.X // want "possibly unguarded use of pointer \"p5\""
+
+	if p6 == nil {
+		p6 = deferredParamCancelFunc(cancel)
+	}
+	_ = p6.X // want "possibly unguarded use of pointer \"p6\""
+
+	if p7 == nil {
+		p7 = deferredReassignedCancelFunc(ctx)
+	}
+	_ = p7.X // want "possibly unguarded use of pointer \"p7\""
+
+	if p8 == nil {
+		p8 = deferredAddrTakenCancelFunc(ctx)
+	}
+	_ = p8.X // want "possibly unguarded use of pointer \"p8\""
+
+	if p9 == nil {
+		p9 = deferredClosureMutCancelFunc(ctx)
+	}
+	_ = p9.X // want "possibly unguarded use of pointer \"p9\""
 
 	if r, err := openPair(); true {
 		if err != nil {

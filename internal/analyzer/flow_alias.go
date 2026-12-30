@@ -409,6 +409,25 @@ func propagatePolicyTrustedWithFlow(f *funcFlow, s *flowState, pid pathID) {
 	})
 }
 
+func (f *funcFlow) propagateDefaultOnlyTrusted(s *flowState, pid pathID) {
+	propagateDefaultOnlyTrustedWithFlow(f, s, pid)
+}
+
+func propagateDefaultOnlyTrustedWithFlow(f *funcFlow, s *flowState, pid pathID) {
+	if s == nil || !s.reachable {
+		return
+	}
+	if !s.knownNil.has(pid) {
+		s.setDefaultOnlyTrustedNonNil(pid)
+	}
+	snap := *s
+	forEachEffectivePathAliasWithFlow(f, snap, pid, func(other pathID, _ linkDemoteMask) {
+		if !s.knownNil.has(other) {
+			s.setDefaultOnlyTrustedNonNil(other)
+		}
+	})
+}
+
 // propagateKnownNil marks pid and all undemoted live aliases as knownNil
 // (pruning the branch if any is hardProvenNonNil), revokes policyTrusted
 // on demoted live aliases without setting knownNil or pruning, and revokes
@@ -566,7 +585,11 @@ func (f *funcFlow) copySubPathFactsAndAliases(
 		if in.isHardProvenNonNil(srcPID) {
 			out.setProvenNonNil(dstPID)
 		} else if !hardOnly && in.nonNil.has(srcPID) {
-			out.setPolicyTrustedNonNil(dstPID)
+			if in.defaultOnlyTrusted.has(srcPID) {
+				out.setDefaultOnlyTrustedNonNil(dstPID)
+			} else {
+				out.setPolicyTrustedNonNil(dstPID)
+			}
 		} else if in.knownNil.has(srcPID) {
 			out.knownNil.set(dstPID)
 		}
@@ -764,6 +787,7 @@ func (f *funcFlow) clearMayAliasInvalidatedPaths(state *flowState, affected bitS
 	}
 	state.nonNil.andNot(affected)
 	state.policyTrusted.andNot(affected)
+	state.defaultOnlyTrusted.andNot(affected)
 	state.postReportNonNil.andNot(affected)
 	state.knownNil.andNot(affected)
 	state.clearPathsLinks(affected)

@@ -425,12 +425,20 @@ func (f *funcFlow) applyPtrEq(lhs, rhs ast.Expr, in flowState, whenEq, whenNeq *
 	if rhsHard {
 		f.propagateProvenNonNil(whenEq, lhsPID, hardOnly)
 	} else if !hardOnly && in.nonNil.has(rhsPID) {
-		f.propagatePolicyTrusted(whenEq, lhsPID)
+		if in.defaultOnlyTrusted.has(rhsPID) {
+			f.propagateDefaultOnlyTrusted(whenEq, lhsPID)
+		} else {
+			f.propagatePolicyTrusted(whenEq, lhsPID)
+		}
 	}
 	if lhsHard {
 		f.propagateProvenNonNil(whenEq, rhsPID, hardOnly)
 	} else if !hardOnly && in.nonNil.has(lhsPID) {
-		f.propagatePolicyTrusted(whenEq, rhsPID)
+		if in.defaultOnlyTrusted.has(lhsPID) {
+			f.propagateDefaultOnlyTrusted(whenEq, rhsPID)
+		} else {
+			f.propagatePolicyTrusted(whenEq, rhsPID)
+		}
 	}
 }
 
@@ -1090,6 +1098,7 @@ func (m phasedArgMask) isEmpty() bool {
 func (f *funcFlow) applyPhasedArgMask(argState *flowState, mask phasedArgMask) {
 	argState.nonNil.andNot(mask.nonNil)
 	argState.policyTrusted.andNot(mask.nonNil)
+	argState.defaultOnlyTrusted.andNot(mask.nonNil)
 	argState.postReportNonNil.andNot(mask.postReportNonNil)
 	argState.knownNil.andNot(mask.knownNil)
 	argState.priorNilCheck.andNot(mask.priorNilCheck)
@@ -1169,6 +1178,7 @@ type phasedEval struct {
 	phase1EndKN   bitSet
 	hiddenNN      bitSet
 	hiddenPT      bitSet
+	hiddenDOT     bitSet
 	hiddenPR      bitSet
 	hiddenKN      bitSet
 	phase2PrePR   bitSet
@@ -1216,6 +1226,8 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 	pe.hiddenNN.andNot(availableNN)
 	pe.hiddenPT = state.policyTrusted.clone()
 	pe.hiddenPT.intersect(pe.hiddenNN)
+	pe.hiddenDOT = state.defaultOnlyTrusted.clone()
+	pe.hiddenDOT.intersect(pe.hiddenNN)
 
 	pe.phase1EndPR = state.postReportNonNil.clone()
 	phase1EndCovered := pe.phase1EndNN.clone()
@@ -1239,6 +1251,7 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 
 	state.nonNil.andNot(pe.hiddenNN)
 	state.policyTrusted.andNot(pe.hiddenNN)
+	state.defaultOnlyTrusted.andNot(pe.hiddenNN)
 	state.postReportNonNil.andNot(pe.hiddenPR)
 	state.postReportNonNil.union(availablePR)
 	state.knownNil.andNot(pe.hiddenKN)
@@ -1272,6 +1285,7 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 	endKilledNN.andNot(pe.phase1EndNN)
 	state.nonNil.andNot(endKilledNN)
 	state.policyTrusted.andNot(endKilledNN)
+	state.defaultOnlyTrusted.andNot(endKilledNN)
 
 	endKilledPR := pe.killed.clone()
 	endKilledPR.andNot(pe.phase1EndPR)
@@ -1282,7 +1296,9 @@ func (f *funcFlow) runPhasedEval(state *flowState, ec *evalCtx, phase1, phase2 f
 	state.postReportNonNil.andNot(tempAvailPR)
 
 	pe.hiddenNN.forEach(func(pid pathID) {
-		if pe.hiddenPT.has(pid) {
+		if pe.hiddenDOT.has(pid) {
+			state.setDefaultOnlyTrustedNonNil(pid)
+		} else if pe.hiddenPT.has(pid) {
 			state.setPolicyTrustedNonNil(pid)
 		} else {
 			state.setProvenNonNil(pid)

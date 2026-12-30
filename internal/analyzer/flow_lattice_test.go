@@ -1562,6 +1562,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"reachable":             "control-flow reachability flag, not a companion/bool link map",
 		"nonNil":                "per-path non-nil bitSet, not a companion/bool link map",
 		"policyTrusted":         "per-path policy-trusted bitSet, not a companion/bool link map",
+		"defaultOnlyTrusted":    "per-path default-mode-only policy-trusted subset bitSet, not a companion/bool link map",
 		"postReportNonNil":      "per-path deduplication bitSet, not a companion/bool link map",
 		"knownNil":              "per-path known-nil bitSet, not a companion/bool link map",
 		"inBounds":              "per-path must-in-bounds bitSet, not a companion/bool link map",
@@ -1614,6 +1615,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"reachable":             "enclosingKillSummary never seeds reachability",
 		"nonNil":                "enclosingKillSummary never carries non-nil proofs into nested FuncLits",
 		"policyTrusted":         "enclosingKillSummary never carries policy-trusted proofs into nested FuncLits",
+		"defaultOnlyTrusted":    "enclosingKillSummary never carries default-mode-only policy-trusted proofs into nested FuncLits",
 		"postReportNonNil":      "enclosingKillSummary never carries post-report deduplication bits into non-IIFE FuncLits",
 		"knownNil":              "enclosingKillSummary never carries known-nil facts into nested FuncLits",
 		"inBounds":              "enclosingKillSummary never carries inBounds facts into nested FuncLits",
@@ -1632,6 +1634,8 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"errNotNilLinks":        "enclosingKillSummary never carries errNotNilLinks into nested FuncLits",
 		"okLinks":               "enclosingKillSummary never carries okLinks into nested FuncLits",
 		"falseOkLinks":          "enclosingKillSummary never carries falseOkLinks into nested FuncLits",
+		"defaultOkLinks":        "enclosingKillSummary never carries defaultOkLinks into nested FuncLits",
+		"defaultFalseOkLinks":   "enclosingKillSummary never carries defaultFalseOkLinks into nested FuncLits",
 		"provenOkLinks":         "enclosingKillSummary never carries provenOkLinks into nested FuncLits",
 		"provenFalseOkLinks":    "enclosingKillSummary never carries provenFalseOkLinks into nested FuncLits",
 		"trueNilLinks":          "enclosingKillSummary never carries trueNilLinks into nested FuncLits",
@@ -1762,6 +1766,36 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.policyTrusted.has(id) || got.policyTrusted.has(0) {
 					t.Fatalf("adoptIIFEExitState policyTrusted = %+v, want bit %d only", got.policyTrusted, id)
+				}
+			},
+		},
+		"defaultOnlyTrusted": {
+			base: func() flowState {
+				return flowState{reachable: true, nonNil: makeHiSet(hiBitA), policyTrusted: makeHiSet(hiBitA)}
+			},
+			set:    func(s *flowState) { s.defaultOnlyTrusted = makeHiSet(hiBitA) },
+			mutate: func(s *flowState) { s.defaultOnlyTrusted.set(hiBitB) },
+			checkMeet: func(t *testing.T) {
+				proven := flowState{reachable: true, nonNil: makeHiSet(0, 1)}
+				defOnly := flowState{reachable: true, nonNil: makeHiSet(0), policyTrusted: makeHiSet(0), defaultOnlyTrusted: makeHiSet(0)}
+				m := meetFlowState(proven, defOnly)
+				if !m.nonNil.has(0) || !m.policyTrusted.has(0) || !m.defaultOnlyTrusted.has(0) || m.defaultOnlyTrusted.has(1) {
+					t.Fatalf("meetFlowState defaultOnlyTrusted = %+v", m)
+				}
+			},
+			setForRemap: func(s *flowState) {
+				s.nonNil = makeZeroSet()
+				s.policyTrusted = makeZeroSet()
+				s.defaultOnlyTrusted = makeZeroSet()
+			},
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOnlyTrusted.has(id) {
+					t.Fatalf("remapStateToSub defaultOnlyTrusted = %+v, want bit %d", got.defaultOnlyTrusted, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOnlyTrusted.has(id) || got.defaultOnlyTrusted.has(0) {
+					t.Fatalf("adoptIIFEExitState defaultOnlyTrusted = %+v, want bit %d only", got.defaultOnlyTrusted, id)
 				}
 			},
 		},
@@ -2268,6 +2302,62 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseOkLinks[vOk].has(id) || got.falseOkLinks[vOk].has(0) {
 					t.Fatalf("adoptIIFEExitState falseOkLinks = %+v, want bit %d only", got.falseOkLinks, id)
+				}
+			},
+		},
+		"defaultOkLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultOkLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultOkLinks[vOk]
+				bs.set(hiBitB)
+				s.defaultOkLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultOkLinks[vOk].has(0) || !m.defaultOkLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState defaultOkLinks = %+v, want {0,1}", m.defaultOkLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultOkLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOkLinks[vOk].has(id) {
+					t.Fatalf("remapStateToSub defaultOkLinks = %+v, want bit %d", got.defaultOkLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOkLinks[vOk].has(id) || got.defaultOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultOkLinks = %+v, want bit %d only", got.defaultOkLinks, id)
+				}
+			},
+		},
+		"defaultFalseOkLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultFalseOkLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultFalseOkLinks[vOk]
+				bs.set(hiBitB)
+				s.defaultFalseOkLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultFalseOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultFalseOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultFalseOkLinks[vOk].has(0) || !m.defaultFalseOkLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState defaultFalseOkLinks = %+v, want {0,1}", m.defaultFalseOkLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultFalseOkLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultFalseOkLinks[vOk].has(id) {
+					t.Fatalf("remapStateToSub defaultFalseOkLinks = %+v, want bit %d", got.defaultFalseOkLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultFalseOkLinks[vOk].has(id) || got.defaultFalseOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultFalseOkLinks = %+v, want bit %d only", got.defaultFalseOkLinks, id)
 				}
 			},
 		},

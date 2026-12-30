@@ -787,7 +787,9 @@ func (f *funcFlow) seedEntryPolicy(state *flowState) {
 		if cd == ExportedDepth0 && !cp.isMap && isPtrOrMapType(containerElemType(cp.typ)) {
 			elemKind := OriginExportedFieldElem
 			if cp.isBare() {
-				if _, isArr := isArrayType(cp.typ); isArr {
+				_, isArr := isArrayType(cp.typ)
+				_, isArrPtr := isArrayPtrType(cp.typ)
+				if isArr || isArrPtr {
 					elemKind = OriginExportedArrayElem
 				} else {
 					elemKind = OriginExportedSliceElem
@@ -1739,7 +1741,7 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 	r := unwrapParen(rhs)
 
 	setLHS := func(slot int, expr ast.Expr, kind OriginKind, nilEv bool) {
-		if isBlankIdent(expr) || f.lhsSlotClobbered(lhs, slot) {
+		if isBlankIdent(expr) || f.lhsSlotClobbered(lhs, slot, preAssign) {
 			return
 		}
 		p, st := resolveTrackedPath(f.info, expr)
@@ -1790,7 +1792,7 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 	case *ast.TypeAssertExpr:
 		// Unchecked/blank-ok comma-ok type assertion has LocalNilEv = true in BOTH modes!
 		setLHS(0, lhs[0], OriginTypeAssertion, true)
-		if !f.lhsSlotClobbered(lhs, 0) {
+		if !f.lhsSlotClobbered(lhs, 0, preAssign) {
 			if okID := baseIdentOf(lhs[1]); okID != nil && okID.Name != "_" {
 				if okObj := f.info.ObjectOf(okID); okObj != nil {
 					f.linkStrictOkPolicy(lhs[0], okObj, out)
@@ -1803,7 +1805,7 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 			setLHS(0, lhs[0], OriginMapLookup, true)
 			if okID := baseIdentOf(lhs[1]); okID != nil && okID.Name != "_" {
 				if okObj := f.info.ObjectOf(okID); okObj != nil {
-					if !f.lhsSlotClobbered(lhs, 0) {
+					if !f.lhsSlotClobbered(lhs, 0, preAssign) {
 						f.linkStrictOkPolicy(lhs[0], okObj, out)
 					}
 					if mkp, mkSt := resolveTrackedPath(f.info, x); mkSt == pathOK {

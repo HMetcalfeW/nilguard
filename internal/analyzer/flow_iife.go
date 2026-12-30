@@ -1777,7 +1777,11 @@ func (f *funcFlow) bindIIFEParams(call *ast.CallExpr, lit *ast.FuncLit, outerSta
 				if srcHard || elemHard {
 					subEntry.setProvenNonNil(paramPID)
 				} else if !hardOnly && (srcNonNil || elemSoft) && !srcKnownNil {
-					subEntry.setPolicyTrustedNonNil(paramPID)
+					if !elemSoft && found && outerState.defaultOnlyTrusted.has(srcPID) {
+						subEntry.setDefaultOnlyTrustedNonNil(paramPID)
+					} else {
+						subEntry.setPolicyTrustedNonNil(paramPID)
+					}
 				} else if srcKnownNil || (!srcNonNil && elemZeroNil) {
 					subEntry.knownNil.set(paramPID)
 				}
@@ -1949,6 +1953,7 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		reachable:             outer.reachable,
 		nonNil:                remapPathSet(outer.nonNil, f.paths, sub.paths, true),
 		policyTrusted:         remapPathSet(outer.policyTrusted, f.paths, sub.paths, true),
+		defaultOnlyTrusted:    remapPathSet(outer.defaultOnlyTrusted, f.paths, sub.paths, true),
 		postReportNonNil:      remapPathSet(outer.postReportNonNil, f.paths, sub.paths, true),
 		knownNil:              remapPathSet(outer.knownNil, f.paths, sub.paths, true),
 		priorNilCheck:         remapPathSet(outer.priorNilCheck, f.paths, sub.paths, true),
@@ -1965,6 +1970,8 @@ func (f *funcFlow) remapStateToSub(outer flowState, sub *funcFlow) flowState {
 		errNotNilLinks:        remapLinkMap(outer.errNotNilLinks, f.paths, sub.paths, nil, true),
 		okLinks:               remapLinkMap(outer.okLinks, f.paths, sub.paths, nil, true),
 		falseOkLinks:          remapLinkMap(outer.falseOkLinks, f.paths, sub.paths, nil, true),
+		defaultOkLinks:        remapLinkMap(outer.defaultOkLinks, f.paths, sub.paths, nil, true),
+		defaultFalseOkLinks:   remapLinkMap(outer.defaultFalseOkLinks, f.paths, sub.paths, nil, true),
 		provenOkLinks:         remapLinkMap(outer.provenOkLinks, f.paths, sub.paths, nil, true),
 		provenFalseOkLinks:    remapLinkMap(outer.provenFalseOkLinks, f.paths, sub.paths, nil, true),
 		trueNilLinks:          remapLinkMap(outer.trueNilLinks, f.paths, sub.paths, nil, true),
@@ -1983,6 +1990,7 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 	out := flowState{
 		nonNil:                remapPathSetSkip(exit.nonNil, sub.paths, f.paths, localDefs, false),
 		policyTrusted:         remapPathSetSkip(exit.policyTrusted, sub.paths, f.paths, localDefs, false),
+		defaultOnlyTrusted:    remapPathSetSkip(exit.defaultOnlyTrusted, sub.paths, f.paths, localDefs, false),
 		postReportNonNil:      remapPathSetSkip(exit.postReportNonNil, sub.paths, f.paths, localDefs, false),
 		knownNil:              remapPathSetSkip(exit.knownNil, sub.paths, f.paths, localDefs, false),
 		priorNilCheck:         priorNilCheck.clone(),
@@ -1999,6 +2007,8 @@ func (f *funcFlow) projectIIFEState(exit flowState, sub *funcFlow, localDefs map
 		errNotNilLinks:        remapLinkMap(exit.errNotNilLinks, sub.paths, f.paths, localDefs, false),
 		okLinks:               remapLinkMap(exit.okLinks, sub.paths, f.paths, localDefs, false),
 		falseOkLinks:          remapLinkMap(exit.falseOkLinks, sub.paths, f.paths, localDefs, false),
+		defaultOkLinks:        remapLinkMap(exit.defaultOkLinks, sub.paths, f.paths, localDefs, false),
+		defaultFalseOkLinks:   remapLinkMap(exit.defaultFalseOkLinks, sub.paths, f.paths, localDefs, false),
 		provenOkLinks:         remapLinkMap(exit.provenOkLinks, sub.paths, f.paths, localDefs, false),
 		provenFalseOkLinks:    remapLinkMap(exit.provenFalseOkLinks, sub.paths, f.paths, localDefs, false),
 		trueNilLinks:          remapLinkMap(exit.trueNilLinks, sub.paths, f.paths, localDefs, false),

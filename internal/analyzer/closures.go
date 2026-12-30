@@ -2354,7 +2354,11 @@ func (f *funcFlow) applyClosureEntrySeed(seed *closureEntrySeed, entryState *flo
 		if seed.state1a.isHardProvenNonNil(srcPID) {
 			entryState.setProvenNonNil(dstPID)
 		} else if seed.state1b.nonNil.has(srcPID) {
-			entryState.setPolicyTrustedNonNil(dstPID)
+			if seed.state1b.defaultOnlyTrusted.has(srcPID) {
+				entryState.setDefaultOnlyTrustedNonNil(dstPID)
+			} else {
+				entryState.setPolicyTrustedNonNil(dstPID)
+			}
 		} else if seed.state1a.knownNil.has(srcPID) {
 			entryState.knownNil.set(dstPID)
 		}
@@ -2461,6 +2465,7 @@ func (f *funcFlow) applyClosureEntrySeed(seed *closureEntrySeed, entryState *flo
 			}
 			entryState.nonNil.clear(pid)
 			entryState.policyTrusted.clear(pid)
+			entryState.defaultOnlyTrusted.clear(pid)
 			entryState.knownNil.clear(pid)
 			entryState.clearKeyLinks(obj)
 			if plan.uncondHardNonNil {
@@ -2586,7 +2591,11 @@ func (f *funcFlow) bindDirectNonIIFEArgs(seed *closureEntrySeed, entryState *flo
 			if srcHard || elemHard1a {
 				entryState.setProvenNonNil(paramPID)
 			} else if (srcNonNil || elemHard1b || elemSoft1b) && !srcKnownNil {
-				entryState.setPolicyTrustedNonNil(paramPID)
+				if !elemHard1b && !elemSoft1b && found && seed.argState1b.defaultOnlyTrusted.has(srcPID) {
+					entryState.setDefaultOnlyTrustedNonNil(paramPID)
+				} else {
+					entryState.setPolicyTrustedNonNil(paramPID)
+				}
 			} else if srcKnownNil || (!srcNonNil && (elemZero1a || elemZero1b)) {
 				entryState.knownNil.set(paramPID)
 			}

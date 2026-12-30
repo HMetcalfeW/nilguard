@@ -449,7 +449,7 @@ func (f *funcFlow) seedPkgVars(state *flowState) {
 		if pv.isGuaranteedNonNilPkgVar(p.root) {
 			state.setProvenNonNil(pid)
 		} else if !f.cfg.Strict && pv.isExportedAllocPkgVar(p.root) {
-			state.setPolicyTrustedNonNil(pid)
+			state.setDefaultOnlyTrustedNonNil(pid)
 		}
 	}
 }
@@ -1321,30 +1321,32 @@ func (f *funcFlow) fieldWriteMayAliasTarget(writtenPath canonPath, fld *types.Va
 	if fld == nil || target.root == nil {
 		return false
 	}
-	hasField := false
-	for _, seg := range target.segs {
-		if seg.kind == pathSegField && seg.field == fld {
-			hasField = true
-			break
-		}
-	}
-	if !hasField {
-		return false
-	}
 	writtenNoPtrHop := !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
-	otherNoPtrHop := !target.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(target.root)
-	if target.root != writtenPath.root {
-		if writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath) {
-			return false
+	writtenNonAliasingVal := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath)
+	for i, seg := range target.segs {
+		if seg.kind != pathSegField || seg.field != fld {
+			continue
 		}
+		sub := target.prefixAt(i + 1)
+		if sub.root == writtenPath.root {
+			if !sameRootDisjointValuePaths(sub, writtenPath) {
+				return true
+			}
+			continue
+		}
+		if writtenNonAliasingVal {
+			continue
+		}
+		otherNoPtrHop := !sub.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(sub.root)
 		if writtenNoPtrHop && otherNoPtrHop {
-			return false
+			continue
 		}
-		if otherNoPtrHop && !f.hasAddrTakenValuePrefix(target) {
-			return false
+		if otherNoPtrHop && !f.hasAddrTakenValuePrefix(sub) {
+			continue
 		}
+		return true
 	}
-	return true
+	return false
 }
 
 func (f *funcFlow) exprTaintMutatesObj(expr ast.Expr, target types.Object) bool {
@@ -1498,8 +1500,9 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 	if ec != nil && ec.hardOnly {
 		return true
 	}
-	covered := state.nonNil.has(pid) || state.postReportNonNil.has(pid) || elemHard || (elemSoft && !state.knownNil.has(pid))
-	if covered {
+	strictCovered := (state.nonNil.has(pid) && !state.defaultOnlyTrusted.has(pid)) ||
+		state.postReportNonNil.has(pid) || elemHard || (elemSoft && !state.knownNil.has(pid))
+	if strictCovered {
 		return true
 	}
 
@@ -1537,7 +1540,7 @@ func (f *funcFlow) checkPathUse(pid pathID, display string, pos token.Pos, state
 			ec.phase1Derefed.set(pid)
 		}
 	}
-	if !ShouldReportInMode(f.cfg.Strict, false, trustedExempt, effectiveNilEv, ps.slot.Unguarded) {
+	if state.nonNil.has(pid) || !ShouldReportInMode(f.cfg.Strict, false, trustedExempt, effectiveNilEv, ps.slot.Unguarded) {
 		return false
 	}
 	if ec == nil || !ec.emit || ec.emitter == nil {

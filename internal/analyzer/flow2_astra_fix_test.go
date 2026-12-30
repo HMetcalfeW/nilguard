@@ -706,13 +706,13 @@ func TestAstraHelperEdgeCases(t *testing.T) {
 	if ff.isKnownNilLitElem(nil, flowState{}, nil, false) {
 		t.Error("isKnownNilLitElem(nil) = true, want false")
 	}
-	if ff.lhsSlotClobbered(nil, 0) {
+	if ff.lhsSlotClobbered(nil, 0, flowState{}) {
 		t.Error("lhsSlotClobbered(nil, 0) = true, want false")
 	}
-	if ff.starLHSTargetClobbered(nil, 0, emptyPath) {
+	if ff.starLHSTargetClobbered(nil, 0, emptyPath, flowState{}) {
 		t.Error("starLHSTargetClobbered(nil, 0, empty) = true, want false")
 	}
-	if ff.targetClobberedByOtherLHS(nil, 0, emptyPath) {
+	if ff.targetClobberedByOtherLHS(nil, 0, emptyPath, flowState{}) {
 		t.Error("targetClobberedByOtherLHS(nil, 0, empty) = true, want false")
 	}
 	if ff.otherLHSWrittenObjs(nil, 0) != nil {
@@ -732,6 +732,15 @@ type S struct {
 	Next *S
 }
 
+type Inner struct {
+	P *S
+}
+
+type Outer struct {
+	A, B   Inner
+	PA, PB *Inner
+}
+
 func nextPair() (int, *S)         { return 1, &S{X: 1} }
 func pairFirstNonNil() (*S, *S)   { return &S{X: 1}, nil }
 func pairSecondNonNil() (*S, *S)  { return nil, &S{X: 2} }
@@ -739,7 +748,7 @@ func pairBothNonNil() (*S, *S)    { return &S{X: 1}, &S{X: 2} }
 func pairPtrPrefix() (*S, *S)     { return &S{X: 1}, nil }
 func pairSlicePrefix() (*S, []*S) { return &S{X: 1}, nil }
 
-func TestMultiReturnClobber(xs []*S, i, j int, a, b *S) {
+func TestMultiReturnClobber(xs, extA, extB []*S, i, j int, a, b *S, o *Outer) {
 	// Repro 1: i, xs[i] = nextPair() writes old xs[i], NOT new xs[i].
 	i, xs[i] = nextPair()
 	_ = xs[i].X // want "unguarded use of path \"xs\\[i\\]\""
@@ -786,7 +795,48 @@ func TestMultiReturnClobber(xs []*S, i, j int, a, b *S) {
 		_ = a.Next.X // want "unguarded use of path \"a\\.Next\""
 	}
 
-	// Positive controls: last slot non-nil or disjoint targets still prove non-nil.
+	// Shared backing storage: slice alias ys := xs -> xs[0], ys[0] = pairFirstNonNil().
+	s1 := []*S{nil}
+	s2 := s1
+	s1[0], s2[0] = pairFirstNonNil()
+	_ = s1[0].X // want "unguarded use of path \"s1\\[0\\]\""
+
+	// Shared backing storage: full reslice ys := xs[:] -> xs[0], ys[0] = pairFirstNonNil().
+	r1 := []*S{nil}
+	r2 := r1[:]
+	r1[0], r2[0] = pairFirstNonNil()
+	_ = r1[0].X // want "unguarded use of path \"r1\\[0\\]\""
+
+	// Shared backing storage: offset-shifted reslice ys := xs[1:] -> xs[1], ys[0] = pairFirstNonNil().
+	sh1 := []*S{nil, nil}
+	sh2 := sh1[1:]
+	sh1[1], sh2[0] = pairFirstNonNil()
+	_ = sh1[1].X // want "unguarded use of path \"sh1\\[1\\]\""
+
+	// Shared backing storage: inline subslice later LHS -> xs[1], xs[1:][0] = pairFirstNonNil().
+	sh3 := []*S{nil, nil}
+	sh3[1], sh3[1:][0] = pairFirstNonNil()
+	_ = sh3[1].X // want "unguarded use of path \"sh3\\[1\\]\""
+
+	// Shared backing storage: map alias m2 := m1 -> m1[0], m2[0] = pairFirstNonNil().
+	m1 := map[int]*S{}
+	m2 := m1
+	m1[0], m2[0] = pairFirstNonNil()
+	_ = m1[0].X // want "unguarded use of path \"m1\\[0\\]\""
+
+	// Speculative external slice alias: extA[1], extB[0] = pairFirstNonNil().
+	extA[1], extB[0] = pairFirstNonNil()
+	_ = extA[1].X // want "unguarded use of path \"extA\\[1\\]\""
+
+	// Pointer fields t.PA.P, t.PB.P CAN alias -> conservatively invalidated.
+	var tPtr Outer
+	tPtr.PA = &Inner{}
+	tPtr.PB = &Inner{}
+	tPtr.PA.P, tPtr.PB.P = pairFirstNonNil()
+	_ = tPtr.PA.P.X // want "possibly unguarded use of path \"tPtr\\.PA\\.P\""
+
+	// Positive controls: last slot non-nil, disjoint value fields, distinct
+	// constant indices on exact same header alias, or independent local containers.
 	var pOK *S
 	pOK, pOK = pairSecondNonNil()
 	_ = pOK.X
@@ -794,6 +844,37 @@ func TestMultiReturnClobber(xs []*S, i, j int, a, b *S) {
 	xs[0], xs[1] = pairBothNonNil()
 	_ = xs[0].X
 	_ = xs[1].X
+
+	// Distinct value fields t.A.P and t.B.P cannot alias (Item 3).
+	var tVal Outer
+	tVal.A.P, tVal.B.P = pairFirstNonNil()
+	_ = tVal.A.P.X
+
+	var tSeq Outer
+	tSeq.A.P = &S{X: 1}
+	tSeq.B.P = nil
+	_ = tSeq.A.P.X
+
+	if o != nil {
+		o.A.P, o.B.P = pairFirstNonNil()
+		_ = o.A.P.X
+	}
+
+	// Distinct constant indices on exact same header alias & distinct map keys.
+	d1 := []*S{nil, nil}
+	d2 := d1
+	d1[0], d2[1] = pairFirstNonNil()
+	_ = d1[0].X
+
+	dm1 := map[int]*S{}
+	dm2 := dm1
+	dm1[0], dm2[1] = pairFirstNonNil()
+	_ = dm1[0].X
+
+	ind1 := []*S{nil}
+	ind2 := []*S{nil}
+	ind1[0], ind2[0] = pairFirstNonNil()
+	_ = ind1[0].X
 }
 `,
 		}
@@ -810,7 +891,10 @@ type S struct {
 	Next *S
 	M    map[string]*Inner
 }
+type Holder struct{ M map[int]*Inner }
 type EmbedOuter struct{ *Inner }
+
+var GlobalHolder = &Holder{}
 
 func maybeS() *S    { return nil }
 func getBox() *S    { return nil }
@@ -878,20 +962,114 @@ func ExportedOverwrittenByCall(p *S) {
 	p = maybeS()
 	_ = p.X // want "unguarded use of pointer \"p\" \\(call result\\): prior nil check"
 }
+
+// Item 4: Default-only trusted outer pointer followed by map lookup/write on the same chain
+// must NOT emit NG002/NG003 in default when -strict emits NG001 on the outer pointer.
+func commaOkMapChain(holders map[int]*Holder) {
+	if p, ok := holders[0]; ok {
+		_ = p.M[1].X // want "unguarded use of pointer \"p\""
+	}
+}
+
+func commaOkMapViaLitContainerChain(holders map[int]*Holder) {
+	if p, ok := holders[0]; ok {
+		m := map[int]*Holder{0: p}
+		if q, ok2 := m[0]; ok2 {
+			_ = q.M[1].X // want "unguarded use of pointer \"q\""
+		}
+	}
+}
+
+func commaOkMapWriteChain(holders map[int]*Holder) {
+	if p, ok := holders[0]; ok {
+		p.M[1] = &Inner{} // want "unguarded use of pointer \"p\""
+	}
+}
+
+func commaOkSeparateStmts(holders map[int]*Holder) {
+	if p, ok := holders[0]; ok {
+		_ = p.M      // want "unguarded use of pointer \"p\""
+		_ = p.M[1].X // want "unguarded use of path \"p\\.M\\[1\\]\""
+	}
+}
+
+func commaOkNegatedBoolChain(holders map[int]*Holder) {
+	p, ok := holders[0]
+	notOk := !ok
+	if !notOk {
+		_ = p.M[1].X // want "unguarded use of pointer \"p\""
+	}
+}
+
+func commaOkTypeAssertChain(x any) {
+	if p, ok := x.(*Holder); ok {
+		_ = p.M[1].X // want "unguarded use of pointer \"p\""
+	}
+}
+
+func typeSwitchChain(x any) {
+	switch p := x.(type) {
+	case *Holder:
+		_ = p.M[1].X // want "unguarded use of pointer \"p\""
+	}
+}
+
+func exportedPkgVarChain() {
+	_ = GlobalHolder.M[1].X // want "unguarded use of pointer \"GlobalHolder\""
+}
+
+func rangeMapKeyChain(holders map[int]*Holder) {
+	for k := range holders {
+		p := holders[k]
+		_ = p.M[1].X // want "unguarded use of pointer \"p\""
+	}
+	for k := range holders {
+		_ = holders[k].M[1].X // want "unguarded use of path \"holders\\[k\\]\""
+	}
+}
+
+func commaOkFieldMapVariants(p *Holder) {
+	if v, ok := p.M[1]; ok { // want "unguarded use of pointer \"p\""
+		_ = v
+		_ = p.M[1].X // want "unguarded use of path \"p\\.M\\[1\\]\""
+	}
+}
+
+func commaOkFieldMapBlank(p *Holder) {
+	if _, ok := p.M[1]; ok { // want "unguarded use of pointer \"p\""
+		_ = p.M[1].X // want "unguarded use of path \"p\\.M\\[1\\]\""
+	}
+}
+
+func commaOkFieldMapAndNotNil(p *Holder) {
+	if v, ok := p.M[1]; ok && v != nil { // want "unguarded use of pointer \"p\""
+		_ = p.M[1].X
+	}
+}
 `,
 		}
 		dir := writeTestFiles(t, files)
 		res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), "subsetstrict")
 		assertWantCategories(t, res[0], files)
 		defSnaps := assertDefaultSubsetOfStrict(t, res[0].Pass, res[0].Diagnostics)
-		// Default mode should report ONLY separateStmtPostUse's p.Next (NG004) and ExportedInvalidatedCheck's p (NG004).
-		if len(defSnaps) != 2 {
-			t.Fatalf("default mode reported %d diagnostics, want 2: %+v", len(defSnaps), defSnaps)
+		// Default mode should report ONLY separateStmtPostUse's p.Next (NG004),
+		// ExportedInvalidatedCheck's p (NG004), and commaOkSeparateStmts's p.M[1] (NG002).
+		if len(defSnaps) != 3 {
+			t.Fatalf("default mode reported %d diagnostics, want 3: %+v", len(defSnaps), defSnaps)
 		}
+		var ng004, ng002 int
 		for _, s := range defSnaps {
-			if s.category != CategoryIncompleteGuard {
-				t.Errorf("default diag %+v: got category %q, want %q", s, s.category, CategoryIncompleteGuard)
+			switch s.category {
+			case CategoryIncompleteGuard:
+				ng004++
+			case CategoryUnguardedPath:
+				ng002++
+			default:
+				t.Errorf("unexpected default diag category %+v", s)
 			}
+		}
+		if ng004 != 2 || ng002 != 1 {
+			t.Errorf("default categories: got %d NG004 and %d NG002, want 2 NG004 and 1 NG002: %+v", ng004, ng002, defSnaps)
 		}
 	})
 
@@ -964,12 +1142,20 @@ func unexportedValueReq(r http.Request) {
 			"sortedcmp/p.go": `package sortedcmp
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
 )
 
 type S struct{ X int }
+type MapHolder struct{ M map[int]int }
+
+var savedMapPtr *map[int]int
+
+func saveMapPtr(mp *map[int]int) { savedMapPtr = mp }
+
+func makeCmp() func(int, int) int { return cmp.Compare[int] }
 
 func reset(mp *map[string]*S) func(string, string) int {
 	if mp != nil {
@@ -999,15 +1185,54 @@ func ResetViaIIFEComparator(m map[string]*S) {
 		m[k] = &S{X: 3} // want "unguarded write to map \"m\" \\(explicit nil\\)"
 	}
 }
+
+func ResetEscapedFieldWithFactory(h *MapHolder) {
+	if h == nil {
+		return
+	}
+	for _, k := range slices.SortedFunc(maps.Keys(h.M), makeCmp()) {
+		h.M[k] = 3 // want "unguarded write to map \"h\\.M\""
+	}
+}
+
+func ResetAddrTakenLocalWithFactory() {
+	m := map[int]int{1: 2}
+	saveMapPtr(&m)
+	for _, k := range slices.SortedFunc(maps.Keys(m), makeCmp()) {
+		m[k] = 3 // want "possibly unguarded write to map \"m\""
+	}
+}
+
+// Positive controls (Item 6): pure comparator factory cannot mutate unescaped local/param map header.
+func SafeLocalPureCmpFactory() {
+	m := map[int]int{1: 2}
+	for _, k := range slices.SortedFunc(maps.Keys(m), makeCmp()) {
+		m[k] = 3
+	}
+}
+
+func SafeParamPureCmpFactory(m map[int]int) {
+	for _, k := range slices.SortedFunc(maps.Keys(m), makeCmp()) {
+		m[k] = 3
+	}
+}
+
+func SafeLocalPtrMapPureCmpFactory() {
+	m := map[int]*S{1: {X: 1}}
+	for _, k := range slices.SortedFunc(maps.Keys(m), makeCmp()) {
+		m[k] = &S{X: 2}
+	}
+}
 `,
 		}
 		runFlowPackageBothModes(t, files, "sortedcmp")
-		// Verify ResetParamMap and ResetViaIIFEComparator also report in default mode!
+		// Verify ResetParamMap, ResetViaIIFEComparator, and ResetEscapedFieldWithFactory
+		// also report in default mode, while pure comparator factory controls stay 0 in both modes!
 		dir := writeTestFiles(t, files)
 		res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), "sortedcmp")
 		defSnaps := assertDefaultSubsetOfStrict(t, res[0].Pass, res[0].Diagnostics)
-		if len(defSnaps) != 2 {
-			t.Fatalf("default sortedcmp: got %d diagnostics, want 2 (ResetParamMap + ResetViaIIFEComparator): %+v", len(defSnaps), defSnaps)
+		if len(defSnaps) != 3 {
+			t.Fatalf("default sortedcmp: got %d diagnostics, want 3 (ResetParamMap + ResetViaIIFEComparator + ResetEscapedFieldWithFactory): %+v", len(defSnaps), defSnaps)
 		}
 	})
 
@@ -1039,6 +1264,28 @@ func DirectResliceIndex(xs []*S, i int) {
 	_ = xs[:2][i+1].X // want "unguarded use of path \"xs\\[:2\\]\\[i\\+1\\]\" \\(element of exported slice parameter \"xs\"\\)"
 }
 
+func DirectArrayPtrIndex(a *[2]*S, i int) {
+	if a == nil {
+		return
+	}
+	_ = a[i+1].X // want "unguarded use of path \"a\\[i\\+1\\]\" \\(element of exported array parameter \"a\"\\)"
+}
+
+func DirectArrayPtrCopy(a *[2]*S, i int) {
+	if a == nil {
+		return
+	}
+	e := a[i+1]
+	_ = e.X // want "unguarded use of pointer \"e\" \\(element of exported array parameter \"a\"\\)"
+}
+
+func DirectArrayPtrConstIndex(a *[2]*S) {
+	if a == nil {
+		return
+	}
+	_ = a[0].X // want "unguarded use of path \"a\\[0\\]\" \\(element of exported array parameter \"a\"\\)"
+}
+
 // Trusted element type remains exempt in both modes.
 func DirectTrustedSliceIndex(reqs []*http.Request, i int) {
 	_ = reqs[i+1].Method
@@ -1053,8 +1300,8 @@ func DirectTrustedSliceIndex(reqs []*http.Request, i int) {
 			}
 			t.Run("exported/"+mode, func(t *testing.T) {
 				res := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), "nonstableexp")
-				if len(res[0].Diagnostics) != 4 {
-					t.Fatalf("%s: got %d diagnostics, want 4: %+v", mode, len(res[0].Diagnostics), res[0].Diagnostics)
+				if len(res[0].Diagnostics) != 7 {
+					t.Fatalf("%s: got %d diagnostics, want 7: %+v", mode, len(res[0].Diagnostics), res[0].Diagnostics)
 				}
 			})
 		}
@@ -1090,7 +1337,7 @@ type D3 struct{ D *D4 }
 type D2 struct{ C *D3 }
 type D1 struct{ B *D2 }
 
-func TestNonStableCitedLines(m map[int]*S, xs []*S, a *D1, i int) {
+func TestNonStableCitedLines(m map[int]*S, xs []*S, a *D1, pCheck *S, i int) {
 	if m == nil || a == nil || a.B == nil || a.B.C == nil || a.B.C.D == nil {
 		return
 	}
@@ -1130,6 +1377,26 @@ func TestNonStableCitedLines(m map[int]*S, xs []*S, a *D1, i int) {
 	xs[i+2] = &S{X: 4}
 	vSlice := xs[i+2]
 	_ = vSlice.X // want "possibly unguarded use of pointer \"vSlice\" copied from non-stable expression \"xs\\[i\\+2\\]\"; prior write at line 48 may not refer to the same element"
+
+	// 8. Proven non-nil local assigned to non-stable map entry on line 54 -> must cite prior write at line 54 (Item 5).
+	vLocal := &S{X: 5}
+	m[i+5] = vLocal
+	_ = m[i+5].X // want "possibly unguarded use of non-stable map lookup \"m\\[i\\+5\\]\"; prior write at line 54 may not refer to the same entry"
+
+	// 9. Proven non-nil local copied via non-stable map lookup on line 58 -> must cite prior write at line 58.
+	m[i+6] = vLocal
+	vCopied := m[i+6]
+	_ = vCopied.X // want "possibly unguarded use of pointer \"vCopied\" copied from non-stable map lookup \"m\\[i\\+6\\]\"; prior write at line 58 may not refer to the same entry"
+
+	// 10. Nil-checked param assigned to non-stable map entry on line 64 -> must cite prior write at line 64.
+	if pCheck != nil {
+		m[i+7] = pCheck
+		_ = m[i+7].X // want "possibly unguarded use of non-stable map lookup \"m\\[i\\+7\\]\"; prior write at line 64 may not refer to the same entry"
+	}
+
+	// 11. Proven non-nil local assigned to non-stable slice entry on line 69 -> must cite prior write at line 69.
+	xs[i+3] = vLocal
+	_ = xs[i+3].X // want "possibly unguarded use of non-stable expression \"xs\\[i\\+3\\]\": prior write at line 69 may not refer to the same element"
 }
 `,
 		}

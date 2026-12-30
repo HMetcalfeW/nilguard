@@ -506,6 +506,40 @@ func (p canonPath) hasPointerHopBeforeLastSeg() bool {
 	return false
 }
 
+// sameRootDisjointValuePaths reports whether two distinct paths sharing the
+// same root diverge at distinct value fields (or distinct constant indices on
+// the same container) with no pointer, map, or slice indirection from the
+// divergence point to either path's final segment (e.g. `t.A.P` vs `t.B.P` or
+// `p.A.P` vs `p.B.P` where A and B are value struct fields, while returning
+// false for `t.PA.P` vs `t.PB.P` when PA/PB are pointer fields).
+func sameRootDisjointValuePaths(a, b canonPath) bool {
+	if a.root == nil || a.root != b.root || len(a.segs) == 0 || len(b.segs) == 0 {
+		return false
+	}
+	k := 0
+	for k < len(a.segs) && k < len(b.segs) && a.segs[k].equal(b.segs[k]) {
+		k++
+	}
+	if k >= len(a.segs) || k >= len(b.segs) {
+		return false
+	}
+	sa, sb := a.segs[k], b.segs[k]
+	divergedDisjoint := (sa.kind == pathSegField && sb.kind == pathSegField && sa.field != sb.field) ||
+		(sa.kind == pathSegConstIdx && sb.kind == pathSegConstIdx && sa.indexKey != sb.indexKey)
+	if !divergedDisjoint {
+		return false
+	}
+	hasIndirFrom := func(p canonPath, start int) bool {
+		for i := start; i < len(p.segs)-1; i++ {
+			if (i > start && p.segs[i].kind != pathSegField) || isPtrOrMapType(p.segTypes[i]) || isSliceType(p.segTypes[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	return !hasIndirFrom(a, k) && !hasIndirFrom(b, k)
+}
+
 // hasPointerOrMapHop reports whether p crosses any pointer, map, or slice hop
 // before reaching its value (excluding a direct value-struct field chain).
 func (p canonPath) hasPointerOrMapHop() bool {

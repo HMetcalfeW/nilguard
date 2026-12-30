@@ -517,6 +517,7 @@ type flowState struct {
 	reachable             bool
 	nonNil                bitSet
 	policyTrusted         bitSet
+	defaultOnlyTrusted    bitSet
 	postReportNonNil      bitSet
 	knownNil              bitSet
 	inBounds              bitSet
@@ -535,6 +536,8 @@ type flowState struct {
 	errNotNilLinks        map[types.Object]bitSet
 	okLinks               map[types.Object]bitSet
 	falseOkLinks          map[types.Object]bitSet
+	defaultOkLinks        map[types.Object]bitSet
+	defaultFalseOkLinks   map[types.Object]bitSet
 	provenOkLinks         map[types.Object]bitSet
 	provenFalseOkLinks    map[types.Object]bitSet
 	trueNilLinks          map[types.Object]bitSet
@@ -834,6 +837,7 @@ func (s flowState) clone() flowState {
 		reachable:             true,
 		nonNil:                s.nonNil.clone(),
 		policyTrusted:         s.policyTrusted.clone(),
+		defaultOnlyTrusted:    s.defaultOnlyTrusted.clone(),
 		postReportNonNil:      s.postReportNonNil.clone(),
 		knownNil:              s.knownNil.clone(),
 		inBounds:              s.inBounds.clone(),
@@ -852,6 +856,8 @@ func (s flowState) clone() flowState {
 		errNotNilLinks:        cloneLinkMap(s.errNotNilLinks),
 		okLinks:               cloneLinkMap(s.okLinks),
 		falseOkLinks:          cloneLinkMap(s.falseOkLinks),
+		defaultOkLinks:        cloneLinkMap(s.defaultOkLinks),
+		defaultFalseOkLinks:   cloneLinkMap(s.defaultFalseOkLinks),
 		provenOkLinks:         cloneLinkMap(s.provenOkLinks),
 		provenFalseOkLinks:    cloneLinkMap(s.provenFalseOkLinks),
 		trueNilLinks:          cloneLinkMap(s.trueNilLinks),
@@ -876,6 +882,7 @@ func (s flowState) equal(other flowState) bool {
 	}
 	return s.nonNil.equal(other.nonNil) &&
 		s.policyTrusted.equal(other.policyTrusted) &&
+		s.defaultOnlyTrusted.equal(other.defaultOnlyTrusted) &&
 		s.postReportNonNil.equal(other.postReportNonNil) &&
 		s.knownNil.equal(other.knownNil) &&
 		s.inBounds.equal(other.inBounds) &&
@@ -894,6 +901,8 @@ func (s flowState) equal(other flowState) bool {
 		linkMapsEqual(s.errNotNilLinks, other.errNotNilLinks) &&
 		linkMapsEqual(s.okLinks, other.okLinks) &&
 		linkMapsEqual(s.falseOkLinks, other.falseOkLinks) &&
+		linkMapsEqual(s.defaultOkLinks, other.defaultOkLinks) &&
+		linkMapsEqual(s.defaultFalseOkLinks, other.defaultFalseOkLinks) &&
 		linkMapsEqual(s.provenOkLinks, other.provenOkLinks) &&
 		linkMapsEqual(s.provenFalseOkLinks, other.provenFalseOkLinks) &&
 		linkMapsEqual(s.trueNilLinks, other.trueNilLinks) &&
@@ -930,6 +939,7 @@ func (s flowState) withoutPolicyTrusted() flowState {
 	stripped := out.policyTrusted.clone()
 	out.nonNil.andNot(out.policyTrusted)
 	out.policyTrusted = bitSet{}
+	out.defaultOnlyTrusted = bitSet{}
 	stripped.forEach(func(pid pathID) {
 		out.onRevokeNonNilReseed(pid)
 	})
@@ -979,11 +989,14 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.policyTrusted.union(softOnly)
 	s.nonNil.union(frozen1a.nonNil)
 	s.policyTrusted.andNot(frozen1a.nonNil)
+	s.defaultOnlyTrusted.andNot(frozen1a.nonNil)
 
 	s.knownNil = frozen1a.knownNil.clone()
 	s.inBounds = frozen1a.inBounds.clone()
 	s.nonNil.andNot(s.knownNil)
 	s.policyTrusted.andNot(s.knownNil)
+	s.defaultOnlyTrusted.andNot(s.knownNil)
+	s.defaultOnlyTrusted.intersect(s.policyTrusted)
 	s.nonStableLitNil = frozen1a.nonStableLitNil.clone()
 	s.clearNonStableCoveredSet(s.nonStableLitNil)
 	s.aliases = cloneAliasMap(frozen1a.aliases)
@@ -1001,10 +1014,12 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 	s.infeasibleFalseBools = cloneObjSet(frozen1a.infeasibleFalseBools)
 	for obj := range s.infeasibleTrueBools {
 		delete(s.okLinks, obj)
+		delete(s.defaultOkLinks, obj)
 		delete(s.demotedTrueNilLinks, obj)
 	}
 	for obj := range s.infeasibleFalseBools {
 		delete(s.falseOkLinks, obj)
+		delete(s.defaultFalseOkLinks, obj)
 		delete(s.demotedFalseNilLinks, obj)
 	}
 	clampErrorsAsRestores(&s.errorsAsRestores, frozen1a.errorsAsRestores)
@@ -1014,15 +1029,27 @@ func (s *flowState) clampToPhase1a(frozen1a flowState) {
 func (s *flowState) setProvenNonNil(pid pathID) {
 	s.nonNil.set(pid)
 	s.policyTrusted.clear(pid)
+	s.defaultOnlyTrusted.clear(pid)
 	s.knownNil.clear(pid)
 	s.onSetNonNilPolicy(pid)
 }
 
 func (s *flowState) setPolicyTrustedNonNil(pid pathID) {
 	s.knownNil.clear(pid)
+	s.defaultOnlyTrusted.clear(pid)
 	if !s.nonNil.has(pid) {
 		s.nonNil.set(pid)
 		s.policyTrusted.set(pid)
+	}
+	s.onSetNonNilPolicy(pid)
+}
+
+func (s *flowState) setDefaultOnlyTrustedNonNil(pid pathID) {
+	s.knownNil.clear(pid)
+	if !s.nonNil.has(pid) {
+		s.nonNil.set(pid)
+		s.policyTrusted.set(pid)
+		s.defaultOnlyTrusted.set(pid)
 	}
 	s.onSetNonNilPolicy(pid)
 }
@@ -1033,6 +1060,7 @@ func (s *flowState) revokePolicyTrusted(pid pathID) {
 	}
 	s.nonNil.clear(pid)
 	s.policyTrusted.clear(pid)
+	s.defaultOnlyTrusted.clear(pid)
 	s.clearLinksMatching(linkMapNonNil, linkMapNonNil, pid)
 	clearTargetInErrorsAsRestores(s.errorsAsRestores, pid)
 	s.onRevokeNonNilReseed(pid)
@@ -1056,6 +1084,7 @@ func (s *flowState) revokeAndMarkKnownNil(pid pathID) {
 	if s.policyTrusted.has(pid) {
 		s.nonNil.clear(pid)
 		s.policyTrusted.clear(pid)
+		s.defaultOnlyTrusted.clear(pid)
 	}
 	s.postReportNonNil.clear(pid)
 	s.knownNil.set(pid)
@@ -1112,6 +1141,7 @@ func (s *flowState) demoteEscapedProven(targets bitSet, hardOnly bool) {
 	if hardOnly {
 		s.nonNil.andNot(targets)
 		s.policyTrusted.andNot(targets)
+		s.defaultOnlyTrusted.andNot(targets)
 		if len(s.provenOkLinks) > 0 {
 			clearTargetsInLinkMap(s.provenOkLinks, targets)
 		}
@@ -1378,6 +1408,13 @@ func promoteOkLinkWithFlow(f *funcFlow, s *flowState, obj types.Object, hardOnly
 			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
+	if bs, ok := s.defaultOkLinks[obj]; ok {
+		targets := bs.clone()
+		targets.andNot(s.knownNil)
+		targets.forEach(func(pid pathID) {
+			propagateDefaultOnlyTrustedWithFlow(f, s, pid)
+		})
+	}
 }
 
 func (s *flowState) promoteOkLink(obj types.Object, hardOnly bool) {
@@ -1416,6 +1453,13 @@ func promoteFalseOkLinkWithFlow(f *funcFlow, s *flowState, obj types.Object, har
 			propagatePolicyTrustedWithFlow(f, s, pid)
 		})
 	}
+	if bs, ok := s.defaultFalseOkLinks[obj]; ok {
+		targets := bs.clone()
+		targets.andNot(s.knownNil)
+		targets.forEach(func(pid pathID) {
+			propagateDefaultOnlyTrustedWithFlow(f, s, pid)
+		})
+	}
 }
 
 func (s *flowState) promoteFalseOkLink(obj types.Object, hardOnly bool) {
@@ -1449,6 +1493,15 @@ func (s *flowState) addOkLink(okObj types.Object, pid pathID) {
 	s.okLinks[okObj] = bs
 }
 
+func (s *flowState) addDefaultOkLink(okObj types.Object, pid pathID) {
+	if s.defaultOkLinks == nil {
+		s.defaultOkLinks = make(map[types.Object]bitSet)
+	}
+	bs := s.defaultOkLinks[okObj]
+	bs.set(pid)
+	s.defaultOkLinks[okObj] = bs
+}
+
 func (s *flowState) addProvenOkLink(okObj types.Object, pid pathID) {
 	if s.provenOkLinks == nil {
 		s.provenOkLinks = make(map[types.Object]bitSet)
@@ -1464,6 +1517,14 @@ func (s *flowState) setOkLinkSet(okObj types.Object, bs bitSet) {
 
 func (s *flowState) setFalseOkLinkSet(okObj types.Object, bs bitSet) {
 	setBitSetInMap(&s.falseOkLinks, okObj, bs)
+}
+
+func (s *flowState) setDefaultOkLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.defaultOkLinks, okObj, bs)
+}
+
+func (s *flowState) setDefaultFalseOkLinkSet(okObj types.Object, bs bitSet) {
+	setBitSetInMap(&s.defaultFalseOkLinks, okObj, bs)
 }
 
 func (s *flowState) setProvenOkLinkSet(okObj types.Object, bs bitSet) {
@@ -1540,6 +1601,7 @@ func (s *flowState) applyErrorsAsRestore(r errorsAsRestore, hardOnly bool) {
 		}
 		s.nonNil.clear(r.target)
 		s.policyTrusted.clear(r.target)
+		s.defaultOnlyTrusted.clear(r.target)
 		s.postReportNonNil.clear(r.target)
 		s.knownNil.set(r.target)
 	} else if !hardOnly && r.policyTrusted {
@@ -1567,6 +1629,7 @@ func (s *flowState) applyErrorsAsRestore(r errorsAsRestore, hardOnly bool) {
 			}
 			s.nonNil.clear(pid)
 			s.policyTrusted.clear(pid)
+			s.defaultOnlyTrusted.clear(pid)
 			s.postReportNonNil.clear(pid)
 			s.knownNil.set(pid)
 		} else if !hardOnly && sr.policyTrusted {
@@ -1775,6 +1838,9 @@ func meetFlowState(a, b flowState) flowState {
 	pt := a.policyTrusted.clone()
 	pt.union(b.policyTrusted)
 	pt.intersect(nn)
+	dot := a.defaultOnlyTrusted.clone()
+	dot.union(b.defaultOnlyTrusted)
+	dot.intersect(pt)
 	// Per [R-EMIT], postReportNonNil joins by strict must-intersection across
 	// reachable incoming edges without vacuous satisfaction from nonNil.
 	pr := a.postReportNonNil.clone()
@@ -1802,6 +1868,7 @@ func meetFlowState(a, b flowState) flowState {
 		reachable:             true,
 		nonNil:                nn,
 		policyTrusted:         pt,
+		defaultOnlyTrusted:    dot,
 		postReportNonNil:      pr,
 		knownNil:              kn,
 		inBounds:              ib,
@@ -1820,6 +1887,8 @@ func meetFlowState(a, b flowState) flowState {
 		errNotNilLinks:        meetLinkMaps(a.errNotNilLinks, b.errNotNilLinks, aProven, bProven, nil, nil),
 		okLinks:               meetLinkMaps(a.okLinks, b.okLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
 		falseOkLinks:          meetLinkMaps(a.falseOkLinks, b.falseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
+		defaultOkLinks:        meetLinkMaps(a.defaultOkLinks, b.defaultOkLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
+		defaultFalseOkLinks:   meetLinkMaps(a.defaultFalseOkLinks, b.defaultFalseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
 		provenOkLinks:         meetLinkMaps(a.provenOkLinks, b.provenOkLinks, aProven, bProven, a.infeasibleTrueBools, b.infeasibleTrueBools),
 		provenFalseOkLinks:    meetLinkMaps(a.provenFalseOkLinks, b.provenFalseOkLinks, aProven, bProven, a.infeasibleFalseBools, b.infeasibleFalseBools),
 		trueNilLinks:          meetLinkMaps(a.trueNilLinks, b.trueNilLinks, a.knownNil, b.knownNil, a.infeasibleTrueBools, b.infeasibleTrueBools),
