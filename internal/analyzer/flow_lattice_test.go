@@ -49,6 +49,7 @@ func inferCategoryFromMessagePattern(s string) (string, bool) {
 		strings.Contains(s, "occurs after this write") ||
 		strings.Contains(s, "is on another branch") ||
 		strings.Contains(s, "is nil on this branch (checked at line") ||
+		strings.Contains(s, "is nil on this branch \\(checked at line") ||
 		strings.Contains(s, "outer nil guard") ||
 		strings.Contains(s, "enclosing nil check") ||
 		strings.Contains(s, "prior nil check") ||

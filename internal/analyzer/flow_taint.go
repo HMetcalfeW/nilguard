@@ -1149,18 +1149,14 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 			})
 			return
 		}
-		if ec != nil && ec.phase1Killed != nil {
-			ec.phase1Killed.union(affected)
+		f.clearMayAliasInvalidatedPaths(state, affected, ec)
+	}
+	invalidateDescendantPaths := func(desc bitSet, isContainerScope bool, containerDisp string) {
+		if desc.isEmpty() {
+			return
 		}
-		if ec != nil && ec.killedPaths != nil {
-			ec.killedPaths.union(affected)
-		}
-		state.nonNil.andNot(affected)
-		state.policyTrusted.andNot(affected)
-		state.postReportNonNil.andNot(affected)
-		state.knownNil.andNot(affected)
-		state.clearPathsLinks(affected)
-		state.removeAliases(affected)
+		f.onClosureWritePathsPolicy(state, desc, false, false, false, isContainerScope, containerDisp, writePos, ec)
+		f.clearMayAliasInvalidatedPaths(state, desc, ec)
 	}
 
 	// 1. `*deref` sentinel (`*s.ptr = ...`, `s.ptr.Reset()`, `load(s.ptr)`).
@@ -1184,6 +1180,7 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 		mapP := p.prefixAt(len(p.segs) - 1)
 		constKey := last.indexKey[5:]
 		invalidateMapSpecific := func(mp canonPath, isDerived bool) {
+			f.invalidateNestedContainersInScope(state, mp, constKey, constKey != "", canonPath{})
 			if constKey == "" {
 				weakUpdatePaths(f.paths.pathsInContainer(mp), false, true, true, mp.display)
 				return
@@ -1280,22 +1277,38 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 			}
 
 			invalidateContainerElems := func(cp canonPath, exactConst bool) {
-				var exactSet, broadSet bitSet
+				var exactDirect, broadDirect, exactDesc, broadDesc bitSet
 				f.paths.pathsInContainer(cp).forEach(func(pid pathID) {
 					ep := f.paths.pathOf(pid)
 					tSeg := ep.segs[len(cp.segs)]
+					isDirect := len(ep.segs) == len(cp.segs)+1
 					if exactConst {
 						if tSeg.kind == pathSegConstIdx && tSeg.indexKey == constKey {
-							exactSet.set(pid)
+							if isDirect {
+								exactDirect.set(pid)
+							} else {
+								exactDesc.set(pid)
+							}
 						} else if tSeg.kind != pathSegConstIdx {
-							broadSet.set(pid)
+							if isDirect {
+								broadDirect.set(pid)
+							} else {
+								broadDesc.set(pid)
+							}
 						}
 					} else {
-						broadSet.set(pid)
+						if isDirect {
+							broadDirect.set(pid)
+						} else {
+							broadDesc.set(pid)
+						}
 					}
 				})
-				weakUpdatePaths(exactSet, guaranteedNonNil, false, false, cp.display)
-				weakUpdatePaths(broadSet, guaranteedNonNil, true, false, cp.display)
+				weakUpdatePaths(exactDirect, guaranteedNonNil, false, false, cp.display)
+				weakUpdatePaths(broadDirect, guaranteedNonNil, true, false, cp.display)
+				invalidateDescendantPaths(exactDesc, false, cp.display)
+				invalidateDescendantPaths(broadDesc, true, cp.display)
+				f.invalidateNestedContainersInScope(state, cp, constKey, exactConst && constKey != "", canonPath{})
 			}
 
 			cid, hasCID := f.containers.lookup(contP)
@@ -1364,15 +1377,21 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, writePos token.Pos, stat
 				f.applyClosureContainerTriggerE(state, targetCID, disp, -1, false, false, guaranteedNonNil, isLitNil, writePos, ec)
 			}
 			invalidateMapElems := func(mp canonPath) {
-				var affected bitSet
+				var direct, descendants bitSet
 				f.paths.pathsInContainer(mp).forEach(func(pid pathID) {
 					ep := f.paths.pathOf(pid)
 					tSeg := ep.segs[len(mp.segs)]
 					if constKey == "" || tSeg.kind != pathSegConstIdx || tSeg.indexKey == constKey {
-						affected.set(pid)
+						if len(ep.segs) == len(mp.segs)+1 {
+							direct.set(pid)
+						} else {
+							descendants.set(pid)
+						}
 					}
 				})
-				weakUpdatePaths(affected, guaranteedNonNil, true, false, mp.display)
+				weakUpdatePaths(direct, guaranteedNonNil, true, false, mp.display)
+				invalidateDescendantPaths(descendants, true, mp.display)
+				f.invalidateNestedContainersInScope(state, mp, constKey, constKey != "", canonPath{})
 			}
 
 			cid, hasCID := f.containers.lookup(mapP)

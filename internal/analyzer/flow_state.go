@@ -3005,6 +3005,14 @@ func isTestingHarnessType(t types.Type) bool {
 	return pkg == "testing" && (name == "M" || name == "PB")
 }
 
+// isOSFileType reports whether t is os.File or *os.File. On Windows, os.File
+// embeds internal poll/dirInfo fields that hold closures/interfaces, unlike
+// Unix, even though *os.File never stores user callbacks.
+func isOSFileType(t types.Type) bool {
+	pkg, name := namedTypePkgAndName(t)
+	return pkg == "os" && name == "File"
+}
+
 // typeCanHoldClosure reports whether a value of type t can store or be a
 // function closure (directly, via a non-error interface, a type parameter, or
 // recursively through composite types including unexported struct fields from
@@ -3020,7 +3028,7 @@ func typeCanHoldClosureVisited(t types.Type, visited map[*types.Named]bool) bool
 		return false
 	}
 	t = types.Unalias(t)
-	if types.Identical(t, errorType) || isTestingHarnessType(t) {
+	if types.Identical(t, errorType) || isTestingHarnessType(t) || isOSFileType(t) {
 		return false
 	}
 	switch u := t.(type) {

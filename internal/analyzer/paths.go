@@ -338,6 +338,31 @@ func (p canonPath) usesAnyObj(set map[types.Object]bool) bool {
 	return false
 }
 
+// isValueSubpathFrom reports whether mutating p starting from segment index
+// startSeg (with base type baseType) modifies the value stored at
+// p.prefixAt(startSeg) directly (through value structs and inline arrays only,
+// without crossing any pointer, slice, or map indirection).
+func (p canonPath) isValueSubpathFrom(startSeg int, baseType types.Type) bool {
+	if startSeg >= len(p.segs) {
+		return true
+	}
+	curT := baseType
+	for i := startSeg; i < len(p.segs); i++ {
+		if curT != nil {
+			u := types.Unalias(curT)
+			if isPointerType(u) || isSliceType(u) || isMapType(u) {
+				return false
+			}
+		}
+		if i < len(p.segTypes) {
+			curT = p.segTypes[i]
+		} else {
+			curT = nil
+		}
+	}
+	return true
+}
+
 func (p canonPath) usesIndexKeyPrefix(target canonPath) bool {
 	if target.root == nil {
 		return false
@@ -346,18 +371,95 @@ func (p canonPath) usesIndexKeyPrefix(target canonPath) bool {
 		return p.usesIndexVar(target.root)
 	}
 	for _, seg := range p.segs {
-		if seg.kind != pathSegSelKey || seg.indexVar != target.root || len(target.segs) > len(seg.indexFields) {
+		if seg.indexVar != target.root {
 			continue
 		}
-		match := true
-		for i, tseg := range target.segs {
-			if tseg.kind != pathSegField || tseg.field != seg.indexFields[i] {
-				match = false
-				break
+		switch seg.kind {
+		case pathSegVarIdx:
+			// Mutating a value subpath of a struct/array variable key (e.g.
+			// k.ID = 2 or k[0] = 2 when path uses m[k]) changes the key value.
+			if target.isValueSubpathFrom(0, target.root.Type()) {
+				return true
+			}
+		case pathSegSelKey:
+			kLen := len(seg.indexFields)
+			matchLen := min(len(target.segs), kLen)
+			match := true
+			for i := range matchLen {
+				if target.segs[i].kind != pathSegField || target.segs[i].field != seg.indexFields[i] {
+					match = false
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			if len(target.segs) <= kLen {
+				return true
+			}
+			// Mutating a value descendant of a selector key (e.g. s.Key.ID = 2
+			// when path uses m[s.Key]) changes s.Key's value iff there is no
+			// pointer/slice/map indirection after s.Key.
+			var keyType types.Type
+			if kLen > 0 && seg.indexFields[kLen-1] != nil {
+				keyType = seg.indexFields[kLen-1].Type()
+			}
+			if target.isValueSubpathFrom(kLen, keyType) {
+				return true
 			}
 		}
-		if match {
-			return true
+	}
+	return false
+}
+
+// collectValueStructFields visits every struct field reachable by value
+// (through value structs and inline arrays only, without dereferencing
+// pointers, slices, or maps) from type t.
+func collectValueStructFields(t types.Type, visit func(*types.Var), seen map[*types.Struct]bool) {
+	if t == nil {
+		return
+	}
+	u := types.Unalias(t).Underlying()
+	switch x := u.(type) {
+	case *types.Array:
+		collectValueStructFields(x.Elem(), visit, seen)
+	case *types.Struct:
+		if seen[x] {
+			return
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[x] = true
+		for i := range x.NumFields() {
+			fld := x.Field(i)
+			visit(fld)
+			collectValueStructFields(fld.Type(), visit, seen)
+		}
+	}
+}
+
+func typeContainsValueStructField(t types.Type, fld *types.Var, seen map[*types.Struct]bool) bool {
+	if t == nil || fld == nil {
+		return false
+	}
+	u := types.Unalias(t).Underlying()
+	switch x := u.(type) {
+	case *types.Array:
+		return typeContainsValueStructField(x.Elem(), fld, seen)
+	case *types.Struct:
+		if seen[x] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*types.Struct]bool)
+		}
+		seen[x] = true
+		for i := range x.NumFields() {
+			f := x.Field(i)
+			if f == fld || typeContainsValueStructField(f.Type(), fld, seen) {
+				return true
+			}
 		}
 	}
 	return false
@@ -694,12 +796,12 @@ func exprContainsCallOrRecv(info *types.Info, expr ast.Expr) bool {
 					// Type conversion T(e) is not a call; still inspect e.
 					return true
 				}
-				if isUnsafeNoEvalCall(info, x) {
-					return false
-				}
 				if tv, ok := info.Types[x]; ok && tv.Value != nil {
-					// Constant builtin call (e.g. len(p.A), cap(arr), min(1, 2)):
-					// does not force evaluation of an enclosing len/cap/range.
+					// Constant builtin call (e.g. len(p.A), cap(arr), min(1, 2),
+					// or concrete unsafe.Sizeof/Alignof/Offsetof): does not force
+					// evaluation of an enclosing len/cap/range. Non-constant generic
+					// unsafe.Sizeof/Alignof/Offsetof has tv.Value == nil and DOES
+					// force evaluation of the enclosing array expression.
 					return false
 				}
 			}
@@ -1269,6 +1371,12 @@ func (t *pathTable) internExactPath(p canonPath) pathID {
 			if seg.indexVar != nil && !seenIdxVar[seg.indexVar] {
 				seenIdxVar[seg.indexVar] = true
 				t.byIndexVar[seg.indexVar] = append(t.byIndexVar[seg.indexVar], id)
+				collectValueStructFields(seg.indexVar.Type(), func(fld *types.Var) {
+					if fld != nil && !seenIdxField[fld] {
+						seenIdxField[fld] = true
+						t.byIndexField[fld] = append(t.byIndexField[fld], id)
+					}
+				}, nil)
 			}
 		case pathSegSelKey:
 			hasIndexSeg = true
@@ -1280,6 +1388,16 @@ func (t *pathTable) internExactPath(p canonPath) pathID {
 				if fld != nil && !seenIdxField[fld] {
 					seenIdxField[fld] = true
 					t.byIndexField[fld] = append(t.byIndexField[fld], id)
+				}
+			}
+			if len(seg.indexFields) > 0 {
+				if lastFld := seg.indexFields[len(seg.indexFields)-1]; lastFld != nil {
+					collectValueStructFields(lastFld.Type(), func(fld *types.Var) {
+						if fld != nil && !seenIdxField[fld] {
+							seenIdxField[fld] = true
+							t.byIndexField[fld] = append(t.byIndexField[fld], id)
+						}
+					}, nil)
 				}
 			}
 		case pathSegConstIdx:

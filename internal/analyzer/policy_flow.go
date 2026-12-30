@@ -1716,8 +1716,8 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 	}
 	r := unwrapParen(rhs)
 
-	setLHS := func(expr ast.Expr, kind OriginKind, nilEv bool) {
-		if isBlankIdent(expr) {
+	setLHS := func(slot int, expr ast.Expr, kind OriginKind, nilEv bool) {
+		if isBlankIdent(expr) || f.lhsSlotClobbered(lhs, slot) {
 			return
 		}
 		p, st := resolveTrackedPath(f.info, expr)
@@ -1767,19 +1767,23 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 	switch x := r.(type) {
 	case *ast.TypeAssertExpr:
 		// Unchecked/blank-ok comma-ok type assertion has LocalNilEv = true in BOTH modes!
-		setLHS(lhs[0], OriginTypeAssertion, true)
-		if okID := baseIdentOf(lhs[1]); okID != nil && okID.Name != "_" {
-			if okObj := f.info.ObjectOf(okID); okObj != nil {
-				f.linkStrictOkPolicy(lhs[0], okObj, out)
+		setLHS(0, lhs[0], OriginTypeAssertion, true)
+		if !f.lhsSlotClobbered(lhs, 0) {
+			if okID := baseIdentOf(lhs[1]); okID != nil && okID.Name != "_" {
+				if okObj := f.info.ObjectOf(okID); okObj != nil {
+					f.linkStrictOkPolicy(lhs[0], okObj, out)
+				}
 			}
 		}
 
 	case *ast.IndexExpr:
 		if isMapType(f.info.TypeOf(x.X)) {
-			setLHS(lhs[0], OriginMapLookup, true)
+			setLHS(0, lhs[0], OriginMapLookup, true)
 			if okID := baseIdentOf(lhs[1]); okID != nil && okID.Name != "_" {
 				if okObj := f.info.ObjectOf(okID); okObj != nil {
-					f.linkStrictOkPolicy(lhs[0], okObj, out)
+					if !f.lhsSlotClobbered(lhs, 0) {
+						f.linkStrictOkPolicy(lhs[0], okObj, out)
+					}
 					if mkp, mkSt := resolveTrackedPath(f.info, x); mkSt == pathOK {
 						var lhsObjs map[types.Object]bool
 						for _, le := range lhs {
@@ -1807,12 +1811,12 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 
 	case *ast.UnaryExpr:
 		if x.Op == token.ARROW {
-			setLHS(lhs[0], OriginChannelReceive, false)
+			setLHS(0, lhs[0], OriginChannelReceive, false)
 		}
 
 	case *ast.CallExpr:
 		if len(lhs) == 2 && isErrorsAsTypeCall(f.info, x) {
-			setLHS(lhs[0], OriginCallResult, true)
+			setLHS(0, lhs[0], OriginCallResult, true)
 			return
 		}
 		tuple, okT := f.info.TypeOf(x).(*types.Tuple)
@@ -1820,13 +1824,13 @@ func (f *funcFlow) applyMultiAssignPolicy(lhs []ast.Expr, rhs ast.Expr, preAssig
 		for i := range len(lhs) {
 			if isErrRet && i == len(lhs)-1 {
 				// Concrete pointer error slot itself is NOT self-linked as an error-return payload.
-				setLHS(lhs[i], OriginCallResult, false)
+				setLHS(i, lhs[i], OriginCallResult, false)
 				continue
 			}
 			if isErrRet {
-				setLHS(lhs[i], OriginErrorReturnCall, true)
+				setLHS(i, lhs[i], OriginErrorReturnCall, true)
 			} else {
-				setLHS(lhs[i], OriginCallResult, false)
+				setLHS(i, lhs[i], OriginCallResult, false)
 			}
 		}
 	}
@@ -2844,6 +2848,10 @@ func (f *funcFlow) applyPopulationLoopExitOnEdge(src, dst *cfg.Block, state *flo
 // evalContainerExprPolicy computes the Phase-2 ContainerPolicyState and
 // ExportedDepth for an arbitrary container expression.
 func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, outFact containerFact) (ContainerPolicyState, ExportedDepth, bool) {
+	return f.evalContainerExprPolicyWithEffects(expr, preState, outFact, nil)
+}
+
+func (f *funcFlow) evalContainerExprPolicyWithEffects(expr ast.Expr, preState flowState, outFact containerFact, allEffects map[types.Object]bool) (ContainerPolicyState, ExportedDepth, bool) {
 	if expr == nil || f.info == nil {
 		return NewContainerPolicyState(OriginSet{}), ExportedDepthInf, false
 	}
@@ -2857,12 +2865,13 @@ func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, ou
 
 	switch x := r.(type) {
 	case *ast.CompositeLit:
+		blockAll := allEffects == nil && exprContainsFuncLit(x)
 		pol := NewContainerPolicyState(OriginSet{})
 		if isMapType(t) {
 			for _, elt := range x.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					g := f.isGuaranteedNonNilRHS(kv.Value, preState, false)
-					rps := f.evalExprPolicy(kv.Value, kv.Value.Pos(), preState, nil, g)
+					g := f.isGuaranteedNonNilLitElem(kv.Value, preState, false, allEffects, blockAll)
+					rps := f.evalExprPolicy(kv.Value, kv.Value.Pos(), preState, allEffects, g)
 					pol.ElemOverflow = pol.ElemOverflow.Join(rps.slot)
 				}
 			}
@@ -2890,8 +2899,8 @@ func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, ou
 				maxIdx = idx
 			}
 			curIdx = idx + 1
-			g := f.isGuaranteedNonNilRHS(valExpr, preState, false)
-			rps := f.evalExprPolicy(valExpr, valExpr.Pos(), preState, nil, g)
+			g := f.isGuaranteedNonNilLitElem(valExpr, preState, false, allEffects, blockAll)
+			rps := f.evalExprPolicy(valExpr, valExpr.Pos(), preState, allEffects, g)
 			if outFact.knownLen > 0 && outFact.knownLen <= MaxTrackedContainerSlots && idx < MaxTrackedContainerSlots {
 				pol.SetConstSlot(idx, rps.slot)
 			} else {
@@ -2910,12 +2919,12 @@ func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, ou
 
 	case *ast.UnaryExpr:
 		if x.Op == token.AND {
-			return f.evalContainerExprPolicy(x.X, preState, outFact)
+			return f.evalContainerExprPolicyWithEffects(x.X, preState, outFact, allEffects)
 		}
 
 	case *ast.SliceExpr:
-		srcFact := f.evalContainerExprFact(x.X, preState, false)
-		srcPol, srcD, _ := f.evalContainerExprPolicy(x.X, preState, srcFact)
+		srcFact := f.evalContainerExprFactWithEffects(x.X, preState, false, allEffects)
+		srcPol, srcD, _ := f.evalContainerExprPolicyWithEffects(x.X, preState, srcFact, allEffects)
 		pol := srcPol.Clone()
 		pol.UniversalFold()
 		if outFact.allElemsSoft {
@@ -2937,24 +2946,33 @@ func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, ou
 			return pol, ExportedDepthInf, true
 		}
 		if isBuiltinCall(f.info, x, "new") && len(x.Args) == 1 {
-			pol := NewContainerPolicyState(OriginSet{})
-			if arrLen, isArr := isArrayPtrType(t); isArr && arrLen > 0 && isPtrOrMapType(containerElemType(t)) {
-				ApplyCompleteOverwriteTriggerD(&pol, true, OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, x.Pos()))
-			} else {
-				ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+			argTV, okArg := f.info.Types[x.Args[0]]
+			if okArg && argTV.IsType() {
+				pol := NewContainerPolicyState(OriginSet{})
+				if arrLen, isArr := isArrayPtrType(t); isArr && arrLen > 0 && isPtrOrMapType(containerElemType(t)) {
+					ApplyCompleteOverwriteTriggerD(&pol, true, OriginSetOf(OriginZeroValueLocal, ExportedDepthInf, x.Pos()))
+				} else {
+					ApplyCompleteOverwriteTriggerD(&pol, false, OriginSet{})
+				}
+				return pol, ExportedDepthInf, true
 			}
-			return pol, ExportedDepthInf, true
+			// Go 1.26+ new(expr) value form: derive from expr rather than assuming zero values.
+			if _, isArr := isArrayPtrType(t); isArr && okArg && argTV.Type != nil && !isPointerType(argTV.Type) {
+				return f.evalContainerExprPolicyWithEffects(x.Args[0], preState, outFact, allEffects)
+			}
+			return NewContainerPolicyState(OriginSet{}), ExportedDepthInf, true
 		}
 		if isBuiltinCall(f.info, x, "append") && len(x.Args) >= 1 {
-			baseFact := f.evalContainerExprFact(x.Args[0], preState, false)
-			basePol, baseD, _ := f.evalContainerExprPolicy(x.Args[0], preState, baseFact)
+			blockAll := allEffects == nil && exprContainsFuncLit(x)
+			baseFact := f.evalContainerExprFactWithEffects(x.Args[0], preState, false, allEffects)
+			basePol, baseD, _ := f.evalContainerExprPolicyWithEffects(x.Args[0], preState, baseFact, allEffects)
 			if len(x.Args) == 1 {
 				return basePol, baseD, true
 			}
 			pol := basePol.Clone()
 			if x.Ellipsis.IsValid() && len(x.Args) == 2 {
-				otherFact := f.evalContainerExprFact(x.Args[1], preState, false)
-				otherPol, otherD, _ := f.evalContainerExprPolicy(x.Args[1], preState, otherFact)
+				otherFact := f.evalContainerExprFactWithEffects(x.Args[1], preState, false, allEffects)
+				otherPol, otherD, _ := f.evalContainerExprPolicyWithEffects(x.Args[1], preState, otherFact, allEffects)
 				pol.UniversalFold()
 				otherCopy := otherPol.Clone()
 				otherCopy.UniversalFold()
@@ -2963,23 +2981,23 @@ func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, ou
 			}
 			if baseFact.knownLen >= 0 && outFact.knownLen > 0 && outFact.knownLen <= MaxTrackedContainerSlots {
 				for j, arg := range x.Args[1:] {
-					g := f.isGuaranteedNonNilRHS(arg, preState, false)
-					rps := f.evalExprPolicy(arg, arg.Pos(), preState, nil, g)
+					g := f.isGuaranteedNonNilLitElem(arg, preState, false, allEffects, blockAll)
+					rps := f.evalExprPolicy(arg, arg.Pos(), preState, allEffects, g)
 					pol.SetConstSlot(baseFact.knownLen+j, rps.slot)
 				}
 			} else {
 				pol.UniversalFold()
 				for _, arg := range x.Args[1:] {
-					g := f.isGuaranteedNonNilRHS(arg, preState, false)
-					rps := f.evalExprPolicy(arg, arg.Pos(), preState, nil, g)
+					g := f.isGuaranteedNonNilLitElem(arg, preState, false, allEffects, blockAll)
+					rps := f.evalExprPolicy(arg, arg.Pos(), preState, allEffects, g)
 					pol.ElemOverflow = pol.ElemOverflow.Join(rps.slot)
 				}
 			}
 			return pol, baseD, true
 		}
 		if tv, ok := f.info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
-			srcFact := f.evalContainerExprFact(x.Args[0], preState, false)
-			srcPol, srcD, _ := f.evalContainerExprPolicy(x.Args[0], preState, srcFact)
+			srcFact := f.evalContainerExprFactWithEffects(x.Args[0], preState, false, allEffects)
+			srcPol, srcD, _ := f.evalContainerExprPolicyWithEffects(x.Args[0], preState, srcFact, allEffects)
 			pol := srcPol.Clone()
 			if outFact.knownLen < 0 || outFact.knownLen > MaxTrackedContainerSlots || srcFact.knownLen < 0 || srcFact.knownLen > MaxTrackedContainerSlots {
 				pol.UniversalFold()
@@ -2989,7 +3007,7 @@ func (f *funcFlow) evalContainerExprPolicy(expr ast.Expr, preState flowState, ou
 	}
 
 	if p, st := decomposePath(f.info, r); st == pathOK {
-		if cid, okC := f.containers.lookup(p); okC {
+		if cid, okC := f.containers.lookup(p); okC && !p.usesAnyObj(allEffects) {
 			cf := f.getContainerFact(preState, cid)
 			d := ExportedDepthInf
 			if cf.hasExportedDepth {

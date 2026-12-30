@@ -1762,7 +1762,7 @@ func A() int {
 	i := 0
 	xs[i] = []*T{{}}
 	i = 1
-	return xs[i][0].X // want "possibly unguarded use of path \"xs\\[i\\]\\[0\\]\" \\(local variable\\): \"xs\\[i\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 27\\); re-check for nil before dereferencing"
+	return xs[i][0].X // want "unguarded use of path \"xs\\[i\\]\\[0\\]\" \\(element of slice/array\\): no nil check on \"xs\\[i\\]\\[0\\]\" dominates this use; check for nil before dereferencing"
 }
 
 func B() int {
@@ -1798,19 +1798,19 @@ func KillPathPrefixStructAndKey() int {
 	k := Key{ID: "a"}
 	m[k.ID] = []*T{{}}
 	k.ID = "b"
-	sum += m[k.ID][0].X // want "possibly unguarded use of path \"m\\[k\\.ID\\]\\[0\\]\" \\(local variable\\): \"m\\[k\\.ID\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 63\\); re-check for nil before dereferencing"
+	sum += m[k.ID][0].X // want "possibly unguarded use of path \"m\\[k\\.ID\\]\\[0\\]\" \\(element of slice/array\\): \"m\\[k\\.ID\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 64\\); re-check for nil before dereferencing"
 
 	xs := [][]*T{{{}}, {nil}}
 	i := 0
 	xs[i] = []*T{{}}
 	i++
-	sum += xs[i][0].X // want "possibly unguarded use of path \"xs\\[i\\]\\[0\\]\" \\(local variable\\): \"xs\\[i\\]\\[0\\]\" may be nil before dereference \\(possible aliasing write at line 69\\); re-check for nil before dereferencing"
+	sum += xs[i][0].X // want "unguarded use of path \"xs\\[i\\]\\[0\\]\" \\(element of slice/array\\): no nil check on \"xs\\[i\\]\\[0\\]\" dominates this use; check for nil before dereferencing"
 
 	xs2 := [][]*T{{{}}, {nil}}
 	j := 0
 	xs2[j] = []*T{{}}
 	func(q *T, _ int) {
-		sum += q.X // want "possibly unguarded use of pointer \"q\" \\(local variable\\): \"q\" may be nil before dereference \\(possible aliasing write at line 75\\); re-check for nil before dereferencing"
+		sum += q.X // want "unguarded use of pointer \"q\" \\(element of slice/array\\): no nil check dominates this use; check for nil before dereferencing"
 	}(xs2[j][0], func() int { j = 1; return 0 }())
 
 	return sum
