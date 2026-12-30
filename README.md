@@ -3,14 +3,14 @@
 `nilguard` is a Go static analyzer that checks whether pointers are checked for `nil` before they are dereferenced, and whether maps are checked before they are written to.
 
 In default mode, `nilguard` enforces two rules:
-1. Exported functions and methods in non-`internal`, non-`main` packages must check pointer parameters passed in by callers.
+1. Exported functions and methods in non-`internal`, non-`main` packages must check pointer and map parameters (plus depth-1 pointer fields and container elements on those parameters) passed in by callers.
 2. Any function must check pointers whose own code shows they can be `nil` (for example, `p = nil`, `var p *T`, reading a pointer out of a map `m[k]`, calling `p, err := fn()` without checking `err`, or nil-checking `p` only on one branch or after using it).
 
-Pass `-strict` to flag every unguarded pointer dereference and map write in the package, including unexported parameters, method receivers, struct fields, slice elements, and pointer returns from calls.
+Pass `-strict` to flag unguarded pointer dereferences and map writes across unexported parameters, method receivers, struct fields, slice/array elements, and pointer returns from calls (`-trusted-types` still apply unless local code shows a value can be `nil`; pointer-constrained generic type parameters are skipped).
 
 ## Why Use nilguard
 
-`go vet` does not flag missing nil checks on pointer parameters or nullable values. Staticcheck (`SA5011`) only flags a dereference when another nil check in the same function contradicts it. `nilguard` analyzes each function's control-flow graph (`golang.org/x/tools/go/cfg`) plus same-package helper summaries, with no cross-package call graph, so every warning is explained by the function and package in front of you.
+`go vet` does not enforce a general nil-check policy on pointer parameters or nullable values. Staticcheck (`SA5011`) only flags a dereference when another nil check in the same function contradicts it. `nilguard` analyzes each function's control-flow graph (`golang.org/x/tools/go/cfg`) plus same-package helper summaries, with no cross-package call graph, so every warning is explained by the function and package in front of you.
 
 ## Installation and Usage
 
@@ -129,8 +129,8 @@ brew install nilguard
 | Category | Meaning | Example |
 |---|---|---|
 | `NG001` | Unguarded direct pointer dereference, field selection, or pointer-receiver method call | `*p`, `p.Field`, `p.Method()` |
-| `NG002` | Unguarded multi-hop pointer path up to 3 field/index steps past the root variable | `cfg.TLS.Cert`, `items[0].Name`, `m[k].ID` |
-| `NG003` | Write to a potentially nil map (satisfy with `make`, a map literal `map[K]V{}`, or `if m == nil`) | `m[k] = v` |
+| `NG002` | Unguarded multi-hop pointer path up to depth 3 (counting pointer/map fields and index steps; value-struct fields add 0) | `cfg.TLS.Cert`, `items[0].Name`, `m[k].ID` |
+| `NG003` | Write to a potentially nil map (satisfy with `make`, a map literal `map[K]V{}`, `if m == nil { return }`, or `if m == nil { m = make(...) }`) | `m[k] = v` |
 | `NG004` | Existing nil check does not cover this use (wrong branch, check placed after use, or invalidated by a later write) | `if p == nil { log.Print() }; _ = p.X` |
 
 Each diagnostic names four things: the target expression, where it came from, why it is not covered, and what to change. When aliasing or closure side effects make a nil path uncertain, the message starts with `possibly unguarded` (same exit code and suppression rules).
@@ -139,18 +139,18 @@ Examples (both fire in default mode — the first on an exported parameter, the 
 
 ```text
 api/handler.go:42:9: unguarded use of pointer "req" (exported parameter): no nil check dominates this use; return an error or validate at the caller
-hub/connection.go:349:20: unguarded use of path "l.read" (struct field): "l.read" is checked later at line 353, after this dereference; move the nil check before this use
+hub/connection.go:349:20: unguarded use of path "l.read" (struct field): nil check at line 353 occurs after this use; move the nil check before the dereference
 ```
 
 ### Patterns nilguard Understands
 
 - **Branch guards:** `if p != nil`, `if p == nil { return }` (or `panic`, `break`, `continue`, `goto`), compound `&&`/`||`, negated booleans, `switch`, and `select`.
-- **Error and comma-ok guards:** Returning on `err != nil` proves the paired pointer return (`p, err := fn()`) is non-nil; `if v, ok := m[k]; ok`, `if v, ok := x.(*T); ok`, type switches, `errors.As`, Go 1.26 `errors.AsType`, and `testify/require` assertions (`require.NotNil`, `require.NoError`) guard their targets.
-- **Aliases, paths, and containers:** Tracks variable copies (`q := p`), field and index paths up to 3 steps past the root variable (`a.B.C`, `s[i]`, `m[k]`), slice and map literals whose elements are initialized non-nil (`[]*T{{}}`, `map[K]*T{...}`), and `for _, k := range slices.Sorted(maps.Keys(m))` loops (recognizing `m` as non-nil and `k` as present in `m`).
+- **Error and comma-ok guards:** Returning on `err != nil` treats the paired pointer return (`p, err := fn()`) as non-nil by policy. `errors.As`, Go 1.26 `errors.AsType`, and `testify/require` assertions (`require.NotNil`, `require.NoError`) guard their targets in both modes. Comma-ok map lookups (`if v, ok := m[k]; ok`), comma-ok type assertions (`if v, ok := x.(*T); ok`), and type switches (`case *T:`) trust the extracted value in default mode, while `-strict` still checks whether a stored or asserted pointer can be `nil`.
+- **Aliases, paths, and containers:** Tracks variable copies (`q := p`), field and index paths up to depth 3 (counting pointer/map fields and index steps; value-struct fields add 0), slice and map literals whose elements are initialized non-nil (`[]*T{{}}`, `map[K]*T{...}`), and `for _, k := range slices.Sorted(maps.Keys(m))` loops (recognizing `m` as non-nil in both modes and trusting `m[k]` in default mode).
 - **Closures and `defer`:** Tracks inline `func() { ... }()` calls, closure captures, and mutations to captured variables.
 - **Same-package summaries:** Within the same package, recognizes pointer-receiver methods that guard `if r == nil` internally (so callers do not need a duplicate check before `r.Method()`), functions whose every return statement produces a non-nil pointer, and 25 standard library non-nil constructors/getters (such as `slog.Default`, `bytes.NewBuffer`, and `http.NewServeMux`).
 
-Direct dereferences deeper than 3 field/index steps past the root variable are skipped rather than falsely flagged. `nilguard` only checks pointer dereferences and map writes (not nil slices, `func` values, or interface calls). See [docs/policy.md](docs/policy.md) for the complete `v0.2.0` specification and limitations.
+Direct dereferences deeper than depth 3 are skipped rather than falsely flagged. `nilguard` only checks pointer dereferences and map writes (not nil slices, `func` values, interface calls, or pointer-constrained generic type parameters). See [docs/policy.md](docs/policy.md) for the complete `v0.2.0` specification and limitations.
 
 ## Configuration and Suppression
 
@@ -158,13 +158,13 @@ CLI flags (prefix with `-nilguard.` under `go vet -vettool`) and matching `.gola
 
 | Flag / Setting | Default | Description |
 |---|---|---|
-| `-strict` / `strict` | `false` | Report all unguarded dereferences and map writes, including unexported parameters, method receivers, struct fields, container elements, and call returns. |
+| `-strict` / `strict` | `false` | Report unguarded dereferences and map writes across unexported parameters, method receivers, struct fields, container elements, call returns, and comma-ok/type-switch values (`-trusted-types` still apply unless local code shows a value can be `nil`). |
 | `-trusted-types` / `trusted-types` | `""` / `[]` | Comma-separated CLI list (or YAML list) of `*pkg/path.Type` entries appended to the built-in defaults; trusted without nil checks unless local code shows they can be nil. Only individual `*pkg/path.Type` entries are accepted; built-in defaults are `*net/http.Request` (plus its `.URL` field), `*testing.T`, `*testing.B`, `*testing.F`, `*testing.M`, and `*testing.PB`. |
 | `-exclude-tests` / `exclude-tests` | `false` | Skip `*_test.go` files. |
 | `-include-generated` / `include-generated` | `false` | Analyze generated files (`// Code generated ... DO NOT EDIT.`). When setting `include-generated: true` in `golangci-lint` v2 plugin mode, also set `linters.exclusions.generated: disable`. |
 | `-disable-nolint` | `false` | Disable built-in `//nolint:nilguard` filtering (forced `true` in `golangci-lint` plugin mode). |
 
-Because `nilguard` uses `golang.org/x/tools/go/analysis/singlechecker`, standard `go/analysis` flags such as `-json` and `-c=2` (lines of source context) work out of the box. The CLI exits with status `3` when diagnostics are reported.
+Because `nilguard` uses `golang.org/x/tools/go/analysis/singlechecker`, standard `go/analysis` flags such as `-json` and `-c=2` (lines of source context) work out of the box. When diagnostics are reported, `nilguard` exits with status `3` in default text mode (`0` with `-json`), and `go vet -vettool` exits with status `1`.
 
 ### Suppressing an Intentional Non-Nil Contract
 
@@ -179,7 +179,7 @@ _ = u.ID //nolint:nilguard // caller validates non-nil user at HTTP middleware b
 
 ### Using nilguard as a Go Library
 
-Import `github.com/HMetcalfeW/nilguard` to embed the analyzer in custom `go/analysis` drivers. Exported symbols are `Analyzer`, `Config` (`ExcludeTests`, `IncludeGenerated`, `Strict`, `DisableNoLint`, `TrustedTypes`), `DefaultConfig()`, `NewAnalyzer(cfg)`, `DocURL`, and the `CategoryUnguardedPointer` (`NG001`), `CategoryUnguardedPath` (`NG002`), `CategoryNilMapWrite` (`NG003`), and `CategoryIncompleteGuard` (`NG004`) constants:
+Import `github.com/HMetcalfeW/nilguard` to embed the analyzer in custom `go/analysis` drivers. Exported symbols are `Analyzer`, `Config` (`ExcludeTests`, `IncludeGenerated`, `Strict`, `DisableNoLint`, `TrustedTypes`, and `Validate() error`), `DefaultConfig()`, `NewAnalyzer(cfg)`, `DocURL`, and the `CategoryUnguardedPointer` (`NG001`), `CategoryUnguardedPath` (`NG002`), `CategoryNilMapWrite` (`NG003`), and `CategoryIncompleteGuard` (`NG004`) constants:
 
 ```go
 a, err := nilguard.NewAnalyzer(nilguard.Config{
