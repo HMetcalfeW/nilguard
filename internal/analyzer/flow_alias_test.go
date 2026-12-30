@@ -1,6 +1,8 @@
 package analyzer
 
 import (
+	"maps"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis/analysistest"
@@ -644,7 +646,15 @@ func methodExprBuilderAndRangeIndirectTarget(p, q *S, items []*S) {
 }
 `,
 	}
-	runFlowPackageBothModes(t, files, "taint")
+	runFlowPackage(t, files, "taint", Config{Strict: false})
+	strictTaint := maps.Clone(files)
+	strictTaint["taint/taint.go"] = strings.Replace(
+		files["taint/taint.go"],
+		`b := (&Builder{}).OnReset(func() { p = nil }).WithTimeout(5)`,
+		`b := (&Builder{}).OnReset(func() { p = nil }).WithTimeout(5) // want "pointer \"\\(&Builder\\{\\}\\)\\.OnReset\\(func\\(\\) \\{ p = nil \\}\\)\" is used in this function but never nil-checked"`,
+		1,
+	)
+	runFlowPackage(t, strictTaint, "taint", Config{Strict: true})
 }
 
 func TestPerWriteTaintAddrPrecisionAndPolicyRevocation(t *testing.T) {
@@ -1555,15 +1565,15 @@ func knownNilVariantsBlockPromotion(t *testing.T) {
 		}
 	}
 
-	// Intermediate flow-1 scope: applyPointerAssign does not copy priorNilCheck
-	// on bare pointer copies because distinct [R-COPY]/[R-CHECK] transferred
-	// check-history records (dropped on reassignment) are owned by downstream
-	// stacked PR flow-2, which will update this expectation from NG001 to NG004.
+	// flow-2 transferred check history ([R-COPY]/[R-CHECK]): copying res6
+	// transfers res6's check history onto alias -> NG004 (while keeping
+	// transferredPriorCheck distinct from direct priorNilCheck so subsequent
+	// reassignment drops it).
 	res6, err6 := open()
 	if res6 == nil {
 		alias := res6
 		if err6 == nil {
-			_ = alias.X // want "pointer \"alias\" is used in this function but never nil-checked"
+			_ = alias.X // want "pointer \"alias\" has a nil check that may not cover this use"
 		}
 	}
 
@@ -2127,7 +2137,15 @@ func iifeLIFODefers(cond, bad bool) {
 }
 `,
 	}
-	runFlowPackageBothModes(t, files, "addrholders")
+	runFlowPackage(t, files, "addrholders", Config{Strict: false})
+	strictAddr := maps.Clone(files)
+	strictAddr["addrholders/addrholders.go"] = strings.Replace(
+		files["addrholders/addrholders.go"],
+		`*(anyPPP.(***S)) = &b11`,
+		`*(anyPPP.(***S)) = &b11 // want "pointer \"anyPPP\\.\\(\\*\\*\\*S\\)\" is used in this function but never nil-checked"`,
+		1,
+	)
+	runFlowPackage(t, strictAddr, "addrholders", Config{Strict: true})
 
 	// Per [R-JOIN], map-ok policyTrusted does NOT vacuously satisfy an errLink
 	// across a merge (both modes report cacheOrFetch), whereas resolving the

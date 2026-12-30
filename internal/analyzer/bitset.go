@@ -1,52 +1,13 @@
 package analyzer
 
 import (
-	"go/types"
 	"math/bits"
 	"slices"
 )
 
-// pathID is a dense integer identifier for an interned tracked pointer
-// variable within a single function body.
+// pathID is a dense integer identifier for an interned tracked pointer or map
+// path within a single function body.
 type pathID uint32
-
-// pathTable interns tracked variables within a function to dense pathIDs
-// (0..N-1) and maps IDs back to their *types.Object.
-type pathTable struct {
-	byObj map[types.Object]pathID
-	objs  []types.Object
-}
-
-func newPathTable() *pathTable {
-	return &pathTable{
-		byObj: make(map[types.Object]pathID),
-	}
-}
-
-// internVar interns a root variable object and returns its pathID.
-func (t *pathTable) internVar(obj types.Object) pathID {
-	if id, ok := t.byObj[obj]; ok {
-		return id
-	}
-	id := pathID(len(t.objs))
-	t.objs = append(t.objs, obj)
-	t.byObj[obj] = id
-	return id
-}
-
-// lookupVar returns the pathID for a root variable object if interned.
-func (t *pathTable) lookupVar(obj types.Object) (pathID, bool) {
-	id, ok := t.byObj[obj]
-	return id, ok
-}
-
-// objOf returns the types.Object for an interned pathID, or nil if out of range.
-func (t *pathTable) objOf(id pathID) types.Object {
-	if int(id) >= len(t.objs) {
-		return nil
-	}
-	return t.objs[id]
-}
 
 // bitSet is a compact set of pathIDs using an inline uint64 fast path for
 // IDs 0..63 and a lazily allocated overflow slice for IDs >= 64.

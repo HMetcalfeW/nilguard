@@ -928,7 +928,9 @@ func httptestClientGetAndReadAllSafe(t *testing.T) {
 	require.NotNil(t, srv)
 	defer srv.Close()
 
-	resp, err := srv.Client().Get(srv.URL)
+	cli := srv.Client()
+	require.NotNil(t, cli)
+	resp, err := cli.Get(srv.URL)
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	defer resp.Body.Close()
@@ -969,11 +971,14 @@ func httptestRequestMethodsSafe(t *testing.T) {
 	require.NotNil(t, srv)
 	defer srv.Close()
 
-	resp, err := srv.Client().Get(srv.URL)
+	cli := srv.Client()
+	require.NotNil(t, cli)
+	resp, err := cli.Get(srv.URL)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
 	require.NotNil(t, got)
+	require.NotNil(t, got.URL)
 	_, _, _ = got.BasicAuth()
 	_ = got.Header.Get("X-Test")
 	_ = got.URL.Path

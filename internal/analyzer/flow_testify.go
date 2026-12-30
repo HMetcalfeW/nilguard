@@ -171,7 +171,10 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 	}
 	preCond := cur.clone()
 	condMut := make(map[types.Object]bool)
-	whenTrue, whenFalse := f.cond(targetArg, cur, ec, condMut)
+	var whenTrue, whenFalse flowState
+	condKilled := f.withKilledPaths(ec, func(subEC *evalCtx) {
+		whenTrue, whenFalse = f.cond(targetArg, cur, subEC, condMut)
+	})
 	if recorded != nil {
 		for obj := range condMut {
 			recorded[obj] = true
@@ -186,13 +189,15 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 		return flowState{}, flowState{}
 	}
 	if !preCond.policyTrusted.isEmpty() {
-		f.restoreUnmutatedPolicyTrusted(preCond, &postTarget, condMut)
+		f.restoreUnmutatedPolicyTrusted(preCond, &postTarget, condMut, condKilled)
 	}
 	if !preCond.postReportNonNil.isEmpty() {
-		f.restoreUnmutatedPostReportNonNil(preCond, &postTarget, condMut)
+		f.restoreUnmutatedPostReportNonNil(preCond, &postTarget, condMut, condKilled)
 	}
 	postMut := make(map[types.Object]bool)
-	f.evalUnsequencedExprs(postArgs, &postTarget, ec, postMut)
+	postKilled := f.withKilledPaths(ec, func(subEC *evalCtx) {
+		f.evalUnsequencedExprs(postArgs, &postTarget, subEC, postMut)
+	})
 	if recorded != nil {
 		for obj := range postMut {
 			recorded[obj] = true
@@ -214,6 +219,18 @@ func (f *funcFlow) evalTestifyBoolCall(call *ast.CallExpr, targetArg ast.Expr, i
 				hasKilled = true
 			}
 			f.killVar(&killedPre, obj, nil)
+		}
+		if ec.emit && !postKilled.isEmpty() {
+			postKilled.forEach(func(pid pathID) {
+				if (preCond.nonNil.has(pid) || preCond.postReportNonNil.has(pid)) &&
+					!postTarget.nonNil.has(pid) && !postTarget.postReportNonNil.has(pid) {
+					if !hasKilled {
+						killedPre = preCond.clone()
+						hasKilled = true
+					}
+					f.killPaths(&killedPre, singleBit(pid), nil)
+				}
+			})
 		}
 		if ec.emit && len(postMut) > 0 {
 			for obj := range postMut {
@@ -301,7 +318,9 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 	// argument may mutate the target variable.
 	cur := in.clone()
 	argMut := make(map[types.Object]bool)
-	f.evalCallCalleeAndArgs(call, call.Args, &cur, ec, argMut)
+	argKilled := f.withKilledPaths(ec, func(subEC *evalCtx) {
+		f.evalCallCalleeAndArgs(call, call.Args, &cur, subEC, argMut)
+	})
 	if recorded != nil {
 		for obj := range argMut {
 			recorded[obj] = true
@@ -328,55 +347,35 @@ func (f *funcFlow) evalTestifyValueCall(call *ast.CallExpr, kind testifyGuardKin
 				neqBranch.setPolicyTrustedNonNil(pid)
 				eqBranch.revokePolicyTrusted(pid)
 				eqBranch.postReportNonNil.clear(pid)
+				f.revokeContainerSoftElemOnNilCheck(f.paths.pathOf(pid), eqBranch)
 			}
 			return
 		}
-		wasHard := cur.isHardProvenNonNil(pid)
-		wasKN := cur.knownNil.has(pid)
-		if wasHard {
-			*eqBranch = flowState{}
-		} else {
-			if !hardOnly && !suppressPrior {
-				eqBranch.priorNilCheck.set(pid)
-			}
-			eqBranch.revokeAndMarkKnownNil(pid)
-		}
-		if wasKN {
-			*neqBranch = flowState{}
-		} else {
-			if !hardOnly && !suppressPrior {
-				neqBranch.priorNilCheck.set(pid)
-			}
-			neqBranch.setProvenNonNil(pid)
-		}
+		f.applyNilComparePID(pid, eqBranch, neqBranch, hardOnly, suppressPrior)
 	}
 	switch kind {
 	case testifyRequireNotNil, testifyAssertNotNil:
-		if id := baseIdentOf(targetArg); id != nil && isPointerIdent(f.info, id) {
-			if obj := f.info.ObjectOf(id); obj != nil {
-				if pid, ok := f.paths.lookupVar(obj); ok {
-					applyPtrTestify(pid, argMut[obj], &whenTrue, &whenFalse)
-				}
+		if p, st := resolveNilComparePath(f.info, targetArg); st == pathOK {
+			if pid, ok := f.paths.lookupPath(p); ok {
+				applyPtrTestify(pid, p.usesAnyObj(argMut) || argKilled.has(pid), &whenTrue, &whenFalse)
 			}
 		}
 	case testifyRequireNil, testifyAssertNil:
+		if p, st := resolveNilComparePath(f.info, targetArg); st == pathOK {
+			if pid, ok := f.paths.lookupPath(p); ok {
+				applyPtrTestify(pid, p.usesAnyObj(argMut) || argKilled.has(pid), &whenFalse, &whenTrue)
+			}
+		}
 		if id := baseIdentOf(targetArg); id != nil {
-			if obj := f.info.ObjectOf(id); obj != nil {
-				if isPointerIdent(f.info, id) {
-					if pid, ok := f.paths.lookupVar(obj); ok {
-						applyPtrTestify(pid, argMut[obj], &whenFalse, &whenTrue)
-					}
-				}
-				if !hardOnly && !argMut[obj] && whenTrue.reachable {
-					whenTrue.promoteErrLink(obj)
-				}
+			if obj := f.info.ObjectOf(id); obj != nil && !argMut[obj] && !hardOnly && whenTrue.reachable {
+				f.promoteErrLink(&whenTrue, obj)
 			}
 		}
 	case testifyRequireNoError, testifyAssertNoError:
 		if !hardOnly {
 			if id := baseIdentOf(targetArg); id != nil {
 				if obj := f.info.ObjectOf(id); obj != nil && !argMut[obj] {
-					whenTrue.promoteErrLink(obj)
+					f.promoteErrLink(&whenTrue, obj)
 				}
 			}
 		}

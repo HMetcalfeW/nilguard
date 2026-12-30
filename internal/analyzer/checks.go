@@ -32,6 +32,7 @@ func isPointerType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTypeParam := t.(*types.TypeParam); isTypeParam {
 		return false
 	}

@@ -887,7 +887,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	var p4 *S
 	func() {
 		defer func() { _ = recover() }()
-		m[k] = 1
+		m[k] = 1 // want "map \"m\" is written to in this function without a nil check"
 		p4 = &S{}
 	}()
 	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
@@ -895,7 +895,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	var p4b *S
 	func() {
 		defer func() { _ = recover() }()
-		m[k]++
+		m[k]++ // want "map \"m\" is written to in this function without a nil check"
 		p4b = &S{}
 	}()
 	_ = p4b.X // want "pointer \"p4b\" is used in this function but never nil-checked"
@@ -914,7 +914,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	func() {
 		defer func() { _ = recover() }()
 		if cfg != nil {
-			_ = cfg.DB.Host
+			_ = cfg.DB.Host // want "path \"cfg\\.DB\" is used in this function but never nil-checked"
 		}
 		p6 = &S{}
 	}()
@@ -924,7 +924,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	func() {
 		defer func() { _ = recover() }()
 		if cfg != nil {
-			_ = *cfg.Ptr
+			_ = *cfg.Ptr // want "path \"cfg\\.Ptr\" is used in this function but never nil-checked"
 		}
 		p6b = &S{}
 	}()
@@ -934,7 +934,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	func() {
 		defer func() { _ = recover() }()
 		if ep != nil {
-			_ = ep.Host
+			_ = ep.Host // want "path \"ep\\.DB\" is used in this function but never nil-checked"
 		}
 		p6c = &S{}
 	}()
@@ -968,7 +968,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	var p10 *S
 	func() {
 		defer func() { _ = recover() }()
-		_ = arrPtr[0]
+		_ = arrPtr[0] // want "pointer \"arrPtr\" is used in this function but never nil-checked"
 		p10 = &S{}
 	}()
 	_ = p10.X // want "pointer \"p10\" is used in this function but never nil-checked"
@@ -1018,7 +1018,7 @@ func explicitRecoverRuntimePanicsAndControls(
 	var p16 *S
 	func() {
 		defer func() { _ = recover() }()
-		for _, m[k] = range xs {
+		for _, m[k] = range xs { // want "map \"m\" is written to in this function without a nil check"
 		}
 		p16 = &S{}
 	}()

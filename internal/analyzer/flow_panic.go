@@ -224,8 +224,12 @@ func (f *funcFlow) isMapIndexExpr(expr ast.Expr) bool {
 	if t == nil {
 		return false
 	}
-	if _, isTP := t.(*types.TypeParam); isTP {
-		return false
+	t = types.Unalias(t)
+	if tp, isTP := t.(*types.TypeParam); isTP {
+		return typeParamMatchesAnyTerm(tp, func(elem types.Type) bool {
+			_, isMap := elem.Underlying().(*types.Map)
+			return isMap
+		})
 	}
 	_, isMap := t.Underlying().(*types.Map)
 	return isMap
@@ -239,6 +243,7 @@ func (f *funcFlow) indexExprMayPanic(x *ast.IndexExpr) bool {
 	if baseType == nil {
 		return false
 	}
+	baseType = types.Unalias(baseType)
 	if _, isTP := baseType.(*types.TypeParam); isTP {
 		return true
 	}
@@ -329,6 +334,21 @@ func (f *funcFlow) compositeLitMayPanic(lit *ast.CompositeLit) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
+	if tp, isTP := t.(*types.TypeParam); isTP {
+		return typeParamMatchesAnyTerm(tp, func(elem types.Type) bool {
+			m, ok := elem.Underlying().(*types.Map)
+			if !ok || !typeMayContainInterface(m.Key()) {
+				return false
+			}
+			for _, elt := range lit.Elts {
+				if kv, okKV := elt.(*ast.KeyValueExpr); okKV && f.mapKeyMayPanic(m.Key(), kv.Key) {
+					return true
+				}
+			}
+			return false
+		})
+	}
 	m, ok := t.Underlying().(*types.Map)
 	if !ok || !typeMayContainInterface(m.Key()) {
 		return false
@@ -378,8 +398,8 @@ func (f *funcFlow) rangeArrayPtrMayPanic(rs *ast.RangeStmt, state flowState) boo
 	if isGuaranteedNonNilExpr(f.info, rs.X) {
 		return false
 	}
-	if id := unwrapPtrIdent(f.info, rs.X); id != nil {
-		if pid, ok := f.paths.lookupVar(f.info.ObjectOf(id)); ok && state.isHardProvenNonNil(pid) {
+	if p, st := resolveNilComparePath(f.info, rs.X); st == pathOK {
+		if pid, ok := f.paths.lookupPath(p); ok && state.isHardProvenNonNil(pid) {
 			return false
 		}
 	}
@@ -586,6 +606,7 @@ func isInterfaceType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
+	t = types.Unalias(t)
 	if _, isTP := t.(*types.TypeParam); isTP {
 		return false
 	}
@@ -601,21 +622,30 @@ func isSliceToArrayConversion(info *types.Info, target types.Type, args []ast.Ex
 	if argType == nil {
 		return false
 	}
-	if _, isTP := argType.(*types.TypeParam); isTP {
+	argType = types.Unalias(argType)
+	if tp, isTP := argType.(*types.TypeParam); isTP {
+		if !typeParamMatchesAnyTerm(tp, func(elem types.Type) bool {
+			_, isSlice := elem.Underlying().(*types.Slice)
+			return isSlice
+		}) {
+			return false
+		}
+	} else if _, isSlice := argType.Underlying().(*types.Slice); !isSlice {
 		return false
 	}
-	if _, isSlice := argType.Underlying().(*types.Slice); !isSlice {
-		return false
+	isNonEmptyArrOrPtr := func(typ types.Type) bool {
+		u := typ.Underlying()
+		if ptr, ok := u.(*types.Pointer); ok {
+			u = ptr.Elem().Underlying()
+		}
+		arr, ok := u.(*types.Array)
+		return ok && arr.Len() > 0
 	}
-	if _, isTP := target.(*types.TypeParam); isTP {
-		return false
+	target = types.Unalias(target)
+	if tp, isTP := target.(*types.TypeParam); isTP {
+		return typeParamMatchesAnyTerm(tp, isNonEmptyArrOrPtr)
 	}
-	u := target.Underlying()
-	if ptr, ok := u.(*types.Pointer); ok {
-		u = ptr.Elem().Underlying()
-	}
-	arr, ok := u.(*types.Array)
-	return ok && arr.Len() > 0
+	return isNonEmptyArrOrPtr(target)
 }
 
 func selectionDerefsEmbeddedPtr(sel *types.Selection) bool {
@@ -629,6 +659,7 @@ func selectionDerefsEmbeddedPtr(sel *types.Selection) bool {
 		if t == nil {
 			return false
 		}
+		t = types.Unalias(t)
 		if _, isTP := t.(*types.TypeParam); isTP {
 			return false
 		}
