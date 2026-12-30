@@ -11,11 +11,15 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/HMetcalfeW/nilguard"
+	internalanalyzer "github.com/HMetcalfeW/nilguard/internal/analyzer"
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/packages"
 )
@@ -337,6 +341,7 @@ type fileGuardCtx struct {
 	pkgNonNilVars          map[*types.Var]string
 	pkgNilEvidenceVars     map[*types.Var]bool
 	pkgFuncRecovers        map[*types.Func]bool
+	pkgNilSafeMethods      map[*types.Func]bool
 	disableNoLint          bool
 	noLint                 *fileNoLintTracker
 	paths                  *pathTable
@@ -430,7 +435,29 @@ func RunGuardDeletion(dir string, cfg nilguard.Config) (RecallReport, error) {
 // Gate 4 guard-deletion recall always executes with Strict: true (overriding
 // cfg.Strict when false) so analyzer findings match strict-mode eligibility.
 func RunGuardDeletionPackages(dir string, patterns []string, cfg nilguard.Config) (RecallReport, error) {
-	return runGuardDeletionPackages(dir, patterns, cfg, nilguard.NewAnalyzer)
+	return runGuardDeletionPackagesWithScope(dir, patterns, cfg, nilguard.NewAnalyzer, newScopedNilguardAnalyzer)
+}
+
+type scopedAnalyzerFactory func(cfg nilguard.Config, targetFile string, targetLine int) (*analysis.Analyzer, error)
+
+func newScopedNilguardAnalyzer(cfg nilguard.Config, targetFile string, targetLine int) (*analysis.Analyzer, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	var trusted []string
+	if len(cfg.TrustedTypes) > 0 {
+		trusted = make([]string, len(cfg.TrustedTypes))
+		for i, t := range cfg.TrustedTypes {
+			trusted[i] = strings.TrimSpace(t)
+		}
+	}
+	return internalanalyzer.NewScopedAnalyzer(internalanalyzer.Config{
+		ExcludeTests:     cfg.ExcludeTests,
+		IncludeGenerated: cfg.IncludeGenerated,
+		Strict:           cfg.Strict,
+		DisableNoLint:    cfg.DisableNoLint,
+		TrustedTypes:     trusted,
+	}, targetFile, targetLine), nil
 }
 
 func runGuardDeletionPackages(
@@ -438,6 +465,16 @@ func runGuardDeletionPackages(
 	patterns []string,
 	cfg nilguard.Config,
 	newAnalyzer func(nilguard.Config) (*analysis.Analyzer, error),
+) (RecallReport, error) {
+	return runGuardDeletionPackagesWithScope(dir, patterns, cfg, newAnalyzer, nil)
+}
+
+func runGuardDeletionPackagesWithScope(
+	dir string,
+	patterns []string,
+	cfg nilguard.Config,
+	newAnalyzer func(nilguard.Config) (*analysis.Analyzer, error),
+	scopedFactory scopedAnalyzerFactory,
 ) (RecallReport, error) {
 	cleanPatterns, err := validatePatterns(patterns)
 	if err != nil {
@@ -513,16 +550,74 @@ func runGuardDeletionPackages(
 		UnsupportedByReason: unsupportedByReason,
 	}
 
+	// Preload all target and package sources before evaluating guards so parallel
+	// workers share an immutable read-only source cache without synchronization.
 	for _, item := range eligibleTargets {
-		target := item.target
-		baseline := baselines[target.pkgDir]
-		src, err := loadSource(sources, target.absFile)
-		if err != nil {
+		if _, err := loadSource(sources, item.target.absFile); err != nil {
 			return RecallReport{}, err
 		}
+		if item.target.basePkg != nil {
+			pkgFiles := item.target.basePkg.CompiledGoFiles
+			if len(pkgFiles) == 0 {
+				pkgFiles = item.target.basePkg.GoFiles
+			}
+			for _, fp := range pkgFiles {
+				if _, err := loadSource(sources, fp); err != nil {
+					return RecallReport{}, err
+				}
+			}
+		}
+	}
 
-		res := evaluateGuardDeletionWithSources(target, src, sources, baseline, strictCfg, analyzer)
+	results := make([]DeletionResult, len(eligibleTargets))
+	evalOne := func(idx int) {
+		item := eligibleTargets[idx]
+		target := item.target
+		baseline := baselines[target.pkgDir]
+		src := sources[target.absFile]
+		curAnalyzer := analyzer
+		if scopedFactory != nil {
+			scoped, err := scopedFactory(strictCfg, target.absFile, target.site.Line)
+			if err != nil {
+				results[idx] = DeletionResult{
+					Site:             target.site,
+					BaselineConflict: item.baselineConflict,
+					Err:              fmt.Errorf("create scoped analyzer: %w", err),
+				}
+				return
+			}
+			curAnalyzer = scoped
+		}
+		res := evaluateGuardDeletionWithSources(target, src, sources, baseline, strictCfg, curAnalyzer)
 		res.BaselineConflict = item.baselineConflict
+		results[idx] = res
+	}
+
+	if scopedFactory != nil && len(eligibleTargets) > 1 {
+		workers := min(runtime.GOMAXPROCS(0), len(eligibleTargets))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(eligibleTargets) {
+						return
+					}
+					evalOne(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	} else {
+		for i := range eligibleTargets {
+			evalOne(i)
+		}
+	}
+
+	for _, res := range results {
 		report.Results = append(report.Results, res)
 		switch {
 		case res.Err != nil:
@@ -747,6 +842,7 @@ func findGuardTargets(
 		pkgNonNilVars := collectPkgNonNilVars(pkg)
 		pkgNilEvidenceVars := collectPkgNilEvidenceVars(pkg)
 		pkgFuncRecovers := collectPkgFuncRecovers(pkg)
+		pkgNilSafeMethods := internalanalyzer.CollectNilSafeReceiverMethods(pkg.TypesInfo, pkg.Syntax)
 		for _, f := range pkg.Syntax {
 			if f == nil || (!cfg.IncludeGenerated && ast.IsGenerated(f)) {
 				continue
@@ -760,8 +856,8 @@ func findGuardTargets(
 				continue
 			}
 			seenFiles[path] = true
-			fileTargets, fileIneligible, fileUnsupported := scanFileGuards(
-				pkg, f, tf, rootDir, trusted, pkgNonNilVars, pkgNilEvidenceVars, pkgFuncRecovers, cfg.DisableNoLint,
+			fileTargets, fileIneligible, fileUnsupported := scanFileGuardsWithNilSafe(
+				pkg, f, tf, rootDir, trusted, pkgNonNilVars, pkgNilEvidenceVars, pkgFuncRecovers, pkgNilSafeMethods, cfg.DisableNoLint,
 			)
 			targets = append(targets, fileTargets...)
 			ineligible = append(ineligible, fileIneligible...)
@@ -787,6 +883,23 @@ func scanFileGuards(
 	pkgFuncRecovers map[*types.Func]bool,
 	disableNoLint bool,
 ) ([]guardTarget, []IneligibleGuard, map[string]int) {
+	return scanFileGuardsWithNilSafe(
+		pkg, f, tf, rootDir, trusted, pkgNonNilVars, pkgNilEvidenceVars, pkgFuncRecovers, nil, disableNoLint,
+	)
+}
+
+func scanFileGuardsWithNilSafe(
+	pkg *packages.Package,
+	f *ast.File,
+	tf *token.File,
+	rootDir string,
+	trusted map[string]bool,
+	pkgNonNilVars map[*types.Var]string,
+	pkgNilEvidenceVars map[*types.Var]bool,
+	pkgFuncRecovers map[*types.Func]bool,
+	pkgNilSafeMethods map[*types.Func]bool,
+	disableNoLint bool,
+) ([]guardTarget, []IneligibleGuard, map[string]int) {
 	absFile := tf.Name()
 	ctx := &fileGuardCtx{
 		pkg:                 pkg,
@@ -800,6 +913,7 @@ func scanFileGuards(
 		pkgNonNilVars:       pkgNonNilVars,
 		pkgNilEvidenceVars:  pkgNilEvidenceVars,
 		pkgFuncRecovers:     pkgFuncRecovers,
+		pkgNilSafeMethods:   pkgNilSafeMethods,
 		disableNoLint:       disableNoLint,
 		noLint:              buildFileNoLintTracker(tf, f),
 		paths:               newPathTable(),
@@ -2025,7 +2139,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	}
 
 	initialAliases := eqAliasPaths(ctx, targetPath, facts)
-	hasTrailingDirect := stmtListHasUseAliases(info, trailing, initialAliases, nil)
+	hasTrailingDirect := stmtListHasUseAliasesWithNilSafe(info, trailing, initialAliases, nil, ctx.pkgNilSafeMethods)
 	hasTrailingClosure := !hasTrailingDirect && stmtListHasClosureOnlyUseAliases(info, trailing, initialAliases)
 	hasEnclosingDirect, hasEnclosingClosure := false, false
 	if !hasTrailingDirect && len(ctx.enclosingFrames) > 0 {
@@ -2034,7 +2148,7 @@ func inspectGuardIf(ctx *fileGuardCtx, stmt *ast.IfStmt, trailing []ast.Stmt, fa
 	hasDirect := hasTrailingDirect || hasEnclosingDirect
 	hasClosure := !hasDirect && (hasTrailingClosure || hasEnclosingClosure)
 	if !hasDirect && !hasClosure {
-		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
+		if stmtListHasNonPanickingUseAliasesWithNilSafe(info, trailing, initialAliases, ctx.pkgNilSafeMethods) {
 			if reason := classifyPreGuardIneligibility(ctx, stmt, targetPath, facts); reason != "" {
 				ctx.ineligible = append(ctx.ineligible, IneligibleGuard{
 					Site:   site,
@@ -2393,12 +2507,16 @@ func loopHasBackEdgeUseAliases(info *types.Info, loop ast.Node, guardStmt ast.St
 }
 
 func stmtListHasUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPath, exclude ast.Stmt) bool {
+	return stmtListHasUseAliasesWithNilSafe(info, stmts, aliases, exclude, nil)
+}
+
+func stmtListHasUseAliasesWithNilSafe(info *types.Info, stmts []ast.Stmt, aliases []guardPath, exclude ast.Stmt, nilSafeMethods map[*types.Func]bool) bool {
 	cur := slices.Clone(aliases)
 	for _, stmt := range stmts {
 		if stmt == exclude {
 			continue
 		}
-		if stmtHasUseAliases(info, stmt, cur, exclude) {
+		if stmtHasUseAliasesWithNilSafe(info, stmt, cur, exclude, nilSafeMethods) {
 			return true
 		}
 		switch s := stmt.(type) {
@@ -2414,35 +2532,39 @@ func stmtListHasUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPa
 }
 
 func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exclude ast.Stmt) bool {
+	return stmtHasUseAliasesWithNilSafe(info, stmt, aliases, exclude, nil)
+}
+
+func stmtHasUseAliasesWithNilSafe(info *types.Info, stmt ast.Stmt, aliases []guardPath, exclude ast.Stmt, nilSafeMethods map[*types.Func]bool) bool {
 	if stmt == nil || stmt == exclude {
 		return false
 	}
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return stmtListHasUseAliases(info, s.List, aliases, exclude)
+		return stmtListHasUseAliasesWithNilSafe(info, s.List, aliases, exclude, nilSafeMethods)
 	case *ast.IfStmt:
-		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Cond, aliases, exclude) {
+		if nodeHasUseAliasesWithNilSafe(info, s.Init, aliases, exclude, nilSafeMethods) || nodeHasUseAliasesWithNilSafe(info, s.Cond, aliases, exclude, nilSafeMethods) {
 			return true
 		}
 		branchAliases := slices.Clone(aliases)
 		if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && (len(assign.Lhs) == len(assign.Rhs) || (len(assign.Lhs) == 2 && len(assign.Rhs) == 1)) {
 			branchAliases = appendUniquePaths(branchAliases, deriveCopyAliasesForAssign(info, assign.Lhs, assign.Rhs, branchAliases))
 		}
-		if s.Body != nil && stmtListHasUseAliases(info, s.Body.List, branchAliases, exclude) {
+		if s.Body != nil && stmtListHasUseAliasesWithNilSafe(info, s.Body.List, branchAliases, exclude, nilSafeMethods) {
 			return true
 		}
-		return stmtHasUseAliases(info, s.Else, branchAliases, exclude)
+		return stmtHasUseAliasesWithNilSafe(info, s.Else, branchAliases, exclude, nilSafeMethods)
 	case *ast.ForStmt:
-		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Cond, aliases, exclude) || nodeHasUseAliases(info, s.Post, aliases, exclude) {
+		if nodeHasUseAliasesWithNilSafe(info, s.Init, aliases, exclude, nilSafeMethods) || nodeHasUseAliasesWithNilSafe(info, s.Cond, aliases, exclude, nilSafeMethods) || nodeHasUseAliasesWithNilSafe(info, s.Post, aliases, exclude, nilSafeMethods) {
 			return true
 		}
 		bodyAliases := slices.Clone(aliases)
 		if assign, ok := s.Init.(*ast.AssignStmt); ok && (assign.Tok == token.ASSIGN || assign.Tok == token.DEFINE) && len(assign.Lhs) == len(assign.Rhs) {
 			bodyAliases = appendUniquePaths(bodyAliases, deriveCopyAliasesForAssign(info, assign.Lhs, assign.Rhs, bodyAliases))
 		}
-		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, bodyAliases, exclude)
+		return s.Body != nil && stmtListHasUseAliasesWithNilSafe(info, s.Body.List, bodyAliases, exclude, nilSafeMethods)
 	case *ast.RangeStmt:
-		if !isUnevaluatedRangeExpr(info, s) && nodeHasUseAliases(info, s.X, aliases, exclude) {
+		if !isUnevaluatedRangeExpr(info, s) && nodeHasUseAliasesWithNilSafe(info, s.X, aliases, exclude, nilSafeMethods) {
 			return true
 		}
 		for _, p := range aliases {
@@ -2450,23 +2572,23 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exc
 				return true
 			}
 		}
-		if nodeHasUseAliases(info, s.Key, aliases, exclude) {
+		if nodeHasUseAliasesWithNilSafe(info, s.Key, aliases, exclude, nilSafeMethods) {
 			return true
 		}
-		return s.Body != nil && stmtListHasUseAliases(info, s.Body.List, aliases, exclude)
+		return s.Body != nil && stmtListHasUseAliasesWithNilSafe(info, s.Body.List, aliases, exclude, nilSafeMethods)
 	case *ast.SwitchStmt:
-		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Tag, aliases, exclude) {
+		if nodeHasUseAliasesWithNilSafe(info, s.Init, aliases, exclude, nilSafeMethods) || nodeHasUseAliasesWithNilSafe(info, s.Tag, aliases, exclude, nilSafeMethods) {
 			return true
 		}
 		if s.Body != nil {
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CaseClause); ok {
 					for _, expr := range cc.List {
-						if nodeHasUseAliases(info, expr, aliases, exclude) {
+						if nodeHasUseAliasesWithNilSafe(info, expr, aliases, exclude, nilSafeMethods) {
 							return true
 						}
 					}
-					if stmtListHasUseAliases(info, cc.Body, aliases, exclude) {
+					if stmtListHasUseAliasesWithNilSafe(info, cc.Body, aliases, exclude, nilSafeMethods) {
 						return true
 					}
 				}
@@ -2474,12 +2596,12 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exc
 		}
 		return false
 	case *ast.TypeSwitchStmt:
-		if nodeHasUseAliases(info, s.Init, aliases, exclude) || nodeHasUseAliases(info, s.Assign, aliases, exclude) {
+		if nodeHasUseAliasesWithNilSafe(info, s.Init, aliases, exclude, nilSafeMethods) || nodeHasUseAliasesWithNilSafe(info, s.Assign, aliases, exclude, nilSafeMethods) {
 			return true
 		}
 		if s.Body != nil {
 			for _, item := range s.Body.List {
-				if cc, ok := item.(*ast.CaseClause); ok && stmtListHasUseAliases(info, cc.Body, aliases, exclude) {
+				if cc, ok := item.(*ast.CaseClause); ok && stmtListHasUseAliasesWithNilSafe(info, cc.Body, aliases, exclude, nilSafeMethods) {
 					return true
 				}
 			}
@@ -2489,7 +2611,7 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exc
 		if s.Body != nil {
 			for _, item := range s.Body.List {
 				if cc, ok := item.(*ast.CommClause); ok {
-					if stmtHasUseAliases(info, cc.Comm, aliases, exclude) || stmtListHasUseAliases(info, cc.Body, aliases, exclude) {
+					if stmtHasUseAliasesWithNilSafe(info, cc.Comm, aliases, exclude, nilSafeMethods) || stmtListHasUseAliasesWithNilSafe(info, cc.Body, aliases, exclude, nilSafeMethods) {
 						return true
 					}
 				}
@@ -2497,13 +2619,17 @@ func stmtHasUseAliases(info *types.Info, stmt ast.Stmt, aliases []guardPath, exc
 		}
 		return false
 	case *ast.LabeledStmt:
-		return stmtHasUseAliases(info, s.Stmt, aliases, exclude)
+		return stmtHasUseAliasesWithNilSafe(info, s.Stmt, aliases, exclude, nilSafeMethods)
 	default:
-		return nodeHasUseAliases(info, stmt, aliases, exclude)
+		return nodeHasUseAliasesWithNilSafe(info, stmt, aliases, exclude, nilSafeMethods)
 	}
 }
 
 func nodeHasUseAliases(info *types.Info, node ast.Node, aliases []guardPath, exclude ast.Stmt) bool {
+	return nodeHasUseAliasesWithNilSafe(info, node, aliases, exclude, nil)
+}
+
+func nodeHasUseAliasesWithNilSafe(info *types.Info, node ast.Node, aliases []guardPath, exclude ast.Stmt, nilSafeMethods map[*types.Func]bool) bool {
 	if node == nil || len(aliases) == 0 {
 		return false
 	}
@@ -2525,14 +2651,14 @@ func nodeHasUseAliases(info *types.Info, node ast.Node, aliases []guardPath, exc
 			}
 		case *ast.RangeStmt:
 			if isUnevaluatedRangeExpr(info, x) {
-				if nodeHasUseAliases(info, x.Key, aliases, exclude) || (x.Body != nil && stmtListHasUseAliases(info, x.Body.List, aliases, exclude)) {
+				if nodeHasUseAliasesWithNilSafe(info, x.Key, aliases, exclude, nilSafeMethods) || (x.Body != nil && stmtListHasUseAliasesWithNilSafe(info, x.Body.List, aliases, exclude, nilSafeMethods)) {
 					found = true
 				}
 				return false
 			}
 		}
 		for _, target := range aliases {
-			if isUseOfPath(info, n, target, calledSels) {
+			if isUseOfPathWithNilSafe(info, n, target, calledSels, nilSafeMethods) {
 				found = true
 				return false
 			}
@@ -2543,6 +2669,10 @@ func nodeHasUseAliases(info *types.Info, node ast.Node, aliases []guardPath, exc
 }
 
 func isUseOfPath(info *types.Info, n ast.Node, target guardPath, calledSels map[*ast.SelectorExpr]bool) bool {
+	return isUseOfPathWithNilSafe(info, n, target, calledSels, nil)
+}
+
+func isUseOfPathWithNilSafe(info *types.Info, n ast.Node, target guardPath, calledSels map[*ast.SelectorExpr]bool, nilSafeMethods map[*types.Func]bool) bool {
 	if target.isMap {
 		return isMapWriteOfPath(info, n, target)
 	}
@@ -2550,7 +2680,7 @@ func isUseOfPath(info *types.Info, n ast.Node, target guardPath, calledSels map[
 	case *ast.StarExpr:
 		return exprMatchesPath(info, x.X, target)
 	case *ast.SelectorExpr:
-		for _, ev := range selectorDerefs(info, x, calledSels[x]) {
+		for _, ev := range selectorDerefsWithNilSafe(info, x, calledSels[x], nilSafeMethods) {
 			if ev.path.equal(target) {
 				return true
 			}
@@ -2738,12 +2868,8 @@ func retypecheckMutatedPackage(
 		if sameFilePath(filePath, absFile) {
 			fileSrc = mutated
 			matchedTarget = true
-		} else if sources != nil {
-			var err error
-			fileSrc, err = loadSource(sources, filePath)
-			if err != nil {
-				return nil, err
-			}
+		} else if data, ok := sources[filePath]; ok {
+			fileSrc = data
 		} else {
 			var err error
 			fileSrc, err = os.ReadFile(filePath)

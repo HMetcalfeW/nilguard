@@ -2186,9 +2186,9 @@ func EligibleErrAndDoesNotGuarantee(flag bool) string {
 	return u.Name
 }
 
-func EligibleErrOverwrittenBeforeCheck() string {
+func EligibleErrOverwrittenBeforeCheck(otherErr error) string {
 	u, err := fetch()
-	err = errors.New("different")
+	err = otherErr
 	if err != nil {
 		return ""
 	}
@@ -2486,24 +2486,18 @@ func TestRunGuardDeletionOverlayAndMultiPackage(t *testing.T) {
 			t.Fatalf("RunGuardDeletion(../analyzer) TotalGuards=%d Detected=%d, want both > 0", rep.TotalGuards, rep.Detected)
 		}
 
-		// flow-1 tracks bare pointer variables only; compound selector/field
-		// guards (e.g., s.Body, s.Call in flow_checks.go) are tracked once
-		// flow-2 lands. Every bare-pointer guard in internal/analyzer must be
-		// detected.
-		var unexpectedMissed []GuardSite
-		for _, res := range rep.Results {
-			if res.Err != nil || res.Detected {
-				continue
+		// With flow-2 and v0.2.0 policy summaries landed, every eligible guard
+		// in internal/analyzer (including compound selector/field guards such
+		// as s.Body and s.Call in flow_checks.go) must be detected for 100% recall.
+		if rep.Missed != 0 || rep.RecallRate != 1.0 {
+			var missed []GuardSite
+			for _, res := range rep.Results {
+				if res.Err == nil && !res.Detected {
+					missed = append(missed, res.Site)
+				}
 			}
-			if res.Site.File == "flow_checks.go" && strings.Contains(res.Site.Pointer, ".") {
-				t.Logf("allowlisted flow-1 compound field-path miss (tracked in flow-2): %+v", res.Site)
-				continue
-			}
-			unexpectedMissed = append(unexpectedMissed, res.Site)
-		}
-		if len(unexpectedMissed) > 0 {
-			t.Fatalf("RunGuardDeletion(../analyzer) had %d unexpected missed guard(s): %+v",
-				len(unexpectedMissed), unexpectedMissed)
+			t.Fatalf("RunGuardDeletion(../analyzer) Missed=%d RecallRate=%.2f, want 0 / 1.00; missed=%+v",
+				rep.Missed, rep.RecallRate, missed)
 		}
 	})
 
@@ -3004,9 +2998,7 @@ func TestAnalyzeDirSelfSmoke(t *testing.T) {
 
 	t.Run("analyzes repository packages cleanly without panics or errors", func(t *testing.T) {
 		// Go's ./... pattern automatically excludes testdata directories.
-		// Note: on feat/public-api, v0.1.0 analyzer still reports findings inside
-		// internal/analyzer and internal/corpus until v0.2.0 policy passes land;
-		// the full-repo len(rep.Findings) == 0 gate is enforced in release-v0-2-0.
+		// Under v0.2.0 default origin policy, the entire repository reports 0 findings.
 		rep, err := AnalyzeDir(repoRoot, nilguard.Config{ExcludeTests: true})
 		if err != nil {
 			t.Fatalf("AnalyzeDir(repoRoot) failed (expected 0 panics/errors): %v", err)
@@ -3016,6 +3008,9 @@ func TestAnalyzeDirSelfSmoke(t *testing.T) {
 		}
 		if rep.NonEmptyLOC == 0 {
 			t.Errorf("self-analysis NonEmptyLOC = 0, want > 0")
+		}
+		if len(rep.Findings) != 0 {
+			t.Errorf("expected 0 findings on self-analysis in default mode, got:\n%s", FormatReport(rep))
 		}
 
 		formatted := FormatReport(rep)
@@ -3037,16 +3032,19 @@ func TestAnalyzeDirSelfSmoke(t *testing.T) {
 			t.Errorf("expected 0 findings on root/cmd packages, got:\n%s", FormatReport(rep))
 		}
 
-		// PR #10 replaced the legacy ./plugin stub with ./golangci, whose
-		// (*nilguardPlugin).BuildAnalyzers method dereferences receiver p.cfg
-		// (reported in default mode until v0.2.0 receiver policy passes land).
-		// Verify ./golangci still loads and analyzes cleanly with 0 errors.
+		// PR #10 replaced the legacy ./plugin stub with ./golangci. Under the
+		// v0.2.0 default origin policy, (*nilguardPlugin).BuildAnalyzers's method
+		// receiver dereference p.cfg is trusted by default, so ./golangci reports
+		// zero findings and zero errors.
 		pluginRep, err := AnalyzePackages(repoRoot, []string{"./golangci"}, nilguard.Config{ExcludeTests: true})
 		if err != nil {
 			t.Fatalf("AnalyzePackages(./golangci) unexpected error: %v", err)
 		}
 		if pluginRep.Files == 0 {
 			t.Fatalf("./golangci Files = 0, want > 0")
+		}
+		if len(pluginRep.Findings) != 0 {
+			t.Errorf("expected 0 findings on ./golangci, got:\n%s", FormatReport(pluginRep))
 		}
 	})
 }
@@ -3549,20 +3547,18 @@ func TestGate4RecallPrecisionAndCoordinates(t *testing.T) {
 			t.Fatalf("aliasUse = %+v, want line=16 masked=false matchTargets=[p] prefixTargets=[]", aliasUse)
 		}
 
-		// flow-1 does not track compound selector paths (p.Next) yet (tracked in
-		// flow-2), so in baseline it reports an unexplained finding on "p" at the
-		// protected alias use (line 16 after `p = p.Next`, yielding BaselineConflicts=1),
-		// and after guard deletion moves its outer-"p" diagnostic to masked branch 1
-		// (p.Next.X); Gate 4 must NOT credit that moved finding.
+		// flow-2 tracks compound selector paths (p.Next), so the real analyzer has
+		// 0 baseline conflicts and detects deletion of `if p.Next == nil` via the
+		// unguarded alias use at line 16 (`p = p.Next; return p.X`).
 		realRep, err := RunGuardDeletion(tmp, corpusStrictConfig())
 		if err != nil {
 			t.Fatalf("RunGuardDeletion(lateralias): %v", err)
 		}
-		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 1 {
-			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=1", realRep)
+		if realRep.TotalGuards != 1 || realRep.Errors != 0 || realRep.BaselineConflicts != 0 {
+			t.Fatalf("real report = %+v, want Total=1 Errors=0 Conflicts=0", realRep)
 		}
-		if realRep.Detected != 0 || realRep.Missed != 1 || len(realRep.Results[0].Diagnostics) != 0 {
-			t.Errorf("real report Detected=%d Missed=%d diags=%+v, want 0/1/empty",
+		if realRep.Detected != 1 || realRep.Missed != 0 || len(realRep.Results[0].Diagnostics) == 0 {
+			t.Errorf("real report Detected=%d Missed=%d diags=%+v, want 1/0/non-empty",
 				realRep.Detected, realRep.Missed, realRep.Results[0].Diagnostics)
 		}
 

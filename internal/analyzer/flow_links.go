@@ -27,12 +27,16 @@ type boolLinkPair struct {
 // linkMaps returns the authoritative list of companion/bool link maps on s.
 // Every clearing, masking, demoting, copying, and forwarding path routes
 // through this registry so adding a new link map cannot silently drift.
-func (s *flowState) linkMaps() [12]linkMapEntry {
-	return [12]linkMapEntry{
+func (s *flowState) linkMaps() [16]linkMapEntry {
+	return [16]linkMapEntry{
 		{m: &s.errLinks, flags: linkMapNonNil},
 		{m: &s.errNotNilLinks, flags: linkMapNonNil},
+		{m: &s.defaultErrLinks, flags: linkMapNonNil},
+		{m: &s.defaultErrNotNilLinks, flags: linkMapNonNil},
 		{m: &s.okLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapPosBool},
 		{m: &s.falseOkLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapNegBool},
+		{m: &s.defaultOkLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapPosBool},
+		{m: &s.defaultFalseOkLinks, flags: linkMapNonNil | linkMapBoolKey | linkMapNegBool},
 		{m: &s.provenOkLinks, flags: linkMapHard | linkMapNonNil | linkMapBoolKey | linkMapPosBool},
 		{m: &s.provenFalseOkLinks, flags: linkMapHard | linkMapNonNil | linkMapBoolKey | linkMapNegBool},
 		{m: &s.trueNilLinks, flags: linkMapHard | linkMapNil | linkMapBoolKey | linkMapPosBool},
@@ -44,13 +48,14 @@ func (s *flowState) linkMaps() [12]linkMapEntry {
 	}
 }
 
-// boolLinkPairs returns the five (positive, negative) bool-keyed link-map pairs
+// boolLinkPairs returns the six (positive, negative) bool-keyed link-map pairs
 // on s in lockstep order for polarity-aware forwarding and remapping.
-func (s *flowState) boolLinkPairs() [5]boolLinkPair {
-	return [5]boolLinkPair{
+func (s *flowState) boolLinkPairs() [6]boolLinkPair {
+	return [6]boolLinkPair{
 		{pos: &s.provenOkLinks, neg: &s.provenFalseOkLinks, hard: true},
 		{pos: &s.trueNilLinks, neg: &s.falseNilLinks, hard: true},
 		{pos: &s.okLinks, neg: &s.falseOkLinks, hard: false},
+		{pos: &s.defaultOkLinks, neg: &s.defaultFalseOkLinks, hard: false},
 		{pos: &s.trueNilCheckLinks, neg: &s.falseNilCheckLinks, hard: false},
 		{pos: &s.demotedTrueNilLinks, neg: &s.demotedFalseNilLinks, hard: false},
 	}

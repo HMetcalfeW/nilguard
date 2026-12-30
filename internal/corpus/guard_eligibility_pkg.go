@@ -1858,8 +1858,11 @@ func (s *funcScopeInfo) isWriteReachableFromLit(
 	w varWrite,
 	activeLoops map[ast.Node]bool,
 ) bool {
+	if lit == nil {
+		return true
+	}
 	sc := s.ensureCFG()
-	if sc != nil && lit != nil {
+	if sc != nil {
 		if litLoc, hasLit := sc.nodeLocs[lit]; hasLit && litLoc.block != nil {
 			if w.rangeLoop != nil {
 				if loopBlock := sc.rangeLoopBlocks[w.rangeLoop]; loopBlock != nil {
@@ -3723,7 +3726,11 @@ func seedClosureFacts(
 			hasPostCreationContainerNilWrite(gp.root, lit, ctx.activeLoops, ctx.funcScope)
 
 		var childPF ptrFacts
-		if isProvenNonNil(pf) {
+		// Non-IIFE closures inherit proven non-nil facts from enclosing guards/origins,
+		// but do NOT inherit post-report dereference deduplication (pf.dereferenced-only)
+		// matching internal/analyzer/closures.go:applyClosureEntrySeed.
+		nonDerefProven := pf.nonNilOrigin != "" || pf.errGuarded || pf.errorsAsGuarded || pf.nilGuarded || pf.inheritedNonNil
+		if nonDerefProven {
 			if canInheritTarget {
 				keptEq, keptDiv, keptDem := filterInheritableEq(pf.eqAliases, pf.eqDiverged, pf.eqDemotion)
 				childPF = ptrFacts{

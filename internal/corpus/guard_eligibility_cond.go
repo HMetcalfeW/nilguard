@@ -2346,7 +2346,7 @@ func collectCondImpliedPathsWithKnown(
 			return nil
 		}
 		link := boolLinks[v]
-		if link.isEmpty() {
+		if link == nil || link.isEmpty() {
 			return nil
 		}
 		if !wantNonNil && link.effectiveDemotion().isDemoted() {
@@ -3274,7 +3274,7 @@ func extractBoolGuardLinkWithKnown(
 			return nil
 		}
 		link := boolLinks[v]
-		if link.isEmpty() {
+		if link == nil || link.isEmpty() {
 			return nil
 		}
 		out := newBoolGuardLink(paths, link.whenTrue, link.whenFalse)

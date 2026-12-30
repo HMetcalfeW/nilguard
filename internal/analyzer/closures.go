@@ -26,14 +26,27 @@ type closureCreationSite struct {
 	nodeIdx int
 }
 
+type closurePostWriteInfo struct {
+	pos            token.Pos
+	line           int
+	isLitNil       bool
+	isClosureWrite bool
+}
+
 // namedDeferResultPlan captures the 3-step [R-DEFER] (valState, errState)
 // evaluation for one named pointer/map result variable of an enclosing function.
 type namedDeferResultPlan struct {
-	uncondHardNonNil  bool
-	uncondSoftNonNil  bool
-	uncondKnownNil    bool
-	unlockOnErrNil    bool
-	unlockOnErrNotNil bool
+	uncondHardNonNil          bool
+	uncondSoftNonNil          bool
+	uncondDefaultOnly         bool
+	uncondKnownNil            bool
+	unlockOnErrNil            bool
+	unlockOnErrNilDefaultOnly bool
+	unlockOnErrNotNil         bool
+	unlockOnErrNotNilDefault  bool
+	exitSlot                  SlotState
+	unstableErrLine           int
+	unstableErrName           string
 }
 
 // namedDeferSeed carries evaluated named-result plans for a deferred closure.
@@ -59,6 +72,7 @@ type closureEntrySeed struct {
 	postMutatedContainers map[types.Object]bool
 	postLitNilContainers  map[types.Object]bool
 	carriedCheckPaths     bitSet
+	postWrites            map[types.Object]closurePostWriteInfo
 	namedDefer            *namedDeferSeed
 }
 
@@ -438,6 +452,7 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 
 		// Determine inheritable bare locals (invariants 1-3) and carried checks.
 		inheritableObjs := make(map[types.Object]bool)
+		postWrites := make(map[types.Object]closurePostWriteInfo)
 		var carriedChecks bitSet
 		candObjs := make(map[types.Object]bool)
 		for i := range f.paths.len() {
@@ -462,6 +477,15 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 				continue
 			}
 			if f.addrTakenSet[obj] || disqualClosureWrite[obj] {
+				if disqualClosureWrite[obj] {
+					pos, isNilW := f.findFirstWriteInfoInNode(body, obj)
+					postWrites[obj] = closurePostWriteInfo{
+						pos:            pos,
+						line:           f.lineOf(pos),
+						isLitNil:       isNilW,
+						isClosureWrite: !isNilW,
+					}
+				}
 				continue
 			}
 			if (f.isFuncLit || f.iifeDepth > 0) && !f.localDefs[obj] && !f.funcSigDefs[obj] &&
@@ -469,6 +493,12 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 				continue
 			}
 			if f.hasReachablePostCreationWrite(rs.sites, obj, loopDeclVars[obj], forInitLoops[obj], namedResults[obj] && !litIsDefer[lit], isDirectGoOrDefer, feas) {
+				pos, isNilW := f.findFirstWriteInfoInNode(body, obj)
+				postWrites[obj] = closurePostWriteInfo{
+					pos:      pos,
+					line:     f.lineOf(pos),
+					isLitNil: isNilW,
+				}
 				continue
 			}
 			inheritableObjs[obj] = true
@@ -553,6 +583,7 @@ func (f *funcFlow) collectNonIIFEClosureSeeds(
 			postMutatedContainers: postMutatedContainers,
 			postLitNilContainers:  postLitNilContainers,
 			carriedCheckPaths:     carriedChecks,
+			postWrites:            postWrites,
 			namedDefer:            ndSeed,
 		}
 	}
@@ -1780,6 +1811,7 @@ func (f *funcFlow) buildNamedDeferSeed(
 		// Unconditional join over ALL exits.
 		allHard := true
 		allSoft := true
+		anyDefaultOnly := false
 		allKN := true
 		for _, ex := range exits {
 			if !ex.state1a.isHardProvenNonNil(pid) {
@@ -1787,47 +1819,84 @@ func (f *funcFlow) buildNamedDeferSeed(
 			}
 			if !ex.state1b.nonNil.has(pid) {
 				allSoft = false
+			} else if ex.state1b.defaultOnlyTrusted.has(pid) {
+				anyDefaultOnly = true
 			}
 			if !ex.state1a.knownNil.has(pid) {
 				allKN = false
 			}
 		}
+		var joinedExitSlot SlotState
+		for _, ex := range exits {
+			if exPS, okPS := ex.state1b.getPathPolicy(pid); okPS && exPS.hasSlot {
+				if ex.state1b.nonNil.has(pid) {
+					joinedExitSlot.Retained = JoinOriginSets(joinedExitSlot.Retained, exPS.slot.Retained)
+				} else {
+					joinedExitSlot = joinedExitSlot.Join(exPS.slot)
+				}
+			}
+		}
+		if !allHard && !allSoft {
+			reseedSlotIfNeeded(&joinedExitSlot)
+		}
 		plan := namedDeferResultPlan{
-			uncondHardNonNil: allHard,
-			uncondSoftNonNil: !allHard && allSoft,
-			uncondKnownNil:   allKN && !allHard && !allSoft,
+			uncondHardNonNil:  allHard,
+			uncondSoftNonNil:  !allHard && allSoft,
+			uncondDefaultOnly: !allHard && allSoft && anyDefaultOnly,
+			uncondKnownNil:    allKN && !allHard && !allSoft,
+			exitSlot:          joinedExitSlot,
+		}
+		if errObj != nil && !errStable {
+			errWritePos, _ := f.findFirstWriteInfoInNode(body, errObj)
+			plan.unstableErrLine = f.lineOf(errWritePos)
+			plan.unstableErrName = errObj.Name()
 		}
 
 		// Step 1 + Step 2 under reliable dominating err == nil and err != nil.
 		if errStable {
 			okErrNil := true
+			errNilDefaultOnly := false
 			for _, ex := range exits {
 				if ex.errProvNonNil {
 					continue
 				}
 				if ex.state1b.nonNil.has(pid) {
+					strictErrProven := (!ex.state1a.knownNil.has(pid) && ex.state1b.errLinks[errObj].has(pid)) || ex.retLinkedNamed[obj]
+					if ex.state1b.defaultOnlyTrusted.has(pid) && !strictErrProven {
+						errNilDefaultOnly = true
+					}
 					continue
 				}
 				if (!ex.state1a.knownNil.has(pid) && ex.state1b.errLinks[errObj].has(pid)) || ex.retLinkedNamed[obj] {
+					continue
+				}
+				if !ex.state1a.knownNil.has(pid) && ex.state1b.defaultErrLinks[errObj].has(pid) {
+					errNilDefaultOnly = true
 					continue
 				}
 				okErrNil = false
 				break
 			}
 			plan.unlockOnErrNil = okErrNil
+			plan.unlockOnErrNilDefaultOnly = okErrNil && errNilDefaultOnly
 
 			okErrNotNil := true
+			errNotNilDefaultOnly := false
 			for _, ex := range exits {
 				if ex.errProvNil {
 					continue
 				}
 				if ex.state1b.nonNil.has(pid) {
+					if ex.state1b.defaultOnlyTrusted.has(pid) {
+						errNotNilDefaultOnly = true
+					}
 					continue
 				}
 				okErrNotNil = false
 				break
 			}
 			plan.unlockOnErrNotNil = okErrNotNil
+			plan.unlockOnErrNotNilDefault = okErrNotNil && errNotNilDefaultOnly
 			if okErrNil || okErrNotNil {
 				// Do not seed knownNil when one err polarity unlocks pid (e.g. every
 				// exit returns `nil, sentinel` so `err == nil` has 0 remaining exits
@@ -2307,7 +2376,11 @@ func (f *funcFlow) applyClosureEntrySeed(seed *closureEntrySeed, entryState *flo
 		if seed.state1a.isHardProvenNonNil(srcPID) {
 			entryState.setProvenNonNil(dstPID)
 		} else if seed.state1b.nonNil.has(srcPID) {
-			entryState.setPolicyTrustedNonNil(dstPID)
+			if seed.state1b.defaultOnlyTrusted.has(srcPID) {
+				entryState.setDefaultOnlyTrustedNonNil(dstPID)
+			} else {
+				entryState.setPolicyTrustedNonNil(dstPID)
+			}
 		} else if seed.state1a.knownNil.has(srcPID) {
 			entryState.knownNil.set(dstPID)
 		}
@@ -2414,25 +2487,76 @@ func (f *funcFlow) applyClosureEntrySeed(seed *closureEntrySeed, entryState *flo
 			}
 			entryState.nonNil.clear(pid)
 			entryState.policyTrusted.clear(pid)
+			entryState.defaultOnlyTrusted.clear(pid)
 			entryState.knownNil.clear(pid)
 			entryState.clearKeyLinks(obj)
 			if plan.uncondHardNonNil {
 				entryState.setProvenNonNil(pid)
 			} else if plan.uncondSoftNonNil {
-				entryState.setPolicyTrustedNonNil(pid)
+				if plan.uncondDefaultOnly {
+					entryState.setDefaultOnlyTrustedNonNil(pid)
+				} else {
+					entryState.setPolicyTrustedNonNil(pid)
+				}
 			} else if plan.uncondKnownNil {
 				entryState.knownNil.set(pid)
 			}
 			if seed.namedDefer.errObj != nil {
 				if plan.unlockOnErrNil {
-					entryState.addErrLink(seed.namedDefer.errObj, pid)
+					if plan.unlockOnErrNilDefaultOnly {
+						entryState.addDefaultErrLink(seed.namedDefer.errObj, pid)
+					} else {
+						entryState.addErrLink(seed.namedDefer.errObj, pid)
+					}
 				}
 				if plan.unlockOnErrNotNil {
-					entryState.addErrNotNilLink(seed.namedDefer.errObj, pid)
+					if plan.unlockOnErrNotNilDefault {
+						entryState.addDefaultErrNotNilLink(seed.namedDefer.errObj, pid)
+					} else {
+						entryState.addErrNotNilLink(seed.namedDefer.errObj, pid)
+					}
 				}
 			}
 		}
 	}
+	f.applyClosureEntryPolicy(seed, entryState)
+}
+
+func (f *funcFlow) findFirstWriteInfoInNode(root ast.Node, target types.Object) (token.Pos, bool) {
+	if root == nil || target == nil {
+		return token.NoPos, false
+	}
+	bestPos := token.NoPos
+	hasNil := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			for i, l := range s.Lhs {
+				if id := baseIdentOf(l); id != nil && f.info.ObjectOf(id) == target {
+					if s.Tok == token.DEFINE && f.info.Defs[id] == target {
+						continue
+					}
+					bestPos = minPos(bestPos, s.Pos())
+					if len(s.Lhs) == len(s.Rhs) && isNilExpr(f.info, s.Rhs[i]) {
+						hasNil = true
+					}
+				}
+			}
+		case *ast.CallExpr:
+			for _, arg := range s.Args {
+				if u, ok := unwrapParen(arg).(*ast.UnaryExpr); ok && u.Op == token.AND {
+					if id := baseIdentOf(u.X); id != nil && f.info.ObjectOf(id) == target {
+						bestPos = minPos(bestPos, s.Pos())
+					}
+				}
+			}
+		}
+		return true
+	})
+	return bestPos, hasNil
 }
 
 func (f *funcFlow) bindDirectNonIIFEArgs(seed *closureEntrySeed, entryState *flowState) {
@@ -2483,7 +2607,7 @@ func (f *funcFlow) bindDirectNonIIFEArgs(seed *closureEntrySeed, entryState *flo
 		if !ok {
 			continue
 		}
-		if isGuaranteedNonNilExpr(f.info, arg) {
+		if f.isGuaranteedNonNilExpr(arg) {
 			entryState.setProvenNonNil(paramPID)
 			continue
 		}
@@ -2501,7 +2625,11 @@ func (f *funcFlow) bindDirectNonIIFEArgs(seed *closureEntrySeed, entryState *flo
 			if srcHard || elemHard1a {
 				entryState.setProvenNonNil(paramPID)
 			} else if (srcNonNil || elemHard1b || elemSoft1b) && !srcKnownNil {
-				entryState.setPolicyTrustedNonNil(paramPID)
+				if !elemHard1b && !elemSoft1b && found && seed.argState1b.defaultOnlyTrusted.has(srcPID) {
+					entryState.setDefaultOnlyTrustedNonNil(paramPID)
+				} else {
+					entryState.setPolicyTrustedNonNil(paramPID)
+				}
 			} else if srcKnownNil || (!srcNonNil && (elemZero1a || elemZero1b)) {
 				entryState.knownNil.set(paramPID)
 			}
@@ -2583,7 +2711,7 @@ func (f *funcFlow) evalParentContainerIndexArgProof(seed *closureEntrySeed, base
 			if kv, isKV := elt.(*ast.KeyValueExpr); isKV {
 				val = kv.Value
 			}
-			if !isGuaranteedNonNilExpr(f.info, val) {
+			if !f.isGuaranteedNonNilExpr(val) {
 				allHard = false
 				if isNilExpr(f.info, val) {
 					anyNil = true

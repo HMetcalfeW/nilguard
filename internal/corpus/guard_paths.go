@@ -633,6 +633,15 @@ type derefEvent struct {
 // sel, walking Selection.Index() to distinguish intermediate pointer hops from
 // direct pointer-receiver vs value-receiver methods.
 func selectorDerefs(info *types.Info, sel *ast.SelectorExpr, isCalled bool) []derefEvent {
+	return selectorDerefsWithNilSafe(info, sel, isCalled, nil)
+}
+
+func selectorDerefsWithNilSafe(
+	info *types.Info,
+	sel *ast.SelectorExpr,
+	isCalled bool,
+	nilSafeMethods map[*types.Func]bool,
+) []derefEvent {
 	selection, ok := info.Selections[sel]
 	if !ok {
 		return nil
@@ -694,9 +703,10 @@ func selectorDerefs(info *types.Info, sel *ast.SelectorExpr, isCalled bool) []de
 		}
 		if isPointerType(sig.Recv().Type()) {
 			// Direct pointer-receiver method calls are policy-checked at the
-			// call site without panicking/propagating non-nil; method values
-			// (`f := s.Handle`) neither panic nor trigger diagnostics.
-			if isCalled {
+			// call site without panicking/propagating non-nil, except when the
+			// callee is a same-package method proven nil-safe on its receiver;
+			// method values (`f := s.Handle`) neither panic nor trigger diagnostics.
+			if isCalled && (len(indices) != 1 || !nilSafeMethods[fn.Origin()]) {
 				events = append(events, derefEvent{path: curPath, panicking: false})
 			}
 		} else {
@@ -712,12 +722,38 @@ func selectorDerefs(info *types.Info, sel *ast.SelectorExpr, isCalled bool) []de
 // isPointerReceiverMethodValueOnPath reports whether sel is a non-called
 // direct pointer-receiver method value on target (so it is a non-panicking use).
 func isPointerReceiverMethodValueOnPath(info *types.Info, sel *ast.SelectorExpr, target guardPath) bool {
+	return matchesDirectPtrReceiverMethodOnPath(info, sel, target, nil)
+}
+
+// isNilSafeMethodCallOnPath reports whether sel is a direct pointer-receiver
+// call on target to a same-package method proven nil-safe on its receiver.
+func isNilSafeMethodCallOnPath(
+	info *types.Info,
+	sel *ast.SelectorExpr,
+	target guardPath,
+	nilSafeMethods map[*types.Func]bool,
+) bool {
+	if len(nilSafeMethods) == 0 {
+		return false
+	}
+	return matchesDirectPtrReceiverMethodOnPath(info, sel, target, nilSafeMethods)
+}
+
+func matchesDirectPtrReceiverMethodOnPath(
+	info *types.Info,
+	sel *ast.SelectorExpr,
+	target guardPath,
+	nilSafeMethods map[*types.Func]bool,
+) bool {
 	selection, ok := info.Selections[sel]
 	if !ok || selection.Kind() != types.MethodVal {
 		return false
 	}
 	fn, ok := selection.Obj().(*types.Func)
 	if !ok {
+		return false
+	}
+	if nilSafeMethods != nil && (len(selection.Index()) != 1 || !nilSafeMethods[fn.Origin()]) {
 		return false
 	}
 	sig, ok := fn.Type().(*types.Signature)

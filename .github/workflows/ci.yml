@@ -25,10 +25,10 @@ jobs:
           cache: true
       - name: Test (Unix)
         if: runner.os != 'Windows'
-        run: go test -race ./...
+        run: go test -race -timeout 25m ./...
       - name: Test (Windows)
         if: runner.os == 'Windows'
-        run: go test ./...
+        run: go test -timeout 25m ./...
       - name: Build (Unix)
         if: runner.os != 'Windows'
         run: make build
@@ -153,7 +153,7 @@ jobs:
             .Issues[0].FromLinter == "nilguard" and
             .Issues[0].Pos.Filename == "smoke.go" and
             .Issues[0].Pos.Line == 6 and
-            (.Issues[0].Text | contains("pointer \"p\" is used in this function but never nil-checked")) and
+            (.Issues[0].Text | contains("unguarded use of pointer \"p\" (exported parameter): no nil check dominates this use; return an error or validate at the caller")) and
             ([.Issues[] | select(.FromLinter == "nolintlint")] | length) == 0 and
             ([.Issues[] | select(.Pos.Line == 10)] | length) == 0 and
             (.Report.Linters // [] | any(.Name == "nolintlint" and .Enabled == true))

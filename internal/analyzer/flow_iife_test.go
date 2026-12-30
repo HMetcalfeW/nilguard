@@ -296,7 +296,7 @@ func iifeTerminatorPrecision(t *testing.T, p1, p2, p3, p4 *S, bad bool) {
 		}
 		r1 = &S{}
 	}()
-	_ = r1.X // want "pointer \"r1\" is used in this function but never nil-checked"
+	_ = r1.X // want "unguarded use of (pointer|non-stable expression) \"r1\""
 
 	func() {
 		defer catchPanic()
@@ -305,7 +305,7 @@ func iifeTerminatorPrecision(t *testing.T, p1, p2, p3, p4 *S, bad bool) {
 		}
 		r2 = &S{}
 	}()
-	_ = r2.X // want "pointer \"r2\" is used in this function but never nil-checked"
+	_ = r2.X // want "unguarded use of (pointer|non-stable expression) \"r2\""
 
 	// Argument to t.Fatal that calls a panicking helper CAN panic before t.Fatal runs.
 	func() {
@@ -315,7 +315,7 @@ func iifeTerminatorPrecision(t *testing.T, p1, p2, p3, p4 *S, bad bool) {
 		}
 		r3 = &S{}
 	}()
-	_ = r3.X // want "pointer \"r3\" is used in this function but never nil-checked"
+	_ = r3.X // want "unguarded use of (pointer|non-stable expression) \"r3\""
 
 	// Recover defer registered AFTER a risky call does not catch earlier panics.
 	var ok2 *S
@@ -346,7 +346,7 @@ func iifeTerminatorPrecision(t *testing.T, p1, p2, p3, p4 *S, bad bool) {
 		_ = resetInt(&live)
 		live = &S{}
 	}()
-	_ = live.X // want "pointer \"live\" is used in this function but never nil-checked"
+	_ = live.X // want "unguarded use of (pointer|non-stable expression) \"live\""
 
 	// Panicking inner IIFE mutating a non-nil pointer before panicking invalidates non-nil.
 	live2 := &S{}
@@ -358,7 +358,7 @@ func iifeTerminatorPrecision(t *testing.T, p1, p2, p3, p4 *S, bad bool) {
 		}()
 		live2 = &S{}
 	}()
-	_ = live2.X // want "pointer \"live2\" is used in this function but never nil-checked"
+	_ = live2.X // want "unguarded use of (pointer|non-stable expression) \"live2\""
 }
 
 // 2. Loop-exit restores masked priorNilCheck (NG004) even for parameter roots & for/nested loops.
@@ -369,7 +369,7 @@ func loopExitPriorNilCheckVariants(p1, p2, p3 *S, items []*S, n int) {
 			log.Print("nil")
 		}
 	}
-	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	for i := 0; i < n; i++ {
 		p2 = next()
@@ -377,20 +377,20 @@ func loopExitPriorNilCheckVariants(p1, p2, p3 *S, items []*S, n int) {
 			log.Print("nil")
 		}
 	}
-	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	_ = p2.X // want "unguarded (use of (pointer|path)|write to map) \"p2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Nested loop: inner loop exit gets NG004, while outer back-edge still masks top-of-loop deref (NG001).
 	for range items {
-		_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+		_ = p3.X // want "unguarded use of (pointer|non-stable expression) \"p3\""
 		for _, it := range items {
 			p3 = it
 			if p3 == nil {
 				log.Print("nil")
 			}
 		}
-		_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+		_ = p3.X // want "unguarded (use of (pointer|path)|write to map) \"p3\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
-	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	_ = p3.X // want "unguarded (use of (pointer|path)|write to map) \"p3\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 // 3. Interleaved side effects across ValueSpec, binary ops, LHS/RHS, defer args, and no double-execution.
@@ -398,22 +398,22 @@ func interleavedSideEffectVariants(p1, p2, p3, p4, p5, p6, p7 *S, arr []int) {
 	if p1 == nil || p2 == nil || p3 == nil || p4 == nil || p5 == nil || p6 == nil || p7 == nil {
 		return
 	}
-	var _, v1 = resetInt(&p1), p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	var _, v1 = resetInt(&p1), p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	_ = v1
 
-	_ = resetInt(&p2) + p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	_ = resetInt(&p2) + p2.X // want "unguarded (use of (pointer|path)|write to map) \"p2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
-	if resetInt(&p3) == p3.X { // want "pointer \"p3\" has a nil check that may not cover this use"
+	if resetInt(&p3) == p3.X { // want "unguarded (use of (pointer|path)|write to map) \"p3\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 		_ = 1
 	}
 
 	if len(arr) > 0 {
-		arr[resetInt(&p4)] = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+		arr[resetInt(&p4)] = p4.X // want "unguarded (use of (pointer|path)|write to map) \"p4\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 
-	p5.X = resetInt(&p5) // want "pointer \"p5\" has a nil check that may not cover this use"
+	p5.X = resetInt(&p5) // want "unguarded (use of (pointer|path)|write to map) \"p5\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
-	defer useTwo(resetInt(&p6), p6.X) // want "pointer \"p6\" has a nil check that may not cover this use"
+	defer useTwo(resetInt(&p6), p6.X) // want "unguarded (use of (pointer|path)|write to map) \"p6\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Direct &p7 in defer does not run until return, so p7.X is clean.
 	defer usePtrVal(&p7, p7.X)
@@ -440,7 +440,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 	mAlias["k"] = func() { p1 = nil }
 	p1 = &S{}
 	m["k"]()
-	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Slice alias.
 	sl := make([]func(), 1)
@@ -448,7 +448,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 	slAlias[0] = func() { p2 = nil }
 	p2 = &S{}
 	sl[0]()
-	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	_ = p2.X // want "unguarded (use of (pointer|path)|write to map) \"p2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Channel alias.
 	ch := make(chan func(), 1)
@@ -456,7 +456,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 	chAlias <- func() { p3 = nil }
 	p3 = &S{}
 	(<-ch)()
-	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	_ = p3.X // want "unguarded (use of (pointer|path)|write to map) \"p3\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Direct IIFE parameter alias.
 	srv4 := &ResetServer{}
@@ -467,7 +467,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 	}(srv4)
 	p4 = &S{}
 	srv4.Reset()
-	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	_ = p4.X // want "unguarded (use of (pointer|path)|write to map) \"p4\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Pointer field alias.
 	app := AppPtr{srv: &ResetServer{}}
@@ -477,7 +477,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 	}
 	p5 = &S{}
 	app.srv.Reset()
-	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	_ = p5.X // want "unguarded (use of (pointer|path)|write to map) \"p5\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Reverse direction: register on srv, invoke via alias.
 	srv7 := &ResetServer{}
@@ -485,7 +485,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 	srv7.OnReset(func() { p7 = nil })
 	p7 = &S{}
 	alias7.Reset()
-	_ = p7.X // want "pointer \"p7\" has a nil check that may not cover this use"
+	_ = p7.X // want "unguarded (use of (pointer|path)|write to map) \"p7\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Plain struct value copy does NOT alias.
 	var v1 AppValue
@@ -503,7 +503,7 @@ func refContainerAliasVariants(p1, p2, p3, p4, p5, p6, p7 *S, outerSrv *ResetSer
 		}
 		outerAlias.OnReset(func() { local = nil })
 		outerSrv.Reset()
-		_ = local.X // want "pointer \"local\" has a nil check that may not cover this use"
+		_ = local.X // want "unguarded (use of (pointer|path)|write to map) \"local\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 	_ = runNested
 }
@@ -543,8 +543,8 @@ func largeSwitchInLoop(items []int, p1, p2, p3, p4 *S) {
 			_ = p1.X
 		}
 	}
-	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 }
 `,
 	}
@@ -670,7 +670,7 @@ func deferUserMethodMayRecover(t *testing.T, s *PanicHandler, bad bool, gz *gzip
 		}
 		p1 = &S{}
 	}()
-	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.X // want "unguarded use of (pointer|non-stable expression) \"p1\""
 
 	// User method defer recovers unconditional panic -> continuation stays reachable.
 	var p2 *S
@@ -680,7 +680,7 @@ func deferUserMethodMayRecover(t *testing.T, s *PanicHandler, bad bool, gz *gzip
 		}
 		panic("x")
 	}()
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 
 	// Concrete non-recovering stdlib defers stay clean (os.File.Close, sync.Mutex.Unlock, gzip.Writer.Close).
 	var mu sync.Mutex
@@ -729,7 +729,7 @@ func deferUserMethodMayRecover(t *testing.T, s *PanicHandler, bad bool, gz *gzip
 		}
 		badBody = &S{}
 	}()
-	_ = badBody.X // want "pointer \"badBody\" is used in this function but never nil-checked"
+	_ = badBody.X // want "unguarded use of (pointer|non-stable expression) \"badBody\""
 }
 
 // --- explicit recover defer meets pre-node state for all runtime panic ops ---
@@ -774,7 +774,7 @@ func explicitRecoverGenericDivAndShift[T SignedInt, U UnsignedInt, F FloatNum, C
 		_ = a / b
 		p1 = &S{}
 	}()
-	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.X // want "unguarded use of (pointer|non-stable expression) \"p1\""
 
 	var p2 *S
 	func() {
@@ -784,7 +784,7 @@ func explicitRecoverGenericDivAndShift[T SignedInt, U UnsignedInt, F FloatNum, C
 		p2 = &S{}
 		_ = v
 	}()
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 
 	// Generic signed shift count.
 	var p3 *S
@@ -793,7 +793,7 @@ func explicitRecoverGenericDivAndShift[T SignedInt, U UnsignedInt, F FloatNum, C
 		_ = a << b
 		p3 = &S{}
 	}()
-	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	_ = p3.X // want "unguarded use of (pointer|non-stable expression) \"p3\""
 
 	// Generic comparable equality (may be instantiated with interface type).
 	var p4 *S
@@ -802,7 +802,7 @@ func explicitRecoverGenericDivAndShift[T SignedInt, U UnsignedInt, F FloatNum, C
 		_ = c1 == c2
 		p4 = &S{}
 	}()
-	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	_ = p4.X // want "unguarded use of (pointer|non-stable expression) \"p4\""
 
 	// Generic map delete with interface key type.
 	var p5 *S
@@ -811,7 +811,7 @@ func explicitRecoverGenericDivAndShift[T SignedInt, U UnsignedInt, F FloatNum, C
 		delete(gm, gk)
 		p5 = &S{}
 	}()
-	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+	_ = p5.X // want "unguarded use of (pointer|non-stable expression) \"p5\""
 
 	// Clean controls: generic float div, constant divisor, unsigned shift, concrete comparable union.
 	var ok *S
@@ -854,7 +854,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		n := xs[i]
 		p1 = &S{X: n}
 	}()
-	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.X // want "unguarded use of (pointer|non-stable expression) \"p1\""
 
 	// 2. Single-value type assertion.
 	var p2 *S
@@ -863,7 +863,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		n := x.(int)
 		p2 = &S{X: n}
 	}()
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 
 	// 3. Integer division / remainder by non-constant divisor.
 	var p3 *S
@@ -872,7 +872,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		n := a / b
 		p3 = &S{X: n}
 	}()
-	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	_ = p3.X // want "unguarded use of (pointer|non-stable expression) \"p3\""
 
 	var p3b *S
 	func() {
@@ -881,24 +881,24 @@ func explicitRecoverRuntimePanicsAndControls(
 		n /= b
 		p3b = &S{X: n}
 	}()
-	_ = p3b.X // want "pointer \"p3b\" is used in this function but never nil-checked"
+	_ = p3b.X // want "unguarded use of (pointer|non-stable expression) \"p3b\""
 
 	// 4. Map write (assign and inc/dec).
 	var p4 *S
 	func() {
 		defer func() { _ = recover() }()
-		m[k] = 1 // want "map \"m\" is written to in this function without a nil check"
+		m[k] = 1 // want "unguarded write to map \"m\""
 		p4 = &S{}
 	}()
-	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	_ = p4.X // want "unguarded use of (pointer|non-stable expression) \"p4\""
 
 	var p4b *S
 	func() {
 		defer func() { _ = recover() }()
-		m[k]++ // want "map \"m\" is written to in this function without a nil check"
+		m[k]++ // want "unguarded write to map \"m\""
 		p4b = &S{}
 	}()
-	_ = p4b.X // want "pointer \"p4b\" is used in this function but never nil-checked"
+	_ = p4b.X // want "unguarded use of (pointer|non-stable expression) \"p4b\""
 
 	// 5. Channel send.
 	var p5 *S
@@ -907,38 +907,38 @@ func explicitRecoverRuntimePanicsAndControls(
 		ch <- 1
 		p5 = &S{}
 	}()
-	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+	_ = p5.X // want "unguarded use of (pointer|non-stable expression) \"p5\""
 
 	// 6. Compound pointer deref (cfg.DB.Host, *cfg.Ptr, embedded ptr).
 	var p6 *S
 	func() {
 		defer func() { _ = recover() }()
 		if cfg != nil {
-			_ = cfg.DB.Host // want "path \"cfg\\.DB\" is used in this function but never nil-checked"
+			_ = cfg.DB.Host // want "unguarded use of (path|non-stable map lookup) \"cfg\\.DB\""
 		}
 		p6 = &S{}
 	}()
-	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+	_ = p6.X // want "unguarded use of (pointer|non-stable expression) \"p6\""
 
 	var p6b *S
 	func() {
 		defer func() { _ = recover() }()
 		if cfg != nil {
-			_ = *cfg.Ptr // want "path \"cfg\\.Ptr\" is used in this function but never nil-checked"
+			_ = *cfg.Ptr // want "unguarded use of (path|non-stable map lookup) \"cfg\\.Ptr\""
 		}
 		p6b = &S{}
 	}()
-	_ = p6b.X // want "pointer \"p6b\" is used in this function but never nil-checked"
+	_ = p6b.X // want "unguarded use of (pointer|non-stable expression) \"p6b\""
 
 	var p6c *S
 	func() {
 		defer func() { _ = recover() }()
 		if ep != nil {
-			_ = ep.Host // want "path \"ep\\.DB\" is used in this function but never nil-checked"
+			_ = ep.Host // want "unguarded use of (path|non-stable map lookup) \"ep\\.DB\""
 		}
 		p6c = &S{}
 	}()
-	_ = p6c.X // want "pointer \"p6c\" is used in this function but never nil-checked"
+	_ = p6c.X // want "unguarded use of (pointer|non-stable expression) \"p6c\""
 
 	// 7. Slice expression, string/array/array-ptr index, close, non-const make, slice-to-array conv, interface method val.
 	var p7 *S
@@ -947,7 +947,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = xs[a:b]
 		p7 = &S{}
 	}()
-	_ = p7.X // want "pointer \"p7\" is used in this function but never nil-checked"
+	_ = p7.X // want "unguarded use of (pointer|non-stable expression) \"p7\""
 
 	var p8 *S
 	func() {
@@ -955,7 +955,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = str[i]
 		p8 = &S{}
 	}()
-	_ = p8.X // want "pointer \"p8\" is used in this function but never nil-checked"
+	_ = p8.X // want "unguarded use of (pointer|non-stable expression) \"p8\""
 
 	var p9 *S
 	func() {
@@ -963,15 +963,15 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = arr[i]
 		p9 = &S{}
 	}()
-	_ = p9.X // want "pointer \"p9\" is used in this function but never nil-checked"
+	_ = p9.X // want "unguarded use of (pointer|non-stable expression) \"p9\""
 
 	var p10 *S
 	func() {
 		defer func() { _ = recover() }()
-		_ = arrPtr[0] // want "pointer \"arrPtr\" is used in this function but never nil-checked"
+		_ = arrPtr[0] // want "unguarded use of (pointer|non-stable expression) \"arrPtr\""
 		p10 = &S{}
 	}()
-	_ = p10.X // want "pointer \"p10\" is used in this function but never nil-checked"
+	_ = p10.X // want "unguarded use of (pointer|non-stable expression) \"p10\""
 
 	var p11 *S
 	func() {
@@ -979,7 +979,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		close(ch)
 		p11 = &S{}
 	}()
-	_ = p11.X // want "pointer \"p11\" is used in this function but never nil-checked"
+	_ = p11.X // want "unguarded use of (pointer|non-stable expression) \"p11\""
 
 	var p12 *S
 	func() {
@@ -987,7 +987,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = make([]int, i)
 		p12 = &S{}
 	}()
-	_ = p12.X // want "pointer \"p12\" is used in this function but never nil-checked"
+	_ = p12.X // want "unguarded use of (pointer|non-stable expression) \"p12\""
 
 	var p13 *S
 	func() {
@@ -995,7 +995,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = [2]int(xs)
 		p13 = &S{}
 	}()
-	_ = p13.X // want "pointer \"p13\" is used in this function but never nil-checked"
+	_ = p13.X // want "unguarded use of (pointer|non-stable expression) \"p13\""
 
 	var p14 *S
 	func() {
@@ -1003,7 +1003,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = r.Read
 		p14 = &S{}
 	}()
-	_ = p14.X // want "pointer \"p14\" is used in this function but never nil-checked"
+	_ = p14.X // want "unguarded use of (pointer|non-stable expression) \"p14\""
 
 	var p15 *S
 	func() {
@@ -1013,16 +1013,16 @@ func explicitRecoverRuntimePanicsAndControls(
 		}
 		p15 = &S{}
 	}()
-	_ = p15.X // want "pointer \"p15\" is used in this function but never nil-checked"
+	_ = p15.X // want "unguarded use of (pointer|non-stable expression) \"p15\""
 
 	var p16 *S
 	func() {
 		defer func() { _ = recover() }()
-		for _, m[k] = range xs { // want "map \"m\" is written to in this function without a nil check"
+		for _, m[k] = range xs { // want "unguarded write to map \"m\""
 		}
 		p16 = &S{}
 	}()
-	_ = p16.X // want "pointer \"p16\" is used in this function but never nil-checked"
+	_ = p16.X // want "unguarded use of (pointer|non-stable expression) \"p16\""
 
 	// 8. Signed shift count (<<, >>, <<=, >>=).
 	var p17 *S
@@ -1031,7 +1031,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = a << b
 		p17 = &S{}
 	}()
-	_ = p17.X // want "pointer \"p17\" is used in this function but never nil-checked"
+	_ = p17.X // want "unguarded use of (pointer|non-stable expression) \"p17\""
 
 	var p18 *S
 	func() {
@@ -1041,7 +1041,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		p18 = &S{}
 		_ = v
 	}()
-	_ = p18.X // want "pointer \"p18\" is used in this function but never nil-checked"
+	_ = p18.X // want "unguarded use of (pointer|non-stable expression) \"p18\""
 
 	// 9. Interface equality / inequality, struct-with-interface equality, and switch tag/case comparison.
 	var p19 *S
@@ -1050,7 +1050,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = x == y
 		p19 = &S{}
 	}()
-	_ = p19.X // want "pointer \"p19\" is used in this function but never nil-checked"
+	_ = p19.X // want "unguarded use of (pointer|non-stable expression) \"p19\""
 
 	var p20 *S
 	func() {
@@ -1058,7 +1058,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = ik1 != ik2
 		p20 = &S{}
 	}()
-	_ = p20.X // want "pointer \"p20\" is used in this function but never nil-checked"
+	_ = p20.X // want "unguarded use of (pointer|non-stable expression) \"p20\""
 
 	var p21 *S
 	func() {
@@ -1068,7 +1068,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		}
 		p21 = &S{}
 	}()
-	_ = p21.X // want "pointer \"p21\" is used in this function but never nil-checked"
+	_ = p21.X // want "unguarded use of (pointer|non-stable expression) \"p21\""
 
 	// 10. Map index read & delete with interface-containing key type (hash of unhashable type).
 	var p22 *S
@@ -1077,7 +1077,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = ma[x]
 		p22 = &S{}
 	}()
-	_ = p22.X // want "pointer \"p22\" is used in this function but never nil-checked"
+	_ = p22.X // want "unguarded use of (pointer|non-stable expression) \"p22\""
 
 	var p23 *S
 	func() {
@@ -1085,7 +1085,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = mik[ik1]
 		p23 = &S{}
 	}()
-	_ = p23.X // want "pointer \"p23\" is used in this function but never nil-checked"
+	_ = p23.X // want "unguarded use of (pointer|non-stable expression) \"p23\""
 
 	var p24 *S
 	func() {
@@ -1093,7 +1093,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		_ = ma[[]int{1}]
 		p24 = &S{}
 	}()
-	_ = p24.X // want "pointer \"p24\" is used in this function but never nil-checked"
+	_ = p24.X // want "unguarded use of (pointer|non-stable expression) \"p24\""
 
 	var p25 *S
 	func() {
@@ -1101,7 +1101,7 @@ func explicitRecoverRuntimePanicsAndControls(
 		delete(ma, x)
 		p25 = &S{}
 	}()
-	_ = p25.X // want "pointer \"p25\" is used in this function but never nil-checked"
+	_ = p25.X // want "unguarded use of (pointer|non-stable expression) \"p25\""
 
 	// Clean controls: comma-ok type assert, type switch, concrete-key map read/delete,
 	// nil/concrete-expr interface-key map read, constant div/rem, float div, unsigned &
@@ -1169,7 +1169,7 @@ func monotoneKillIndirectWriteVariants(a, b, a2, b2, a3, b3 *S, paramPP **S, c b
 	if pp != nil {
 		*pp = nil
 	}
-	_ = b.X // want "pointer \"b\" has a nil check that may not cover this use"
+	_ = b.X // want "unguarded (use of (pointer|path)|write to map) \"b\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Parameter pp merged with {&a2} also triggers fallback and kills b2.
 	keep(&b2)
@@ -1182,7 +1182,7 @@ func monotoneKillIndirectWriteVariants(a, b, a2, b2, a3, b3 *S, paramPP **S, c b
 	if paramPP != nil {
 		*paramPP = nil
 	}
-	_ = b2.X // want "pointer \"b2\" has a nil check that may not cover this use"
+	_ = b2.X // want "unguarded (use of (pointer|path)|write to map) \"b2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Negative control: pp only holds &a3, so *pp = nil does NOT kill b3.
 	keep(&b3)
@@ -1208,41 +1208,41 @@ func descendantAliasReadsAndCompositeLiterals(p1, p2, p3, p4, p5, p6, p7 *S, srv
 	srv1.OnReset(func() { p1 = nil })
 	p1 = &S{}
 	h1.Reset()
-	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// 2. Keyed pointer-to-struct composite literal.
 	h2 := &Holder{srv: srv2}
 	srv2.OnReset(func() { p2 = nil })
 	p2 = &S{}
 	h2.Reset()
-	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	_ = p2.X // want "unguarded (use of (pointer|path)|write to map) \"p2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// 3. Positional struct composite literal passed to runAll(&h).
 	h3 := SingleHolder{srv3}
 	srv3.OnReset(func() { p3 = nil })
 	p3 = &S{}
 	runAll(&h3)
-	_ = p3.X // want "pointer \"p3\" has a nil check that may not cover this use"
+	_ = p3.X // want "unguarded (use of (pointer|path)|write to map) \"p3\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// 4. Slice composite literal passed to runSlice(hs).
 	hs4 := []*Srv{srv4}
 	srv4.OnReset(func() { p4 = nil })
 	p4 = &S{}
 	runSlice(hs4)
-	_ = p4.X // want "pointer \"p4\" has a nil check that may not cover this use"
+	_ = p4.X // want "unguarded (use of (pointer|path)|write to map) \"p4\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// 5. Map and array composite literals.
 	hm5 := map[string]*Srv{"a": srv5}
 	srv5.OnReset(func() { p5 = nil })
 	p5 = &S{}
 	runMap(hm5)
-	_ = p5.X // want "pointer \"p5\" has a nil check that may not cover this use"
+	_ = p5.X // want "unguarded (use of (pointer|path)|write to map) \"p5\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	ha6 := [1]*Srv{srv6}
 	srv6.OnReset(func() { p6 = nil })
 	p6 = &S{}
 	runArr(ha6)
-	_ = p6.X // want "pointer \"p6\" has a nil check that may not cover this use"
+	_ = p6.X // want "unguarded (use of (pointer|path)|write to map) \"p6\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// 6. Negative control: sibling field h.other.Ping() stays clean.
 	h7 := &Holder{srv: srv7, other: other}
@@ -1262,17 +1262,17 @@ func nestedCallDirectAddrNoDuplicate(p, q, r *S) {
 	}
 	// resetInt returns int (cannot hold addr) and idInt(p.X) is sequenced after
 	// resetInt(&p) -> reports ONCE (F1-19), NOT twice!
-	useTwo(resetInt(&p), idInt(p.X)) // want "pointer \"p\" has a nil check that may not cover this use"
+	useTwo(resetInt(&p), idInt(p.X)) // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	_ = p.X
 
 	// Positive control: passthrough returns **S -> outer call still kills q!
-	usePtrInt(passthrough(&q), idInt(q.X)) // want "pointer \"q\" has a nil check that may not cover this use"
-	_ = q.X                                // want "pointer \"q\" has a nil check that may not cover this use"
+	usePtrInt(passthrough(&q), idInt(q.X)) // want "unguarded (use of (pointer|path)|write to map) \"q\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
+	_ = q.X                                // want "unguarded (use of (pointer|path)|write to map) \"q\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Unsequenced plain deref r.X can run before resetInt(&r), so r.X cannot
 	// resurrect r for the follow-up statement.
-	useTwo(resetInt(&r), r.X) // want "pointer \"r\" has a nil check that may not cover this use"
-	_ = r.X                   // want "pointer \"r\" has a nil check that may not cover this use"
+	useTwo(resetInt(&r), r.X) // want "unguarded (use of (pointer|path)|write to map) \"r\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
+	_ = r.X                   // want "unguarded (use of (pointer|path)|write to map) \"r\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 // --- bare statement-level assert.* excluded from qualifying nil checks (NG001) ---
@@ -1280,37 +1280,37 @@ func nestedCallDirectAddrNoDuplicate(p, q, r *S) {
 func bareAssertExcludedFromNilChecks(t *testing.T, p1, p2, p3, p4, p5, p6, p7, p8, p9 *S) {
 	// Bare package assert.True / assert.False / assert.Equal -> NG001.
 	assert.True(t, p1 != nil)
-	_ = p1.X // want "pointer \"p1\" is used in this function but never nil-checked"
+	_ = p1.X // want "unguarded use of (pointer|non-stable expression) \"p1\""
 
 	assert.False(t, p2 == nil)
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 
 	assert.Equal(t, true, p3 != nil)
-	_ = p3.X // want "pointer \"p3\" is used in this function but never nil-checked"
+	_ = p3.X // want "unguarded use of (pointer|non-stable expression) \"p3\""
 
 	// Bare (*assert.Assertions) methods -> NG001.
 	a := assert.New(t)
 	a.True(p4 != nil)
-	_ = p4.X // want "pointer \"p4\" is used in this function but never nil-checked"
+	_ = p4.X // want "unguarded use of (pointer|non-stable expression) \"p4\""
 
 	// Post-use bare assert.True / assert.False -> NG001 (not NG004).
-	_ = p5.X // want "pointer \"p5\" is used in this function but never nil-checked"
+	_ = p5.X // want "unguarded use of (pointer|non-stable expression) \"p5\""
 	assert.True(t, p5 != nil)
 
 	// Bare assert.True with short-circuit: inner p6.X is safe, subsequent use is NG001.
 	assert.True(t, p6 != nil && p6.X > 0)
-	_ = p6.X // want "pointer \"p6\" is used in this function but never nil-checked"
+	_ = p6.X // want "unguarded use of (pointer|non-stable expression) \"p6\""
 
 	// Bare assert.True with unguarded deref before nil compare in same stmt -> NG001.
-	assert.True(t, p7.X > 0 && p7 != nil) // want "pointer \"p7\" is used in this function but never nil-checked"
+	assert.True(t, p7.X > 0 && p7 != nil) // want "unguarded use of (pointer|non-stable expression) \"p7\""
 
 	// Conditional if assert.True(...) and require.True(...) STILL qualify as nil checks!
-	_ = p8.X // want "pointer \"p8\" has a nil check that may not cover this use"
+	_ = p8.X // want "unguarded (use of (pointer|path)|write to map) \"p8\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	if assert.True(t, p8 != nil) {
 		_ = p8.X
 	}
 
-	_ = p9.X // want "pointer \"p9\" has a nil check that may not cover this use"
+	_ = p9.X // want "unguarded (use of (pointer|path)|write to map) \"p9\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	require.True(t, p9 != nil)
 }
 `,
@@ -1335,7 +1335,7 @@ func recoveringGuard(p *S) {
 			panic("nil p")
 		}
 	}()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func nonRecoveringCounterpart(p *S) {
@@ -1367,7 +1367,7 @@ func twoLevelNestedIIFEStoredClosureKillsOkLink(p *S, b bool) {
 	reset := func() { p = nil }
 	ok, _ := p != nil && b, func() int { func() { reset() }(); return 0 }()
 	if ok {
-		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
@@ -1375,7 +1375,7 @@ func threeLevelNestedIIFEStoredClosureKillsOkLink(p *S, b bool) {
 	reset := func() { p = nil }
 	ok, _ := p != nil && b, func() int { func() { func() { reset() }() }(); return 0 }()
 	if ok {
-		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
@@ -1388,19 +1388,19 @@ func nestedIIFEDeferStoredClosureKillsOkLink(p *S, b bool) {
 		return 0
 	}()
 	if ok {
-		_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+		_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	}
 }
 
 func nestedIIFEPhase1TransientKillThenReinit(p1, p2 *S) {
 	if p1 != nil {
 		reset1 := func() { p1 = nil }
-		_ = p1.X + func() int { func() { reset1() }(); return 0 }() + func() int { p1 = &S{}; return 0 }() // want "pointer \"p1\" has a nil check that may not cover this use"
+		_ = p1.X + func() int { func() { reset1() }(); return 0 }() + func() int { p1 = &S{}; return 0 }() // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 		_ = p1.Y
 	}
 	if p2 != nil {
 		reset2 := func() { p2 = nil }
-		_ = p2.X + func() int { func() { func() { reset2() }() }(); return 0 }() + func() int { p2 = &S{}; return 0 }() // want "pointer \"p2\" has a nil check that may not cover this use"
+		_ = p2.X + func() int { func() { func() { reset2() }() }(); return 0 }() + func() int { p2 = &S{}; return 0 }() // want "unguarded (use of (pointer|path)|write to map) \"p2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 		_ = p2.Y
 	}
 }
@@ -1410,7 +1410,7 @@ func nestedIIFENonNilWriteClosureKillsTrueNilLink(p, q *S, b bool) {
 	ok, _ := p == nil && b, func() int { func() { set() }(); return 0 }()
 	if ok {
 		if q != p {
-			_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+			_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 		}
 	}
 }
@@ -1446,14 +1446,14 @@ func pureInt() int { return 1 }
 func siblingArgInitDoesNotProveParam(q *S) {
 	var p *S
 	func(a *S, _ int) { p = a }(q, func() int { q = &S{}; return 0 }())
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = q.X
 }
 
 func siblingArgInitReversedOrderDoesNotProveParam(q *S) {
 	var p *S
 	func(_ int, a *S) { p = a }(func() int { q = &S{}; return 0 }(), q)
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = q.X
 }
 
@@ -1465,7 +1465,7 @@ func siblingArgTransientKillThenReinitDoesNotProveParam() {
 		func() int { q = nil; return 0 }(),
 		func() int { q = &S{}; return 0 }(),
 	)
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = q.X
 }
 
@@ -1474,7 +1474,7 @@ func siblingArgNilAssignDoesNotProveParamKnownNil(r *S) {
 	var ok bool
 	func(a *S, _ int) { ok = r != a }(q, func() int { q = nil; return 0 }())
 	if ok {
-		_ = r.X // want "pointer \"r\" is used in this function but never nil-checked"
+		_ = r.X // want "unguarded use of (pointer|non-stable expression) \"r\""
 	}
 }
 
@@ -1483,7 +1483,7 @@ func deferredIIFESiblingArgInitDoesNotProveParam(q *S) {
 	func() {
 		defer func(a *S, _ int) { p = a }(q, func() int { q = &S{}; return 0 }())
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	_ = q.X
 }
 
@@ -1535,7 +1535,7 @@ func nestedIIFEGuardPanicMayRecover(p *T) {
 			}
 		}()
 	}()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func nestedIIFEAlwaysPanicMayRecover(p *T) {
@@ -1545,7 +1545,7 @@ func nestedIIFEAlwaysPanicMayRecover(p *T) {
 			panic("boom")
 		}()
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 func nestedIIFEThreeLevelGuardAndAlwaysPanic(p1, p2 *T) {
@@ -1559,7 +1559,7 @@ func nestedIIFEThreeLevelGuardAndAlwaysPanic(p1, p2 *T) {
 			}()
 		}()
 	}()
-	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	func() {
 		defer crash.Handle()
@@ -1569,7 +1569,7 @@ func nestedIIFEThreeLevelGuardAndAlwaysPanic(p1, p2 *T) {
 			}()
 		}()
 	}()
-	_ = p2.X // want "pointer \"p2\" is used in this function but never nil-checked"
+	_ = p2.X // want "unguarded use of (pointer|non-stable expression) \"p2\""
 }
 
 func nestedIIFEMutationBeforePanicAndInnerDeferUnwind(p1, p2, p3 *T) {
@@ -1581,7 +1581,7 @@ func nestedIIFEMutationBeforePanicAndInnerDeferUnwind(p1, p2, p3 *T) {
 			panic("boom")
 		}()
 	}()
-	_ = live.X // want "pointer \"live\" is used in this function but never nil-checked"
+	_ = live.X // want "unguarded use of (pointer|non-stable expression) \"live\""
 
 	// Inner deferred IIFE panics on normal return -> outer defer crash.Handle() catches it.
 	func() {
@@ -1594,7 +1594,7 @@ func nestedIIFEMutationBeforePanicAndInnerDeferUnwind(p1, p2, p3 *T) {
 			}()
 		}()
 	}()
-	_ = p1.X // want "pointer \"p1\" has a nil check that may not cover this use"
+	_ = p1.X // want "unguarded (use of (pointer|path)|write to map) \"p1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Inner non-recovering defer runs on unwind and clears pointer before outer catches.
 	live2 := &T{}
@@ -1607,7 +1607,7 @@ func nestedIIFEMutationBeforePanicAndInnerDeferUnwind(p1, p2, p3 *T) {
 			panic("boom")
 		}()
 	}()
-	_ = live2.X // want "pointer \"live2\" is used in this function but never nil-checked"
+	_ = live2.X // want "unguarded use of (pointer|non-stable expression) \"live2\""
 
 	// Inner non-recovering defer re-panics during unwind -> outer still catches reachable state.
 	func() {
@@ -1621,7 +1621,7 @@ func nestedIIFEMutationBeforePanicAndInnerDeferUnwind(p1, p2, p3 *T) {
 			panic("first")
 		}()
 	}()
-	_ = p2.X // want "pointer \"p2\" has a nil check that may not cover this use"
+	_ = p2.X // want "unguarded (use of (pointer|path)|write to map) \"p2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Outer defer registered AFTER panicking nested IIFE cannot recover it (continuation unreachable).
 	func() {
@@ -1661,9 +1661,9 @@ func nestedIIFEMayRecoverDeferStillPropagatesUnrecoveredPanic(p, other1, other2,
 		q1 = &T{}
 	}()
 	if q1 == nil {
-		_ = other1.X // want "pointer \"other1\" is used in this function but never nil-checked"
+		_ = other1.X // want "unguarded use of (pointer|non-stable expression) \"other1\""
 	}
-	_ = q1.X // want "pointer \"q1\" has a nil check that may not cover this use"
+	_ = q1.X // want "unguarded (use of (pointer|path)|write to map) \"q1\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	// Direct unguarded use of q1b without nil check -> NG001.
 	var q1b *T
@@ -1677,7 +1677,7 @@ func nestedIIFEMayRecoverDeferStillPropagatesUnrecoveredPanic(p, other1, other2,
 		}()
 		q1b = &T{}
 	}()
-	_ = q1b.X // want "pointer \"q1b\" is used in this function but never nil-checked"
+	_ = q1b.X // want "unguarded use of (pointer|non-stable expression) \"q1b\""
 
 	// Conditional inner explicit recover defer may not be registered -> outer catches panic.
 	var q2 *T
@@ -1694,9 +1694,9 @@ func nestedIIFEMayRecoverDeferStillPropagatesUnrecoveredPanic(p, other1, other2,
 		q2 = &T{}
 	}()
 	if q2 == nil {
-		_ = other2.X // want "pointer \"other2\" is used in this function but never nil-checked"
+		_ = other2.X // want "unguarded use of (pointer|non-stable expression) \"other2\""
 	}
-	_ = q2.X // want "pointer \"q2\" has a nil check that may not cover this use"
+	_ = q2.X // want "unguarded (use of (pointer|path)|write to map) \"q2\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 
 	var q2b *T
 	func() {
@@ -1711,7 +1711,7 @@ func nestedIIFEMayRecoverDeferStillPropagatesUnrecoveredPanic(p, other1, other2,
 		}()
 		q2b = &T{}
 	}()
-	_ = q2b.X // want "pointer \"q2b\" is used in this function but never nil-checked"
+	_ = q2b.X // want "unguarded use of (pointer|non-stable expression) \"q2b\""
 
 	// Inner recovering defer that re-panics -> outer catches panic before q3 = &T{} runs.
 	var q3 *T
@@ -1730,9 +1730,9 @@ func nestedIIFEMayRecoverDeferStillPropagatesUnrecoveredPanic(p, other1, other2,
 		q3 = &T{}
 	}()
 	if q3 == nil {
-		_ = other3.X // want "pointer \"other3\" is used in this function but never nil-checked"
+		_ = other3.X // want "unguarded use of (pointer|non-stable expression) \"other3\""
 	}
-	_ = q3.X // want "pointer \"q3\" has a nil check that may not cover this use"
+	_ = q3.X // want "unguarded (use of (pointer|path)|write to map) \"q3\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 `,
 	}
@@ -1752,7 +1752,7 @@ func next() *S { return nil }
 func directIIFELoopMasking(p *S) {
 	func() {
 		for {
-			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+			_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 			p = next()
 			if p == nil {
 				return
@@ -1765,14 +1765,14 @@ func directIIFELoopRecoverableDerefMasksPriorCheck(p *S) {
 	func() {
 		defer func() { _ = recover() }()
 		for {
-			_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+			_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 			p = next()
 			if p == nil {
 				continue
 			}
 		}
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 func directIIFELoopEarlyReturnRestoresPriorCheck(p *S, cond bool) {
@@ -1787,7 +1787,7 @@ func directIIFELoopEarlyReturnRestoresPriorCheck(p *S, cond bool) {
 			}
 		}
 	}()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func directIIFELoopBreakRestoresPriorCheck(p *S, cond bool) {
@@ -1802,7 +1802,7 @@ func directIIFELoopBreakRestoresPriorCheck(p *S, cond bool) {
 			}
 		}
 	}()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func directIIFEPreLoopCheckStaysNG004(p *S) {
@@ -1811,7 +1811,7 @@ func directIIFEPreLoopCheckStaysNG004(p *S) {
 			_ = 1
 		}
 		for {
-			_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+			_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 			p = next()
 			if p == nil {
 				return

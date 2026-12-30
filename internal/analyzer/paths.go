@@ -489,8 +489,8 @@ func (p canonPath) usesStrictIndexKeyPrefix(target canonPath) bool {
 	return false
 }
 
-// hasPointerHopBeforeLastSeg reports whether p dereferences any pointer (or
-// crosses a map/slice index) before its final segment.
+// hasPointerHopBeforeSeg reports whether p dereferences any pointer (or
+// crosses a map/slice index) before segment segIdx.
 func (p canonPath) hasPointerHopBeforeSeg(segIdx int) bool {
 	if p.root == nil || len(p.segs) == 0 || segIdx < 0 {
 		return false
@@ -509,11 +509,47 @@ func (p canonPath) hasPointerHopBeforeSeg(segIdx int) bool {
 	return false
 }
 
+// hasPointerHopBeforeLastSeg reports whether p dereferences any pointer (or
+// crosses a map/slice index) before its final segment.
 func (p canonPath) hasPointerHopBeforeLastSeg() bool {
 	if p.root == nil || len(p.segs) == 0 {
 		return false
 	}
 	return p.hasPointerHopBeforeSeg(len(p.segs) - 1)
+}
+
+// sameRootDisjointValuePaths reports whether two distinct paths sharing the
+// same root diverge at distinct value fields (or distinct constant indices on
+// the same container) with no pointer, map, or slice indirection from the
+// divergence point to either path's final segment (e.g. `t.A.P` vs `t.B.P` or
+// `p.A.P` vs `p.B.P` where A and B are value struct fields, while returning
+// false for `t.PA.P` vs `t.PB.P` when PA/PB are pointer fields).
+func sameRootDisjointValuePaths(a, b canonPath) bool {
+	if a.root == nil || a.root != b.root || len(a.segs) == 0 || len(b.segs) == 0 {
+		return false
+	}
+	k := 0
+	for k < len(a.segs) && k < len(b.segs) && a.segs[k].equal(b.segs[k]) {
+		k++
+	}
+	if k >= len(a.segs) || k >= len(b.segs) {
+		return false
+	}
+	sa, sb := a.segs[k], b.segs[k]
+	divergedDisjoint := (sa.kind == pathSegField && sb.kind == pathSegField && sa.field != sb.field) ||
+		(sa.kind == pathSegConstIdx && sb.kind == pathSegConstIdx && sa.indexKey != sb.indexKey)
+	if !divergedDisjoint {
+		return false
+	}
+	hasIndirFrom := func(p canonPath, start int) bool {
+		for i := start; i < len(p.segs)-1; i++ {
+			if (i > start && p.segs[i].kind != pathSegField) || isPtrOrMapType(p.segTypes[i]) || isSliceType(p.segTypes[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	return !hasIndirFrom(a, k) && !hasIndirFrom(b, k)
 }
 
 // hasPointerOrMapHop reports whether p crosses any pointer, map, or slice hop
@@ -692,20 +728,7 @@ func isNillableType(t types.Type) bool {
 // pointer helper from Section 3's fixed table (aws.String..Time, ptr.To).
 func isBuiltinNonNilConstructor(info *types.Info, call *ast.CallExpr) bool {
 	fn, _ := calleeFunc(info, call)
-	if fn == nil || fn.Pkg() == nil {
-		return false
-	}
-	pkg := stripVendor(fn.Pkg().Path())
-	switch pkg {
-	case "github.com/aws/aws-sdk-go-v2/aws", "github.com/aws/aws-sdk-go/aws":
-		switch fn.Name() {
-		case "String", "Int32", "Int64", "Bool", "Float32", "Float64", "Time":
-			return true
-		}
-	case "k8s.io/utils/ptr":
-		return fn.Name() == "To"
-	}
-	return false
+	return IsBuiltinNonNilConstructor(fn)
 }
 
 // isGuaranteedNonNilMapExpr reports whether expr is guaranteed to evaluate to
@@ -2073,5 +2096,53 @@ func remapNonStableSet(src bitSet, srcTable, dstTable *nonStableTable, skipVars 
 			}
 		}
 	})
+	return out
+}
+
+// nonStablePos records the actual source positions of prior non-stable nil
+// checks and proven non-nil writes for an interned non-stable expression ID.
+type nonStablePos struct {
+	checkPos token.Pos
+	writePos token.Pos
+}
+
+func remapNonStablePos(src map[pathID]nonStablePos, srcTable, dstTable *nonStableTable, skipVars map[types.Object]bool, internMissing bool) map[pathID]nonStablePos {
+	if len(src) == 0 || srcTable == nil || dstTable == nil {
+		return nil
+	}
+	var out map[pathID]nonStablePos
+	setPos := func(dstID pathID, p nonStablePos) {
+		p.checkPos = normalizePos(p.checkPos)
+		p.writePos = normalizePos(p.writePos)
+		if !p.checkPos.IsValid() && !p.writePos.IsValid() {
+			return
+		}
+		if out == nil {
+			out = make(map[pathID]nonStablePos, len(src))
+		}
+		cur := out[dstID]
+		cur.checkPos = minValidPos(cur.checkPos, p.checkPos)
+		cur.writePos = minValidPos(cur.writePos, p.writePos)
+		out[dstID] = cur
+	}
+	for id, p := range src {
+		if int(id) >= len(srcTable.entries) {
+			continue
+		}
+		e := srcTable.entries[id]
+		if e.usesAnyVar(skipVars) {
+			continue
+		}
+		if internMissing {
+			setPos(dstTable.internEntry(e), p)
+			continue
+		}
+		for _, dstID := range dstTable.byDisplay[e.display] {
+			if dstTable.entries[dstID].sameVars(e.vars) {
+				setPos(dstID, p)
+				break
+			}
+		}
+	}
 	return out
 }

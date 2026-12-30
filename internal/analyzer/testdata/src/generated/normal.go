@@ -5,5 +5,5 @@ type S struct {
 }
 
 func normalUnchecked(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }

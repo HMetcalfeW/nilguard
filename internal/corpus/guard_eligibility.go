@@ -560,7 +560,7 @@ func classifyPostGuardIneligibility(
 		if postRes.sawUnguardedSiblingUse {
 			return "non-dominating branch guard: sibling path reaches use unguarded"
 		}
-		if stmtListHasNonPanickingUseAliases(info, trailing, initialAliases) {
+		if stmtListHasNonPanickingUseAliasesWithNilSafe(info, trailing, initialAliases, ctx.pkgNilSafeMethods) {
 			return "only used in non-panicking operation"
 		}
 		return unsupportedNonInheritableClosureOnlyDeref
@@ -573,7 +573,13 @@ func classifyPostGuardIneligibility(
 	if !ctx.disableNoLint && isGuardSuppressedByNoLint(ctx, postRes.postUses) {
 		return "suppressed by nolint"
 	}
-	return postGuardIneligibleReason(info, trailing, initialAliases, postRes)
+	if reason := postGuardIneligibleReason(info, trailing, initialAliases, postRes); reason != "" {
+		if reason == unsupportedUnclassifiedUse && stmtListHasNonPanickingUseAliasesWithNilSafe(info, trailing, initialAliases, ctx.pkgNilSafeMethods) {
+			return "only used in non-panicking operation"
+		}
+		return reason
+	}
+	return ""
 }
 
 // firstMaskingOuterPrefix reports an unguarded outer pointer prefix masking
@@ -1137,11 +1143,11 @@ func isNonPanickingLenCapCall(info *types.Info, call *ast.CallExpr) bool {
 	return false
 }
 
-func stmtListHasNonPanickingUseAliases(info *types.Info, stmts []ast.Stmt, aliases []guardPath) bool {
+func stmtListHasNonPanickingUseAliasesWithNilSafe(info *types.Info, stmts []ast.Stmt, aliases []guardPath, nilSafeMethods map[*types.Func]bool) bool {
 	cur := slices.Clone(aliases)
 	for _, stmt := range stmts {
 		for _, p := range cur {
-			if stmtHasNonPanickingUse(info, stmt, p) {
+			if stmtHasNonPanickingUseWithNilSafe(info, stmt, p, nilSafeMethods) {
 				return true
 			}
 		}
@@ -1153,14 +1159,14 @@ func stmtListHasNonPanickingUseAliases(info *types.Info, stmts []ast.Stmt, alias
 		case *ast.DeclStmt:
 			cur = addDeclCopyAliases(info, s, cur)
 		case *ast.BlockStmt:
-			if stmtListHasNonPanickingUseAliases(info, s.List, cur) {
+			if stmtListHasNonPanickingUseAliasesWithNilSafe(info, s.List, cur, nilSafeMethods) {
 				return true
 			}
 		case *ast.IfStmt:
-			if s.Body != nil && stmtListHasNonPanickingUseAliases(info, s.Body.List, cur) {
+			if s.Body != nil && stmtListHasNonPanickingUseAliasesWithNilSafe(info, s.Body.List, cur, nilSafeMethods) {
 				return true
 			}
-			if s.Else != nil && stmtListHasNonPanickingUseAliases(info, []ast.Stmt{s.Else}, cur) {
+			if s.Else != nil && stmtListHasNonPanickingUseAliasesWithNilSafe(info, []ast.Stmt{s.Else}, cur, nilSafeMethods) {
 				return true
 			}
 		}
@@ -1168,7 +1174,7 @@ func stmtListHasNonPanickingUseAliases(info *types.Info, stmts []ast.Stmt, alias
 	return false
 }
 
-func stmtHasNonPanickingUse(info *types.Info, stmt ast.Stmt, target guardPath) bool {
+func stmtHasNonPanickingUseWithNilSafe(info *types.Info, stmt ast.Stmt, target guardPath, nilSafeMethods map[*types.Func]bool) bool {
 	if target.isMap {
 		return stmtHasNonPanickingMapUse(info, stmt, target)
 	}
@@ -1193,6 +1199,10 @@ func stmtHasNonPanickingUse(info *types.Info, stmt ast.Stmt, target guardPath) b
 			}
 		case *ast.SelectorExpr:
 			if !calledSels[x] && isPointerReceiverMethodValueOnPath(info, x, target) {
+				found = true
+				return false
+			}
+			if calledSels[x] && isNilSafeMethodCallOnPath(info, x, target, nilSafeMethods) {
 				found = true
 				return false
 			}

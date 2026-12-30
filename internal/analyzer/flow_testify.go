@@ -425,6 +425,7 @@ func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond fl
 					if proven {
 						branch.nonNil.clear(pid)
 						branch.policyTrusted.clear(pid)
+						branch.defaultOnlyTrusted.clear(pid)
 					} else {
 						branch.revokePolicyTrusted(pid)
 					}
@@ -436,6 +437,8 @@ func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond fl
 		revokeMap(preCond.errLinks, obj, false)
 		revokeMap(preCond.okLinks, obj, false)
 		revokeMap(preCond.falseOkLinks, obj, false)
+		revokeMap(preCond.defaultOkLinks, obj, false)
+		revokeMap(preCond.defaultFalseOkLinks, obj, false)
 		revokeMap(preCond.provenOkLinks, obj, true)
 		revokeMap(preCond.provenFalseOkLinks, obj, true)
 		if r, ok := preCond.errorsAsRestores[obj]; ok {
@@ -445,6 +448,7 @@ func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond fl
 				} else {
 					branch.nonNil.clear(r.target)
 					branch.policyTrusted.clear(r.target)
+					branch.defaultOnlyTrusted.clear(r.target)
 				}
 			} else if r.policyTrusted && !preCond.nonNil.has(r.target) {
 				branch.revokePolicyTrusted(r.target)
@@ -481,6 +485,7 @@ func (f *funcFlow) revokeTestifyPostArgRefinements(branch *flowState, preCond fl
 				if pid, ok := f.paths.lookupVar(obj); ok && !preCond.nonNil.has(pid) {
 					branch.nonNil.clear(pid)
 					branch.policyTrusted.clear(pid)
+					branch.defaultOnlyTrusted.clear(pid)
 				}
 			}
 			if mut[rhsObj] {

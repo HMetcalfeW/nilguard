@@ -99,7 +99,7 @@ func (l *boolGuardLink) branch(condTrue bool) boolBranchFacts {
 }
 
 func (l *boolGuardLink) swapped() *boolGuardLink {
-	if l.isEmpty() {
+	if l == nil || l.isEmpty() {
 		return nil
 	}
 	return &boolGuardLink{
@@ -3108,7 +3108,7 @@ func applyDirectCopyEqBindings(
 		g.origins[b.dstID] = b.srcID
 	}
 	for _, key := range order {
-		if g := groups[key]; len(g.members) >= 2 {
+		if g := groups[key]; g != nil && len(g.members) >= 2 {
 			linkGroup(g.members, g.origins)
 		}
 	}

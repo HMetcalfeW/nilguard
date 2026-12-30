@@ -41,7 +41,7 @@ func errorsAsStillTrustedInStrict(err error) {
 func mapLookupFlaggedInStrict(m map[string]*S, k string) {
 	p, ok := m[k]
 	if ok {
-		_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+		_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 	}
 }
 
@@ -49,7 +49,7 @@ func mapLookupFlaggedInStrict(m map[string]*S, k string) {
 func typeAssertFlaggedInStrict(x any) {
 	v, ok := x.(*S)
 	if ok {
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 }
 
@@ -57,7 +57,7 @@ func typeAssertFlaggedInStrict(x any) {
 func typeSwitchFlaggedInStrict(x any) {
 	switch v := x.(type) {
 	case *S:
-		_ = v.X // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = v.X // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 }
 
@@ -73,7 +73,7 @@ func typeSwitchGuardedInStrict(x any) {
 
 // Comma-ok short-circuit is NOT trusted in -strict mode.
 func mapLookupShortCircuitFlaggedInStrict(m map[string]*S, k string) {
-	if v, ok := m[k]; ok && v.Active { // want "pointer \"v\" is used in this function but never nil-checked"
+	if v, ok := m[k]; ok && v.Active { // want "unguarded use of (pointer|non-stable expression) \"v\""
 		return
 	}
 }
@@ -84,12 +84,12 @@ func mapLookupEdgeReassignFlaggedInStrict(m map[string]*S, k string) {
 	if !ok {
 		p = &S{}
 	}
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // Generic map comma-ok lookup is NOT trusted in -strict mode.
 func Get[M ~map[K]*V, K comparable, V any](m M, k K) {
 	if v, ok := m[k]; ok {
-		_ = *v // want "pointer \"v\" is used in this function but never nil-checked"
+		_ = *v // want "unguarded use of (pointer|non-stable expression) \"v\""
 	}
 }

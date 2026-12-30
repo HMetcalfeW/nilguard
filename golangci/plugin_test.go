@@ -244,18 +244,18 @@ func TestPluginAnalyzerBehavior(t *testing.T) {
 
 type S struct{ X int }
 
-func inlineNoLint(p *S) {
-	_ = p.X //nolint:nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+func InlineNoLint(p *S) {
+	_ = p.X //nolint:nilguard // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 
-func prevLineNoLint(p *S) {
+func PrevLineNoLint(p *S) {
 	//nolint:nilguard
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 
 //nolint:nilguard
-func funcNoLint(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+func FuncNoLint(p *S) {
+	_ = p.X // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 			},
@@ -271,8 +271,8 @@ func funcNoLint(p *S) {
 
 type S struct{ X int }
 
-func inlineNoLint(p *S) {
-	_ = p.X //nolint:nilguard // want "pointer \"p\" is used in this function but never nil-checked"
+func InlineNoLint(p *S) {
+	_ = p.X //nolint:nilguard // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 			},
@@ -288,13 +288,13 @@ func inlineNoLint(p *S) {
 
 type S struct{ X int }
 
-func prod(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+func Prod(p *S) {
+	_ = p.X // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 				"p/p_test.go": `package p
 
-func testHelper(p *S) {
+func Helper(p *S) {
 	_ = p.X
 }
 `,
@@ -313,8 +313,8 @@ package p
 
 type S struct{ X int }
 
-func fromGen(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+func FromGen(p *S) {
+	_ = p.X // want "unguarded use of pointer \"p\" \\(exported parameter\\): no nil check dominates this use; return an error or validate at the caller"
 }
 `,
 			},

@@ -635,11 +635,20 @@ func (s *litSummarizer) recordDirectMut(expr, rhs ast.Expr) {
 	if obj == nil {
 		return
 	}
-	if isPointerType(obj.Type()) && rhs != nil && isGuaranteedNonNilExpr(s.f.info, rhs) {
+	if !s.rootLocalDefs[obj] && isFlowTrackedMutObj(obj) {
+		s.f.recordClosureMutPos(s.f.mutVars.internVar(obj), expr.Pos())
+	}
+	if isPointerType(obj.Type()) && rhs != nil && s.f.isGuaranteedNonNilExpr(rhs) {
 		s.nonNilWritten[obj] = true
 		return
 	}
 	s.mutated[obj] = true
+	if rhs != nil && isNilExpr(s.f.info, rhs) {
+		if v, okV := obj.(*types.Var); okV && !s.rootLocalDefs[v] {
+			sentinel := bareVarPath(v).appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "*litnil"}, "[*litnil]", "[*litnil]", types.Typ[types.Invalid])
+			s.compoundMut.set(s.f.mutVars.internExactPath(sentinel))
+		}
+	}
 }
 
 func (s *litSummarizer) sanitizeOuterCompoundPath(p canonPath) (canonPath, bool) {
@@ -689,7 +698,7 @@ func rebuildMutPathCanon(p canonPath) string {
 	return b
 }
 
-func (s *litSummarizer) addCompoundMutPath(p canonPath, guaranteedNonNil, isLitNil, isErrorsAs bool) {
+func (s *litSummarizer) addCompoundMutPath(p canonPath, pos token.Pos, guaranteedNonNil, isLitNil, isErrorsAs bool) {
 	if p.root != nil && s.rootLocalDefs[p.root] {
 		if !isErrorsAs {
 			s.recordLocalCompoundMut(p, guaranteedNonNil)
@@ -701,6 +710,7 @@ func (s *litSummarizer) addCompoundMutPath(p canonPath, guaranteedNonNil, isLitN
 		return
 	}
 	id := s.f.mutVars.internExactPath(cp)
+	s.f.recordClosureMutPos(id, pos)
 	switch {
 	case isErrorsAs:
 		s.compoundErrorsAs.set(id)
@@ -708,16 +718,20 @@ func (s *litSummarizer) addCompoundMutPath(p canonPath, guaranteedNonNil, isLitN
 		s.compoundNonNilWrite.set(id)
 	default:
 		s.compoundMut.set(id)
-		if isLitNil && cp.isSliceOrArrayIndex() {
-			if parent, okP := cp.parentPath(); okP {
-				sentinel := parent.appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "*litnil"}, "[*litnil]", "[*litnil]", types.Typ[types.Invalid])
-				s.compoundMut.set(s.f.mutVars.internExactPath(sentinel))
+		if isLitNil {
+			pathSentinel := cp.appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "*litnil"}, "[*litnil]", "[*litnil]", types.Typ[types.Invalid])
+			s.compoundMut.set(s.f.mutVars.internExactPath(pathSentinel))
+			if cp.isSliceOrArrayIndex() {
+				if parent, okP := cp.parentPath(); okP {
+					sentinel := parent.appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "*litnil"}, "[*litnil]", "[*litnil]", types.Typ[types.Invalid])
+					s.compoundMut.set(s.f.mutVars.internExactPath(sentinel))
+				}
 			}
 		}
 	}
 }
 
-func (s *litSummarizer) addContainerWildcardMut(contP canonPath, isMap, guaranteedNonNil, isLitNil bool) {
+func (s *litSummarizer) addContainerWildcardMut(contP canonPath, pos token.Pos, isMap, guaranteedNonNil, isLitNil bool) {
 	if contP.root == nil || s.rootLocalDefs[contP.root] {
 		return
 	}
@@ -735,6 +749,7 @@ func (s *litSummarizer) addContainerWildcardMut(contP canonPath, isMap, guarante
 	}
 	wild := base.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: isMap}, "[*]", "[*]", elemT)
 	id := s.f.mutVars.internExactPath(wild)
+	s.f.recordClosureMutPos(id, pos)
 	if guaranteedNonNil {
 		s.compoundNonNilWrite.set(id)
 	} else {
@@ -746,7 +761,7 @@ func (s *litSummarizer) addContainerWildcardMut(contP canonPath, isMap, guarante
 	}
 }
 
-func (s *litSummarizer) addDerefPrefixMut(baseP canonPath) {
+func (s *litSummarizer) addDerefPrefixMut(baseP canonPath, pos token.Pos) {
 	if baseP.root == nil || s.rootLocalDefs[baseP.root] {
 		return
 	}
@@ -759,7 +774,9 @@ func (s *litSummarizer) addDerefPrefixMut(baseP canonPath) {
 		}
 	}
 	sentinel := bp.appendSeg(pathSeg{kind: pathSegConstIdx, indexKey: "*deref"}, "[*deref]", "[*deref]", types.Typ[types.Invalid])
-	s.compoundMut.set(s.f.mutVars.internExactPath(sentinel))
+	id := s.f.mutVars.internExactPath(sentinel)
+	s.f.recordClosureMutPos(id, pos)
+	s.compoundMut.set(id)
 }
 
 func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
@@ -775,7 +792,7 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 	if star, isStar := unwrapped.(*ast.StarExpr); isStar {
 		s.indirectStars = append(s.indirectStars, litIndirectStar{star: star, rhs: rhs})
 		if elemType := f.info.TypeOf(star); elemType != nil {
-			gNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
+			gNonNil := rhs != nil && f.isGuaranteedNonNilExpr(rhs)
 			if starID := baseIdentOf(star.X); starID != nil && starID.Name != "_" {
 				if starObj := f.info.ObjectOf(starID); starObj != nil && s.rootLocalDefs[starObj] {
 					s.localIndirectStars = append(s.localIndirectStars, litLocalIndirectStar{
@@ -790,22 +807,22 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 		}
 		if baseP, st := decomposePath(f.info, star.X); st == pathOK && !s.rootLocalDefs[baseP.root] {
 			if _, isArr := isArrayPtrType(baseP.typ); isArr {
-				s.addContainerWildcardMut(baseP, false, false, rhs != nil && isNilExpr(f.info, rhs))
+				s.addContainerWildcardMut(baseP, lhs.Pos(), false, false, rhs != nil && isNilExpr(f.info, rhs))
 			}
 			if stType, isStruct := derefType(baseP.typ).Underlying().(*types.Struct); isStruct {
 				for fi := range stType.NumFields() {
 					fld := stType.Field(fi)
 					fp := baseP.appendField(fld)
 					if fp.depth <= maxTrackedPathDepth {
-						s.addCompoundMutPath(fp, false, false, false)
+						s.addCompoundMutPath(fp, lhs.Pos(), false, false, false)
 					}
 				}
 			}
-			s.addDerefPrefixMut(baseP)
+			s.addDerefPrefixMut(baseP, lhs.Pos())
 		}
 		return
 	}
-	gNonNil := rhs != nil && isGuaranteedNonNilExpr(f.info, rhs)
+	gNonNil := rhs != nil && f.isGuaranteedNonNilExpr(rhs)
 	litNil := rhs != nil && isNilExpr(f.info, rhs)
 
 	// Peel trailing field selectors in case an earlier index expression is non-stable
@@ -818,7 +835,7 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 			break
 		}
 		if lp, st := decomposePath(f.info, unwrapped); st == pathOK {
-			s.addCompoundMutPath(lp, gNonNil, litNil, false)
+			s.addCompoundMutPath(lp, lhs.Pos(), gNonNil, litNil, false)
 			return
 		}
 		selection := f.info.Selections[sel]
@@ -851,7 +868,7 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 					ep = ep.appendField(trailingFields[fi])
 				}
 				if ep.depth <= maxTrackedPathDepth {
-					s.addCompoundMutPath(ep, gNonNil && len(trailingFields) == 0 || (gNonNil && len(trailingFields) > 0), false, false)
+					s.addCompoundMutPath(ep, lhs.Pos(), gNonNil, litNil, false)
 				}
 			} else if stM == pathOK && s.rootLocalDefs[mp.root] {
 				if len(trailingFields) > 0 {
@@ -906,7 +923,7 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 				ep = ep.appendField(trailingFields[fi])
 			}
 			if ep.depth <= maxTrackedPathDepth {
-				s.addCompoundMutPath(ep, gNonNil, litNil && len(trailingFields) == 0, false)
+				s.addCompoundMutPath(ep, lhs.Pos(), gNonNil, litNil && len(trailingFields) == 0, false)
 			}
 		} else if okC && s.rootLocalDefs[cp.root] {
 			if _, isArr := isArrayType(cp.typ); !isArr || cp.hasPointerOrMapHop() {
@@ -956,7 +973,7 @@ func (s *litSummarizer) recordMutTarget(lhs, rhs ast.Expr) {
 	}
 
 	if lp, st := decomposePath(f.info, unwrapped); st == pathOK {
-		s.addCompoundMutPath(lp, gNonNil, litNil, false)
+		s.addCompoundMutPath(lp, lhs.Pos(), gNonNil, litNil, false)
 	}
 }
 
@@ -1074,7 +1091,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 						})
 					}
 				} else {
-					s.addContainerWildcardMut(cp, false, false, false)
+					s.addContainerWildcardMut(cp, x.Pos(), false, false, false)
 				}
 			} else if _, contType, _, okD := extractDerefContainerBase(f.info, x.Args[0]); okD {
 				s.addIndirectElemMut(contType, false, false, false)
@@ -1096,7 +1113,9 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 							cleanMP, _ = s.sanitizeOuterCompoundPath(cleanMP)
 						}
 						delP := cleanMP.appendSeg(pathSeg{kind: pathSegConstIdx, isMapIndex: true, indexKey: "*del:"}, "[*del:]", "[*del:]", types.Typ[types.Invalid])
-						s.compoundMut.set(f.mutVars.internExactPath(delP))
+						delID := f.mutVars.internExactPath(delP)
+						f.recordClosureMutPos(delID, x.Pos())
+						s.compoundMut.set(delID)
 					}
 				} else if _, contType, _, okD := extractDerefContainerBase(f.info, x.Args[0]); okD {
 					s.addIndirectElemMut(contType, true, true, false)
@@ -1111,7 +1130,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 						})
 					}
 				} else {
-					s.addContainerWildcardMut(cp, false, false, true)
+					s.addContainerWildcardMut(cp, x.Pos(), false, false, true)
 				}
 			} else if _, contType, _, okD := extractDerefContainerBase(f.info, x.Args[0]); okD {
 				s.addIndirectElemMut(contType, false, false, false)
@@ -1139,7 +1158,9 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 					if okMP {
 						tag := "*del:" + constKey
 						delP := cleanMP.appendSeg(pathSeg{kind: pathSegConstIdx, isMapIndex: true, indexKey: tag}, "["+tag+"]", "["+tag+"]", types.Typ[types.Invalid])
-						s.compoundMut.set(f.mutVars.internExactPath(delP))
+						delID := f.mutVars.internExactPath(delP)
+						f.recordClosureMutPos(delID, x.Pos())
+						s.compoundMut.set(delID)
 					}
 				}
 			} else if _, contType, _, okD := extractDerefContainerBase(f.info, x.Args[0]); okD {
@@ -1149,7 +1170,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 			allNonNil := true
 			anyNil := false
 			for _, arg := range x.Args[1:] {
-				if !isGuaranteedNonNilExpr(f.info, arg) {
+				if !f.isGuaranteedNonNilExpr(arg) {
 					allNonNil = false
 				}
 				if isNilExpr(f.info, arg) {
@@ -1167,7 +1188,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 						})
 					}
 				} else {
-					s.addContainerWildcardMut(cp, false, allNonNil, anyNil)
+					s.addContainerWildcardMut(cp, x.Pos(), false, allNonNil, anyNil)
 				}
 			} else if _, contType, _, okD := extractDerefContainerBase(f.info, x.Args[0]); okD {
 				s.addIndirectElemMut(contType, false, false, allNonNil)
@@ -1181,19 +1202,19 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 			if finalP, finalT, okR := resolveMethodFinalReceiver(f.info, sel); okR && !s.rootLocalDefs[finalP.root] {
 				if !isPointerType(finalT) && selectionHasPtrRecv(selection) {
 					if !finalP.isBare() {
-						s.addCompoundMutPath(finalP, false, false, false)
+						s.addCompoundMutPath(finalP, x.Pos(), false, false, false)
 					}
 					if isContainerType(finalT) {
-						s.addContainerWildcardMut(finalP, isMapType(finalT), false, false)
+						s.addContainerWildcardMut(finalP, x.Pos(), isMapType(finalT), false, false)
 					}
 				} else if isPointerType(finalT) {
-					s.addDerefPrefixMut(finalP)
+					s.addDerefPrefixMut(finalP, x.Pos())
 				} else if isMapType(finalT) {
-					s.addContainerWildcardMut(finalP, true, false, false)
+					s.addContainerWildcardMut(finalP, x.Pos(), true, false, false)
 				} else if sliceBase, _, okS := unwrapSharedSliceTarget(f.info, sel.X); okS && finalP.equal(sliceBase) {
-					s.addContainerWildcardMut(sliceBase, false, false, false)
+					s.addContainerWildcardMut(sliceBase, x.Pos(), false, false, false)
 				} else if isSliceType(finalT) {
-					s.addContainerWildcardMut(finalP, false, false, false)
+					s.addContainerWildcardMut(finalP, x.Pos(), false, false, false)
 				}
 			}
 		}
@@ -1201,7 +1222,7 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 	if isErrorsAsCall(f.info, x) && len(x.Args) >= 2 {
 		if u, isU := unwrapParen(x.Args[1]).(*ast.UnaryExpr); isU && u.Op == token.AND {
 			if tp, st := decomposePath(f.info, u.X); st == pathOK && !tp.isBare() {
-				s.addCompoundMutPath(tp, false, false, true)
+				s.addCompoundMutPath(tp, x.Pos(), false, false, true)
 			}
 		}
 	}
@@ -1210,29 +1231,32 @@ func (s *litSummarizer) scanCallExpr(x *ast.CallExpr) {
 		if u, isAddr := a.(*ast.UnaryExpr); isAddr && u.Op == token.AND && !f.errorsAsAddrExprs[u] {
 			if tp, st := decomposePath(f.info, u.X); st == pathOK {
 				if !tp.isBare() {
-					s.addCompoundMutPath(tp, false, false, false)
+					s.addCompoundMutPath(tp, x.Pos(), false, false, false)
 				}
 				if isContainerType(tp.typ) {
-					s.addContainerWildcardMut(tp, tp.isMap, false, false)
+					s.addContainerWildcardMut(tp, x.Pos(), tp.isMap, false, false)
 				}
 			}
 			continue
 		}
 		if sliceBase, _, okS := unwrapSharedSliceTarget(f.info, a); okS {
-			s.addContainerWildcardMut(sliceBase, false, false, false)
+			s.addContainerWildcardMut(sliceBase, x.Pos(), false, false, false)
 			continue
 		}
 		if argP, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, a)); st == pathOK && !s.rootLocalDefs[argP.root] {
 			if argP.isMap {
-				s.addContainerWildcardMut(argP, true, false, false)
+				s.addContainerWildcardMut(argP, x.Pos(), true, false, false)
 			} else if argP.isPtr {
-				s.addDerefPrefixMut(argP)
+				s.addDerefPrefixMut(argP, x.Pos())
 			}
 		}
 	}
 	f.visitCallAddrInputs(x, callAddrInputVisitor{
 		onImplicitPtrRecv: func(obj types.Object) bool {
 			s.mutated[obj] = true
+			if !s.rootLocalDefs[obj] && isFlowTrackedMutObj(obj) {
+				f.recordClosureMutPos(f.mutVars.internVar(obj), x.Pos())
+			}
 			return true
 		},
 		onErrorsAsTarget: func(targetID *ast.Ident) bool {
@@ -1504,7 +1528,7 @@ func (s *litSummarizer) resolveIndirectStarWrites(sum *litSummary) []localStarWr
 		if elemType == nil {
 			continue
 		}
-		guaranteedNonNil := is.rhs != nil && isGuaranteedNonNilExpr(f.info, is.rhs)
+		guaranteedNonNil := is.rhs != nil && f.isGuaranteedNonNilExpr(is.rhs)
 		var starWT writeTaint
 		starLocalRefs := make(map[types.Object]bool)
 		s.walkExpr(is.star.X, &starWT, starLocalRefs, nil, nil)
@@ -2384,8 +2408,10 @@ func (s *litSummarizer) walkCallExpr(
 			}
 			s.walkExpr(funExpr, &funWT, funLocalRefs, outLocalRetRefs, nil)
 			unionWriteTaintReturn(out, funWT)
-			for lv := range funLocalRefs {
-				outLocalRetRefs[lv] = true
+			if outLocalRetRefs != nil {
+				for lv := range funLocalRefs {
+					outLocalRetRefs[lv] = true
+				}
 			}
 		},
 		func(valExpr ast.Expr) {

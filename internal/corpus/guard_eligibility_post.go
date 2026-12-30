@@ -1028,7 +1028,7 @@ func (c *postUseCollector) collectControlFlowStmt(stmt ast.Stmt, dominates bool,
 		if condStopped {
 			return c.shouldStopCollecting(dominates, state)
 		}
-		if alwaysEnters && (c.curScope == nil || !c.curScope.hasGoto) {
+		if alwaysEnters && breakCol != nil && (c.curScope == nil || !c.curScope.hasGoto) {
 			if len(breakCol.states) == 0 {
 				for i := range state.aliases {
 					state.aliases[i].stopped = true
@@ -2640,7 +2640,7 @@ func (c *postUseCollector) collectExprWithCalled(
 				return false
 			}
 		case *ast.SelectorExpr:
-			events := selectorDerefs(info, x, calledSels[x])
+			events := selectorDerefsWithNilSafe(info, x, calledSels[x], c.ctx.pkgNilSafeMethods)
 			matchedAny := false
 			for i := range state.aliases {
 				a := &state.aliases[i]

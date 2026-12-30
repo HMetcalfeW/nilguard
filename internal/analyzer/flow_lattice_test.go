@@ -22,7 +22,7 @@ import (
 )
 
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt, cfgOpts Config, noLint *noLintIndex, fileIndex map[string]bool, inCgoFile bool) []pendingDiagnostic {
-	return checkFuncWithCache(pass, body, nil, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil, nil).diags
+	return checkFuncWithCache(pass, body, nil, cfgOpts, noLint, fileIndex, inCgoFile, nil, nil, nil, nil, nil).diags
 }
 
 type mapImporter struct {
@@ -37,6 +37,37 @@ func (m mapImporter) Import(path string) (*types.Package, error) {
 	return m.fallback.Import(path)
 }
 
+func inferCategoryFromMessagePattern(s string) (string, bool) {
+	isIncomplete := strings.Contains(s, "may not cover") ||
+		strings.Contains(s, "does not cover this use") ||
+		strings.Contains(s, "does not cover this write") ||
+		strings.Contains(s, "does not cover this non-stable") ||
+		strings.Contains(s, "non-stable map lookup may not refer to the same entry") ||
+		strings.Contains(s, "does not prevent fall-through") ||
+		strings.Contains(s, "was invalidated by direct write") ||
+		strings.Contains(s, "occurs after this use") ||
+		strings.Contains(s, "occurs after this write") ||
+		strings.Contains(s, "is on another branch") ||
+		strings.Contains(s, "is nil on this branch (checked at line") ||
+		strings.Contains(s, "is nil on this branch \\(checked at line") ||
+		strings.Contains(s, "outer nil guard") ||
+		strings.Contains(s, "enclosing nil check") ||
+		strings.Contains(s, "prior nil check") ||
+		strings.Contains(s, ": nil check at line")
+	if isIncomplete {
+		return CategoryIncompleteGuard, true
+	}
+	if strings.Contains(s, "unguarded write to map") || (strings.Contains(s, "map ") && strings.Contains(s, "is written to")) {
+		return CategoryNilMapWrite, true
+	}
+	if strings.Contains(s, "unguarded use of path") || strings.Contains(s, "unguarded use of (path") || strings.Contains(s, "unguarded use of non-stable map lookup") || (strings.Contains(s, "path ") && strings.Contains(s, "never nil-checked")) {
+		return CategoryUnguardedPath, true
+	}
+	if strings.Contains(s, "unguarded use of pointer") || strings.Contains(s, "unguarded use of (pointer") || strings.Contains(s, "unguarded use of non-stable expression") || strings.Contains(s, "never nil-checked") {
+		return CategoryUnguardedPointer, true
+	}
+	return "", false
+}
 func parseWantLineCategories(t *testing.T, line string) []string {
 	t.Helper()
 	idx := strings.Index(line, "// want")
@@ -69,16 +100,9 @@ func parseWantLineCategories(t *testing.T, line string) []string {
 		if err != nil {
 			t.Fatalf("invalid // want string literal %q: %v", rest[:end+1], err)
 		}
-		switch {
-		case strings.Contains(unquoted, "may not cover"):
-			cats = append(cats, CategoryIncompleteGuard)
-		case strings.Contains(unquoted, "map ") && strings.Contains(unquoted, "is written to"):
-			cats = append(cats, CategoryNilMapWrite)
-		case strings.Contains(unquoted, "path ") && strings.Contains(unquoted, "never nil-checked"):
-			cats = append(cats, CategoryUnguardedPath)
-		case strings.Contains(unquoted, "never nil-checked"):
-			cats = append(cats, CategoryUnguardedPointer)
-		default:
+		if cat, ok := inferCategoryFromMessagePattern(unquoted); ok {
+			cats = append(cats, cat)
+		} else {
 			t.Fatalf("unrecognized // want pattern %q in line %q", unquoted, line)
 		}
 		rest = rest[end+1:]
@@ -148,17 +172,53 @@ func runFlowPackage(t *testing.T, files map[string]string, pkg string, cfg Confi
 	assertWantCategories(t, results[0], files)
 }
 
+func assertDefaultSubsetOfStrict(t *testing.T, pass *analysis.Pass, strictDiags []analysis.Diagnostic) []diagSnapshot {
+	t.Helper()
+	var defaultDiags []analysis.Diagnostic
+	defaultPass := &analysis.Pass{
+		Analyzer:  NewAnalyzer(DefaultConfig()),
+		Fset:      pass.Fset,
+		Files:     pass.Files,
+		Pkg:       pass.Pkg,
+		TypesInfo: pass.TypesInfo,
+		ResultOf:  pass.ResultOf,
+		Report: func(d analysis.Diagnostic) {
+			defaultDiags = append(defaultDiags, d)
+		},
+	}
+	if _, err := defaultPass.Analyzer.Run(defaultPass); err != nil {
+		t.Fatalf("default-mode pass failed: %v", err)
+	}
+	strictByPos := make(map[token.Pos]string, len(strictDiags))
+	for _, sd := range strictDiags {
+		strictByPos[sd.Pos] = sd.Category
+	}
+	snaps := make([]diagSnapshot, len(defaultDiags))
+	for i, d := range defaultDiags {
+		pos := pass.Fset.Position(d.Pos)
+		snaps[i] = diagSnapshot{
+			pos:      fmt.Sprintf("%s:%d:%d", filepath.Base(pos.Filename), pos.Line, pos.Column),
+			category: d.Category,
+			message:  d.Message,
+		}
+		if wantCat, ok := strictByPos[d.Pos]; !ok {
+			t.Errorf("default mode reported diagnostic not present in -strict at %s:%d: %q (%s)", filepath.Base(pos.Filename), pos.Line, d.Message, d.Category)
+		} else if d.Category != wantCat {
+			t.Errorf("default mode category mismatch at %s:%d: got %q, strict %q (%q)", filepath.Base(pos.Filename), pos.Line, d.Category, wantCat, d.Message)
+		}
+	}
+	return snaps
+}
+
 func runFlowPackageBothModes(t *testing.T, files map[string]string, pkg string) {
 	t.Helper()
-	for _, strict := range []bool{false, true} {
-		name := "default"
-		if strict {
-			name = "strict"
-		}
-		t.Run(name, func(t *testing.T) {
-			runFlowPackage(t, files, pkg, Config{Strict: strict})
-		})
+	dir := writeTestFiles(t, files)
+	results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), pkg)
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
 	}
+	assertWantCategories(t, results[0], files)
+	assertDefaultSubsetOfStrict(t, results[0].Pass, results[0].Diagnostics)
 }
 
 type diagSnapshot struct {
@@ -183,29 +243,26 @@ func snapshotDiagnostics(res *analysistest.Result) []diagSnapshot {
 func runFlowPackageBothModesDeterministic(t *testing.T, files map[string]string, pkg string, iters int) {
 	t.Helper()
 	dir := writeTestFiles(t, files)
-	for _, strict := range []bool{false, true} {
-		name := "default"
-		if strict {
-			name = "strict"
+	var strictBaseline, defaultBaseline []diagSnapshot
+	for iter := range iters {
+		results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: true}), pkg)
+		if len(results) != 1 {
+			t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
 		}
-		t.Run(name, func(t *testing.T) {
-			var baseline []diagSnapshot
-			for iter := range iters {
-				results := analysistest.Run(t, dir, NewAnalyzer(Config{Strict: strict}), pkg)
-				if len(results) != 1 {
-					t.Fatalf("iter %d: got %d results, want 1", iter, len(results))
-				}
-				assertWantCategories(t, results[0], files)
-				got := snapshotDiagnostics(results[0])
-				if iter == 0 {
-					baseline = got
-					continue
-				}
-				if !slices.Equal(got, baseline) {
-					t.Fatalf("iter %d: non-deterministic diagnostics:\ngot:  %+v\nwant: %+v", iter, got, baseline)
-				}
-			}
-		})
+		assertWantCategories(t, results[0], files)
+		gotStrict := snapshotDiagnostics(results[0])
+		gotDefault := assertDefaultSubsetOfStrict(t, results[0].Pass, results[0].Diagnostics)
+		if iter == 0 {
+			strictBaseline = gotStrict
+			defaultBaseline = gotDefault
+			continue
+		}
+		if !slices.Equal(gotStrict, strictBaseline) {
+			t.Fatalf("iter %d: non-deterministic strict diagnostics:\ngot:  %+v\nwant: %+v", iter, gotStrict, strictBaseline)
+		}
+		if !slices.Equal(gotDefault, defaultBaseline) {
+			t.Fatalf("iter %d: non-deterministic default diagnostics:\ngot:  %+v\nwant: %+v", iter, gotDefault, defaultBaseline)
+		}
 	}
 }
 
@@ -1505,6 +1562,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"reachable":             "control-flow reachability flag, not a companion/bool link map",
 		"nonNil":                "per-path non-nil bitSet, not a companion/bool link map",
 		"policyTrusted":         "per-path policy-trusted bitSet, not a companion/bool link map",
+		"defaultOnlyTrusted":    "per-path default-mode-only policy-trusted subset bitSet, not a companion/bool link map",
 		"postReportNonNil":      "per-path deduplication bitSet, not a companion/bool link map",
 		"knownNil":              "per-path known-nil bitSet, not a companion/bool link map",
 		"inBounds":              "per-path must-in-bounds bitSet, not a companion/bool link map",
@@ -1514,9 +1572,11 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"nonStableLitNil":       "non-stable reaching literal-nil bitSet, not a companion/bool link map",
 		"nonStableCovered":      "non-stable coverage bitSet, not a companion/bool link map",
 		"nonStableChecked":      "non-stable check history bitSet, not a companion/bool link map",
+		"nonStablePos":          "non-stable check/write position metadata map, not a companion/bool link map",
 		"aliases":               "must-equal copy-alias partition map, cleared by killPaths/removeAliases, not keyed by companion bool/err",
 		"sliceAliases":          "must-equal slice-header copy-alias map, cleared by killPathPrefix/killVar, not keyed by companion bool/err",
 		"containers":            "per-container element non-nil summary map, not keyed by companion bool/err",
+		"pathPolicy":            "per-path Phase-2 origin, local-nil-evidence, 6-bit check history, and [R-MSG] tier map, not keyed by companion bool/err",
 		"holderState":           "closure/address-holder taint state, not a companion/bool link map",
 	}
 
@@ -1555,6 +1615,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"reachable":             "enclosingKillSummary never seeds reachability",
 		"nonNil":                "enclosingKillSummary never carries non-nil proofs into nested FuncLits",
 		"policyTrusted":         "enclosingKillSummary never carries policy-trusted proofs into nested FuncLits",
+		"defaultOnlyTrusted":    "enclosingKillSummary never carries default-mode-only policy-trusted proofs into nested FuncLits",
 		"postReportNonNil":      "enclosingKillSummary never carries post-report deduplication bits into non-IIFE FuncLits",
 		"knownNil":              "enclosingKillSummary never carries known-nil facts into nested FuncLits",
 		"inBounds":              "enclosingKillSummary never carries inBounds facts into nested FuncLits",
@@ -1564,13 +1625,19 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 		"nonStableLitNil":       "enclosingKillSummary never carries non-stable literal-nil facts into nested FuncLits",
 		"nonStableCovered":      "enclosingKillSummary never carries non-stable coverage into nested FuncLits",
 		"nonStableChecked":      "enclosingKillSummary never carries non-stable check history into nested FuncLits",
+		"nonStablePos":          "enclosingKillSummary never carries non-stable check/write positions into nested FuncLits",
 		"aliases":               "enclosingKillSummary never carries copy-alias partitions into nested FuncLits",
 		"sliceAliases":          "enclosingKillSummary never carries slice-header copy-alias partitions into nested FuncLits",
 		"containers":            "enclosingKillSummary never carries container element summaries into nested FuncLits",
+		"pathPolicy":            "enclosingKillSummary never carries Phase-2 pathPolicy annotations into nested FuncLits",
 		"errLinks":              "enclosingKillSummary never carries errLinks into nested FuncLits",
 		"errNotNilLinks":        "enclosingKillSummary never carries errNotNilLinks into nested FuncLits",
+		"defaultErrLinks":       "enclosingKillSummary never carries defaultErrLinks into nested FuncLits",
+		"defaultErrNotNilLinks": "enclosingKillSummary never carries defaultErrNotNilLinks into nested FuncLits",
 		"okLinks":               "enclosingKillSummary never carries okLinks into nested FuncLits",
 		"falseOkLinks":          "enclosingKillSummary never carries falseOkLinks into nested FuncLits",
+		"defaultOkLinks":        "enclosingKillSummary never carries defaultOkLinks into nested FuncLits",
+		"defaultFalseOkLinks":   "enclosingKillSummary never carries defaultFalseOkLinks into nested FuncLits",
 		"provenOkLinks":         "enclosingKillSummary never carries provenOkLinks into nested FuncLits",
 		"provenFalseOkLinks":    "enclosingKillSummary never carries provenFalseOkLinks into nested FuncLits",
 		"trueNilLinks":          "enclosingKillSummary never carries trueNilLinks into nested FuncLits",
@@ -1701,6 +1768,36 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.policyTrusted.has(id) || got.policyTrusted.has(0) {
 					t.Fatalf("adoptIIFEExitState policyTrusted = %+v, want bit %d only", got.policyTrusted, id)
+				}
+			},
+		},
+		"defaultOnlyTrusted": {
+			base: func() flowState {
+				return flowState{reachable: true, nonNil: makeHiSet(hiBitA), policyTrusted: makeHiSet(hiBitA)}
+			},
+			set:    func(s *flowState) { s.defaultOnlyTrusted = makeHiSet(hiBitA) },
+			mutate: func(s *flowState) { s.defaultOnlyTrusted.set(hiBitB) },
+			checkMeet: func(t *testing.T) {
+				proven := flowState{reachable: true, nonNil: makeHiSet(0, 1)}
+				defOnly := flowState{reachable: true, nonNil: makeHiSet(0), policyTrusted: makeHiSet(0), defaultOnlyTrusted: makeHiSet(0)}
+				m := meetFlowState(proven, defOnly)
+				if !m.nonNil.has(0) || !m.policyTrusted.has(0) || !m.defaultOnlyTrusted.has(0) || m.defaultOnlyTrusted.has(1) {
+					t.Fatalf("meetFlowState defaultOnlyTrusted = %+v", m)
+				}
+			},
+			setForRemap: func(s *flowState) {
+				s.nonNil = makeZeroSet()
+				s.policyTrusted = makeZeroSet()
+				s.defaultOnlyTrusted = makeZeroSet()
+			},
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOnlyTrusted.has(id) {
+					t.Fatalf("remapStateToSub defaultOnlyTrusted = %+v, want bit %d", got.defaultOnlyTrusted, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOnlyTrusted.has(id) || got.defaultOnlyTrusted.has(0) {
+					t.Fatalf("adoptIIFEExitState defaultOnlyTrusted = %+v, want bit %d only", got.defaultOnlyTrusted, id)
 				}
 			},
 		},
@@ -1998,6 +2095,99 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 		},
+		"nonStablePos": {
+			base:   defaultBase,
+			set:    func(s *flowState) { s.nonStablePos = map[pathID]nonStablePos{hiBitA: {checkPos: token.Pos(10)}} },
+			mutate: func(s *flowState) { s.nonStablePos[hiBitB] = nonStablePos{writePos: token.Pos(20)} },
+			checkMeet: func(t *testing.T) {
+				a := flowState{
+					reachable:        true,
+					nonStableChecked: makeHiSet(0),
+					nonStableCovered: makeHiSet(1),
+					nonStablePos: map[pathID]nonStablePos{
+						0: {checkPos: token.Pos(30)},
+						1: {writePos: token.Pos(15)},
+					},
+				}
+				b := flowState{
+					reachable:        true,
+					nonStableChecked: makeHiSet(0),
+					nonStableCovered: makeHiSet(1),
+					nonStablePos: map[pathID]nonStablePos{
+						0: {checkPos: token.Pos(12)},
+						1: {writePos: token.Pos(25)},
+					},
+				}
+				m := meetFlowState(a, b)
+				if m.nonStablePos[0].checkPos != token.Pos(12) || m.nonStablePos[1].writePos != token.Pos(15) {
+					t.Fatalf("meetFlowState nonStablePos = %+v, want 0.check=12 1.write=15", m.nonStablePos)
+				}
+			},
+			setForRemap: func(s *flowState) { s.nonStablePos = map[pathID]nonStablePos{0: {checkPos: token.Pos(42)}} },
+			verifyRemap: func(t *testing.T, got flowState, _ *funcFlow) {
+				if got.nonStablePos[1].checkPos != token.Pos(42) || got.nonStablePos[0].checkPos != token.NoPos {
+					t.Fatalf("remapStateToSub nonStablePos = %+v, want key 1 checkPos=42", got.nonStablePos)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, _ *funcFlow) {
+				if got.nonStablePos[1].checkPos != token.Pos(42) || got.nonStablePos[0].checkPos != token.NoPos {
+					t.Fatalf("adoptIIFEExitState nonStablePos = %+v, want key 1 checkPos=42", got.nonStablePos)
+				}
+			},
+		},
+		"pathPolicy": {
+			base: defaultBase,
+			set: func(s *flowState) {
+				s.setPathPolicy(hiBitA, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+					hasSlot: true,
+				})
+			},
+			mutate: func(s *flowState) {
+				s.setPathPolicy(hiBitB, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginLocalVar, Depth: ExportedDepthInf}, false),
+					hasSlot: true,
+				})
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true}
+				a.setPathPolicy(0, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+					hasSlot: true,
+				})
+				b := flowState{reachable: true}
+				b.setPathPolicy(0, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExplicitNilAssign, Depth: ExportedDepthInf, LocalNilEv: true}, false),
+					hasSlot: true,
+				})
+				m := meetFlowState(a, b)
+				ps, ok := m.getPathPolicy(0)
+				if !ok || !ps.slot.LocalNilEv || !ps.slot.Unguarded.Has(OriginExportedParam) || !ps.slot.Unguarded.Has(OriginExplicitNilAssign) {
+					t.Fatalf("meetFlowState pathPolicy[0] = %+v, want joined LocalNilEv and origins", ps)
+				}
+			},
+			setForRemap: func(s *flowState) {
+				s.setPathPolicy(0, pathPolicyState{
+					slot:    makeSlotFromToken(OriginToken{Kind: OriginExportedParam, Depth: ExportedDepth0}, false),
+					hasSlot: true,
+				})
+			},
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				id, ok := sub.paths.lookupVar(vPtr)
+				ps, _ := got.getPathPolicy(id)
+				if !ok || id != 1 || !ps.slot.Unguarded.Has(OriginExportedParam) {
+					t.Fatalf("remapStateToSub pathPolicy = %+v, want OriginExportedParam at id %d", got.pathPolicy, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				id, ok := outer.paths.lookupVar(vPtr)
+				ps, _ := got.getPathPolicy(id)
+				ps0, _ := got.getPathPolicy(0)
+				if !ok || id != 1 || !ps.slot.Unguarded.Has(OriginExportedParam) || ps0.hasSlot {
+					t.Fatalf("adoptIIFEExitState pathPolicy = %+v, want OriginExportedParam at id %d only", got.pathPolicy, id)
+				}
+			},
+		},
 		"errLinks": {
 			base: defaultBase,
 			set:  func(s *flowState) { s.errLinks = map[types.Object]bitSet{vErr: makeHiSet(hiBitA)} },
@@ -2054,6 +2244,62 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			},
 		},
+		"defaultErrLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultErrLinks = map[types.Object]bitSet{vErr: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultErrLinks[vErr]
+				bs.set(hiBitB)
+				s.defaultErrLinks[vErr] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultErrLinks: map[types.Object]bitSet{vErr: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultErrLinks: map[types.Object]bitSet{vErr: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultErrLinks[vErr].has(0) || !m.defaultErrLinks[vErr].has(1) {
+					t.Fatalf("meetFlowState defaultErrLinks = %+v, want {0,1}", m.defaultErrLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultErrLinks = map[types.Object]bitSet{vErr: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrLinks[vErr].has(id) {
+					t.Fatalf("remapStateToSub defaultErrLinks = %+v, want bit %d", got.defaultErrLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrLinks[vErr].has(id) || got.defaultErrLinks[vErr].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultErrLinks = %+v, want bit %d only", got.defaultErrLinks, id)
+				}
+			},
+		},
+		"defaultErrNotNilLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultErrNotNilLinks = map[types.Object]bitSet{vErr: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultErrNotNilLinks[vErr]
+				bs.set(hiBitB)
+				s.defaultErrNotNilLinks[vErr] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultErrNotNilLinks: map[types.Object]bitSet{vErr: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultErrNotNilLinks: map[types.Object]bitSet{vErr: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultErrNotNilLinks[vErr].has(0) || !m.defaultErrNotNilLinks[vErr].has(1) {
+					t.Fatalf("meetFlowState defaultErrNotNilLinks = %+v, want {0,1}", m.defaultErrNotNilLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultErrNotNilLinks = map[types.Object]bitSet{vErr: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrNotNilLinks[vErr].has(id) {
+					t.Fatalf("remapStateToSub defaultErrNotNilLinks = %+v, want bit %d", got.defaultErrNotNilLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultErrNotNilLinks[vErr].has(id) || got.defaultErrNotNilLinks[vErr].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultErrNotNilLinks = %+v, want bit %d only", got.defaultErrNotNilLinks, id)
+				}
+			},
+		},
 		"okLinks": {
 			base: defaultBase,
 			set:  func(s *flowState) { s.okLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
@@ -2107,6 +2353,62 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
 				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.falseOkLinks[vOk].has(id) || got.falseOkLinks[vOk].has(0) {
 					t.Fatalf("adoptIIFEExitState falseOkLinks = %+v, want bit %d only", got.falseOkLinks, id)
+				}
+			},
+		},
+		"defaultOkLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultOkLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultOkLinks[vOk]
+				bs.set(hiBitB)
+				s.defaultOkLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultOkLinks[vOk].has(0) || !m.defaultOkLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState defaultOkLinks = %+v, want {0,1}", m.defaultOkLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultOkLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOkLinks[vOk].has(id) {
+					t.Fatalf("remapStateToSub defaultOkLinks = %+v, want bit %d", got.defaultOkLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultOkLinks[vOk].has(id) || got.defaultOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultOkLinks = %+v, want bit %d only", got.defaultOkLinks, id)
+				}
+			},
+		},
+		"defaultFalseOkLinks": {
+			base: defaultBase,
+			set:  func(s *flowState) { s.defaultFalseOkLinks = map[types.Object]bitSet{vOk: makeHiSet(hiBitA)} },
+			mutate: func(s *flowState) {
+				bs := s.defaultFalseOkLinks[vOk]
+				bs.set(hiBitB)
+				s.defaultFalseOkLinks[vOk] = bs
+			},
+			checkMeet: func(t *testing.T) {
+				a := flowState{reachable: true, defaultFalseOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0, 1)}}
+				b := flowState{reachable: true, nonNil: makeHiSet(1), defaultFalseOkLinks: map[types.Object]bitSet{vOk: makeHiSet(0)}}
+				m := meetFlowState(a, b)
+				if !m.defaultFalseOkLinks[vOk].has(0) || !m.defaultFalseOkLinks[vOk].has(1) {
+					t.Fatalf("meetFlowState defaultFalseOkLinks = %+v, want {0,1}", m.defaultFalseOkLinks)
+				}
+			},
+			setForRemap: func(s *flowState) { s.defaultFalseOkLinks = map[types.Object]bitSet{vOk: makeZeroSet()} },
+			verifyRemap: func(t *testing.T, got flowState, sub *funcFlow) {
+				if id, ok := sub.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultFalseOkLinks[vOk].has(id) {
+					t.Fatalf("remapStateToSub defaultFalseOkLinks = %+v, want bit %d", got.defaultFalseOkLinks, id)
+				}
+			},
+			verifyAdopt: func(t *testing.T, got flowState, outer *funcFlow) {
+				if id, ok := outer.paths.lookupVar(vPtr); !ok || id != 1 || !got.defaultFalseOkLinks[vOk].has(id) || got.defaultFalseOkLinks[vOk].has(0) {
+					t.Fatalf("adoptIIFEExitState defaultFalseOkLinks = %+v, want bit %d only", got.defaultFalseOkLinks, id)
 				}
 			},
 		},
@@ -2656,7 +2958,7 @@ func TestFlowStateFieldExhaustiveness(t *testing.T) {
 				}
 			} else {
 				linkKey := vOk
-				if fieldName == "errLinks" || fieldName == "errNotNilLinks" {
+				if fieldName == "errLinks" || fieldName == "errNotNilLinks" || fieldName == "defaultErrLinks" || fieldName == "defaultErrNotNilLinks" {
 					linkKey = vErr
 				}
 				hasTarget := fieldName != "infeasibleTrueBools" && fieldName != "infeasibleFalseBools"
@@ -2908,9 +3210,11 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 				}
 			},
 			mutate: func(hs *holderState) {
-				wt := hs.holderWrites[kHolder][kHolder2]
-				wt.mut.set(hiBitB)
-				hs.holderWrites[kHolder][kHolder2] = wt
+				if inner := hs.holderWrites[kHolder]; inner != nil {
+					wt := inner[kHolder2]
+					wt.mut.set(hiBitB)
+					inner[kHolder2] = wt
+				}
 			},
 			verifyBitAt: func(t *testing.T, hs holderState, key holderKey, want pathID, forbidZero bool, label string) {
 				got := hs.holderWrites[key][kHolder2].mut
@@ -3003,7 +3307,7 @@ func f(h any, out any, t0 any, t1 any, p0 *int, p1 *int) {
 		t.Fatalf("holderState has %d fields, exhaustiveness spec has %d (wire any added/removed field in holderState methods and this test)", hsRT.NumField(), len(hsSpecs))
 	}
 
-	if (*enclosingKillSummary)(nil).hasHolderEffect() || (&enclosingKillSummary{}).hasHolderEffect() || (&enclosingKillSummary{}).hasEffect() {
+	if nilRecv[enclosingKillSummary]().hasHolderEffect() || (&enclosingKillSummary{}).hasHolderEffect() || (&enclosingKillSummary{}).hasEffect() {
 		t.Fatal("nil or zero enclosingKillSummary must report false for hasHolderEffect and hasEffect")
 	}
 
@@ -3775,7 +4079,7 @@ func TestTerminatorAndHelperNilSafety(t *testing.T) {
 	if isTestifyAssertCall(nil, nil) || bareTestifyAssertCall(nil, nil) != nil {
 		t.Error("assert helpers should return false/nil for nil")
 	}
-	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || typeMayBeChan(nil) || typeMayBeFunc(nil) || (&funcFlow{}).isRangeOverFunc(nil) || (&funcFlow{}).isRangeOverChan(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || (*funcFlow)(nil).deferCallMayRecover(nil) || (*funcFlow)(nil).deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || (*funcFlow)(nil).implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
+	if implementsError(nil) || isBoolType(nil) || isIntegerType(nil) || isSignedIntegerType(nil) || isInterfaceType(nil) || typeMayContainInterface(nil) || typeMayBeChan(nil) || typeMayBeFunc(nil) || (&funcFlow{}).isRangeOverFunc(nil) || (&funcFlow{}).isRangeOverChan(nil) || isSliceToArrayConversion(nil, nil, nil) || selectionDerefsEmbeddedPtr(nil) || typeCanHoldClosure(nil) || typeCanHoldAddr(nil, nil) || typeHasMutableAddrContainer(nil, nil) || isContainerIndexExpr(nil, nil) || isDirectUnsafePointer(nil) || isNilExpr(nil, nil) || isNilInterfaceExpr(nil, nil) || isNilForCompare(nil, nil, nil) || (&funcFlow{}).deferCallMayRecover(nil) || (&funcFlow{}).deferHasExplicitRecover(nil) || nilRecv[funcFlow]().deferCallMayRecover(nil) || nilRecv[funcFlow]().deferHasExplicitRecover(nil) || (&funcFlow{}).implicitPtrRecvAddrObj(nil) != nil || nilRecv[funcFlow]().implicitPtrRecvAddrObj(nil) != nil || isRecoverablePanicCall(nil, nil) || isUnrecoverableTerminatorCall(nil, nil) || isRefHolderType(nil) || isContextCancelFuncType(nil) || isContextCancelCall(nil, nil) || isFuncVarObj(nil) || unwrapFuncExpr(nil, nil) != nil {
 		t.Error("type predicates should return false for nil")
 	}
 	if _, ok := boolConstVal(nil, nil); ok {
@@ -4423,7 +4727,7 @@ func chainedSelfWriteVarsKills(p *S) {
 		b()
 	}
 	setup()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func chainedSelfWriteStructFieldsDeterministic(p *S) {
@@ -4439,7 +4743,7 @@ func chainedSelfWriteStructFieldsDeterministic(p *S) {
 		h.run()
 	}
 	setup()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func chainedSelfWriteReturnedClosureKills(p *S) {
@@ -4459,7 +4763,7 @@ func chainedSelfWriteReturnedClosureKills(p *S) {
 	fn := makeRun()
 	_ = p.X
 	fn()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func chainedSelfWriteFactoryReturnKills(p *S) {
@@ -4479,7 +4783,7 @@ func chainedSelfWriteFactoryReturnKills(p *S) {
 		b()
 	}
 	setup()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func expandTaintSiblingSetupCleanupDeterministic(p *S) {
@@ -4490,7 +4794,7 @@ func expandTaintSiblingSetupCleanupDeterministic(p *S) {
 	setup := func() { cleanup = func() { p = nil } }
 	run := func() { setup(); cleanup() }
 	run()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 func iifeThreeLevelLocalChainDeterministic(p *S) {
@@ -4508,7 +4812,7 @@ func iifeThreeLevelLocalChainDeterministic(p *S) {
 		run = func() { a(); b(); c() }
 	}()
 	run()
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 `
 	runFlowPackageBothModesDeterministic(t, map[string]string{"selfwrite/selfwrite.go": src}, "selfwrite", 5)

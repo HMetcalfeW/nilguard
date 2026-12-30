@@ -24,6 +24,11 @@ type pkgVarIndex struct {
 	// stay default-trusted in default mode, and report in -strict.
 	exportedAllocNonNil map[types.Object]bool
 
+	// nilWritten holds package-level pointer/map vars with an explicit `= nil`
+	// package-level initializer or a package-local literal-nil write (`g = nil`,
+	// `clear(g)` on non-empty slice), seeding local nil-evidence per [R-ORIGIN].
+	nilWritten map[types.Object]bool
+
 	// guaranteedNonNilErrVars holds same-package error vars initialized to a
 	// closed-list provably non-nil error expression with no package-local
 	// nil/unproven write or address-take (used by [R-DEFER] Step 1).
@@ -47,9 +52,14 @@ type pkgVarIndex struct {
 }
 
 func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
+	return buildPkgVarIndexWithSummary(pass, nil)
+}
+
+func buildPkgVarIndexWithSummary(pass *analysis.Pass, summary *pkgSummary) *pkgVarIndex {
 	idx := &pkgVarIndex{
 		guaranteedNonNil:        make(map[types.Object]bool),
 		exportedAllocNonNil:     make(map[types.Object]bool),
+		nilWritten:              make(map[types.Object]bool),
 		guaranteedNonNilErrVars: make(map[types.Object]bool),
 		locallyMutatedPkgVars:   make(map[types.Object]bool),
 		pkgFuncAssignsVar:       make(map[*types.Func]map[types.Object]bool),
@@ -92,7 +102,7 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 						initExpr = vs.Values[i]
 					}
 					if isPtrOrMapType(v.Type()) {
-						if initExpr != nil && isGuaranteedNonNilExpr(info, initExpr) {
+						if initExpr != nil && isGuaranteedNonNilExprWithSummary(info, initExpr, summary) {
 							if v.Exported() {
 								exportedCandidates[v] = true
 							} else {
@@ -102,7 +112,7 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 							nilWritten[v] = true
 						}
 					} else if implementsError(v.Type()) {
-						if initExpr != nil && isClosedProvablyNonNilErrExpr(info, initExpr, nil) {
+						if initExpr != nil && isProvablyNonNilErrExprWithSummary(info, initExpr, nil, summary) {
 							errCandidates[v] = true
 						}
 					}
@@ -160,13 +170,13 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 				unprovenWritten[v] = true
 				return
 			}
-			if !isGuaranteedNonNilExpr(info, rhs) {
+			if !isGuaranteedNonNilExprWithSummary(info, rhs, summary) {
 				unprovenWritten[v] = true
 			}
 			return
 		}
 		if implementsError(v.Type()) {
-			if !isClosedProvablyNonNilErrExpr(info, rhs, nil) {
+			if !isProvablyNonNilErrExprWithSummary(info, rhs, nil, summary) {
 				unprovenWritten[v] = true
 			}
 		}
@@ -293,6 +303,9 @@ func buildPkgVarIndex(pass *analysis.Pass) *pkgVarIndex {
 		}
 	}
 
+	for v := range nilWritten {
+		idx.nilWritten[v] = true
+	}
 	for v := range ptrMapCandidates {
 		if !addrTaken[v] && !nilWritten[v] && !unprovenWritten[v] {
 			idx.guaranteedNonNil[v] = true
@@ -502,6 +515,9 @@ func isClosedProvablyNonNilErrExpr(info *types.Info, expr ast.Expr, pkgVars *pkg
 			case pkg == "fmt" && fn.Name() == "Errorf":
 				return true
 			case pkg == "errors" && fn.Name() == "Join":
+				if e.Ellipsis.IsValid() {
+					return false
+				}
 				for _, arg := range e.Args {
 					if isClosedProvablyNonNilErrExpr(info, arg, pkgVars) {
 						return true

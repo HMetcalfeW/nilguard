@@ -12,12 +12,12 @@ func (s *S) M() {}
 // noCheck demonstrates a simple violation: p is dereferenced via a selector
 // in a function that never checks p for nil. This MUST produce a diagnostic.
 func noCheck(p *S) {
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // noCheckStar demonstrates a violation using a star dereference on *int.
 func noCheckStar(p *int) {
-	_ = *p // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = *p // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // nestedLiteralCheckOnly demonstrates that a check in a nested function
@@ -30,13 +30,13 @@ func nestedLiteralCheckOnly(p *S) {
 			_ = p.X
 		}
 	}()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // checkAfterUse demonstrates that a nil check occurring after a dereference
 // does not dominate the earlier use (NG004).
 func checkAfterUse(p *S) {
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 	if p != nil {
 		_ = p.X
 	}
@@ -49,25 +49,25 @@ func multiPointers(p, q *S) {
 		_ = p.X
 	}
 
-	_ = q.X // want "pointer \"q\" is used in this function but never nil-checked"
+	_ = q.X // want "unguarded use of (pointer|non-stable expression) \"q\""
 }
 
 // methodCall demonstrates a violation using a method call on a pointer receiver.
 func methodCall(p *S) {
-	p.M() // want "pointer \"p\" is used in this function but never nil-checked"
+	p.M() // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 // pointerReceiverUnchecked demonstrates that a pointer receiver used
 // without a nil-check still produces a diagnostic.
 func (s *S) PointerReceiverUnchecked() int {
-	return s.X // want "pointer \"s\" is used in this function but never nil-checked"
+	return s.X // want "unguarded use of (pointer|non-stable expression) \"s\""
 }
 
 // multiReturnUnchecked demonstrates that a pointer from a multi-return
 // function that is used without a nil-check produces a diagnostic.
 func multiReturnUnchecked() {
 	p, _ := getPointer()
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
 
 func getPointer() (*S, error) { return nil, nil }
@@ -78,8 +78,8 @@ func compoundOrNoExit(p, q *S) {
 	if p == nil || q == nil {
 		_ = "handle it" // no early exit
 	}
-	_ = p.X // want "pointer \"p\" has a nil check that may not cover this use"
-	_ = q.X // want "pointer \"q\" has a nil check that may not cover this use"
+	_ = p.X // want "unguarded (use of (pointer|path)|write to map) \"p\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
+	_ = q.X // want "unguarded (use of (pointer|path)|write to map) \"q\".*(may not cover|does not cover|does not prevent fall-through|was invalidated|occurs after|is on another branch|is nil on this branch|outer nil guard|non-stable map lookup may not refer to the same entry)"
 }
 
 // structFieldUnchecked demonstrates that a pointer extracted from a struct
@@ -90,5 +90,5 @@ type Container struct {
 
 func structFieldUnchecked(c Container) {
 	p := c.Ptr
-	_ = p.X // want "pointer \"p\" is used in this function but never nil-checked"
+	_ = p.X // want "unguarded use of (pointer|non-stable expression) \"p\""
 }
