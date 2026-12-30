@@ -1091,7 +1091,7 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, state *flowState, ec *ev
 			})
 			return
 		}
-		f.mayAliasInvalidatePaths(state, affected, nil, ec)
+		f.mayAliasInvalidatePathsFull(state, affected, ec)
 	}
 
 	// 1. `*deref` sentinel (`*s.ptr = ...`, `s.ptr.Reset()`, `load(s.ptr)`).
@@ -1111,8 +1111,9 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, state *flowState, ec *ev
 		mapP := p.prefixAt(len(p.segs) - 1)
 		constKey := last.indexKey[5:]
 		invalidateMapSpecific := func(mp canonPath) {
+			f.invalidateNestedContainersInScope(state, mp, constKey, constKey != "", canonPath{})
 			if constKey == "" {
-				f.mayAliasInvalidatePaths(state, f.paths.pathsInContainer(mp), nil, ec)
+				f.mayAliasInvalidatePathsFull(state, f.paths.pathsInContainer(mp), ec)
 				return
 			}
 			var affected bitSet
@@ -1123,7 +1124,7 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, state *flowState, ec *ev
 					affected.set(pid)
 				}
 			})
-			f.mayAliasInvalidatePaths(state, affected, nil, ec)
+			f.mayAliasInvalidatePathsFull(state, affected, ec)
 		}
 		invalidateMapSpecific(mapP)
 		if mPID, okM := f.paths.lookupPath(mapP); okM && len(state.aliases) > 0 {
@@ -1206,15 +1207,21 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, state *flowState, ec *ev
 			}
 
 			invalidateContainerElems := func(cp canonPath, exactConst bool) {
-				var affected bitSet
+				var direct, descendants bitSet
 				f.paths.pathsInContainer(cp).forEach(func(pid pathID) {
 					ep := f.paths.pathOf(pid)
 					tSeg := ep.segs[len(cp.segs)]
 					if !exactConst || tSeg.kind != pathSegConstIdx || tSeg.indexKey == constKey {
-						affected.set(pid)
+						if len(ep.segs) == len(cp.segs)+1 {
+							direct.set(pid)
+						} else {
+							descendants.set(pid)
+						}
 					}
 				})
-				weakUpdatePaths(affected, guaranteedNonNil)
+				weakUpdatePaths(direct, guaranteedNonNil)
+				f.mayAliasInvalidatePathsFull(state, descendants, ec)
+				f.invalidateNestedContainersInScope(state, cp, constKey, exactConst && constKey != "", canonPath{})
 			}
 
 			cid, hasCID := f.containers.lookup(contP)
@@ -1281,15 +1288,21 @@ func (f *funcFlow) applyClosureCompoundMut(p canonPath, state *flowState, ec *ev
 				state.setContainerFact(targetCID, fact)
 			}
 			invalidateMapElems := func(mp canonPath) {
-				var affected bitSet
+				var direct, descendants bitSet
 				f.paths.pathsInContainer(mp).forEach(func(pid pathID) {
 					ep := f.paths.pathOf(pid)
 					tSeg := ep.segs[len(mp.segs)]
 					if constKey == "" || tSeg.kind != pathSegConstIdx || tSeg.indexKey == constKey {
-						affected.set(pid)
+						if len(ep.segs) == len(mp.segs)+1 {
+							direct.set(pid)
+						} else {
+							descendants.set(pid)
+						}
 					}
 				})
-				weakUpdatePaths(affected, guaranteedNonNil)
+				weakUpdatePaths(direct, guaranteedNonNil)
+				f.mayAliasInvalidatePathsFull(state, descendants, ec)
+				f.invalidateNestedContainersInScope(state, mp, constKey, constKey != "", canonPath{})
 			}
 
 			cid, hasCID := f.containers.lookup(mapP)

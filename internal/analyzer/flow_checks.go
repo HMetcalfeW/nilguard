@@ -315,12 +315,26 @@ func (f *funcFlow) prescanAssignCompositeLit(lhs, rhs ast.Expr) {
 	}
 	r := unwrapParen(rhs)
 	if call, isCall := r.(*ast.CallExpr); isCall && isBuiltinCall(f.info, call, "new") && len(call.Args) == 1 {
+		argTV, okArg := f.info.Types[call.Args[0]]
+		if okArg && argTV.IsType() {
+			if newT := f.info.TypeOf(call); newT != nil {
+				if stType, isStruct := derefType(newT).Underlying().(*types.Struct); isStruct {
+					f.prescanZeroStructSubPaths(dstP, stType)
+				} else if _, isArr := isArrayPtrType(newT); isArr {
+					f.containers.intern(dstP)
+				}
+			}
+			return
+		}
+		// Go 1.26+ new(expr) value form: prescan composite literal initializers
+		// and array-pointer containers without assuming zero initialization.
 		if newT := f.info.TypeOf(call); newT != nil {
-			if stType, isStruct := derefType(newT).Underlying().(*types.Struct); isStruct {
-				f.prescanZeroStructSubPaths(dstP, stType)
-			} else if _, isArr := isArrayPtrType(newT); isArr {
+			if _, isArr := isArrayPtrType(newT); isArr {
 				f.containers.intern(dstP)
 			}
+		}
+		if cl, okCL := unwrapParen(call.Args[0]).(*ast.CompositeLit); okCL {
+			f.prescanCompositeLitStruct(dstP, cl)
 		}
 		return
 	}

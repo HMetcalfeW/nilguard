@@ -655,7 +655,7 @@ func (f *funcFlow) propagateSharedStorageWrite(
 		if mask.isUndemoted() {
 			// Undemoted shared-storage alias: kill strict subpaths & update target.
 			f.killPathPrefix(out, targetPath, ec)
-			if rhs != nil {
+			if rhs != nil && !targetPath.usesAnyObj(lhsKilled) {
 				if targetPID, found := f.paths.lookupPath(targetPath); found {
 					f.applyPointerAssignNoAliasWrite(targetPID, rhs, preAssign, lhsKilled, allEffects, out, ec)
 					if hasWrittenPID && targetPID != writtenPID {
@@ -668,19 +668,32 @@ func (f *funcFlow) propagateSharedStorageWrite(
 			return
 		}
 		// Demoted shared-storage alias: may-alias invalidation (keep transferredPriorCheck!).
+		directDepth := len(aliasBase.segs) + (len(writtenPath.segs) - startSeg)
 		if isSliceAlias {
 			// Demoted slice-header alias NEVER exempts distinct constant indices.
-			f.mayAliasInvalidatePaths(out, f.paths.pathsInContainer(aliasBase), rhs, ec)
+			f.mayAliasInvalidateContainerElems(out, aliasBase, "", false, canonPath{}, directDepth, rhs, preAssign, ec)
 		} else if aliasBase.isMap {
 			constKey := ""
 			if k, isConst := writtenPath.lastConstMapKey(); isConst && startSeg == len(writtenPath.segs)-1 {
 				constKey = k
 			}
-			affected := f.paths.pathsInContainerExcludingConstKey(aliasBase, constKey, true)
-			f.mayAliasInvalidatePaths(out, affected, rhs, ec)
+			f.mayAliasInvalidateContainerElems(out, aliasBase, constKey, constKey != "", canonPath{}, directDepth, rhs, preAssign, ec)
 		} else {
 			affected := f.paths.pathsDependingOnPrefix(targetPath)
-			f.mayAliasInvalidatePaths(out, affected, rhs, ec)
+			var direct, descendants bitSet
+			affected.forEach(func(pid pathID) {
+				if f.paths.pathOf(pid).equal(targetPath) {
+					direct.set(pid)
+				} else {
+					descendants.set(pid)
+				}
+			})
+			f.mayAliasInvalidatePathsSplit(out, direct, descendants, rhs, preAssign, ec)
+			for cidIdx, cp := range f.containers.paths {
+				if cp.hasPrefix(targetPath) || cp.usesIndexKeyPrefix(targetPath) {
+					f.clearContainerAllElems(out, pathID(cidIdx))
+				}
+			}
 		}
 	}
 
@@ -720,19 +733,10 @@ func (f *funcFlow) propagateSharedStorageWrite(
 	}
 }
 
-// mayAliasInvalidatePaths applies [R-INVALIDATE] items 1 & 4a to affected
+// mayAliasInvalidatePathsFull applies [R-INVALIDATE] items 1 & 4a to affected
 // paths without clearing transferredPriorCheck (non-assignment invalidation).
-// When rhs is guaranteed non-nil in the active phase, existing non-nil facts
-// on affected paths are preserved while knownNil is cleared.
-func (f *funcFlow) mayAliasInvalidatePaths(state *flowState, affected bitSet, rhs ast.Expr, ec *evalCtx) {
+func (f *funcFlow) mayAliasInvalidatePathsFull(state *flowState, affected bitSet, ec *evalCtx) {
 	if affected.isEmpty() {
-		return
-	}
-	hardOnly := ec != nil && ec.hardOnly
-	if rhs != nil && f.isGuaranteedNonNilRHS(rhs, *state, hardOnly) {
-		affected.forEach(func(pid pathID) {
-			state.clearKnownNilOnPossibleNonNilWrite(pid)
-		})
 		return
 	}
 	if ec != nil && ec.phase1Killed != nil {
@@ -747,6 +751,143 @@ func (f *funcFlow) mayAliasInvalidatePaths(state *flowState, affected bitSet, rh
 	state.knownNil.andNot(affected)
 	state.clearPathsLinks(affected)
 	state.removeAliases(affected)
+}
+
+// mayAliasInvalidatePathsSplit applies [R-INVALIDATE] items 1 & 4a while
+// distinguishing direct overwritten slots (directAffected) from strict
+// descendants and key-dependent paths (descendantAffected). When rhs is
+// guaranteed non-nil in rhsState for the active phase, ONLY directAffected
+// preserves existing non-nil facts (while clearing knownNil, stale nil links,
+// and must-equal aliases); descendantAffected is ALWAYS fully invalidated.
+func (f *funcFlow) mayAliasInvalidatePathsSplit(
+	state *flowState,
+	directAffected bitSet,
+	descendantAffected bitSet,
+	rhs ast.Expr,
+	rhsState flowState,
+	ec *evalCtx,
+) {
+	if directAffected.isEmpty() && descendantAffected.isEmpty() {
+		return
+	}
+	hardOnly := ec != nil && ec.hardOnly
+	if rhs != nil && f.isGuaranteedNonNilRHS(rhs, rhsState, hardOnly) {
+		if !directAffected.isEmpty() {
+			directAffected.forEach(func(pid pathID) {
+				state.clearKnownNilOnPossibleNonNilWrite(pid)
+			})
+			state.removeAliases(directAffected)
+		}
+		if !descendantAffected.isEmpty() {
+			f.mayAliasInvalidatePathsFull(state, descendantAffected, ec)
+		}
+		return
+	}
+	all := directAffected.clone()
+	all.union(descendantAffected)
+	f.mayAliasInvalidatePathsFull(state, all, ec)
+}
+
+// invalidateNestedContainersInScope clears container facts and sliceAliases for
+// every container path strictly inside parent's element scope (e.g. rows[0],
+// xs[0].Items, rows[0][1]), optionally exempting distinct compile-time constant
+// keys/indices (when respectConstKey && constKey != "") and paths prefixed by
+// exactExclude.
+func (f *funcFlow) invalidateNestedContainersInScope(
+	state *flowState,
+	parent canonPath,
+	constKey string,
+	respectConstKey bool,
+	exactExclude canonPath,
+) {
+	if parent.root == nil || (len(state.containers) == 0 && len(state.sliceAliases) == 0) {
+		return
+	}
+	n := len(parent.segs)
+	for cidIdx, cp := range f.containers.paths {
+		if len(cp.segs) <= n || !cp.hasPrefix(parent) || cp.segs[n].kind == pathSegField {
+			continue
+		}
+		if exactExclude.root != nil && cp.hasPrefix(exactExclude) {
+			continue
+		}
+		if respectConstKey && constKey != "" {
+			seg := cp.segs[n]
+			if seg.kind == pathSegConstIdx && seg.isMapIndex == parent.isMap && seg.indexKey != constKey {
+				continue
+			}
+		}
+		f.clearContainerAllElems(state, pathID(cidIdx))
+	}
+}
+
+// demoteNestedContainersInScope demotes container facts for nested containers
+// inside parent on speculative external alias writes ([R-COND] Row 5).
+func (f *funcFlow) demoteNestedContainersInScope(
+	state *flowState,
+	parent canonPath,
+	constKey string,
+	respectConstKey bool,
+	hardOnly bool,
+) {
+	if parent.root == nil || len(state.containers) == 0 {
+		return
+	}
+	n := len(parent.segs)
+	for cidIdx, cp := range f.containers.paths {
+		if len(cp.segs) <= n || !cp.hasPrefix(parent) || cp.segs[n].kind == pathSegField {
+			continue
+		}
+		if respectConstKey && constKey != "" {
+			seg := cp.segs[n]
+			if seg.kind == pathSegConstIdx && seg.isMapIndex == parent.isMap && seg.indexKey != constKey {
+				continue
+			}
+		}
+		f.demoteContainer(state, pathID(cidIdx), hardOnly, false)
+	}
+}
+
+// mayAliasInvalidateContainerElems invalidates tracked paths and nested
+// container facts inside container parent on a possible element write at
+// segment depth directDepth (len(parent.segs)+1 for direct element writes, or
+// greater for nested writes through a demoted slice/map alias).
+func (f *funcFlow) mayAliasInvalidateContainerElems(
+	state *flowState,
+	parent canonPath,
+	constKey string,
+	respectConstKey bool,
+	exactExclude canonPath,
+	directDepth int,
+	rhs ast.Expr,
+	rhsState flowState,
+	ec *evalCtx,
+) {
+	if parent.root == nil {
+		return
+	}
+	var affected bitSet
+	if respectConstKey && constKey != "" {
+		affected = f.paths.pathsInContainerExcludingConstKey(parent, constKey, parent.isMap)
+	} else {
+		affected = f.paths.pathsInContainer(parent)
+	}
+	if !affected.isEmpty() {
+		var direct, descendants bitSet
+		affected.forEach(func(pid pathID) {
+			ep := f.paths.pathOf(pid)
+			if exactExclude.root != nil && ep.hasPrefix(exactExclude) {
+				return
+			}
+			if len(ep.segs) == directDepth {
+				direct.set(pid)
+			} else if len(ep.segs) > directDepth {
+				descendants.set(pid)
+			}
+		})
+		f.mayAliasInvalidatePathsSplit(state, direct, descendants, rhs, rhsState, ec)
+	}
+	f.invalidateNestedContainersInScope(state, parent, constKey, respectConstKey, exactExclude)
 }
 
 func (f *funcFlow) isGuaranteedNonNilRHS(rhs ast.Expr, state flowState, hardOnly bool) bool {
@@ -1084,6 +1225,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			}
 		}
 		applyDeleteOnMap := func(targetMap canonPath, direct bool) {
+			f.invalidateNestedContainersInScope(state, targetMap, constKey, constKey != "", canonPath{})
 			affected := f.paths.pathsInContainerExcludingConstKey(targetMap, constKey, true)
 			if affected.isEmpty() {
 				return
@@ -1133,6 +1275,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 				if f.derivedBacking(cid, otherCID) {
 					applyDeleteOnMap(otherMap, false)
 				} else if f.speculativeExternalAlias(cid, otherCID) {
+					f.demoteNestedContainersInScope(state, otherMap, constKey, constKey != "", hardOnly)
 					affected := f.paths.pathsInContainerExcludingConstKey(otherMap, constKey, true)
 					if !affected.isEmpty() {
 						state.demoteEscapedProven(affected, hardOnly)
@@ -1160,6 +1303,7 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 				return
 			}
 			clearMap := func(targetMap canonPath, direct bool) {
+				f.invalidateNestedContainersInScope(state, targetMap, "", false, canonPath{})
 				affected := f.paths.pathsInContainer(targetMap)
 				if affected.isEmpty() {
 					return
@@ -1250,9 +1394,10 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 							})
 						}
 					} else {
-						f.mayAliasInvalidatePaths(state, affected, nil, ec)
+						f.mayAliasInvalidatePathsFull(state, affected, ec)
 					}
 				}
+				f.invalidateNestedContainersInScope(state, targetP, "", false, canonPath{})
 				if hasCID {
 					fact := f.getContainerFact(*state, cid)
 					fact.allElemsHard = false

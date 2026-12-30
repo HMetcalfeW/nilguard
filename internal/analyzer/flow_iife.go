@@ -2011,6 +2011,12 @@ func (f *funcFlow) adoptIIFEExitState(exit flowState, sub *funcFlow, localDefs m
 				recordObj(f.paths.rootOf(pid))
 			}
 		}
+		for cidIdx, cp := range f.containers.paths {
+			cid := pathID(cidIdx)
+			if !f.getContainerFact(*state, cid).equal(f.getContainerFact(projected, cid)) {
+				recordObj(cp.root)
+			}
+		}
 		for obj := range subRecordedMut {
 			recordObj(obj)
 		}
