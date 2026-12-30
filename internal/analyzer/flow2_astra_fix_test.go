@@ -746,8 +746,20 @@ func TestAstraHelperEdgeCases(t *testing.T) {
 	if valueAddrTakenRoot(nil, nil) != nil {
 		t.Error("valueAddrTakenRoot(nil, nil) != nil, want nil")
 	}
-	if unwrapAppendCalls(nil, nil) != nil {
-		t.Error("unwrapAppendCalls(nil, nil) != nil, want nil")
+	if collectNonFreshAppendCalls(nil, nil) != nil {
+		t.Error("collectNonFreshAppendCalls(nil, nil) != nil, want nil")
+	}
+	if isMutatingBuiltinCall(nil, nil) {
+		t.Error("isMutatingBuiltinCall(nil, nil) = true, want false")
+	}
+	if _, _, _, _, ok := extractDerefContainerElemWriteWithIndex(nil, nil); ok {
+		t.Error("extractDerefContainerElemWriteWithIndex(nil, nil) = true, want false")
+	}
+	if isFreshLocalPtrAlloc(nil, nil) {
+		t.Error("isFreshLocalPtrAlloc(nil, nil) = true, want false")
+	}
+	if ff.isUnescapedFreshLocalPtr(nil) || ff.canPreserveDistinctConstIdxForDeref(nil, emptyPath) {
+		t.Error("fresh/deref precision helpers on nil = true, want false")
 	}
 	if _, _, _, ok := extractDerefContainerBase(nil, nil); ok {
 		t.Error("extractDerefContainerBase(nil, nil) = true, want false")
@@ -779,7 +791,7 @@ func TestAstraHelperEdgeCases(t *testing.T) {
 	}
 	ff.killIndirectIndexKeyWrite(nil, nil, nil)
 	ff.killIndirectFieldAndElemWrites(nil, false, false, nil, nil)
-	ff.applyDerefContainerElemWrite(nil, nil, flowState{}, nil, nil)
+	ff.applyDerefContainerElemWrite(nil, nil, false, nil, flowState{}, nil, nil)
 	ff.invalidateIndexKeysForArrayContainer(nil, emptyPath, nil)
 }
 
@@ -2273,4 +2285,544 @@ func safeControls() int {
 `,
 	}
 	runFlowPackageBothModes(t, files, "astrar3gen")
+}
+
+// TestAstraRound4Probe39 verifies all 39 executable probe cases from Astra
+// Round 4 (wrapped/nested/deref append & builtin clear/copy/delete, pointer-to-
+// slice distinct constant indices & safe multi-assign copy precision, and
+// closure fresh-local / alias / param / nested / indirect mutations).
+func TestAstraRound4Probe39(t *testing.T) {
+	files := map[string]string{
+		"astrar4/astrar4.go": `package astrar4
+
+type T struct {
+	X     int
+	Items []*T
+	P     *T
+}
+type Key struct{ ID int }
+type S []*T
+
+func badDirectWrapped() int {
+	xs := []*T{{}}
+	_ = S(append(xs[:0], nil))
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarWrapped() int {
+	xs := []*T{{}}
+	p := &xs
+	_ = S(append((*p)[:0], nil))
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarWrappedSibling() int {
+	xs := []*T{{}}
+	p := &xs
+	var ys []*T
+	_, ys = S(append((*p)[:0], nil)), xs
+	_ = ys
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarWrappedCopy() int {
+	xs := []*T{{}}
+	p := &xs
+	var ys []*T
+	_, ys = S(append((*p)[:0], nil)), xs
+	return ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarClear() int {
+	xs := []*T{{}}
+	p := &xs
+	clear(*p)
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarCopy() int {
+	xs := []*T{{}}
+	p := &xs
+	copy(*p, []*T{nil})
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarMap() int {
+	m := map[int]*T{0: {}}
+	p := &m
+	delete(*p, 0)
+	return m[0].X // want "path \"m\\[0\\]\" is used in this function but never nil-checked"
+}
+func badStarWrappedElement() int {
+	xs := []*T{{}}
+	zs := [][]*T{{}}
+	p := &zs
+	(*p)[0] = S(append(xs[:0], nil))
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badWrappedNested() int {
+	xs := []*T{{}}
+	_ = append([]*T{}, S(append(xs[:0], nil))...)
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badClosureDeref() int {
+	a := &T{Items: []*T{{}}}
+	b := a
+	f := func(c *[]*T) {
+		if c != nil {
+			*c = []*T{nil}
+		}
+	}
+	f(&a.Items)
+	return b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+func badClosureParam() int {
+	xs := []*T{{}}
+	f := func(s []*T) { s[0] = nil }
+	f(xs)
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badClosureAddr() int {
+	a := &T{Items: []*T{{}}}
+	b := a
+	f := func() {
+		c := a
+		p := &c.Items
+		*p = []*T{nil}
+	}
+	f()
+	return b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+func badClosureNested() int {
+	a := &T{Items: []*T{{}}}
+	b := a
+	f := func() {
+		c := a
+		h := func() { c.Items = []*T{nil} }
+		h()
+	}
+	f()
+	return b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+func safeClosureOther() int {
+	a := &T{Items: []*T{{}}}
+	b := &T{}
+	f := func() {
+		c := b
+		c.Items = []*T{nil}
+	}
+	f()
+	return a.Items[0].X
+}
+func safeClosureParam() int {
+	a := &T{Items: []*T{{}}}
+	f := func(c *T) {
+		if c != nil {
+			c.Items = []*T{nil}
+		}
+	}
+	f(&T{})
+	return a.Items[0].X
+}
+func safeClosureLocal() int {
+	a := &T{Items: []*T{{}}}
+	f := func() {
+		c := &T{}
+		c.Items = nil
+	}
+	f()
+	return a.Items[0].X
+}
+func safeClosureLocalCopy() int {
+	a := &T{Items: []*T{{}}}
+	f := func() {
+		c := &T{}
+		d := c
+		d.Items = []*T{nil}
+	}
+	f()
+	return a.Items[0].X
+}
+func safeStarDistinct() int {
+	xs := []*T{{}, {}}
+	p := &xs
+	var ys []*T
+	(*p)[0], ys = nil, xs
+	return ys[1].X
+}
+func safeStarDistinctAfter() int {
+	xs := []*T{{}, {}}
+	p := &xs
+	(*p)[0] = nil
+	return xs[1].X
+}
+func safeTwoKeys() int {
+	k, k2 := Key{}, Key{}
+	m := map[Key]*T{}
+	m[k] = &T{}
+	p := &k2.ID
+	*p = 1
+	return m[k].X
+}
+func safeTwoKeysClosure() int {
+	k, k2 := Key{}, Key{}
+	m := map[Key]*T{}
+	m[k] = &T{}
+	f := func() {
+		p := &k2.ID
+		*p = 1
+	}
+	f()
+	return m[k].X
+}
+func safeCopyPartial() int {
+	xs := []*T{{}, {}}
+	var ys []*T
+	xs[:][0], ys = nil, xs
+	return ys[1].X
+}
+func badIndirectWhole() int {
+	xs := []*T{{}}
+	p := &xs[0]
+	*p = nil
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badNestedElement() int {
+	a := []T{{Items: []*T{{}}}}
+	p := &a[0]
+	f := func() { *p = T{Items: []*T{nil}} }
+	f()
+	return a[0].Items[0].X // want "path \"a\\[0\\].Items\\[0\\]\" is used in this function but never nil-checked"
+}
+func badClosureKey() int {
+	k := Key{}
+	m := map[Key]*T{}
+	m[k] = &T{}
+	f := func() {
+		p := &k.ID
+		*p = 1
+	}
+	f()
+	return m[k].X // want "path \"m\\[k\\]\" is used in this function but never nil-checked"
+}
+func safeCopyDirect() int {
+	xs := []*T{{}, {}}
+	var ys []*T
+	xs[0], ys = nil, xs
+	return ys[1].X
+}
+func badWrappedAsArgument() int {
+	xs := []*T{{}}
+	var ys []*T
+	_, ys = len(S(append(xs[:0], nil))), xs
+	return ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+func badWrappedIndirectLHS() int {
+	xs := []*T{{}}
+	var output []*T
+	p := &output
+	*p = S(append(xs[:0], nil))
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func safeCopyKnownNonNil() int {
+	xs := []*T{nil}
+	var ys []*T
+	xs[0], ys = &T{}, xs
+	return ys[0].X
+}
+func safeCopyKnownNonNilMap() int {
+	xs := map[int]*T{0: nil}
+	var ys map[int]*T
+	xs[0], ys = &T{}, xs
+	return ys[0].X
+}
+func safeFreshLocalAlias() int {
+	a := &T{Items: []*T{{}}}
+	f := func() {
+		c := &T{}
+		d := &c.Items
+		*d = []*T{nil}
+	}
+	f()
+	return a.Items[0].X
+}
+func safeFreshLocalPointer() int {
+	a := &T{Items: []*T{{}}}
+	f := func() {
+		c := &T{}
+		*c = T{}
+	}
+	f()
+	return a.Items[0].X
+}
+func safeFreshLocalParam() int {
+	a := &T{Items: []*T{{}}}
+	f := func() {
+		t := T{}
+		c := &t
+		c.Items = []*T{nil}
+	}
+	f()
+	return a.Items[0].X
+}
+func badClosureLocalAddr() int {
+	a := &T{Items: []*T{{}}}
+	f := func() {
+		c := &a.Items
+		(*c)[0] = nil
+	}
+	f()
+	return a.Items[0].X // want "path \"a.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+func badCopyAppendDeref() int {
+	xs := []*T{{}}
+	p := &xs
+	ys := xs
+	_ = S(append((*p)[:0], nil))
+	return ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+func badWrappedNewCall() int {
+	xs := []*T{{}}
+	p := &xs
+	_ = len(S(append((*p)[:0], nil)))
+	return xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+}
+func badClosureLocalChain() int {
+	a := &T{Items: []*T{{}}}
+	b := a
+	f := func() {
+		c := a
+		d := c
+		d.Items = []*T{nil}
+	}
+	f()
+	return b.Items[0].X // want "path \"b.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+func safeCopyOtherAddr() int {
+	xs := []*T{{}, {}}
+	other := []*T{{}}
+	p := &other
+	var ys []*T
+	(*p)[0], ys = nil, xs
+	return ys[1].X
+}
+func safeCopyOtherUD() int {
+	xs := []*T{{}, {}}
+	p := &xs
+	var ys []*T
+	ys, (*p)[0] = xs, nil
+	return ys[1].X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar4")
+}
+
+// TestAstraRound4Generalizations verifies adversarial generalizations and
+// soundness/precision boundaries for Round 4 fixes (shifted deref slices,
+// external calls on slice pointers, embedded pointer structs, nested closures,
+// dereferenced field writes, expression-level non-fresh appends in conditions/
+// loops/phased eval, map clear(*p)/delete(*p, k), and multi-assign ordering).
+func TestAstraRound4Generalizations(t *testing.T) {
+	files := map[string]string{
+		"astrar4gen/astrar4gen.go": `package astrar4gen
+
+type T struct {
+	X     int
+	Items []*T
+	P     *T
+}
+type Inner struct {
+	Items []*T
+}
+type Outer struct {
+	*Inner
+}
+type Key struct{ ID int }
+type S []*T
+
+func shiftSlice(p *[]*T) {
+	if p != nil && len(*p) > 0 {
+		*p = (*p)[1:]
+	}
+}
+func nop() int { return 0 }
+
+func badStarShiftedSlice() int {
+	xs := []*T{{}, {}}
+	sub := xs[1:]
+	p := &sub
+	(*p)[0] = nil
+	return xs[1].X // want "path \"xs\\[1\\]\" is used in this function but never nil-checked"
+}
+
+func badStarShiftedMultiAssign() int {
+	xs := []*T{{}, {}}
+	sub := xs[1:]
+	p := &sub
+	var ys []*T
+	(*p)[0], ys = nil, xs
+	return ys[1].X // want "path \"ys\\[1\\]\" is used in this function but never nil-checked"
+}
+
+func badStarShiftedResliceLHS() int {
+	xs := []*T{{}, {}}
+	p := &xs
+	var ys []*T
+	(*p)[1:][0], ys = nil, xs
+	return ys[1].X // want "path \"ys\\[1\\]\" is used in this function but never nil-checked"
+}
+
+func badStarEscapedPtrShift() int {
+	xs := []*T{{}, {}}
+	p := &xs
+	shiftSlice(p)
+	(*p)[0] = nil
+	return xs[1].X // want "path \"xs\\[1\\]\" is used in this function but never nil-checked"
+}
+
+func badStarMayAliasMustNotProveNonNil() int {
+	xs := []*T{nil}
+	other := []*T{nil}
+	p := &other
+	var ys []*T
+	(*p)[0], ys = &T{}, xs
+	return ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func badStarClearMap() int {
+	m := map[int]*T{0: {}}
+	p := &m
+	clear(*p)
+	return m[0].X // want "path \"m\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func safeStarDeleteDistinctMapKey() int {
+	m := map[int]*T{0: {}, 1: {}}
+	p := &m
+	delete(*p, 0)
+	return m[1].X
+}
+
+func badCopyStarAlias() int {
+	xs := []*T{{}}
+	p := &xs
+	ys := xs
+	copy(*p, []*T{nil})
+	return ys[0].X // want "path \"ys\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func badAppendInIfCondAndPhased() int {
+	xs := []*T{{}}
+	if len(S(append(xs[:0], nil))) > 0 {
+		_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+	}
+	xs2 := []*T{{}}
+	_ = nop() + len(S(append(xs2[:0], nil)))
+	return xs2[0].X // want "path \"xs2\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func badAppendInLoop() int {
+	xs := []*T{{}}
+	for range 2 {
+		_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+		_ = len(S(append(xs[:0], nil)))
+	}
+	return 0
+}
+
+func safeAppendDerivedNewSlice() int {
+	xs := []*T{{}}
+	ys := append(xs, nil)
+	return ys[0].X
+}
+
+func safeCopyKnownNonNilReversed() int {
+	xs := []*T{nil}
+	var ys []*T
+	ys, xs[0] = xs, &T{}
+	_ = ys[0].X
+
+	m := map[int]*T{0: nil}
+	var m2 map[int]*T
+	m2, m[0] = m, &T{}
+	return m2[0].X
+}
+
+func badEmbeddedPtrFieldAlias() int {
+	in := &Inner{Items: []*T{{}}}
+	a := &Outer{Inner: in}
+	f := func() {
+		c := in
+		c.Items = []*T{nil}
+	}
+	f()
+	return a.Items[0].X // want "path \"a.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func badClosureNestedVariants() int {
+	xs := []*T{{}}
+	f1 := func() {
+		s := xs
+		h := func() { s[0] = nil }
+		h()
+	}
+	f1()
+	_ = xs[0].X // want "path \"xs\\[0\\]\" is used in this function but never nil-checked"
+
+	a2 := &T{Items: []*T{{}}}
+	b2 := a2
+	f2 := func() {
+		c := a2
+		h := func() { *c = T{Items: []*T{nil}} }
+		h()
+	}
+	f2()
+	_ = b2.Items[0].X // want "path \"b2.Items\\[0\\]\" is used in this function but never nil-checked"
+
+	a3 := &T{Items: []*T{{}}}
+	b3 := a3
+	f3 := func() {
+		c := &T{}
+		h := func() { c = a3 }
+		h()
+		if c != nil {
+			c.Items = []*T{nil}
+		}
+	}
+	f3()
+	_ = b3.Items[0].X // want "path \"b3.Items\\[0\\]\" is used in this function but never nil-checked"
+
+	a4 := &T{Items: []*T{{}}}
+	b4 := a4
+	f4 := func() func() {
+		c := a4
+		return func() { c.Items = []*T{nil} }
+	}
+	g4 := f4()
+	g4()
+	_ = b4.Items[0].X // want "path \"b4.Items\\[0\\]\" is used in this function but never nil-checked"
+
+	a5 := &T{Items: []*T{{}}}
+	f5 := func() {
+		c := &a5
+		(*c).Items = []*T{nil} // nolint:nilguard
+	}
+	f5()
+	_ = a5.Items[0].X // want "path \"a5.Items\\[0\\]\" is used in this function but never nil-checked"
+
+	a6 := &T{Items: []*T{{}}}
+	p6 := &a6
+	(*p6).Items = []*T{nil} // nolint:nilguard
+	return a6.Items[0].X    // want "path \"a6.Items\\[0\\]\" is used in this function but never nil-checked"
+}
+
+func safeClosureNestedFreshAndDerefFresh() int {
+	a := &T{Items: []*T{{}}}
+	b := a
+	f := func() {
+		c := &T{}
+		h := func() { c.Items = []*T{nil} }
+		h()
+	}
+	f()
+	return b.Items[0].X
+}
+`,
+	}
+	runFlowPackageBothModes(t, files, "astrar4gen")
 }

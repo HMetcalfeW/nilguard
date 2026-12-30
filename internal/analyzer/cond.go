@@ -752,7 +752,7 @@ func (f *funcFlow) evalExprChain(expr ast.Expr, state *flowState, ec *evalCtx, r
 			return true
 		}
 		if remainingOnly {
-			if isRealCall(f.info, e) {
+			if isRealCall(f.info, e) || isMutatingBuiltinCall(f.info, e) {
 				return true
 			}
 			// Non-real call (type conversion or builtin): propagate chainOK for
@@ -1348,7 +1348,7 @@ func (f *funcFlow) evalSequencedOps(expr ast.Expr, state *flowState, ec *evalCtx
 		if isUnsafeNoEvalCall(f.info, e) || isUnevaluatedLenCapCall(f.info, e) {
 			return
 		}
-		if isRealCall(f.info, e) {
+		if isRealCall(f.info, e) || isMutatingBuiltinCall(f.info, e) {
 			f.evalCallExpr(e, state, ec, recorded, true)
 			return
 		}
@@ -1411,7 +1411,7 @@ func (f *funcFlow) exprHasSequencedOp(expr ast.Expr) bool {
 			if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
 				return false
 			}
-			if isRealCall(f.info, x) {
+			if isRealCall(f.info, x) || isMutatingBuiltinCall(f.info, x) {
 				found = true
 				return false
 			}
@@ -1499,7 +1499,7 @@ func (f *funcFlow) exprHasCallOrRecv(expr ast.Expr) bool {
 			if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
 				return false
 			}
-			if isRealCall(f.info, x) {
+			if isRealCall(f.info, x) || isMutatingBuiltinCall(f.info, x) {
 				found = true
 				return false
 			}

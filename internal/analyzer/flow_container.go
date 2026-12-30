@@ -458,36 +458,41 @@ func containerFamily(t types.Type) uint8 {
 	return 0
 }
 
-// unwrapSharedSliceTarget peels parentheses, *ast.SliceExpr (marking
-// partial = true), and shared-storage slice / array-pointer conversions
-// (MySlice(x), []T(x), (*[N]T)(x) where N > 0 marks partial = true, excluding
-// Go 1.20+ value-array [N]T(x) conversions and nil literals) down to an
-// underlying decomposed slice/array/array-pointer container path.
-func unwrapSharedSliceTarget(info *types.Info, expr ast.Expr) (canonPath, bool, bool) {
+// unwrapSharedSliceTargetOffset peels parentheses, *ast.SliceExpr (marking
+// partial = true, and shifted = true when the low bound is not provably 0),
+// and shared-storage slice / array-pointer conversions (MySlice(x), []T(x),
+// (*[N]T)(x) where N > 0 marks partial = true, excluding Go 1.20+ value-array
+// [N]T(x) conversions and nil literals) down to an underlying decomposed
+// slice/array/array-pointer container path.
+func unwrapSharedSliceTargetOffset(info *types.Info, expr ast.Expr) (canonPath, bool, bool, bool) {
 	if info == nil || expr == nil {
-		return canonPath{}, false, false
+		return canonPath{}, false, false, false
 	}
 	partial := false
+	shifted := false
 	cur := expr
 	for cur != nil {
 		cur = unwrapParen(cur)
 		switch x := cur.(type) {
 		case *ast.SliceExpr:
 			partial = true
+			if !sliceExprHasZeroLow(info, x) {
+				shifted = true
+			}
 			cur = x.X
 			continue
 		case *ast.CallExpr:
 			if len(x.Args) == 1 {
 				if tv, hasTV := info.Types[x.Fun]; hasTV && tv.IsType() {
 					if isNil(info, unwrapParen(x.Args[0])) {
-						return canonPath{}, false, false
+						return canonPath{}, false, false, false
 					}
 					if _, isValArr := isArrayType(tv.Type); isValArr {
-						return canonPath{}, false, false
+						return canonPath{}, false, false, false
 					}
 					if arrLen, isArrPtr := isArrayPtrType(tv.Type); isArrPtr {
 						if arrLen <= 0 {
-							return canonPath{}, false, false
+							return canonPath{}, false, false, false
 						}
 						if isSliceType(info.TypeOf(x.Args[0])) {
 							partial = true
@@ -510,14 +515,24 @@ func unwrapSharedSliceTarget(info *types.Info, expr ast.Expr) (canonPath, bool, 
 	}
 	if _, isStar := cur.(*ast.StarExpr); isStar {
 		if _, isArr := isArrayType(info.TypeOf(cur)); isArr {
-			return canonPath{}, false, false
+			return canonPath{}, false, false, false
 		}
 	}
 	p, st := decomposePath(info, cur)
 	if st != pathOK || containerFamily(p.typ) != 1 {
-		return canonPath{}, false, false
+		return canonPath{}, false, false, false
 	}
-	return p, partial, true
+	return p, partial, shifted, true
+}
+
+// unwrapSharedSliceTarget peels parentheses, *ast.SliceExpr (marking
+// partial = true), and shared-storage slice / array-pointer conversions
+// (MySlice(x), []T(x), (*[N]T)(x) where N > 0 marks partial = true, excluding
+// Go 1.20+ value-array [N]T(x) conversions and nil literals) down to an
+// underlying decomposed slice/array/array-pointer container path.
+func unwrapSharedSliceTarget(info *types.Info, expr ast.Expr) (canonPath, bool, bool) {
+	p, partial, _, ok := unwrapSharedSliceTargetOffset(info, expr)
+	return p, partial, ok
 }
 
 // unwrapSharedMapConvExpr peels outer parentheses and non-nil map-to-map type
@@ -661,15 +676,22 @@ func resolveMethodFinalReceiver(info *types.Info, sel *ast.SelectorExpr) (canonP
 // [R-ADDR] and [R-COND] computed once over the enclosing function and all
 // nested FuncLits before Phase 1a starts.
 type containerMeta struct {
-	addrTakenFields       map[*types.Var]bool
-	elemAddrTakenRoot     map[types.Object]bool
-	elementAliased        map[types.Object]bool
-	escapedContainers     map[types.Object]bool
-	nonFreshLocal         map[types.Object]bool
-	phase0FreshLocal      map[types.Object]bool
-	closureMutatedHeaders map[types.Object]bool
-	closureMutatedFields  map[*types.Var]bool
-	elemClosureMutated    map[types.Object]bool
+	addrTakenFields             map[*types.Var]bool
+	elemAddrTakenRoot           map[types.Object]bool
+	elementAliased              map[types.Object]bool
+	escapedContainers           map[types.Object]bool
+	externallyEscapedContainers map[types.Object]bool
+	addrReachedContainers       map[types.Object]bool
+	compExternallyEscaped       map[pathID]bool
+	compDerefReachable          map[pathID]bool
+	shiftedSliceElemTypes       []types.Type
+	hasEscapedSlicePtrOrUnsafe  bool
+	unescapedFreshLocalPtr      map[types.Object]bool
+	nonFreshLocal               map[types.Object]bool
+	phase0FreshLocal            map[types.Object]bool
+	closureMutatedHeaders       map[types.Object]bool
+	closureMutatedFields        map[*types.Var]bool
+	elemClosureMutated          map[types.Object]bool
 	// Directed syntactic backing-derivation edges src -> dst (ancestor -> descendant).
 	backingEdges map[pathID][]pathID
 	// Precomputed reachability: backingAncestors[dst][src] == true iff src reaches dst.
@@ -678,17 +700,22 @@ type containerMeta struct {
 
 func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 	m := &containerMeta{
-		addrTakenFields:       make(map[*types.Var]bool),
-		elemAddrTakenRoot:     make(map[types.Object]bool),
-		elementAliased:        make(map[types.Object]bool),
-		escapedContainers:     make(map[types.Object]bool),
-		nonFreshLocal:         make(map[types.Object]bool),
-		phase0FreshLocal:      make(map[types.Object]bool),
-		closureMutatedHeaders: make(map[types.Object]bool),
-		closureMutatedFields:  make(map[*types.Var]bool),
-		elemClosureMutated:    make(map[types.Object]bool),
-		backingEdges:          make(map[pathID][]pathID),
-		backingAncestors:      make(map[pathID]bitSet),
+		addrTakenFields:             make(map[*types.Var]bool),
+		elemAddrTakenRoot:           make(map[types.Object]bool),
+		elementAliased:              make(map[types.Object]bool),
+		escapedContainers:           make(map[types.Object]bool),
+		externallyEscapedContainers: make(map[types.Object]bool),
+		addrReachedContainers:       make(map[types.Object]bool),
+		compExternallyEscaped:       make(map[pathID]bool),
+		compDerefReachable:          make(map[pathID]bool),
+		unescapedFreshLocalPtr:      make(map[types.Object]bool),
+		nonFreshLocal:               make(map[types.Object]bool),
+		phase0FreshLocal:            make(map[types.Object]bool),
+		closureMutatedHeaders:       make(map[types.Object]bool),
+		closureMutatedFields:        make(map[*types.Var]bool),
+		elemClosureMutated:          make(map[types.Object]bool),
+		backingEdges:                make(map[pathID][]pathID),
+		backingAncestors:            make(map[pathID]bitSet),
 	}
 	f.cMeta = m
 	if body == nil || f.info == nil {
@@ -741,11 +768,73 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 		}
 	}
 
-	markAssignRHS := func(lhs, rhs ast.Expr) {
+	markExternallyEscapedExpr := func(expr ast.Expr) {
+		if expr == nil {
+			return
+		}
+		markEscapedExpr(expr)
+		expr = unwrapParen(expr)
+		if sp, _, ok := unwrapSharedSliceTarget(f.info, expr); ok {
+			m.externallyEscapedContainers[sp.root] = true
+			return
+		}
+		if _, isStar := expr.(*ast.StarExpr); isStar {
+			if _, isArr := isArrayType(f.info.TypeOf(expr)); isArr {
+				return
+			}
+		}
+		if p, st := decomposePath(f.info, expr); st == pathOK && containerFamily(p.typ) != 0 {
+			m.externallyEscapedContainers[p.root] = true
+		}
+	}
+
+	typeMayBeSlicePtr := func(t types.Type) bool {
+		if t == nil {
+			return false
+		}
+		if isDirectUnsafePointer(t) {
+			return true
+		}
+		u := types.Unalias(t).Underlying()
+		if _, isIface := u.(*types.Interface); isIface {
+			return true
+		}
+		if ptr, isPtr := u.(*types.Pointer); isPtr {
+			return isSliceType(ptr.Elem())
+		}
+		return false
+	}
+
+	checkEscapedSlicePtrExpr := func(expr ast.Expr) {
+		if m.hasEscapedSlicePtrOrUnsafe || expr == nil {
+			return
+		}
+		if typeMayBeSlicePtr(f.info.TypeOf(expr)) {
+			m.hasEscapedSlicePtrOrUnsafe = true
+		}
+	}
+
+	isEnclosingBareLocal := func(p canonPath, ok pathStatus, nonIIFEDepth int) bool {
+		return nonIIFEDepth == 0 && ok == pathOK && p.isBare() &&
+			f.localDefs[p.root] && !f.funcSigDefs[p.root] && !isPackageGlobalVar(p.root)
+	}
+
+	markAssignRHS := func(lhs, rhs ast.Expr, nonIIFEDepth int) {
 		if lhs == nil || rhs == nil {
 			return
 		}
 		lhsP, lhsOK := decomposePath(f.info, lhs)
+		localBareLHS := isEnclosingBareLocal(lhsP, lhsOK, nonIIFEDepth)
+		if !localBareLHS {
+			markExternallyEscapedExpr(rhs)
+			checkEscapedSlicePtrExpr(rhs)
+		} else if lhsT := f.info.TypeOf(lhs); lhsT != nil {
+			if isDirectUnsafePointer(lhsT) {
+				checkEscapedSlicePtrExpr(rhs)
+			} else if _, isIface := types.Unalias(lhsT).Underlying().(*types.Interface); isIface {
+				checkEscapedSlicePtrExpr(rhs)
+			}
+		}
 		isSelf := func(e ast.Expr) bool {
 			if lhsOK != pathOK {
 				return false
@@ -774,6 +863,9 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 				} else {
 					addBackingEdge(x.X, lhs)
 					markEscapedExpr(x.X)
+					if lhsOK == pathOK && lhsP.isBare() {
+						m.externallyEscapedContainers[lhsP.root] = true
+					}
 				}
 			}
 			if lhsOK == pathOK && lhsP.isBare() && !isSelf(x.X) {
@@ -806,6 +898,9 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 					} else {
 						addBackingEdge(x.Args[0], lhs)
 						markEscapedExpr(x.Args[0])
+						if lhsOK == pathOK && lhsP.isBare() && !isProvablyFreshAppendBase(f.info, x.Args[0]) {
+							m.externallyEscapedContainers[lhsP.root] = true
+						}
 					}
 					if lhsOK == pathOK && lhsP.isBare() {
 						m.nonFreshLocal[lhsP.root] = true
@@ -838,6 +933,11 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 					} else {
 						addBackingEdge(x.Args[0], lhs)
 						markEscapedExpr(x.Args[0])
+						if lhsOK == pathOK && lhsP.isBare() {
+							if rp, stR := decomposePath(f.info, unwrapParen(x.Args[0])); stR != pathOK || !rp.isBare() || !f.localDefs[rp.root] || f.funcSigDefs[rp.root] || isPackageGlobalVar(rp.root) {
+								m.externallyEscapedContainers[lhsP.root] = true
+							}
+						}
 					}
 					if lhsOK == pathOK && lhsP.isBare() {
 						m.nonFreshLocal[lhsP.root] = true
@@ -847,6 +947,7 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 			}
 			if lhsOK == pathOK && lhsP.isBare() && containerFamily(lhsP.typ) != 0 {
 				m.nonFreshLocal[lhsP.root] = true
+				m.externallyEscapedContainers[lhsP.root] = true
 			}
 		case *ast.CompositeLit:
 			// Fresh local creation.
@@ -863,6 +964,9 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 			markEscapedExpr(r)
 			if lhsOK == pathOK && lhsP.isBare() && containerFamily(lhsP.typ) != 0 {
 				m.nonFreshLocal[lhsP.root] = true
+				if rp, stR := decomposePath(f.info, r); stR != pathOK || !rp.isBare() || !f.localDefs[rp.root] || f.funcSigDefs[rp.root] || isPackageGlobalVar(rp.root) {
+					m.externallyEscapedContainers[lhsP.root] = true
+				}
 			}
 		}
 	}
@@ -940,6 +1044,11 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 				f.containers.intern(p)
 			}
 		case *ast.SliceExpr:
+			if !sliceExprHasZeroLow(f.info, x) {
+				if et := containerElemType(f.info.TypeOf(x)); et != nil {
+					m.shiftedSliceElemTypes = append(m.shiftedSliceElemTypes, et)
+				}
+			}
 			if bp, _, okB := unwrapSharedSliceTarget(f.info, x); okB {
 				if bp.depth <= maxTrackedPathDepth {
 					f.containers.intern(bp)
@@ -964,6 +1073,7 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 							case finalP.isBare():
 								if isContainerType(finalP.typ) {
 									m.escapedContainers[finalP.root] = true
+									m.externallyEscapedContainers[finalP.root] = true
 									if _, isArr := isArrayType(finalP.typ); isArr {
 										m.elementAliased[finalP.root] = true
 									}
@@ -994,6 +1104,7 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 					case p.isBare():
 						if isContainerType(p.typ) {
 							m.escapedContainers[p.root] = true
+							m.addrReachedContainers[p.root] = true
 							if _, isArr := isArrayType(p.typ); isArr {
 								m.elementAliased[p.root] = true
 							}
@@ -1026,13 +1137,14 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 			}
 			if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Lhs) == len(x.Rhs) {
 				for i := range x.Lhs {
-					markAssignRHS(x.Lhs[i], x.Rhs[i])
+					markAssignRHS(x.Lhs[i], x.Rhs[i], nonIIFEDepth)
 				}
 			} else if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && len(x.Rhs) == 1 {
 				for _, l := range x.Lhs {
 					if id := baseIdentOf(l); id != nil && id.Name != "_" {
 						if v, ok := f.info.ObjectOf(id).(*types.Var); ok && isContainerType(v.Type()) {
 							m.nonFreshLocal[v] = true
+							m.externallyEscapedContainers[v] = true
 						}
 					}
 				}
@@ -1049,6 +1161,7 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 							f.containers.intern(vp)
 							if vp.isBare() {
 								m.nonFreshLocal[vp.root] = true
+								m.externallyEscapedContainers[vp.root] = true
 							}
 							if xp.depth <= maxTrackedPathDepth && isContainerType(xp.typ) {
 								f.containers.intern(xp)
@@ -1060,34 +1173,48 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 		case *ast.ValueSpec:
 			if len(x.Names) == len(x.Values) {
 				for i, name := range x.Names {
-					markAssignRHS(name, x.Values[i])
+					markAssignRHS(name, x.Values[i], nonIIFEDepth)
 				}
 			} else if len(x.Values) == 1 {
 				for _, name := range x.Names {
 					if name != nil && name.Name != "_" {
 						if v, ok := f.info.ObjectOf(name).(*types.Var); ok && isContainerType(v.Type()) {
 							m.nonFreshLocal[v] = true
+							m.externallyEscapedContainers[v] = true
 						}
 					}
 				}
 			}
 		case *ast.ReturnStmt:
 			for _, r := range x.Results {
-				markEscapedExpr(r)
+				markExternallyEscapedExpr(r)
+				checkEscapedSlicePtrExpr(r)
 			}
 		case *ast.SendStmt:
-			markEscapedExpr(x.Value)
+			markExternallyEscapedExpr(x.Value)
+			checkEscapedSlicePtrExpr(x.Value)
 		case *ast.CompositeLit:
 			for _, elt := range x.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					markEscapedExpr(kv.Value)
+					markExternallyEscapedExpr(kv.Value)
+					checkEscapedSlicePtrExpr(kv.Value)
 				} else {
-					markEscapedExpr(elt)
+					markExternallyEscapedExpr(elt)
+					checkEscapedSlicePtrExpr(elt)
 				}
 			}
 		case *ast.CallExpr:
 			if isUnsafeNoEvalCall(f.info, x) || isUnevaluatedLenCapCall(f.info, x) {
 				return
+			}
+			if sel, isSel := unwrapParen(x.Fun).(*ast.SelectorExpr); isSel {
+				if obj := f.info.Uses[sel.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "unsafe" {
+					m.hasEscapedSlicePtrOrUnsafe = true
+				}
+				if selection := f.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodVal {
+					markExternallyEscapedExpr(sel.X)
+					checkEscapedSlicePtrExpr(sel.X)
+				}
 			}
 			if nonIIFEDepth > 0 {
 				if (isBuiltinCall(f.info, x, "clear") && len(x.Args) == 1) ||
@@ -1113,6 +1240,9 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 				break
 			}
 			if tv, ok := f.info.Types[x.Fun]; ok && tv.IsType() {
+				if isDirectUnsafePointer(tv.Type) {
+					m.hasEscapedSlicePtrOrUnsafe = true
+				}
 				if _, isArr := isArrayType(tv.Type); isArr {
 					break
 				}
@@ -1125,9 +1255,16 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 					}
 					break
 				}
+				if _, isIface := types.Unalias(tv.Type).Underlying().(*types.Interface); isIface {
+					for _, arg := range x.Args {
+						checkEscapedSlicePtrExpr(arg)
+					}
+				}
+				break
 			}
 			for _, arg := range x.Args {
-				markEscapedExpr(arg)
+				markExternallyEscapedExpr(arg)
+				checkEscapedSlicePtrExpr(arg)
 			}
 		}
 		ast.Inspect(n, func(child ast.Node) bool {
@@ -1312,6 +1449,274 @@ func (f *funcFlow) buildContainerMeta(body *ast.BlockStmt) {
 			break
 		}
 		recomputeAncestors()
+	}
+
+	// Propagate external-escape and pointer-deref reachability across undirected
+	// connected components of the syntactic backing-derivation graph.
+	numCont := len(f.containers.paths)
+	if numCont > 0 {
+		undir := make([][]pathID, numCont)
+		for src, dsts := range m.backingEdges {
+			for _, dst := range dsts {
+				if int(src) < numCont && int(dst) < numCont && src != dst {
+					undir[src] = append(undir[src], dst)
+					undir[dst] = append(undir[dst], src)
+				}
+			}
+		}
+		visited := make([]bool, numCont)
+		for start := range numCont {
+			if visited[start] {
+				continue
+			}
+			var comp []pathID
+			queue := []pathID{pathID(start)}
+			visited[start] = true
+			hasExt := false
+			hasDeref := false
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				comp = append(comp, cur)
+				cp := f.containers.pathOf(cur)
+				ext := !cp.isBare() || !f.localDefs[cp.root] || f.funcSigDefs[cp.root] || isPackageGlobalVar(cp.root) ||
+					m.externallyEscapedContainers[cp.root] || m.elemAddrTakenRoot[cp.root] || m.elementAliased[cp.root]
+				if ext {
+					hasExt = true
+					hasDeref = true
+				} else if f.addrTakenSet[cp.root] || f.addrTakenAnySet[cp.root] || m.addrReachedContainers[cp.root] {
+					hasDeref = true
+				}
+				for _, nb := range undir[cur] {
+					if !visited[nb] {
+						visited[nb] = true
+						queue = append(queue, nb)
+					}
+				}
+			}
+			if hasExt {
+				for _, cid := range comp {
+					m.compExternallyEscaped[cid] = true
+					m.compDerefReachable[cid] = true
+				}
+			} else if hasDeref {
+				for _, cid := range comp {
+					m.compDerefReachable[cid] = true
+				}
+			}
+		}
+	}
+
+	f.computeUnescapedFreshLocalPtrs(body, m)
+}
+
+func isFreshLocalPtrAlloc(info *types.Info, expr ast.Expr) bool {
+	if info == nil || expr == nil {
+		return false
+	}
+	e := unwrapParen(expr)
+	switch x := e.(type) {
+	case *ast.UnaryExpr:
+		if x.Op == token.AND {
+			_, isCL := unwrapParen(x.X).(*ast.CompositeLit)
+			return isCL
+		}
+	case *ast.CallExpr:
+		if isBuiltinCall(info, x, "new") && len(x.Args) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// computeUnescapedFreshLocalPtrs identifies bare local pointer variables that
+// are initialized exclusively from fresh allocations (&T{...}, new(...), or nil)
+// and whose address never escapes (strict allowlist over every AST occurrence),
+// so unrelated field/indirect writes on other pointers cannot alias *v's direct fields.
+func (f *funcFlow) computeUnescapedFreshLocalPtrs(body *ast.BlockStmt, m *containerMeta) {
+	if body == nil || f.info == nil || m == nil {
+		return
+	}
+	disqualified := make(map[types.Object]bool)
+	hasFreshAlloc := make(map[types.Object]bool)
+
+	inlineChainEscapesAddr := func(stack []ast.Node, startIdx int) bool {
+		child := stack[startIdx]
+		for i := startIdx - 1; i >= 0; i-- {
+			p := stack[i]
+			switch x := p.(type) {
+			case *ast.ParenExpr:
+				child = x
+				continue
+			case *ast.SelectorExpr:
+				if x.X != child {
+					return false
+				}
+				sel := f.info.Selections[x]
+				if sel == nil {
+					return false
+				}
+				if sel.Kind() == types.MethodVal {
+					return selectionHasPtrRecv(sel) && !selectionDerefsEmbeddedPtr(sel) && !isPointerType(f.info.TypeOf(x.X))
+				}
+				if sel.Kind() == types.FieldVal && !isPointerType(f.info.TypeOf(x.X)) && !selectionDerefsEmbeddedPtr(sel) {
+					child = x
+					continue
+				}
+				return false
+			case *ast.IndexExpr:
+				if x.X == child {
+					if _, isArr := isArrayType(f.info.TypeOf(x.X)); isArr {
+						child = x
+						continue
+					}
+				}
+				return false
+			case *ast.UnaryExpr:
+				return x.Op == token.AND
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	checkIdent := func(id *ast.Ident, stack []ast.Node, nonIIFEDepth int) {
+		v, ok := f.info.ObjectOf(id).(*types.Var)
+		if !ok || v.IsField() || !f.localDefs[v] || f.funcSigDefs[v] || isPackageGlobalVar(v) || !isPointerType(v.Type()) || disqualified[v] {
+			return
+		}
+		if f.addrTakenSet[v] || f.addrTakenAnySet[v] || f.closureWrittenSet[v] || nonIIFEDepth > 0 {
+			disqualified[v] = true
+			return
+		}
+		// Peel enclosing ParenExprs to find the true syntactic parent of id.
+		child := ast.Node(id)
+		parentIdx := len(stack) - 1
+		for parentIdx >= 0 {
+			if par, isParen := stack[parentIdx].(*ast.ParenExpr); isParen {
+				child = par
+				parentIdx--
+				continue
+			}
+			break
+		}
+		if parentIdx < 0 {
+			disqualified[v] = true
+			return
+		}
+		switch p := stack[parentIdx].(type) {
+		case *ast.AssignStmt:
+			if (p.Tok == token.ASSIGN || p.Tok == token.DEFINE) && len(p.Lhs) == len(p.Rhs) {
+				for i, l := range p.Lhs {
+					if l == child {
+						if isFreshLocalPtrAlloc(f.info, p.Rhs[i]) {
+							hasFreshAlloc[v] = true
+							return
+						}
+						if isNilExpr(f.info, p.Rhs[i]) {
+							return
+						}
+						disqualified[v] = true
+						return
+					}
+				}
+				for i, r := range p.Rhs {
+					if r == child && isBlankIdent(p.Lhs[i]) {
+						return
+					}
+				}
+			}
+			disqualified[v] = true
+		case *ast.ValueSpec:
+			for i, name := range p.Names {
+				if name == child {
+					if len(p.Values) == 0 {
+						return
+					}
+					if len(p.Names) == len(p.Values) {
+						if isFreshLocalPtrAlloc(f.info, p.Values[i]) {
+							hasFreshAlloc[v] = true
+							return
+						}
+						if isNilExpr(f.info, p.Values[i]) {
+							return
+						}
+					}
+					disqualified[v] = true
+					return
+				}
+			}
+			disqualified[v] = true
+		case *ast.SelectorExpr:
+			if p.X == child {
+				if sel := f.info.Selections[p]; sel != nil && sel.Kind() == types.FieldVal {
+					if !inlineChainEscapesAddr(stack, parentIdx) {
+						return
+					}
+				}
+			}
+			disqualified[v] = true
+		case *ast.StarExpr:
+			if p.X == child && !inlineChainEscapesAddr(stack, parentIdx) {
+				return
+			}
+			disqualified[v] = true
+		case *ast.BinaryExpr:
+			if p.Op == token.EQL || p.Op == token.NEQ {
+				var other ast.Expr
+				if p.X == child {
+					other = p.Y
+				} else if p.Y == child {
+					other = p.X
+				}
+				if other != nil && isNilExpr(f.info, other) {
+					return
+				}
+			}
+			disqualified[v] = true
+		case *ast.CallExpr:
+			if isUnsafeNoEvalCall(f.info, p) || isUnevaluatedLenCapCall(f.info, p) {
+				return
+			}
+			disqualified[v] = true
+		case *ast.IndexExpr:
+			if p.X == child {
+				if _, isArrPtr := isArrayPtrType(v.Type()); isArrPtr && !inlineChainEscapesAddr(stack, parentIdx) {
+					return
+				}
+			}
+			disqualified[v] = true
+		default:
+			disqualified[v] = true
+		}
+	}
+
+	var stack []ast.Node
+	nonIIFEDepth := 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if lit, isLit := top.(*ast.FuncLit); isLit && !f.syncIIFELits[lit] && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) {
+				nonIIFEDepth--
+			}
+			return false
+		}
+		if id, isID := n.(*ast.Ident); isID {
+			checkIdent(id, stack, nonIIFEDepth)
+		}
+		if lit, isLit := n.(*ast.FuncLit); isLit && !f.syncIIFELits[lit] && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) {
+			nonIIFEDepth++
+		}
+		stack = append(stack, n)
+		return true
+	})
+
+	for v := range hasFreshAlloc {
+		if !disqualified[v] {
+			m.unescapedFreshLocalPtr[v] = true
+		}
 	}
 }
 
@@ -2870,6 +3275,23 @@ func (f *funcFlow) applyContainerElementWrite(
 			}
 		})
 	}
+	if hasCID && len(out.sliceAliases) > 0 {
+		forEachAliasInMap(out.sliceAliases, cid, func(otherCID pathID, mask linkDemoteMask) {
+			if mask.isUndemoted() && !undemotedHeaderAliases.has(otherCID) {
+				undemotedHeaderAliases.set(otherCID)
+				applyDirectElemFact(otherCID)
+				otherP := f.containers.pathOf(otherCID)
+				var rebasedExclude canonPath
+				if !isWildcard {
+					if rebased, okR := otherP.appendSuffix(writtenPath, len(parent.segs)); okR {
+						rebasedExclude = rebased
+					}
+				}
+				f.mayAliasInvalidateContainerElems(out, otherP, constKey, constKey != "", rebasedExclude, len(otherP.segs)+1, rhs, preAssign, ec)
+				f.invalidateIndexKeysForArrayContainer(out, otherP, ec)
+			}
+		})
+	}
 	if parent.isMap {
 		if mPID, okM := f.paths.lookupPath(parent); okM && len(preAssign.aliases) > 0 {
 			forEachAliasInMap(preAssign.aliases, mPID, func(otherPID pathID, mask linkDemoteMask) {
@@ -2969,10 +3391,6 @@ func (f *funcFlow) applyBuiltinCopy(call *ast.CallExpr, state *flowState, ec *ev
 	if call == nil || !state.reachable || !isBuiltinCall(f.info, call, "copy") || len(call.Args) != 2 {
 		return
 	}
-	dstP, partial, okD := unwrapSharedSliceTarget(f.info, call.Args[0])
-	if !okD {
-		return
-	}
 	hardOnly := ec != nil && ec.hardOnly
 	srcFact := f.evalContainerExprFact(call.Args[1], *state, hardOnly)
 	srcGuaranteesNoNilWrite := srcFact.allElemsKnownNil || srcFact.knownLen == 0
@@ -3042,6 +3460,19 @@ func (f *funcFlow) applyBuiltinCopy(call *ast.CallExpr, state *flowState, ec *ev
 		}
 	}
 
+	dstP, partial, okD := unwrapSharedSliceTarget(f.info, call.Args[0])
+	if !okD {
+		if _, contType, _, okStar := extractDerefContainerBase(f.info, call.Args[0]); okStar && isSliceType(contType) && f.containers != nil {
+			for _, cp := range f.containers.paths {
+				if !f.derefContainerMayAlias(contType, cp) {
+					continue
+				}
+				applyCopyToTarget(cp, false)
+			}
+		}
+		return
+	}
+
 	applyCopyToTarget(dstP, !partial)
 
 	dstCID, hasDstCID := f.containers.lookup(dstP)
@@ -3090,19 +3521,112 @@ func (f *funcFlow) applyBuiltinCopy(call *ast.CallExpr, state *flowState, ec *ev
 	}
 }
 
-// applyDerefContainerElemWrite applies an indirect container element write
-// `(*p)[i] = rhs` (or `(*p)[i]++`) to every compatible non-unescaped container
-// tracked in the function.
-func (f *funcFlow) applyDerefContainerElemWrite(contType types.Type, rhs ast.Expr, preAssign flowState, out *flowState, ec *evalCtx) {
+// applyDerefContainerElemWrite applies a conservative may-alias indirect
+// container element write `(*p)[i] = rhs` (or `(*p)[i]++`) to every compatible
+// deref-reachable container tracked in the function, preserving distinct
+// constant indices when no offset-shifted view of the container can exist.
+func (f *funcFlow) applyDerefContainerElemWrite(
+	contType types.Type,
+	idxExpr ast.Expr,
+	shifted bool,
+	rhs ast.Expr,
+	preAssign flowState,
+	out *flowState,
+	ec *evalCtx,
+) {
 	if contType == nil || out == nil || !out.reachable || f.containers == nil {
 		return
 	}
-	for _, cp := range f.containers.paths {
+	hardOnly := ec != nil && ec.hardOnly
+	g1a := f.isGuaranteedNonNilRHS(rhs, preAssign, true)
+	g1b := g1a || (!hardOnly && f.isGuaranteedNonNilRHS(rhs, preAssign, false))
+	isLitNil := isNilExpr(f.info, rhs)
+	isKN1a := isLitNil
+	if !isKN1a {
+		if rp, stR := resolveTrackedPath(f.info, rhs); stR == pathOK {
+			if rpid, okR := f.paths.lookupPath(rp); okR && preAssign.knownNil.has(rpid) {
+				isKN1a = true
+			}
+		}
+	}
+	for cidIdx, cp := range f.containers.paths {
 		if !f.derefContainerMayAlias(contType, cp) {
 			continue
 		}
-		wild := cp.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: cp.isMap}, "[*]", "[*]", containerElemType(cp.typ))
-		f.applyContainerElementWrite(wild, rhs, preAssign, out, ec)
+		cid := pathID(cidIdx)
+		constKey := ""
+		constIdx := 0
+		hasConstIdx := false
+		preserveDistinct := !shifted && idxExpr != nil && f.canPreserveDistinctConstIdxForDeref(contType, cp)
+		if preserveDistinct {
+			if seg, _, _, okIdx := resolveStableIndex(f.info, idxExpr, cp.isMap); okIdx && seg.kind == pathSegConstIdx {
+				constKey = seg.indexKey
+				if !cp.isMap {
+					constIdx, hasConstIdx = seg.nonNegConstInt()
+				}
+			}
+		}
+		fact := f.getContainerFact(*out, cid).clone()
+		preAll := fact.allElemsHard || fact.allElemsSoft
+		if !isKN1a {
+			fact.allElemsKnownNil = false
+		}
+		if cp.isMap {
+			fact.allElemsKnownNil = false
+			if !g1a {
+				fact.allElemsHard = false
+			}
+			if !g1b {
+				fact.allElemsSoft = false
+			} else if !hardOnly && !fact.allElemsHard && preAll {
+				fact.allElemsSoft = true
+			}
+			out.setContainerFact(cid, fact)
+		} else if !g1a {
+			fact.allElemsHard = false
+			if preserveDistinct && hasConstIdx {
+				if constIdx < 64 {
+					wasHardOrSoft := preAll || fact.initConst.has(pathID(constIdx)) || fact.softInitConst.has(pathID(constIdx))
+					fact.initConst.clear(pathID(constIdx))
+					if !g1b {
+						fact.allElemsSoft = false
+						fact.softInitConst.clear(pathID(constIdx))
+					} else if !hardOnly {
+						if preAll {
+							fact.allElemsSoft = true
+						}
+						if wasHardOrSoft {
+							fact.softInitConst.set(pathID(constIdx))
+						}
+					}
+				} else if !g1b {
+					fact.allElemsSoft = false
+				} else if !hardOnly && preAll {
+					fact.allElemsSoft = true
+				}
+			} else {
+				if !g1b {
+					fact.allElemsSoft = false
+					fact.softInitConst = bitSet{}
+				} else if !hardOnly {
+					fact.softInitConst.union(fact.initConst)
+					if preAll {
+						fact.allElemsSoft = true
+					}
+				}
+				fact.initConst = bitSet{}
+			}
+			if isLitNil {
+				fact.knownZeroInit = true
+			}
+			fact.normalize()
+			out.setContainerFact(cid, fact)
+		} else {
+			fact.normalize()
+			out.setContainerFact(cid, fact)
+		}
+		f.mayAliasInvalidateContainerElems(out, cp, constKey, preserveDistinct && constKey != "", canonPath{}, len(cp.segs)+1, rhs, preAssign, ec)
+		f.invalidateIndexKeysForArrayContainer(out, cp, ec)
 	}
 }
 
@@ -3225,22 +3749,26 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 	if fld == nil || writtenPath.root == nil {
 		return
 	}
-	writtenNoPtrHop := !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
+	writtenNoPtrHop := writtenPath.root != unknownAddrVar && !writtenPath.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(writtenPath.root)
 	writtenNonAliasingVal := writtenNoPtrHop && !f.hasAddrTakenValuePrefix(writtenPath)
+	writtenFreshUnescapedPtr := writtenPath.root != unknownAddrVar && len(writtenPath.segs) == 1 && f.isUnescapedFreshLocalPtr(writtenPath.root)
 
-	ownSegMayAlias := func(op canonPath) bool {
+	ownSegMayAlias := func(op canonPath, segIdx int) bool {
 		if op.root == writtenPath.root {
 			return true
 		}
-		if writtenNonAliasingVal {
+		if writtenNonAliasingVal || writtenFreshUnescapedPtr {
 			return false
 		}
-		otherNoPtrHop := !op.hasPointerHopBeforeLastSeg() && !isPackageGlobalVar(op.root)
+		if segIdx == 0 && f.isUnescapedFreshLocalPtr(op.root) {
+			return false
+		}
+		otherNoPtrHop := !op.hasPointerHopBeforeSeg(segIdx) && !isPackageGlobalVar(op.root)
 		if writtenNoPtrHop && otherNoPtrHop {
 			// Two distinct local value-struct variables never share storage directly.
 			return false
 		}
-		otherNonAliasingVal := otherNoPtrHop && !f.hasAddrTakenValuePrefix(op)
+		otherNonAliasingVal := otherNoPtrHop && !f.hasAddrTakenValuePrefix(op.prefixAt(segIdx+1))
 		return !otherNonAliasingVal
 	}
 
@@ -3261,7 +3789,7 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 			hasOwnIntermediate := false
 			hasOwnLast := false
 			for i, seg := range op.segs {
-				if seg.kind == pathSegField && seg.field == fld {
+				if seg.kind == pathSegField && seg.field == fld && ownSegMayAlias(op, i) {
 					if i == len(op.segs)-1 {
 						hasOwnLast = true
 					} else {
@@ -3270,9 +3798,6 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 				}
 			}
 			if !hasOwnLast && !hasOwnIntermediate {
-				return
-			}
-			if !ownSegMayAlias(op) {
 				return
 			}
 			if hasOwnLast && !hasOwnIntermediate {
@@ -3296,13 +3821,13 @@ func (f *funcFlow) applyFieldAliasingInvalidation(writtenPath canonPath, rhs ast
 				continue
 			}
 			hasOwnField := false
-			for _, seg := range cp.segs {
-				if seg.kind == pathSegField && seg.field == fld {
+			for i, seg := range cp.segs {
+				if seg.kind == pathSegField && seg.field == fld && ownSegMayAlias(cp, i) {
 					hasOwnField = true
 					break
 				}
 			}
-			if hasOwnField && ownSegMayAlias(cp) {
+			if hasOwnField {
 				f.clearContainerAllElems(out, pathID(cidIdx))
 			}
 		}
@@ -4016,28 +4541,77 @@ func (f *funcFlow) evalAppendArgsNonNil(call *ast.CallExpr, preAssign flowState,
 // invalidation; `speculativeExternalAlias` -> Row 5 demotion-only) while
 // leaving `src` itself and live undemoted header aliases untouched per [R-COND].
 func (f *funcFlow) applyNonFreshAppendToOtherContainers(call *ast.CallExpr, preAssign flowState, out *flowState, ec *evalCtx) {
-	if call == nil || !isBuiltinCall(f.info, call, "append") || len(call.Args) < 2 || f.cMeta == nil {
+	if call == nil || !isBuiltinCall(f.info, call, "append") || len(call.Args) < 2 || f.cMeta == nil || f.containers == nil {
 		return
 	}
 	if isProvablyFreshAppendBase(f.info, call.Args[0]) {
 		return
 	}
+	hardOnly := ec != nil && ec.hardOnly
+	allG1a, allG1b, allKN, hasLitNil := f.evalAppendArgsNonNil(call, preAssign, hardOnly)
+	var fakeGuaranteed ast.Expr
+	if (hardOnly && allG1a) || (!hardOnly && allG1b) {
+		// Guaranteed non-nil appended elements preserve pre-existing nonNil on derivedBacking.
+		fakeGuaranteed = call.Args[1]
+	}
+
+	invalidateContainer := func(otherCID pathID, otherP canonPath) {
+		of := f.getContainerFact(*out, otherCID).clone()
+		preAll := of.allElemsHard || of.allElemsSoft
+		if !allKN {
+			of.allElemsKnownNil = false
+		}
+		if !allG1a {
+			of.allElemsHard = false
+			of.initConst = bitSet{}
+		}
+		if !allG1b {
+			of.allElemsSoft = false
+			of.softInitConst = bitSet{}
+		} else if !hardOnly && !of.allElemsHard && preAll {
+			of.allElemsSoft = true
+		}
+		if hasLitNil {
+			of.knownZeroInit = true
+		}
+		out.setContainerFact(otherCID, of)
+		f.invalidateNestedContainersInScope(out, otherP, "", false, canonPath{})
+		f.invalidateIndexKeysForArrayContainer(out, otherP, ec)
+		affected := f.paths.pathsInContainer(otherP)
+		if fakeGuaranteed != nil {
+			var directElems, subElems bitSet
+			affected.forEach(func(pid pathID) {
+				out.clearKnownNilOnPossibleNonNilWrite(pid)
+				if len(f.paths.pathOf(pid).segs) > len(otherP.segs)+1 {
+					subElems.set(pid)
+				} else {
+					directElems.set(pid)
+				}
+			})
+			out.removeAliases(directElems)
+			if !subElems.isEmpty() {
+				f.mayAliasInvalidatePathsFull(out, subElems, ec)
+			}
+		} else {
+			f.mayAliasInvalidatePathsFull(out, affected, ec)
+		}
+	}
+
 	srcP, partial, okS := unwrapSharedSliceTarget(f.info, call.Args[0])
 	if !okS {
+		if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isSliceType(contType) {
+			for otherIdx, otherP := range f.containers.paths {
+				if f.derefContainerMayAlias(contType, otherP) {
+					invalidateContainer(pathID(otherIdx), otherP)
+				}
+			}
+		}
 		return
 	}
 	includeSelf := partial
 	srcCID, hasSrc := f.containers.lookup(srcP)
 	if !hasSrc {
 		return
-	}
-	hardOnly := ec != nil && ec.hardOnly
-	allG1a, allG1b, allKN, hasLitNil := f.evalAppendArgsNonNil(call, preAssign, hardOnly)
-
-	var fakeGuaranteed ast.Expr
-	if (hardOnly && allG1a) || (!hardOnly && allG1b) {
-		// Guaranteed non-nil appended elements preserve pre-existing nonNil on derivedBacking.
-		fakeGuaranteed = call.Args[1]
 	}
 	for otherIdx := range len(f.containers.paths) {
 		otherCID := pathID(otherIdx)
@@ -4052,45 +4626,7 @@ func (f *funcFlow) applyNonFreshAppendToOtherContainers(call *ast.CallExpr, preA
 			}
 		}
 		if otherCID == srcCID || isSliceHeaderAlias || f.derivedBacking(srcCID, otherCID) {
-			of := f.getContainerFact(*out, otherCID).clone()
-			preAll := of.allElemsHard || of.allElemsSoft
-			if !allKN {
-				of.allElemsKnownNil = false
-			}
-			if !allG1a {
-				of.allElemsHard = false
-				of.initConst = bitSet{}
-			}
-			if !allG1b {
-				of.allElemsSoft = false
-				of.softInitConst = bitSet{}
-			} else if !hardOnly && !of.allElemsHard && preAll {
-				of.allElemsSoft = true
-			}
-			if hasLitNil {
-				of.knownZeroInit = true
-			}
-			out.setContainerFact(otherCID, of)
-			f.invalidateNestedContainersInScope(out, otherP, "", false, canonPath{})
-			f.invalidateIndexKeysForArrayContainer(out, otherP, ec)
-			affected := f.paths.pathsInContainer(otherP)
-			if fakeGuaranteed != nil {
-				var directElems, subElems bitSet
-				affected.forEach(func(pid pathID) {
-					out.clearKnownNilOnPossibleNonNilWrite(pid)
-					if len(f.paths.pathOf(pid).segs) > len(otherP.segs)+1 {
-						subElems.set(pid)
-					} else {
-						directElems.set(pid)
-					}
-				})
-				out.removeAliases(directElems)
-				if !subElems.isEmpty() {
-					f.mayAliasInvalidatePathsFull(out, subElems, ec)
-				}
-			} else {
-				f.mayAliasInvalidatePathsFull(out, affected, ec)
-			}
+			invalidateContainer(otherCID, otherP)
 		} else if f.speculativeExternalAlias(srcCID, otherCID) && !allG1a {
 			f.demoteContainer(out, otherCID, hardOnly, true)
 			f.demoteNestedContainersInScope(out, otherP, "", false, hardOnly)

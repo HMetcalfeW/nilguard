@@ -510,6 +510,9 @@ func (f *funcFlow) pathMayAliasIndirectFieldWrite(cand canonPath, elemType types
 		if !f.cMeta.addrTakenFields[seg.field] || !sameUnderlyingType(seg.field.Type(), elemType) {
 			continue
 		}
+		if i == 0 && f.isUnescapedFreshLocalPtr(cand.root) {
+			continue
+		}
 		if isPackageGlobalVar(cand.root) || cand.hasPointerHopBeforeSeg(i) || f.addrTakenSet[cand.root] || f.addrTakenAnySet[cand.root] {
 			return true
 		}
@@ -527,6 +530,9 @@ func (f *funcFlow) pathMayAliasIndirectStructWrite(cand canonPath, elemType type
 	}
 	for i, seg := range cand.segs {
 		if seg.kind != pathSegField || seg.field == nil || !structHasField(stType, seg.field) {
+			continue
+		}
+		if i == 0 && f.isUnescapedFreshLocalPtr(cand.root) {
 			continue
 		}
 		if isPackageGlobalVar(cand.root) || cand.hasPointerHopBeforeSeg(i) || f.addrTakenSet[cand.root] || f.addrTakenAnySet[cand.root] {
@@ -604,6 +610,9 @@ func (f *funcFlow) killIndirectFieldAndElemWrites(elemType types.Type, guarantee
 						continue
 					}
 					if !f.cMeta.addrTakenFields[seg.field] || !sameUnderlyingType(seg.field.Type(), elemType) {
+						continue
+					}
+					if segIdx == 0 && f.isUnescapedFreshLocalPtr(cand.root) {
 						continue
 					}
 					if isPackageGlobalVar(cand.root) || cand.hasPointerHopBeforeSeg(segIdx) || f.addrTakenSet[cand.root] || f.addrTakenAnySet[cand.root] {

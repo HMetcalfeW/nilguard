@@ -947,48 +947,69 @@ func valueAddrTakenRoot(info *types.Info, expr ast.Expr) *types.Var {
 	return nil
 }
 
-// unwrapAppendCalls extracts builtin append(...) calls from expr after peeling
-// parentheses, single-argument type conversions (e.g. `S(append(...))`),
-// reslices (`append(...)[:1]`), and nested append bases (`append(append(...), ...)`).
-func unwrapAppendCalls(info *types.Info, expr ast.Expr) []*ast.CallExpr {
+// sliceExprHasZeroLow reports whether sl has a provably zero low bound
+// (`s[:]`, `s[:hi]`, `s[0:]`, `s[0:hi]`).
+func sliceExprHasZeroLow(info *types.Info, sl *ast.SliceExpr) bool {
+	if sl == nil || sl.Low == nil {
+		return true
+	}
+	if v, ok := intConstVal(info, sl.Low); ok {
+		if c, exact := constant.Int64Val(v); exact && c == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// isMutatingBuiltinCall reports whether call is a Go builtin call that can
+// mutate pre-existing container backing storage (delete, clear, copy, or a
+// non-fresh append with at least one appended element).
+func isMutatingBuiltinCall(info *types.Info, call *ast.CallExpr) bool {
+	if info == nil || call == nil {
+		return false
+	}
+	return (isBuiltinCall(info, call, "delete") && len(call.Args) == 2) ||
+		(isBuiltinCall(info, call, "clear") && len(call.Args) == 1) ||
+		(isBuiltinCall(info, call, "copy") && len(call.Args) == 2) ||
+		(isBuiltinCall(info, call, "append") && len(call.Args) >= 2 && !isProvablyFreshAppendBase(info, call.Args[0]))
+}
+
+// collectNonFreshAppendCalls walks expr (skipping uninvoked FuncLits and
+// unevaluated unsafe/array len/cap calls) and returns every builtin
+// `append(base, ...)` call with len(Args) >= 2 whose base is not provably fresh.
+func collectNonFreshAppendCalls(info *types.Info, expr ast.Expr) []*ast.CallExpr {
 	if info == nil || expr == nil {
 		return nil
 	}
 	var calls []*ast.CallExpr
-	cur := expr
-	for cur != nil {
-		cur = unwrapParen(cur)
-		switch x := cur.(type) {
-		case *ast.SliceExpr:
-			cur = x.X
-			continue
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
 		case *ast.CallExpr:
-			if isBuiltinCall(info, x, "append") {
-				calls = append(calls, x)
-				if len(x.Args) > 0 {
-					cur = x.Args[0]
-					continue
-				}
-				return calls
+			if isUnsafeNoEvalCall(info, x) || isUnevaluatedLenCapCall(info, x) {
+				return false
 			}
-			if len(x.Args) == 1 {
-				if tv, ok := info.Types[x.Fun]; ok && tv.IsType() {
-					cur = x.Args[0]
-					continue
-				}
+			if isBuiltinCall(info, x, "append") && len(x.Args) >= 2 && !isProvablyFreshAppendBase(info, x.Args[0]) {
+				calls = append(calls, x)
 			}
 		}
-		break
-	}
+		return true
+	})
 	return calls
 }
 
-// extractDerefContainerBase recognizes pointer-deref container expressions such
-// as `*p`, `(*p)[:]`, `S(*p)`, or `M(*p)` where `*p` yields a slice, map,
-// array, or array-pointer container type.
-func extractDerefContainerBase(info *types.Info, expr ast.Expr) (star *ast.StarExpr, contType types.Type, partial, ok bool) {
+// extractDerefContainerBaseWithOffset recognizes pointer-deref container
+// expressions such as `*p`, `(*p)[:]`, `(*p)[1:]`, `S(*p)`, or `M(*p)` where
+// `*p` yields a slice, map, array, or array-pointer container type. `partial`
+// reports whether any reslice or slice->array-ptr conversion was peeled;
+// `shifted` reports whether any peeled reslice has a non-zero or unknown low bound.
+func extractDerefContainerBaseWithOffset(info *types.Info, expr ast.Expr) (star *ast.StarExpr, contType types.Type, partial, shifted, ok bool) {
 	if info == nil || expr == nil {
-		return nil, nil, false, false
+		return nil, nil, false, false, false
 	}
 	cur := expr
 	for cur != nil {
@@ -996,17 +1017,20 @@ func extractDerefContainerBase(info *types.Info, expr ast.Expr) (star *ast.StarE
 		switch x := cur.(type) {
 		case *ast.SliceExpr:
 			partial = true
+			if !sliceExprHasZeroLow(info, x) {
+				shifted = true
+			}
 			cur = x.X
 			continue
 		case *ast.CallExpr:
 			if len(x.Args) == 1 {
 				if tv, hasTV := info.Types[x.Fun]; hasTV && tv.IsType() {
 					if _, isValArr := isArrayType(tv.Type); isValArr {
-						return nil, nil, false, false
+						return nil, nil, false, false, false
 					}
 					if arrLen, isArrPtr := isArrayPtrType(tv.Type); isArrPtr {
 						if arrLen <= 0 {
-							return nil, nil, false, false
+							return nil, nil, false, false, false
 						}
 						if isSliceType(info.TypeOf(x.Args[0])) {
 							partial = true
@@ -1025,13 +1049,40 @@ func extractDerefContainerBase(info *types.Info, expr ast.Expr) (star *ast.StarE
 	}
 	st, isStar := cur.(*ast.StarExpr)
 	if !isStar {
-		return nil, nil, false, false
+		return nil, nil, false, false, false
 	}
 	ct := info.TypeOf(st)
 	if !isContainerType(ct) {
-		return nil, nil, false, false
+		return nil, nil, false, false, false
 	}
-	return st, ct, partial, true
+	return st, ct, partial, shifted, true
+}
+
+// extractDerefContainerBase recognizes pointer-deref container expressions such
+// as `*p`, `(*p)[:]`, `S(*p)`, or `M(*p)` where `*p` yields a slice, map,
+// array, or array-pointer container type.
+func extractDerefContainerBase(info *types.Info, expr ast.Expr) (star *ast.StarExpr, contType types.Type, partial, ok bool) {
+	st, ct, part, _, okD := extractDerefContainerBaseWithOffset(info, expr)
+	return st, ct, part, okD
+}
+
+// extractDerefContainerElemWriteWithIndex recognizes an LHS element write
+// through a dereferenced container pointer such as `(*ys)[0]`, `(*p)[:][0]`,
+// or `M(*p)[0]`, returning the index expression and whether any peeled reslice
+// shifted the starting offset.
+func extractDerefContainerElemWriteWithIndex(info *types.Info, expr ast.Expr) (star *ast.StarExpr, contType types.Type, idxExpr ast.Expr, shifted, ok bool) {
+	if info == nil || expr == nil {
+		return nil, nil, nil, false, false
+	}
+	idx, isIdx := unwrapParen(expr).(*ast.IndexExpr)
+	if !isIdx {
+		return nil, nil, nil, false, false
+	}
+	st, ct, _, sh, okD := extractDerefContainerBaseWithOffset(info, idx.X)
+	if !okD {
+		return nil, nil, nil, false, false
+	}
+	return st, ct, idx.Index, sh, true
 }
 
 // extractDerefContainerElemWrite recognizes an LHS element write through a

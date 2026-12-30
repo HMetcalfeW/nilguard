@@ -1342,8 +1342,16 @@ func (f *funcFlow) killOpAssignTarget(target ast.Expr, preMut flowState, out *fl
 		f.applyContainerElementWrite(wild, nil, preMut, out, ec)
 		return
 	}
-	if _, contType, _, isDerefElem := extractDerefContainerElemWrite(f.info, target); isDerefElem {
-		f.applyDerefContainerElemWrite(contType, nil, preMut, out, ec)
+	if _, contType, idxExpr, shifted, isDerefElem := extractDerefContainerElemWriteWithIndex(f.info, target); isDerefElem {
+		f.applyDerefContainerElemWrite(contType, idxExpr, shifted, nil, preMut, out, ec)
+		return
+	}
+	if sel, isSel := unwrapParen(target).(*ast.SelectorExpr); isSel {
+		if selection := f.info.Selections[sel]; selection != nil && selection.Kind() == types.FieldVal {
+			if fld, okF := selection.Obj().(*types.Var); okF {
+				f.applyFieldAliasingInvalidation(bareVarPath(unknownAddrVar).appendField(fld), nil, preMut, out, ec)
+			}
+		}
 	}
 }
 
@@ -2185,6 +2193,9 @@ func (f *funcFlow) transferAssignValues(lhs, rhs []ast.Expr, out *flowState, ec 
 				siblingHasCallOrRecv: siblingHasCallOrRecv,
 			}, out, ec)
 		}
+		if len(lhs) >= 2 {
+			f.syncMultiAssignLinkedSubPaths(lhs, rhs, lhsKilled, out, ec)
+		}
 		return
 	}
 	if len(lhs) >= 2 && len(rhs) == 1 {
@@ -2453,13 +2464,13 @@ func (f *funcFlow) extractLHSElemWrite(expr ast.Expr) (parent canonPath, seg pat
 		}
 		return canonPath{}, pathSeg{}, false, false, false
 	}
-	if sp, part, okS := unwrapSharedSliceTarget(f.info, idx.X); okS {
-		if !part {
+	if sp, _, shifted, okS := unwrapSharedSliceTargetOffset(f.info, idx.X); okS {
+		if !shifted {
 			if s, _, _, okIdx := resolveStableIndex(f.info, idx.Index, false); okIdx {
 				return sp, s, true, false, true
 			}
 		}
-		return sp, pathSeg{}, false, part, true
+		return sp, pathSeg{}, false, shifted, true
 	}
 	if ap, st := decomposePath(f.info, idx.X); st == pathOK && isContainerType(ap.typ) {
 		return ap, pathSeg{}, false, false, true
@@ -2616,12 +2627,24 @@ func compatibleContainerTypes(a, b types.Type) bool {
 	return sameUnderlyingType(containerElemType(a), containerElemType(b))
 }
 
+func (f *funcFlow) isUnescapedFreshLocalPtr(obj types.Object) bool {
+	if obj == nil || f.cMeta == nil {
+		return false
+	}
+	return f.cMeta.unescapedFreshLocalPtr[obj]
+}
+
 func (f *funcFlow) derefContainerMayAlias(contType types.Type, cp canonPath) bool {
 	if contType == nil || cp.root == nil || !compatibleContainerTypes(contType, cp.typ) {
 		return false
 	}
 	if f.isUnescapedLocalStorageContainer(cp) {
 		return false
+	}
+	if f.cMeta != nil && f.containers != nil && cp.isBare() && f.localDefs[cp.root] && !f.funcSigDefs[cp.root] && !isPackageGlobalVar(cp.root) {
+		if cid, okC := f.containers.lookup(cp); okC && !f.cMeta.compDerefReachable[cid] {
+			return false
+		}
 	}
 	if _, isArr := isArrayType(cp.typ); isArr && !cp.hasPointerOrMapHop() && !isPackageGlobalVar(cp.root) {
 		if !f.addrTakenSet[cp.root] && !f.addrTakenAnySet[cp.root] &&
@@ -2630,6 +2653,106 @@ func (f *funcFlow) derefContainerMayAlias(contType types.Type, cp canonPath) boo
 		}
 	}
 	return true
+}
+
+func (f *funcFlow) canPreserveDistinctConstIdxForDeref(contType types.Type, cp canonPath) bool {
+	if contType == nil || cp.root == nil {
+		return false
+	}
+	if cp.isMap {
+		return true
+	}
+	if _, isArr := isArrayType(contType); isArr {
+		return true
+	}
+	if _, isArrPtr := isArrayPtrType(contType); isArrPtr {
+		return true
+	}
+	if f.cMeta == nil || f.cMeta.hasEscapedSlicePtrOrUnsafe {
+		return false
+	}
+	elemT := containerElemType(cp.typ)
+	for _, st := range f.cMeta.shiftedSliceElemTypes {
+		if sameUnderlyingType(st, elemT) {
+			return false
+		}
+	}
+	if !cp.isBare() || !f.localDefs[cp.root] || f.funcSigDefs[cp.root] || isPackageGlobalVar(cp.root) {
+		return false
+	}
+	if f.containers != nil {
+		if cid, okC := f.containers.lookup(cp); okC {
+			return !f.cMeta.compExternallyEscaped[cid]
+		}
+	}
+	return !f.cMeta.externallyEscapedContainers[cp.root] && !f.cMeta.elemAddrTakenRoot[cp.root] && !f.cMeta.elementAliased[cp.root]
+}
+
+// syncMultiAssignLinkedSubPaths propagates sibling-slot proven non-nil subpath
+// facts across newly established undemoted header/pointer/map aliases after all
+// slots of a multi-assignment complete (e.g. `xs[0], ys = &T{}, xs` or
+// `ys, xs[0] = xs, &T{}` on maps, slices, or pointers).
+func (f *funcFlow) syncMultiAssignLinkedSubPaths(
+	lhs, rhs []ast.Expr,
+	lhsKilled map[types.Object]bool,
+	out *flowState,
+	ec *evalCtx,
+) {
+	if out == nil || !out.reachable || f.paths == nil {
+		return
+	}
+	hardOnly := ec != nil && ec.hardOnly
+	for i := range lhs {
+		if isBlankIdent(lhs[i]) || rhs[i] == nil {
+			continue
+		}
+		dstP, stD := decomposePath(f.info, lhs[i])
+		srcP, stS := decomposePath(f.info, unwrapParen(rhs[i]))
+		if stD != pathOK || stS != pathOK || dstP.equal(srcP) || srcP.usesAnyObj(lhsKilled) {
+			continue
+		}
+		linked := false
+		if (dstP.isPtr || dstP.isMap) && (srcP.isPtr || srcP.isMap) && len(out.aliases) > 0 {
+			if dPID, okD := f.paths.lookupPath(dstP); okD {
+				if sPID, okS := f.paths.lookupPath(srcP); okS {
+					if mask, exists := out.aliases[makeAliasPair(dPID, sPID)]; exists && mask.isUndemoted() {
+						linked = true
+					}
+				}
+			}
+		} else if isSliceType(dstP.typ) && isSliceType(srcP.typ) && f.containers != nil && len(out.sliceAliases) > 0 {
+			if dCID, okD := f.containers.lookup(dstP); okD {
+				if sCID, okS := f.containers.lookup(srcP); okS {
+					if mask, exists := out.sliceAliases[makeAliasPair(dCID, sCID)]; exists && mask.isUndemoted() {
+						linked = true
+					}
+				}
+			}
+		}
+		if !linked {
+			continue
+		}
+		f.paths.strictSubPaths(dstP).forEach(func(dstSubPID pathID) {
+			dp := f.paths.pathOf(dstSubPID)
+			sp, okR := srcP.appendSuffix(dp, len(dstP.segs))
+			if !okR {
+				return
+			}
+			srcSubPID, okS := f.paths.lookupPath(sp)
+			if !okS || srcSubPID == dstSubPID {
+				return
+			}
+			if out.isHardProvenNonNil(srcSubPID) {
+				out.setProvenNonNil(dstSubPID)
+				out.addAlias(dstSubPID, srcSubPID, linkU)
+			} else if !hardOnly && out.nonNil.has(srcSubPID) {
+				if !out.isHardProvenNonNil(dstSubPID) {
+					out.setPolicyTrustedNonNil(dstSubPID)
+				}
+				out.addAlias(dstSubPID, srcSubPID, linkU)
+			}
+		})
+	}
 }
 
 func (f *funcFlow) containersShareSameHeader(a, b canonPath, preAssign flowState) bool {
@@ -2655,12 +2778,6 @@ func (f *funcFlow) containersShareSameHeader(a, b canonPath, preAssign flowState
 		}
 	}
 	return false
-}
-
-func (f *funcFlow) applyNonFreshAppendExpr(rhs ast.Expr, preAssign flowState, out *flowState, ec *evalCtx) {
-	for _, call := range unwrapAppendCalls(f.info, rhs) {
-		f.applyNonFreshAppendToOtherContainers(call, preAssign, out, ec)
-	}
 }
 
 // otherLHSMutatesContainerBacking reports whether any other slot j != ms.slot
@@ -2700,12 +2817,12 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 	}
 	mutated := false
 
-	applyElemEffect := func(sameHeader bool, constIdx int, hasConstIdx, g1a, g1b, isLitNil, isKN bool) {
+	applyElemEffect := func(mustSameHeader, preserveDistinct bool, constIdx int, hasConstIdx, g1a, g1b, isLitNil, isKN bool) {
 		mutated = true
 		if fact == nil {
 			return
 		}
-		if sameHeader && hasConstIdx && !srcP.isMap && minAffectedIdx > 0 && int64(constIdx) < minAffectedIdx {
+		if (mustSameHeader || preserveDistinct) && hasConstIdx && !srcP.isMap && minAffectedIdx > 0 && int64(constIdx) < minAffectedIdx {
 			return
 		}
 		preAll := fact.allElemsHard || fact.allElemsSoft
@@ -2713,6 +2830,11 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 			fact.allElemsKnownNil = false
 		}
 		if g1a {
+			if mustSameHeader && hasConstIdx && !srcP.isMap && constIdx < 64 {
+				fact.initConst.set(pathID(constIdx))
+				fact.softInitConst.set(pathID(constIdx))
+				fact.promoteIfComplete()
+			}
 			fact.normalize()
 			return
 		}
@@ -2726,9 +2848,11 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 			fact.normalize()
 			return
 		}
-		if sameHeader && hasConstIdx {
+		if (mustSameHeader || preserveDistinct) && hasConstIdx {
 			fact.allElemsHard = false
+			wasHardOrSoft := preAll
 			if constIdx < 64 {
+				wasHardOrSoft = wasHardOrSoft || fact.initConst.has(pathID(constIdx)) || fact.softInitConst.has(pathID(constIdx))
 				fact.initConst.clear(pathID(constIdx))
 			}
 			if !g1b {
@@ -2740,7 +2864,7 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 				if preAll {
 					fact.allElemsSoft = true
 				}
-				if constIdx < 64 {
+				if constIdx < 64 && (mustSameHeader || wasHardOrSoft) {
 					fact.softInitConst.set(pathID(constIdx))
 				}
 			}
@@ -2751,13 +2875,16 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 			return
 		}
 		fact.allElemsHard = false
-		fact.initConst = bitSet{}
 		if !g1b {
 			fact.allElemsSoft = false
 			fact.softInitConst = bitSet{}
-		} else if !hardOnly && preAll {
-			fact.allElemsSoft = true
+		} else if !hardOnly {
+			fact.softInitConst.union(fact.initConst)
+			if preAll {
+				fact.allElemsSoft = true
+			}
 		}
+		fact.initConst = bitSet{}
 		if isLitNil {
 			fact.knownZeroInit = true
 		}
@@ -2797,13 +2924,20 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 			}
 			continue
 		}
-		if _, contType, _, isDerefElem := extractDerefContainerElemWrite(f.info, uOther); isDerefElem {
+		if _, contType, idxExpr, shifted, isDerefElem := extractDerefContainerElemWriteWithIndex(f.info, uOther); isDerefElem {
 			if f.derefContainerMayAlias(contType, srcP) {
 				if fact == nil {
 					return true
 				}
+				preserveDistinct := !shifted && idxExpr != nil && f.canPreserveDistinctConstIdxForDeref(contType, srcP)
+				constIdx, hasConstIdx := 0, false
+				if preserveDistinct && !srcP.isMap {
+					if seg, _, _, okIdx := resolveStableIndex(f.info, idxExpr, false); okIdx && seg.kind == pathSegConstIdx {
+						constIdx, hasConstIdx = seg.nonNegConstInt()
+					}
+				}
 				g1a, g1b, isLitNil, isKN := evalOtherRHS(j)
-				applyElemEffect(false, 0, false, g1a, g1b, isLitNil, isKN)
+				applyElemEffect(false, preserveDistinct, constIdx, hasConstIdx, g1a, g1b, isLitNil, isKN)
 			}
 			continue
 		}
@@ -2813,12 +2947,13 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 					return true
 				}
 				sameHeader := !otherPartial && f.containersShareSameHeader(srcP, otherParent, preAssign)
+				mustSameHeader := sameHeader && !f.lhsSlotClobbered(ms.allLHS, j, preAssign)
 				constIdx, hasConstIdx := 0, false
 				if sameHeader && hasOtherSeg && !srcP.isMap {
 					constIdx, hasConstIdx = otherSeg.nonNegConstInt()
 				}
 				g1a, g1b, isLitNil, isKN := evalOtherRHS(j)
-				applyElemEffect(sameHeader, constIdx, hasConstIdx, g1a, g1b, isLitNil, isKN)
+				applyElemEffect(mustSameHeader, sameHeader, constIdx, hasConstIdx, g1a, g1b, isLitNil, isKN)
 			}
 			continue
 		}
@@ -2844,10 +2979,7 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 		if j == ms.slot || otherRHS == nil {
 			continue
 		}
-		for _, call := range unwrapAppendCalls(f.info, otherRHS) {
-			if len(call.Args) < 2 || isProvablyFreshAppendBase(f.info, call.Args[0]) {
-				continue
-			}
+		for _, call := range collectNonFreshAppendCalls(f.info, otherRHS) {
 			matched := false
 			if baseP, partial, okS := unwrapSharedSliceTarget(f.info, call.Args[0]); okS {
 				matched = (partial || !baseP.equal(srcP)) && f.containersShareOrMayAliasBacking(srcP, baseP, preAssign)
@@ -2859,7 +2991,7 @@ func (f *funcFlow) adjustCopiedContainerFactForMultiAssign(
 					return true
 				}
 				allG1a, allG1b, allKN, hasLitNil := f.evalAppendArgsNonNil(call, preAssign, hardOnly)
-				applyElemEffect(false, 0, false, allG1a, allG1b, hasLitNil, allKN)
+				applyElemEffect(false, false, 0, false, allG1a, allG1b, hasLitNil, allKN)
 			}
 		}
 	}
@@ -2878,10 +3010,7 @@ func (f *funcFlow) targetPathClobberedByOtherRHSAppend(ms multiAssignScope, tp c
 		if j == ms.slot || otherRHS == nil {
 			continue
 		}
-		for _, call := range unwrapAppendCalls(f.info, otherRHS) {
-			if len(call.Args) < 2 || isProvablyFreshAppendBase(f.info, call.Args[0]) {
-				continue
-			}
+		for _, call := range collectNonFreshAppendCalls(f.info, otherRHS) {
 			baseP, partial, okS := unwrapSharedSliceTarget(f.info, call.Args[0])
 			_, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0])
 			if !okS && !okD {
@@ -2990,7 +3119,7 @@ func (f *funcFlow) targetPathClobberedByOtherLHS(
 		}
 		// Pointer-deref container element write (e.g. `(*ys)[0], xs[0].P = &T{}, &T{}`
 		// or `(*p)[0], ys = nil, xs`).
-		if _, contType, _, isDerefElem := extractDerefContainerElemWrite(f.info, uOther); isDerefElem {
+		if _, contType, idxExpr, shifted, isDerefElem := extractDerefContainerElemWriteWithIndex(f.info, uOther); isDerefElem {
 			for k := 1; k <= maxPrefixSegs; k++ {
 				if tp.segs[k-1].kind == pathSegField {
 					continue
@@ -3000,6 +3129,11 @@ func (f *funcFlow) targetPathClobberedByOtherLHS(
 					continue
 				}
 				if f.derefContainerMayAlias(contType, prefParent) {
+					if !shifted && idxExpr != nil && tp.segs[k-1].kind == pathSegConstIdx && f.canPreserveDistinctConstIdxForDeref(contType, prefParent) {
+						if seg, _, _, okIdx := resolveStableIndex(f.info, idxExpr, prefParent.isMap); okIdx && seg.kind == pathSegConstIdx && seg.indexKey != tp.segs[k-1].indexKey {
+							continue
+						}
+					}
 					return true
 				}
 			}
@@ -3117,9 +3251,6 @@ func (f *funcFlow) applyClobberedCompoundWrite(
 		}
 		f.applyFieldAliasingInvalidation(tp, rhs, preAssign, out, ec)
 	}
-	if rhs != nil {
-		f.applyNonFreshAppendExpr(rhs, preAssign, out, ec)
-	}
 }
 
 func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *evalCtx) {
@@ -3192,9 +3323,6 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				}
 			}
 			f.applyRHSCompositeAndContainerInit(lhsPath, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, ms, out, ec)
-			if isCall {
-				f.applyNonFreshAppendToOtherContainers(call, in.preAssign, out, ec)
-			}
 			return
 		}
 	}
@@ -3253,7 +3381,6 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				f.applyContainerElementWrite(lhsPath, in.rhs, in.preAssign, out, ec)
 				f.markSliceElemInBounds(lhsPath, out)
 				f.applyFieldAliasingInvalidation(lhsPath, in.rhs, in.preAssign, out, ec)
-				f.applyNonFreshAppendExpr(in.rhs, in.preAssign, out, ec)
 				return
 			}
 		}
@@ -3269,7 +3396,6 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 			f.applyContainerElementWrite(lhsDecomp, in.rhs, in.preAssign, out, ec)
 			f.markSliceElemInBounds(lhsDecomp, out)
 			f.applyFieldAliasingInvalidation(lhsDecomp, in.rhs, in.preAssign, out, ec)
-			f.applyNonFreshAppendExpr(in.rhs, in.preAssign, out, ec)
 			return
 		}
 		// Shared-storage container conversion / subslice or non-stable index element write:
@@ -3282,8 +3408,8 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				if mp, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, idx.X)); st == pathOK && isContainerType(mp.typ) {
 					baseP, hasBase = mp, true
 				}
-			} else if sp, part, okS := unwrapSharedSliceTarget(f.info, idx.X); okS {
-				baseP, partial, hasBase = sp, part, true
+			} else if sp, _, shifted, okS := unwrapSharedSliceTargetOffset(f.info, idx.X); okS {
+				baseP, partial, hasBase = sp, shifted, true
 			} else if ap, st := decomposePath(f.info, idx.X); st == pathOK && isContainerType(ap.typ) {
 				baseP, hasBase = ap, true
 			}
@@ -3301,8 +3427,14 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 				}
 				ep := baseP.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: baseP.isMap}, "[*]", "[*]", elemT)
 				f.applyContainerElementWrite(ep, in.rhs, in.preAssign, out, ec)
-			} else if _, contType, _, isDerefElem := extractDerefContainerElemWrite(f.info, in.lhs); isDerefElem {
-				f.applyDerefContainerElemWrite(contType, in.rhs, in.preAssign, out, ec)
+			} else if _, contType, idxExpr, shifted, isDerefElem := extractDerefContainerElemWriteWithIndex(f.info, in.lhs); isDerefElem {
+				f.applyDerefContainerElemWrite(contType, idxExpr, shifted, in.rhs, in.preAssign, out, ec)
+			}
+		} else if sel, isSel := unwrapParen(in.lhs).(*ast.SelectorExpr); isSel {
+			if selection := f.info.Selections[sel]; selection != nil && selection.Kind() == types.FieldVal {
+				if fld, okF := selection.Obj().(*types.Var); okF {
+					f.applyFieldAliasingInvalidation(bareVarPath(unknownAddrVar).appendField(fld), in.rhs, in.preAssign, out, ec)
+				}
 			}
 		}
 		// Non-stable or depth->3 LHS write (e.g. *pp = nil, items[i+1].Ptr = nil,
@@ -3329,7 +3461,6 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 		return
 	}
 	if id.Name == "_" {
-		f.applyNonFreshAppendExpr(in.rhs, in.preAssign, out, ec)
 		return
 	}
 	lhsObj := f.info.ObjectOf(id)
@@ -3349,14 +3480,12 @@ func (f *funcFlow) applySingleAssign(in singleAssignInput, out *flowState, ec *e
 			f.applyRHSCompositeAndContainerInit(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, ms, out, ec)
 			f.copySubPathsForAssign(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, ms, out, ec)
 		}
-		f.applyNonFreshAppendExpr(in.rhs, in.preAssign, out, ec)
 		return
 	}
 	if v, okV := lhsObj.(*types.Var); okV {
 		bp := bareVarPath(v)
 		f.applyRHSCompositeAndContainerInit(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, ms, out, ec)
 		f.copySubPathsForAssign(bp, in.rhs, in.preAssign, in.lhsKilled, in.allEffects, ms, out, ec)
-		f.applyNonFreshAppendExpr(in.rhs, in.preAssign, out, ec)
 	}
 	if (ec == nil || !ec.hardOnly) && implementsError(lhsObj.Type()) {
 		if rhsID := baseIdentOf(in.rhs); rhsID != nil && rhsID.Name != "_" {
@@ -3951,6 +4080,14 @@ func (f *funcFlow) applyMultiAssign(
 			if hasBase {
 				ep := baseP.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: baseP.isMap}, "[*]", "[*]", containerElemType(baseP.typ))
 				f.applyContainerElementWrite(ep, nil, preAssign, out, ec)
+			} else if _, contType, idxExpr, shifted, isDerefElem := extractDerefContainerElemWriteWithIndex(f.info, l); isDerefElem {
+				f.applyDerefContainerElemWrite(contType, idxExpr, shifted, nil, preAssign, out, ec)
+			}
+		} else if sel, isSel := unwrapParen(l).(*ast.SelectorExpr); isSel {
+			if selection := f.info.Selections[sel]; selection != nil && selection.Kind() == types.FieldVal {
+				if fld, okF := selection.Obj().(*types.Var); okF {
+					f.applyFieldAliasingInvalidation(bareVarPath(unknownAddrVar).appendField(fld), nil, preAssign, out, ec)
+				}
 			}
 		}
 	}
@@ -4279,6 +4416,10 @@ func (f *funcFlow) applySingleCallSideEffects(call *ast.CallExpr, state *flowSta
 		f.propagateCopyTaint(call, state)
 		f.applyBuiltinDeleteOrClear(call, state, ec)
 		f.applyBuiltinCopy(call, state, ec)
+		if isBuiltinCall(f.info, call, "append") && len(call.Args) >= 2 && !isProvablyFreshAppendBase(f.info, call.Args[0]) {
+			pre := state.clone()
+			f.applyNonFreshAppendToOtherContainers(call, pre, state, ec)
+		}
 		return
 	}
 	if lit, ok := unwrapParen(call.Fun).(*ast.FuncLit); ok && (!f.inCgoFile || !isCgoSynthesizedFuncLit(lit)) && f.canInlineIIFE() {

@@ -1224,10 +1224,6 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 		return
 	}
 	if isBuiltinCall(f.info, call, "delete") && len(call.Args) == 2 {
-		mp, st := resolveTrackedPath(f.info, call.Args[0])
-		if st != pathOK || !mp.isMap {
-			return
-		}
 		var exactKeySeg pathSeg
 		hasExactKey := false
 		constKey := ""
@@ -1265,6 +1261,22 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					}
 				})
 			}
+		}
+		mp, st := resolveTrackedPath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0]))
+		if st != pathOK || !mp.isMap {
+			if _, contType, _, okD := extractDerefContainerBase(f.info, call.Args[0]); okD && isMapType(contType) && f.containers != nil {
+				for _, cp := range f.containers.paths {
+					if !cp.isMap || !f.derefContainerMayAlias(contType, cp) {
+						continue
+					}
+					applyDeleteOnMap(cp, false)
+					if nsIDs := f.nonStable.idsUsingVar(cp.root); !nsIDs.isEmpty() {
+						state.nonStableLitNil.andNot(nsIDs)
+						state.nonStableCovered.andNot(nsIDs)
+					}
+				}
+			}
+			return
 		}
 		applyDeleteOnMap(mp, true)
 		if mPID, ok := f.paths.lookupPath(mp); ok {
@@ -1313,10 +1325,6 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 		arg := call.Args[0]
 		t := f.info.TypeOf(arg)
 		if isMapType(t) {
-			mp, st := resolveTrackedPath(f.info, arg)
-			if st != pathOK || !mp.isMap {
-				return
-			}
 			clearMap := func(targetMap canonPath, direct bool) {
 				f.invalidateNestedContainersInScope(state, targetMap, "", false, canonPath{})
 				affected := f.paths.pathsInContainer(targetMap)
@@ -1327,6 +1335,22 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 				if direct {
 					state.transferredPriorCheck.andNot(affected)
 				}
+			}
+			mp, st := resolveTrackedPath(f.info, unwrapSharedMapConvExpr(f.info, arg))
+			if st != pathOK || !mp.isMap {
+				if _, contType, _, okD := extractDerefContainerBase(f.info, arg); okD && isMapType(contType) && f.containers != nil {
+					for _, cp := range f.containers.paths {
+						if !cp.isMap || !f.derefContainerMayAlias(contType, cp) {
+							continue
+						}
+						clearMap(cp, false)
+						if nsIDs := f.nonStable.idsUsingVar(cp.root); !nsIDs.isEmpty() {
+							state.nonStableLitNil.andNot(nsIDs)
+							state.nonStableCovered.andNot(nsIDs)
+						}
+					}
+				}
+				return
 			}
 			clearMap(mp, true)
 			if mCID, okC := f.containers.lookup(mp); okC {
@@ -1377,10 +1401,6 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 			return
 		}
 		if isSliceType(t) {
-			sp, partial, okS := unwrapSharedSliceTarget(f.info, arg)
-			if !okS {
-				return
-			}
 			hardOnly := ec != nil && ec.hardOnly
 			applyClearOnSlice := func(targetP canonPath, directFull bool) {
 				preLen := -1
@@ -1426,6 +1446,23 @@ func (f *funcFlow) applyBuiltinDeleteOrClear(call *ast.CallExpr, state *flowStat
 					}
 					state.setContainerFact(cid, fact)
 				}
+			}
+
+			sp, partial, okS := unwrapSharedSliceTarget(f.info, arg)
+			if !okS {
+				if _, contType, _, okD := extractDerefContainerBase(f.info, arg); okD && isSliceType(contType) && f.containers != nil {
+					for _, cp := range f.containers.paths {
+						if !f.derefContainerMayAlias(contType, cp) {
+							continue
+						}
+						applyClearOnSlice(cp, false)
+						if nsIDs := f.nonStable.idsUsingVar(cp.root); !nsIDs.isEmpty() {
+							state.nonStableLitNil.andNot(nsIDs)
+							state.nonStableCovered.andNot(nsIDs)
+						}
+					}
+				}
+				return
 			}
 
 			applyClearOnSlice(sp, !partial)
