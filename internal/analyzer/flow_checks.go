@@ -1427,6 +1427,21 @@ func (f *funcFlow) prescanRangeStmt(s *ast.RangeStmt) {
 					}
 				}
 			}
+		} else if mapExpr, keyExpr, _, _, ok := rangeMapKeyTarget(f.info, s); ok {
+			if base, st := resolveTrackedPath(f.info, mapExpr); st == pathOK && base.isMap {
+				f.paths.internPath(base)
+				if base.depth+1 <= maxTrackedPathDepth && keyExpr != nil && !isBlankIdent(keyExpr) {
+					if kID := baseIdentOf(keyExpr); kID != nil {
+						if kv, ok := f.info.ObjectOf(kID).(*types.Var); ok && !isPackageGlobalVar(kv) {
+							if mt := underlyingMapType(base.typ); mt != nil && !isFloatOrComplexType(mt.Key()) && isPtrOrMapType(mt.Elem()) {
+								seg := pathSeg{kind: pathSegVarIdx, indexVar: kv, isMapIndex: true}
+								elemPath := base.appendSeg(seg, "["+kID.Name+"]", "["+kID.Name+"]", mt.Elem())
+								f.paths.internPath(elemPath)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 }

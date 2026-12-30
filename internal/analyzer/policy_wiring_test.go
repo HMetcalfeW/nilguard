@@ -890,3 +890,311 @@ func BadParallelNilU(trace string) (*Upstream, error) {
 		})
 	}
 }
+
+func TestPolicyWiringPackageMainBoundary(t *testing.T) {
+	// Exported functions in package main cannot be imported by external packages,
+	// so they are not public library API boundaries: silent in default mode
+	// (unless local nil-evidence applies), still checked in -strict mode.
+	mainSrc := map[string]string{
+		"cmd/app/main.go": `package main
+
+import "log"
+
+type User struct{ Name string }
+type Req struct {
+	User    *User
+	Items   []*User
+	Headers map[string]string
+}
+
+func open() (*User, error) { return &User{}, nil }
+
+func ExportedInMain(u *User, req *Req, items []*User, m map[string]string) {
+	_ = u.Name   // want "unguarded use of pointer \"u\" \\(unexported parameter\\)"
+	m["k"] = "v" // want "unguarded write to map \"m\" \\(unexported parameter\\)"
+	if req != nil {
+		_ = req.User.Name      // want "unguarded use of path \"req\\.User\" \\(struct field\\)"
+		req.Headers["a"] = "b" // want "unguarded write to map \"req\\.Headers\" \\(struct field\\)"
+		_ = req.Items[0].Name  // want "unguarded use of path \"req\\.Items\\[0\\]\" \\(element of slice/array\\)"
+	}
+	_ = items[0].Name // want "unguarded use of path \"items\\[0\\]\" \\(element of slice/array\\)"
+}
+
+func LocalNilEvidenceStillFiresInMain(u *User) {
+	var z *User
+	_ = z.Name // want "unguarded use of pointer \"z\" \\(zero-initialized local\\)"
+
+	r, _ := open()
+	_ = r.Name // want "unguarded use of pointer \"r\" \\(result of error-returning call\\)"
+
+	if u == nil {
+		log.Print("nil")
+	}
+	_ = u.Name // want "possibly unguarded use of pointer \"u\" \\(unexported parameter\\)"
+}
+
+func main() {}
+`,
+	}
+
+	dirMain := writeWiringFiles(t, mainSrc)
+	strictRes := runAnalyzerOnDir(t, dirMain, nilguard.Config{Strict: true}, "cmd/app")
+	if len(strictRes[0].Diagnostics) != 9 {
+		t.Fatalf("strict cmd/app: got %d diagnostics, want 9", len(strictRes[0].Diagnostics))
+	}
+	defaultDiags := runAnalyzerCollectRaw(t, strictRes[0], nilguard.DefaultConfig())
+	if len(defaultDiags) != 3 {
+		t.Fatalf("default cmd/app: got %d diagnostics, want 3 (local nil-evidence only): %+v", len(defaultDiags), defaultDiags)
+	}
+
+	// Contrast: importable public package pub MUST flag exported params in BOTH modes.
+	pubSrc := map[string]string{
+		"pub/pub.go": `package pub
+
+type User struct{ Name string }
+
+func ExportedInPub(u *User) {
+	_ = u.Name // want "unguarded use of pointer \"u\" \\(exported parameter\\)"
+}
+`,
+	}
+	dirPub := writeWiringFiles(t, pubSrc)
+	for _, strict := range []bool{false, true} {
+		mode := "default"
+		if strict {
+			mode = "strict"
+		}
+		t.Run("pub/"+mode, func(t *testing.T) {
+			res := runAnalyzerOnDir(t, dirPub, nilguard.Config{Strict: strict}, "pub")
+			if len(res[0].Diagnostics) != 1 {
+				t.Fatalf("pub %s: got %d diagnostics, want 1", mode, len(res[0].Diagnostics))
+			}
+		})
+	}
+}
+
+func TestPolicyWiringRangeMapKeysIdioms(t *testing.T) {
+	// Positive cases: stdlib map-key range idioms prove m != nil in both modes and
+	// mark m[k] policy-trusted non-nil in default mode (still reported in -strict).
+	okSrc := map[string]string{
+		"mapkeysok/ok.go": `package mapkeysok
+
+import (
+	"maps"
+	"slices"
+	"strings"
+)
+
+type S struct{ X int }
+type State struct {
+	Retries map[string]map[string]*S
+}
+
+func SortedKeysDirect(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+	}
+}
+
+func SortedKeysCopyVar(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		v := m[k]
+		_ = v.X // want "unguarded use of pointer \"v\" \\(map lookup\\)"
+	}
+}
+
+func SortedFuncKeys(m map[string]*S) {
+	for _, k := range slices.SortedFunc(maps.Keys(m), strings.Compare) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+	}
+}
+
+func CollectKeys(m map[string]*S) {
+	for _, k := range slices.Collect(maps.Keys(m)) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+	}
+}
+
+func MapsKeysIter(m map[string]*S) {
+	for k := range maps.Keys(m) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+	}
+}
+
+func NestedSortedKeys(st *State) {
+	if st == nil {
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(st.Retries)) {
+		for _, ver := range slices.Sorted(maps.Keys(st.Retries[name])) {
+			r := st.Retries[name][ver]
+			_ = r.X // want "unguarded use of pointer \"r\" \\(map lookup\\)"
+		}
+	}
+}
+
+func SnapshotDeleteCurrentKeyAfterRead(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+		delete(m, k)
+	}
+}
+
+func MapWriteProvenNonNil(m1, m2, m3 map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m1)) {
+		m1[k] = &S{X: 1}
+	}
+	for k := range maps.Keys(m2) {
+		m2[k] = &S{X: 1}
+	}
+	for range slices.Sorted(maps.Keys(m3)) {
+		m3["a"] = &S{X: 1}
+	}
+}
+
+func KnownNilMapUnreachableBody() {
+	var nilMap map[string]*S
+	for _, k := range slices.Sorted(maps.Keys(nilMap)) {
+		_ = nilMap[k].X
+	}
+}
+`,
+	}
+
+	dirOK := writeWiringFiles(t, okSrc)
+	strictOK := runAnalyzerOnDir(t, dirOK, nilguard.Config{Strict: true}, "mapkeysok")
+	if len(strictOK[0].Diagnostics) != 7 {
+		t.Fatalf("strict mapkeysok: got %d diagnostics, want 7: %+v", len(strictOK[0].Diagnostics), strictOK[0].Diagnostics)
+	}
+	if defaultDiags := runAnalyzerCollectRaw(t, strictOK[0], nilguard.DefaultConfig()); len(defaultDiags) != 0 {
+		t.Fatalf("default mapkeysok: got %d diagnostics, want 0: %+v", len(defaultDiags), defaultDiags)
+	}
+
+	// Negative controls: mutations, non-loop keys, snapshot deletes/clears,
+	// mutating comparators, and non-stdlib helpers MUST STILL REPORT in BOTH modes.
+	badSrc := map[string]string{
+		"mapkeysbad/bad.go": `package mapkeysbad
+
+import (
+	"maps"
+	"slices"
+	"strings"
+)
+
+type S struct{ X int }
+
+func fakeKeys(m map[string]*S) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func SortedKeysWriteNil(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		m[k] = nil
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(explicit nil\\)"
+	}
+}
+
+func SortedKeysOtherKey(m map[string]*S, other string) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		_ = k
+		_ = m[other].X // want "unguarded use of path \"m\\[other\\]\" \\(map lookup\\)"
+	}
+}
+
+func MapsKeysWriteNil(m map[string]*S) {
+	for k := range maps.Keys(m) {
+		m[k] = nil
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(explicit nil\\)"
+	}
+}
+
+func MapsKeysOtherKey(m map[string]*S, other string) {
+	for k := range maps.Keys(m) {
+		_ = k
+		_ = m[other].X // want "unguarded use of path \"m\\[other\\]\" \\(map lookup\\)"
+	}
+}
+
+func SortedKeysDeleteBeforeRead(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		delete(m, k)
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+	}
+}
+
+func SortedKeysDeleteOtherKey(m map[string]*S, other string) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+		delete(m, other)
+	}
+}
+
+func SortedKeysClearMap(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+		clear(m)
+	}
+}
+
+func SortedKeysReassignMap(m map[string]*S) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		m = nil
+		m[k] = &S{X: 1} // want "unguarded write to map \"m\" \\(explicit nil\\)"
+	}
+}
+
+func SortedFuncMutatingCmp(m map[string]*S) {
+	if m == nil {
+		return
+	}
+	for _, k := range slices.SortedFunc(maps.Keys(m), func(a, b string) int {
+		m[a] = nil
+		return strings.Compare(a, b)
+	}) {
+		_ = m[k].X // want "possibly unguarded use of path \"m\\[k\\]\" \\(explicit nil\\)"
+	}
+}
+
+func SortedFuncNillingCmp(m map[string]*S) {
+	for _, k := range slices.SortedFunc(maps.Keys(m), func(a, b string) int {
+		m = nil
+		return strings.Compare(a, b)
+	}) {
+		m[k] = &S{X: 1} // want "possibly unguarded write to map \"m\" \\(explicit nil\\)"
+	}
+}
+
+func SortedKeysReassignKeyThenDelete(m map[string]*S, other string) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+		k = other
+		delete(m, k)
+	}
+}
+
+func NonStdlibKeysHelper(m map[string]*S) {
+	for _, k := range fakeKeys(m) {
+		_ = m[k].X // want "unguarded use of path \"m\\[k\\]\" \\(map lookup\\)"
+	}
+}
+`,
+	}
+
+	dirBad := writeWiringFiles(t, badSrc)
+	for _, strict := range []bool{false, true} {
+		mode := "default"
+		if strict {
+			mode = "strict"
+		}
+		t.Run("bad/"+mode, func(t *testing.T) {
+			res := runAnalyzerOnDir(t, dirBad, nilguard.Config{Strict: strict}, "mapkeysbad")
+			if len(res[0].Diagnostics) != 12 {
+				t.Fatalf("bad %s: got %d diagnostics, want 12: %+v", mode, len(res[0].Diagnostics), res[0].Diagnostics)
+			}
+		})
+	}
+}

@@ -435,10 +435,12 @@ func checkFuncWithCache(
 	if funcDecl != nil {
 		f.funcDecl = funcDecl
 		pkgPath := ""
+		pkgName := ""
 		if pass != nil && pass.Pkg != nil {
 			pkgPath = pass.Pkg.Path()
+			pkgName = pass.Pkg.Name()
 		}
-		f.isExportedFunc = IsExportedFunc(funcDecl) && !IsInternalPackagePath(pkgPath)
+		f.isExportedFunc = IsExportedFunc(funcDecl) && !IsInternalPackagePath(pkgPath) && pkgName != "main"
 		if ft == nil {
 			ft = funcDecl.Type
 		}
@@ -1386,14 +1388,80 @@ func (f *funcFlow) evalAndKillTarget(target ast.Expr, state *flowState, ec *eval
 	}
 }
 
+// extractMapKeysRangeTarget recognizes Go 1.23+ stdlib map-key range idioms:
+//   - maps.Keys(m)                         -> (m, keyPos=0, true)
+//   - slices.Sorted(maps.Keys(m))          -> (m, keyPos=1, true)
+//   - slices.SortedFunc(maps.Keys(m), cmp) -> (m, keyPos=1, true)
+//   - slices.Collect(maps.Keys(m))         -> (m, keyPos=1, true)
+//
+// keyPos 0 means rs.Key holds the map key (`for k := range maps.Keys(m)`);
+// keyPos 1 means rs.Value holds the map key (`for _, k := range slices.Sorted(...)`).
+func extractMapKeysRangeTarget(info *types.Info, x ast.Expr) (mapExpr ast.Expr, keyPos int, ok bool) {
+	if info == nil || x == nil {
+		return nil, 0, false
+	}
+	call, isCall := unwrapParen(x).(*ast.CallExpr)
+	if !isCall || len(call.Args) == 0 {
+		return nil, 0, false
+	}
+	fn, _ := calleeFunc(info, call)
+	if fn == nil {
+		return nil, 0, false
+	}
+	fn = fn.Origin()
+	if isPkgFunc(fn, "maps", "Keys") && len(call.Args) == 1 {
+		if isMapType(info.TypeOf(call.Args[0])) {
+			return call.Args[0], 0, true
+		}
+		return nil, 0, false
+	}
+	switch {
+	case (isPkgFunc(fn, "slices", "Sorted") || isPkgFunc(fn, "slices", "Collect")) && len(call.Args) == 1:
+	case isPkgFunc(fn, "slices", "SortedFunc") && len(call.Args) == 2:
+	default:
+		return nil, 0, false
+	}
+	inner, innerPos, innerOK := extractMapKeysRangeTarget(info, call.Args[0])
+	if !innerOK || innerPos != 0 {
+		return nil, 0, false
+	}
+	return inner, 1, true
+}
+
+func rangeMapKeyTarget(info *types.Info, rs *ast.RangeStmt) (mapExpr, keyExpr, cmpArg ast.Expr, isSnapshot, ok bool) {
+	if info == nil || rs == nil || rs.X == nil {
+		return nil, nil, nil, false, false
+	}
+	if isMapType(info.TypeOf(rs.X)) {
+		return rs.X, rs.Key, nil, false, true
+	}
+	extracted, keyPos, matched := extractMapKeysRangeTarget(info, rs.X)
+	if !matched {
+		return nil, nil, nil, false, false
+	}
+	if keyPos == 0 {
+		return extracted, rs.Key, nil, false, true
+	}
+	if call, isCall := unwrapParen(rs.X).(*ast.CallExpr); isCall && len(call.Args) == 2 {
+		cmpArg = call.Args[1]
+	}
+	return extracted, rs.Value, cmpArg, true, true
+}
+
 // applyRangeMapBodyProofs establishes map-base non-nil proof #4 (`m != nil`)
-// and default-mode key presence (`m[k]`) on entry to `for ... := range m`,
+// and default-mode key presence (`m[k]`) on entry to `for ... := range m` as
+// well as stdlib map-key range idioms (`maps.Keys(m)`, `slices.Sorted(maps.Keys(m))`,
+// `slices.SortedFunc(maps.Keys(m), cmp)`, `slices.Collect(maps.Keys(m))`),
 // respecting self-rebind and loop-body prefix reassignment/mutation suppression.
 func (f *funcFlow) applyRangeMapBodyProofs(rs *ast.RangeStmt, state *flowState, ec *evalCtx) {
-	if rs == nil || rs.X == nil || !state.reachable || !isMapType(f.info.TypeOf(rs.X)) {
+	if rs == nil || rs.X == nil || !state.reachable {
 		return
 	}
-	mp, st := resolveTrackedPath(f.info, rs.X)
+	mapExpr, keyExpr, cmpArg, isSnapshot, okTarget := rangeMapKeyTarget(f.info, rs)
+	if !okTarget {
+		return
+	}
+	mp, st := resolveTrackedPath(f.info, mapExpr)
 	if st != pathOK || !mp.isMap {
 		return
 	}
@@ -1404,7 +1472,8 @@ func (f *funcFlow) applyRangeMapBodyProofs(rs *ast.RangeStmt, state *flowState, 
 	// Static AST classification per *ast.RangeStmt: 1 == suppressed, 2 == hard proof, 3 == demoted soft proof.
 	staticKind := f.rangeMapStaticCache[rs]
 	if staticKind == 0 {
-		if f.targetWritesPath(rs.Key, mp) || f.targetWritesPath(rs.Value, mp) ||
+		cmpMutatesMap := cmpArg != nil && f.exprTaintMutatesPath(cmpArg, mp)
+		if cmpMutatesMap || f.targetWritesPath(rs.Key, mp) || f.targetWritesPath(rs.Value, mp) ||
 			f.stmtReassignsPrefix(rs.Body, mp) || f.stmtSuppressesRangeTarget(rs.Body, mp) || f.bodyMutatesMapBinding(rs.Body, mp) {
 			staticKind = 1
 		} else if f.bodyHasTargetingOpOnRangeElem(rs.Body, mp, mp) || (f.bodyHasDemotingOp(rs.Body) && !f.isUnescapedLocalHeader(mp)) {
@@ -1435,10 +1504,10 @@ func (f *funcFlow) applyRangeMapBodyProofs(rs *ast.RangeStmt, state *flowState, 
 	if hardOnly {
 		return
 	}
-	if f.cfg.Strict || rs.Key == nil || isBlankIdent(rs.Key) {
+	if f.cfg.Strict || keyExpr == nil || isBlankIdent(keyExpr) {
 		return
 	}
-	kID := baseIdentOf(rs.Key)
+	kID := baseIdentOf(keyExpr)
 	if kID == nil {
 		return
 	}
@@ -1450,7 +1519,13 @@ func (f *funcFlow) applyRangeMapBodyProofs(rs *ast.RangeStmt, state *flowState, 
 	if mapT == nil || isFloatOrComplexType(mapT.Key()) || !isPtrOrMapType(mapT.Elem()) || mp.depth+1 > maxTrackedPathDepth {
 		return
 	}
-	if f.bodyMayInsertUnprovenMapElem(rs.Body, mp, *state) {
+	if cmpArg != nil {
+		dummyElem := mp.appendSeg(pathSeg{kind: pathSegVarIdx, isMapIndex: true}, "[*]", "[*]", types.Typ[types.Invalid])
+		if f.exprTaintMutatesPath(cmpArg, dummyElem) {
+			return
+		}
+	}
+	if f.bodyMayInsertUnprovenMapElem(rs.Body, mp, *state, isSnapshot, kv) {
 		return
 	}
 	seg := pathSeg{kind: pathSegVarIdx, indexVar: kv, isMapIndex: true}
@@ -1524,9 +1599,10 @@ func (f *funcFlow) callTargetsMapHeader(call *ast.CallExpr, mp canonPath) bool {
 }
 
 // bodyMayInsertUnprovenMapElem reports whether body writes a possibly-nil map
-// entry into mp (or an alias/derivedBacking map) or invokes an opaque map
-// TargetingOp on mp (`populate(m)`, `m.Load()`, `&m`).
-func (f *funcFlow) bodyMayInsertUnprovenMapElem(body *ast.BlockStmt, mp canonPath, state flowState) bool {
+// entry into mp (or an alias/derivedBacking map), invokes an opaque map
+// TargetingOp on mp (`populate(m)`, `m.Load()`, `&m`), or — when iterating a
+// pre-collected key snapshot (`isSnapshot`) — deletes another key or clears mp.
+func (f *funcFlow) bodyMayInsertUnprovenMapElem(body *ast.BlockStmt, mp canonPath, state flowState, isSnapshot bool, keyVar *types.Var) bool {
 	if body == nil || mp.root == nil {
 		return false
 	}
@@ -1584,6 +1660,10 @@ func (f *funcFlow) bodyMayInsertUnprovenMapElem(body *ast.BlockStmt, mp canonPat
 				return false
 			}
 			if !isRealCall(f.info, x) {
+				if isSnapshot && f.isSnapshotMapDeleteOrClear(x, body, keyVar, sharesMap) {
+					mayInsert = true
+					return false
+				}
 				return true
 			}
 			// Opaque map receiver or map argument (`m.Load()`, `populate(m)`).
@@ -1609,6 +1689,25 @@ func (f *funcFlow) bodyMayInsertUnprovenMapElem(body *ast.BlockStmt, mp canonPat
 		return true
 	})
 	return mayInsert
+}
+
+func (f *funcFlow) isSnapshotMapDeleteOrClear(call *ast.CallExpr, body *ast.BlockStmt, kv *types.Var, sharesMap func(canonPath) bool) bool {
+	if isBuiltinCall(f.info, call, "clear") && len(call.Args) == 1 {
+		baseP, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0]))
+		return st == pathOK && sharesMap(baseP)
+	}
+	if isBuiltinCall(f.info, call, "delete") && len(call.Args) == 2 {
+		baseP, st := decomposePath(f.info, unwrapSharedMapConvExpr(f.info, call.Args[0]))
+		if st != pathOK || !sharesMap(baseP) {
+			return false
+		}
+		delID := baseIdentOf(call.Args[1])
+		if kv == nil || delID == nil || f.info.ObjectOf(delID) != kv {
+			return true
+		}
+		return f.addrTakenSet[kv] || f.closureWrittenSet[kv] || f.stmtReassignsPrefix(body, bareVarPath(kv))
+	}
+	return false
 }
 
 func (f *funcFlow) stmtReassignsPrefix(body *ast.BlockStmt, target canonPath) bool {
