@@ -133,7 +133,7 @@ brew install --cask HMetcalfeW/tap/nilguard
 
 ### Verifying Release Downloads
 
-Archives for Linux, macOS, and Windows are on the [releases page](https://github.com/HMetcalfeW/nilguard/releases). Releases published by `.github/workflows/release.yml` sign `checksums.txt` with [cosign](https://github.com/sigstore/cosign) using the GitHub Actions identity of this repository's release workflow. To verify a signed release with cosign 3, place `checksums.txt`, `checksums.txt.sigstore.json`, and your archive in the same directory and run:
+Archives for Linux, macOS, and Windows are on the [releases page](https://github.com/HMetcalfeW/nilguard/releases). Releases published after cosign signing was enabled (excluding older unsigned releases such as `v0.1.0` and the initial `v0.2.0` upload prior to republishing) include `checksums.txt.sigstore.json`, signing `checksums.txt` with [cosign](https://github.com/sigstore/cosign) using the GitHub Actions identity of this repository's release workflow. To verify a signed release with cosign 3, place `checksums.txt`, `checksums.txt.sigstore.json`, and your archive in the same directory and run:
 
 ```bash
 id='^https://github\.com/HMetcalfeW/nilguard/\.github/workflows/release\.yml@refs/(tags/v[^/]+|heads/main)$'
@@ -241,7 +241,7 @@ git tag -s v0.2.0 -m "Release v0.2.0"
 git push origin v0.2.0
 ```
 
-If a release run fails after creating a draft or incomplete release, delete the incomplete GitHub release (keep the tag) and re-run the workflow from `main`:
+If a release run fails after creating a draft or incomplete release, or if a pending publish job is displaced in GitHub Actions' `release-publish` concurrency queue when overlapping tags run, delete any incomplete GitHub release (keep the tag) and re-run the workflow from `main`:
 
 ```bash
 gh workflow run release.yml -f tag=v0.2.0
