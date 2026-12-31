@@ -1,4 +1,7 @@
-# nilguard
+<p align="center">
+  <img src="docs/nilguard.png" width="128" alt="Go gopher raising one palm to stop traffic and holding a red nil sign" title="The Go gopher was designed by Renée French">
+</p>
+<h1 align="center">nilguard</h1>
 
 `nilguard` is a Go static analyzer that enforces a defensive coding policy:
 **pointers used in a function must be nil-checked in that function**.
