@@ -1,4 +1,7 @@
-# nilguard
+<p align="center">
+  <img src="docs/nilguard.png" width="128" alt="Go gopher raising one palm to stop traffic and holding a red nil sign" title="The Go gopher was designed by Renée French">
+</p>
+<h1 align="center">nilguard</h1>
 
 `nilguard` is a Go static analyzer that checks whether pointers are checked for `nil` before they are dereferenced, and whether maps are checked before they are written to.
 
