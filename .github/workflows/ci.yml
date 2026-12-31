@@ -182,6 +182,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Test release tag guard
+        run: |
+          bash -n .github/scripts/check-release-tag.sh .github/scripts/check-release-tag_test.sh
+          bash .github/scripts/check-release-tag_test.sh
+
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

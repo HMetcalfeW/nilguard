@@ -119,8 +119,37 @@ make build
 Prebuilt binaries can lag behind new Go toolchain releases. Prefer `go get -tool` or `go install` when upgrading Go.
 
 ```bash
-brew tap hmetcalfew/tap
-brew install nilguard
+brew install --cask HMetcalfeW/tap/nilguard
+```
+
+The cask installs both `nilguard` and `nilguard-vet` and clears the macOS quarantine attribute automatically on install.
+
+If you installed the older `v0.1.0` formula before `HMetcalfeW/homebrew-tap` migrated it to a cask, remove the formula first:
+
+```bash
+brew uninstall --formula HMetcalfeW/tap/nilguard
+brew install --cask HMetcalfeW/tap/nilguard
+```
+
+### Verifying Release Downloads
+
+Archives for Linux, macOS, and Windows are on the [releases page](https://github.com/HMetcalfeW/nilguard/releases). Releases published by `.github/workflows/release.yml` sign `checksums.txt` with [cosign](https://github.com/sigstore/cosign) using the GitHub Actions identity of this repository's release workflow. To verify a signed release with cosign 3, place `checksums.txt`, `checksums.txt.sigstore.json`, and your archive in the same directory and run:
+
+```bash
+id='^https://github\.com/HMetcalfeW/nilguard/\.github/workflows/release\.yml@refs/(tags/v[^/]+|heads/main)$'
+issuer=https://token.actions.githubusercontent.com
+
+cosign verify-blob --certificate-identity-regexp "$id" --certificate-oidc-issuer "$issuer" \
+  --bundle checksums.txt.sigstore.json checksums.txt &&
+  shasum -a 256 --ignore-missing -c checksums.txt
+```
+
+On a Linux system without `shasum`, use `sha256sum --ignore-missing -c checksums.txt` as the last command.
+
+The macOS binaries have no Apple signature. If you downloaded an archive manually and macOS blocks them, clear quarantine after verifying the download:
+
+```bash
+xattr -d com.apple.quarantine nilguard nilguard-vet
 ```
 
 ## What nilguard Checks
@@ -205,11 +234,17 @@ make clean      # remove ./bin
 
 ## Releasing
 
-Pushing a version tag runs the GoReleaser workflow in `.github/workflows/release.yml`:
+Pushing a signed version tag runs `.github/workflows/release.yml`, which verifies that the tag is the newest `v*` tag and its commit passed CI on `main`, builds and signs the release with GoReleaser and cosign, and updates `HMetcalfeW/homebrew-tap` using the repository's GitHub App (`HOMEBREW_APP_CLIENT_ID` and `HOMEBREW_APP_PRIVATE_KEY`). Prerelease tags (such as `v0.3.0-rc.1`) skip the Homebrew tap update.
 
 ```bash
-git tag v0.2.0
+git tag -s v0.2.0 -m "Release v0.2.0"
 git push origin v0.2.0
+```
+
+If a release run fails after creating a draft or incomplete release, delete the incomplete GitHub release (keep the tag) and re-run the workflow from `main`:
+
+```bash
+gh workflow run release.yml -f tag=v0.2.0
 ```
 
 ## License
