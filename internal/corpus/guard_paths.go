@@ -812,8 +812,8 @@ func isPackageScopeVar(v *types.Var) bool {
 }
 
 // guardUseLoc records the source location of an unprotected post-guard
-// dereference or nil-map write for baseline-diagnostic, recall-matching, and
-// nolint filtering.
+// dereference or nil-map write for baseline-diagnostic, recall-matching,
+// and nolint filtering.
 type guardUseLoc struct {
 	pos            token.Pos
 	line           int
@@ -847,9 +847,9 @@ type noLintLineStart struct {
 }
 
 // fileNoLintTracker mirrors internal/analyzer's strict standalone
-// //nolint:nilguard rules and golangci-lint plugin-mode nolint rules (inline,
-// bare //nolint, //nolint:all, permissive comma lists, and standalone AST node
-// ranges) for a single AST file.
+// `//nolint:nilguard` rules and golangci-lint plugin-mode nolint rules
+// (inline, bare `//nolint`, `//nolint:all`, permissive comma lists, and
+// standalone AST node ranges) for a single AST file.
 type fileNoLintTracker struct {
 	tf                  *token.File
 	inlineLines         map[noLintLineKey]bool
