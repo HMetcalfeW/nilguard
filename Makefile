@@ -24,10 +24,8 @@ test:
 build-custom-gcl:
 	@CUSTOM_GCL_BIN="$(CUSTOM_GCL_BIN)" bash ./scripts/build-custom-gcl.sh
 
-ifneq ($(CUSTOM_GCL_BIN),build-custom-gcl)
-$(CUSTOM_GCL_BIN): build-custom-gcl
+bin/custom-gcl: build-custom-gcl
 	@:
-endif
 
 # golangci-lint v2 custom binary with nilguard module plugin via .custom-gcl.yml.
 lint: build-custom-gcl

@@ -103,8 +103,11 @@ func (f *makeFixture) runMake(t *testing.T, pathEnv string, extraEnv []string, t
 	t.Helper()
 	cmd := exec.Command(f.makePath, targets...)
 	cmd.Dir = f.dir
-	env := stripEnv(os.Environ(), "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "BIN_DIR", "CUSTOM_GCL_BIN")
-	env = replaceEnv(env, "PATH", pathEnv)
+	env := []string{
+		"PATH=" + pathEnv,
+		"HOME=" + f.dir,
+		"TMPDIR=" + os.TempDir(),
+	}
 	env = append(env, extraEnv...)
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
@@ -1092,14 +1095,19 @@ func TestMakefileLintPathOverrides(t *testing.T) {
 		}
 	})
 
-	for _, override := range []string{"BIN_DIR=.", "CUSTOM_GCL_BIN=custom-gcl"} {
+	for _, override := range []string{"BIN_DIR=.", "CUSTOM_GCL_BIN=custom-gcl", "CUSTOM_GCL_BIN=./build-custom-gcl"} {
 		t.Run(override+" builds without target collision and replaces unstamped executable", func(t *testing.T) {
 			t.Parallel()
 			f := newMakeFixture(t)
 			f.setValidFakeGolangciLint(t)
 
-			// Plant an unstamped executable at ./custom-gcl that fails if invoked.
-			writeFileAt(t, filepath.Join(f.dir, "custom-gcl"), "#!/bin/sh\necho stale-root-stub >&2\nexit 99\n", 0o755, time.Now())
+			binRel := "custom-gcl"
+			if override == "CUSTOM_GCL_BIN=./build-custom-gcl" {
+				binRel = "build-custom-gcl"
+			}
+
+			// Plant an unstamped executable at target path that fails if invoked.
+			writeFileAt(t, filepath.Join(f.dir, binRel), "#!/bin/sh\necho stale-root-stub >&2\nexit 99\n", 0o755, time.Now())
 
 			out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=root1"}, "lint", override)
 			if err != nil {
@@ -1120,12 +1128,28 @@ func TestMakefileLintPathOverrides(t *testing.T) {
 				t.Fatalf("readdir %s: %v", f.dir, err)
 			}
 			for _, entry := range entries {
-				if entry.IsDir() && strings.HasPrefix(entry.Name(), ".custom-gcl.") {
+				if entry.IsDir() && strings.HasPrefix(entry.Name(), "."+binRel+".") {
 					t.Errorf("leftover temp staging dir in %s: %s", f.dir, entry.Name())
 				}
 			}
 		})
 	}
+
+	t.Run("CUSTOM_GCL_BIN=test does not override test target", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+
+		out, err := f.runMake(t, f.pathWithFakeBin(), nil, "-n", "test", "CUSTOM_GCL_BIN=test")
+		if err != nil {
+			t.Fatalf("make -n test CUSTOM_GCL_BIN=test failed: %v\noutput:\n%s", err, out)
+		}
+		if strings.Contains(out, "overriding commands") {
+			t.Fatalf("CUSTOM_GCL_BIN=test overrode test target:\n%s", out)
+		}
+		if !strings.Contains(out, "go test -race") {
+			t.Fatalf("expected test recipe to run go test -race, got:\n%s", out)
+		}
+	})
 
 	t.Run("CUSTOM_GCL_BIN inside source directory still hashes Go files in that directory", func(t *testing.T) {
 		t.Parallel()
@@ -1161,8 +1185,14 @@ func TestMakefileLintPathOverrides(t *testing.T) {
 }
 
 func TestMakefileLintIgnoresInheritedMakeOverrides(t *testing.T) {
-	outsideDir := filepath.Join(t.TempDir(), "outside-bin")
+	outsideRoot := t.TempDir()
+	outsideDir := filepath.Join(outsideRoot, "outside-bin")
+	injectedMk := filepath.Join(outsideRoot, "injected.mk")
+	writeFileAt(t, injectedMk, "override BIN_DIR := "+outsideDir+"\n", 0o644, time.Now())
+
 	t.Setenv("MAKEFLAGS", " -- BIN_DIR="+outsideDir)
+	t.Setenv("GNUMAKEFLAGS", "BIN_DIR="+outsideDir)
+	t.Setenv("MAKEFILES", injectedMk)
 	t.Setenv("BIN_DIR", outsideDir)
 	t.Setenv("CUSTOM_GCL_BIN", filepath.Join(outsideDir, "custom-gcl"))
 
@@ -1171,10 +1201,10 @@ func TestMakefileLintIgnoresInheritedMakeOverrides(t *testing.T) {
 
 	out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=isolated"}, "lint")
 	if err != nil {
-		t.Fatalf("make lint with inherited MAKEFLAGS failed: %v\noutput:\n%s", err, out)
+		t.Fatalf("make lint with inherited make env failed: %v\noutput:\n%s", err, out)
 	}
 	if _, err := os.Lstat(outsideDir); !os.IsNotExist(err) {
-		t.Fatalf("inherited MAKEFLAGS leaked into %s; err=%v", outsideDir, err)
+		t.Fatalf("inherited make env leaked into %s; err=%v", outsideDir, err)
 	}
 	if _, err := os.Lstat(f.customGCLPath()); err != nil {
 		t.Fatalf("expected fixture bin/custom-gcl to be built: %v", err)
@@ -1258,41 +1288,6 @@ func buildMinimalPath(t *testing.T, includeChmod bool, preferredHashTool string)
 		t.Fatalf("none of %v found in PATH", hashCandidates)
 	}
 	return dir
-}
-
-func stripEnv(env []string, keys ...string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		drop := false
-		for _, k := range keys {
-			if strings.HasPrefix(kv, k+"=") {
-				drop = true
-				break
-			}
-		}
-		if !drop {
-			out = append(out, kv)
-		}
-	}
-	return out
-}
-
-func replaceEnv(env []string, key, value string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	replaced := false
-	for _, kv := range env {
-		if strings.HasPrefix(kv, prefix) {
-			out = append(out, prefix+value)
-			replaced = true
-			continue
-		}
-		out = append(out, kv)
-	}
-	if !replaced {
-		out = append(out, prefix+value)
-	}
-	return out
 }
 
 func readLogLines(t *testing.T, path string) []string {
