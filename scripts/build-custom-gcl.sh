@@ -1,15 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_DIR="${BIN_DIR:-bin}"
-BIN_PATH="${CUSTOM_GCL_BIN:-${BIN_DIR}/custom-gcl}"
-STAMP_PATH="${BIN_DIR}/.custom-gcl.stamp"
-SCRIPT_PATH="${BASH_SOURCE[0]}"
+if [ "${CUSTOM_GCL_BIN+set}" = "set" ]; then
+  BIN_PATH="$CUSTOM_GCL_BIN"
+else
+  BIN_PATH="${BIN_DIR:-bin}/custom-gcl"
+fi
+
+if [ -z "$BIN_PATH" ]; then
+  echo "error: CUSTOM_GCL_BIN must not be empty" >&2
+  exit 1
+fi
+
+case "$BIN_PATH" in
+  */)
+    echo "error: ${BIN_PATH} must be a file path, not a directory" >&2
+    exit 1
+    ;;
+esac
 
 if [ ! -L "$BIN_PATH" ] && [ -d "$BIN_PATH" ]; then
   echo "error: ${BIN_PATH} is a directory" >&2
   exit 1
 fi
+
+BIN_DIR="$(dirname "$BIN_PATH")"
+BIN_NAME="$(basename "$BIN_PATH")"
+BIN_DIR_PREFIX="${BIN_DIR%/}"
+STAMP_PATH="${BIN_DIR_PREFIX}/.${BIN_NAME}.stamp"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+
 if [ ! -L "$STAMP_PATH" ] && [ -d "$STAMP_PATH" ]; then
   echo "error: ${STAMP_PATH} is a directory" >&2
   exit 1
@@ -24,15 +44,19 @@ done
 
 if command -v sha256sum >/dev/null 2>&1; then
   hash_stdin() {
-    local out
-    out="$(sha256sum)"
-    printf '%s' "${out%% *}"
+    local out digest
+    out="$(sha256sum)" || return 1
+    digest="${out%% *}"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$digest"
   }
 elif command -v shasum >/dev/null 2>&1; then
   hash_stdin() {
-    local out
-    out="$(shasum -a 256)"
-    printf '%s' "${out%% *}"
+    local out digest
+    out="$(shasum -a 256)" || return 1
+    digest="${out%% *}"
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$digest"
   }
 else
   echo "error: neither sha256sum nor shasum found in PATH" >&2
@@ -40,28 +64,31 @@ else
 fi
 
 hash_file() {
-  hash_stdin < "$1"
+  hash_stdin < "$1" || return 1
 }
 
 emit_stamp_inputs() {
   local bin_dir_clean
   bin_dir_clean="${BIN_DIR#./}"
   bin_dir_clean="${bin_dir_clean%/}"
+  if [ "${bin_dir_clean#"$PWD"/}" != "$bin_dir_clean" ]; then
+    bin_dir_clean="${bin_dir_clean#"$PWD"/}"
+  fi
 
   printf 'custom-gcl-stamp-v1\0'
 
   local go_ver
   if command -v go >/dev/null 2>&1; then
-    go_ver="$(go version)"
+    go_ver="$(go version)" || return 1
     printf 'go-version\0%s\0' "$go_ver"
   fi
 
   local f file_hash
-  file_hash="$(hash_file "$SCRIPT_PATH")"
+  file_hash="$(hash_file "$SCRIPT_PATH")" || return 1
   printf '%s\0%s\0' "$file_hash" "scripts/build-custom-gcl.sh"
 
   for f in Makefile .custom-gcl.yml go.mod go.sum; do
-    file_hash="$(hash_file "$f")"
+    file_hash="$(hash_file "$f")" || return 1
     printf '%s\0%s\0' "$file_hash" "$f"
   done
 
@@ -74,13 +101,16 @@ emit_stamp_inputs() {
 
   find "${find_args[@]}" | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
     if [ -f "$f" ]; then
-      file_hash="$(hash_file "$f")"
-      printf '%s\0%s\0' "$file_hash" "$f"
+      file_hash="$(hash_file "$f")" || exit 1
+      printf '%s\0%s\0' "$file_hash" "$f" || exit 1
     fi
-  done
+  done || return 1
 }
 
-stamp="$(emit_stamp_inputs | hash_stdin)"
+if ! stamp="$(emit_stamp_inputs | hash_stdin)" || [[ ! "$stamp" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "error: failed to compute custom-gcl stamp" >&2
+  exit 1
+fi
 
 if [ ! -L "$BIN_PATH" ] && [ -f "$BIN_PATH" ] && [ -s "$BIN_PATH" ] && [ -x "$BIN_PATH" ] &&
    [ ! -L "$STAMP_PATH" ] && [ -f "$STAMP_PATH" ]; then
@@ -96,7 +126,7 @@ if ! command -v golangci-lint >/dev/null 2>&1; then
 fi
 
 mkdir -p "$BIN_DIR"
-tmp="$(mktemp -d "${BIN_DIR}/.custom-gcl.XXXXXX")"
+tmp="$(mktemp -d "${BIN_DIR_PREFIX}/.${BIN_NAME}.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -109,14 +139,15 @@ if [ -L "$built_bin" ] || [ ! -f "$built_bin" ] || [ ! -s "$built_bin" ] || [ ! 
   exit 1
 fi
 
-printf '%s\n' "$stamp" > "${tmp}/.custom-gcl.stamp"
+printf '%s\n' "$stamp" > "${tmp}/.${BIN_NAME}.stamp"
 
+# Invalidate any prior stamp before replacing the binary so an interrupted
+# install cannot leave the new binary paired with an old stamp.
+if [ -L "$STAMP_PATH" ] || [ -f "$STAMP_PATH" ]; then
+  rm -f "$STAMP_PATH"
+fi
 if [ -L "$BIN_PATH" ]; then
   rm -f "$BIN_PATH"
 fi
 mv -f "$built_bin" "$BIN_PATH"
-
-if [ -L "$STAMP_PATH" ]; then
-  rm -f "$STAMP_PATH"
-fi
-mv -f "${tmp}/.custom-gcl.stamp" "$STAMP_PATH"
+mv -f "${tmp}/.${BIN_NAME}.stamp" "$STAMP_PATH"

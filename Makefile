@@ -22,19 +22,25 @@ test:
 	go test -race -timeout 25m ./... -v
 
 custom-gcl:
-	@BIN_DIR="$(BIN_DIR)" CUSTOM_GCL_BIN="$(CUSTOM_GCL_BIN)" bash ./scripts/build-custom-gcl.sh
+	@CUSTOM_GCL_BIN="$(CUSTOM_GCL_BIN)" bash ./scripts/build-custom-gcl.sh
 
 $(CUSTOM_GCL_BIN): custom-gcl
 	@:
 
 # golangci-lint v2 custom binary with nilguard module plugin via .custom-gcl.yml.
 lint: custom-gcl
-	@if [ -L "./$(BIN_DIR)/custom-gcl" ] || [ ! -f "./$(BIN_DIR)/custom-gcl" ] || [ ! -s "./$(BIN_DIR)/custom-gcl" ] || [ ! -x "./$(BIN_DIR)/custom-gcl" ]; then \
-		echo "error: ./$(BIN_DIR)/custom-gcl is missing, a symlink, empty, or not executable" >&2; \
+	@set -eu; \
+	bin="$(CUSTOM_GCL_BIN)"; \
+	case "$$bin" in \
+		/*|./*|../*) ;; \
+		*) bin="./$$bin" ;; \
+	esac; \
+	if [ -L "$$bin" ] || [ ! -f "$$bin" ] || [ ! -s "$$bin" ] || [ ! -x "$$bin" ]; then \
+		echo "error: $$bin is missing, a symlink, empty, or not executable" >&2; \
 		exit 1; \
-	fi
-	./$(BIN_DIR)/custom-gcl config verify
-	./$(BIN_DIR)/custom-gcl run
+	fi; \
+	"$$bin" config verify; \
+	"$$bin" run
 
 tools:
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)

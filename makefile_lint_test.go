@@ -116,16 +116,22 @@ func (f *makeFixture) pathWithFakeBin() string {
 
 func (f *makeFixture) assertNoLeftoverStagingDirs(t *testing.T) {
 	t.Helper()
-	entries, err := os.ReadDir(filepath.Join(f.dir, "bin"))
+	assertNoLeftoverStagingDirsIn(t, filepath.Join(f.dir, "bin"))
+}
+
+func assertNoLeftoverStagingDirsIn(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return
 		}
-		t.Fatalf("readdir bin: %v", err)
+		t.Fatalf("readdir %s: %v", dir, err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".custom-gcl.") && entry.Name() != ".custom-gcl.stamp" {
-			t.Errorf("leftover temp staging entry in bin/: %s", entry.Name())
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") && !strings.HasSuffix(name, ".stamp") {
+			t.Errorf("leftover temp staging entry in %s: %s", dir, name)
 		}
 	}
 }
@@ -869,6 +875,223 @@ chmod 0755 "$dest/custom-gcl"`
 	}
 }
 
+func TestMakefileLintHashFailureNeverMasksOrWritesEmptyStamp(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		hashScript string
+	}{
+		{
+			name:       "sha256sum exits non-zero",
+			hashScript: "#!/bin/sh\nexit 1\n",
+		},
+		{
+			name:       "sha256sum emits malformed digest",
+			hashScript: "#!/bin/sh\nprintf 'not-a-sha256  -\n'\nexit 0\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run("cold build fails when "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newMakeFixture(t)
+			f.setValidFakeGolangciLint(t)
+
+			badHashBin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(badHashBin, "sha256sum"), []byte(tc.hashScript), 0o755); err != nil {
+				t.Fatalf("write fake sha256sum: %v", err)
+			}
+			pathEnv := badHashBin + string(os.PathListSeparator) + f.pathWithFakeBin()
+
+			out, err := f.runMake(t, pathEnv, []string{"FAKE_GCL_TAG=v1"}, "lint")
+			if err == nil {
+				t.Fatalf("make lint unexpectedly succeeded with broken sha256sum\noutput:\n%s", out)
+			}
+			if got := len(readLogLines(t, f.gclLog)); got != 0 {
+				t.Fatalf("golangci-lint invoked %d times, want 0", got)
+			}
+			if _, statErr := os.Lstat(f.stampPath()); !os.IsNotExist(statErr) {
+				t.Fatalf("stamp should not be created on hash failure; statErr=%v", statErr)
+			}
+			if _, statErr := os.Lstat(f.customGCLPath()); !os.IsNotExist(statErr) {
+				t.Fatalf("bin/custom-gcl should not be created on hash failure; statErr=%v", statErr)
+			}
+		})
+
+		t.Run("subsequent edit fails instead of reusing stale binary when "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newMakeFixture(t)
+			f.setValidFakeGolangciLint(t)
+
+			if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=v1"}, "bin/custom-gcl"); err != nil {
+				t.Fatalf("initial build failed: %v\noutput:\n%s", err, out)
+			}
+			origStamp, err := os.ReadFile(f.stampPath())
+			if err != nil {
+				t.Fatalf("read initial stamp: %v", err)
+			}
+
+			appendLine(t, filepath.Join(f.dir, "sample.go"), "// edited\n")
+
+			badHashBin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(badHashBin, "sha256sum"), []byte(tc.hashScript), 0o755); err != nil {
+				t.Fatalf("write fake sha256sum: %v", err)
+			}
+			pathEnv := badHashBin + string(os.PathListSeparator) + f.pathWithFakeBin()
+
+			out, err := f.runMake(t, pathEnv, []string{"FAKE_GCL_TAG=v2"}, "lint")
+			if err == nil {
+				t.Fatalf("make lint unexpectedly succeeded with broken sha256sum\noutput:\n%s", out)
+			}
+			if got := len(readLogLines(t, f.gclLog)); got != 1 {
+				t.Fatalf("golangci-lint invoked %d times total, want 1", got)
+			}
+			if got := readLogLines(t, f.runLog); len(got) != 0 {
+				t.Fatalf("stale binary unexpectedly executed on hash failure: %q", got)
+			}
+			gotStamp, err := os.ReadFile(f.stampPath())
+			if err != nil {
+				t.Fatalf("read stamp after failure: %v", err)
+			}
+			if string(gotStamp) != string(origStamp) {
+				t.Fatalf("stamp changed on hash failure: got %q, want %q", string(gotStamp), string(origStamp))
+			}
+		})
+	}
+}
+
+func TestMakefileLintPathOverrides(t *testing.T) {
+	t.Parallel()
+	t.Run("BIN_DIR with absolute temp path builds, caches, and executes cleanly", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		absBinDir := filepath.Join(t.TempDir(), "abs-bin")
+		binArg := "BIN_DIR=" + absBinDir
+
+		out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=abs1"}, "lint", binArg)
+		if err != nil {
+			t.Fatalf("make lint %s failed: %v\noutput:\n%s", binArg, err, out)
+		}
+
+		absBinPath := filepath.Join(absBinDir, "custom-gcl")
+		absStampPath := filepath.Join(absBinDir, ".custom-gcl.stamp")
+		info, err := os.Lstat(absBinPath)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("abs binary invalid: err=%v info=%v", err, info)
+		}
+		if _, err := os.Lstat(absStampPath); err != nil {
+			t.Fatalf("abs stamp missing: %v", err)
+		}
+		if _, err := os.Lstat(f.customGCLPath()); !os.IsNotExist(err) {
+			t.Fatalf("default bin/custom-gcl should not exist when BIN_DIR is overridden; err=%v", err)
+		}
+		assertNoLeftoverStagingDirsIn(t, absBinDir)
+
+		// Second run with the same absolute BIN_DIR reuses cache.
+		out, err = f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=abs2"}, "lint", binArg)
+		if err != nil {
+			t.Fatalf("second make lint %s failed: %v\noutput:\n%s", binArg, err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 1 {
+			t.Fatalf("golangci-lint calls = %d, want 1 (cached)", got)
+		}
+		wantRuns := []string{"abs1:config verify", "abs1:run", "abs1:config verify", "abs1:run"}
+		if got := readLogLines(t, f.runLog); !slices.Equal(got, wantRuns) {
+			t.Fatalf("custom-gcl invocations = %q, want %q", got, wantRuns)
+		}
+	})
+
+	t.Run("CUSTOM_GCL_BIN=bin/alt uses isolated stamp and executes bin/alt", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		// Build default bin/custom-gcl first.
+		if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=default"}, "bin/custom-gcl"); err != nil {
+			t.Fatalf("default build failed: %v\noutput:\n%s", err, out)
+		}
+		origDefaultBin, err := os.ReadFile(f.customGCLPath())
+		if err != nil {
+			t.Fatalf("read default bin/custom-gcl: %v", err)
+		}
+		origDefaultStamp, err := os.ReadFile(f.stampPath())
+		if err != nil {
+			t.Fatalf("read default stamp: %v", err)
+		}
+
+		// Run lint with CUSTOM_GCL_BIN=bin/alt.
+		out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=alt1"}, "lint", "CUSTOM_GCL_BIN=bin/alt")
+		if err != nil {
+			t.Fatalf("make lint CUSTOM_GCL_BIN=bin/alt failed: %v\noutput:\n%s", err, out)
+		}
+
+		altPath := filepath.Join(f.dir, "bin", "alt")
+		altStampPath := filepath.Join(f.dir, "bin", ".alt.stamp")
+		info, err := os.Lstat(altPath)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("bin/alt invalid: err=%v info=%v", err, info)
+		}
+		if _, err := os.Lstat(altStampPath); err != nil {
+			t.Fatalf("bin/.alt.stamp missing: %v", err)
+		}
+
+		// Second run with CUSTOM_GCL_BIN=bin/alt reuses bin/alt via bin/.alt.stamp.
+		out, err = f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=alt2"}, "lint", "CUSTOM_GCL_BIN=bin/alt")
+		if err != nil {
+			t.Fatalf("second make lint CUSTOM_GCL_BIN=bin/alt failed: %v\noutput:\n%s", err, out)
+		}
+
+		// Default bin/custom-gcl and its stamp must be untouched and still cached.
+		gotDefaultBin, err := os.ReadFile(f.customGCLPath())
+		if err != nil {
+			t.Fatalf("read default bin/custom-gcl: %v", err)
+		}
+		if string(gotDefaultBin) != string(origDefaultBin) {
+			t.Fatalf("default bin/custom-gcl was modified")
+		}
+		gotDefaultStamp, err := os.ReadFile(f.stampPath())
+		if err != nil {
+			t.Fatalf("read default stamp: %v", err)
+		}
+		if string(gotDefaultStamp) != string(origDefaultStamp) {
+			t.Fatalf("default stamp was modified")
+		}
+
+		out, err = f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=default2"}, "lint")
+		if err != nil {
+			t.Fatalf("default make lint failed: %v\noutput:\n%s", err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 2 {
+			t.Fatalf("golangci-lint calls = %d, want 2 (1 default + 1 alt)", got)
+		}
+		wantRuns := []string{
+			"alt1:config verify", "alt1:run",
+			"alt1:config verify", "alt1:run",
+			"default:config verify", "default:run",
+		}
+		if got := readLogLines(t, f.runLog); !slices.Equal(got, wantRuns) {
+			t.Fatalf("custom-gcl invocations = %q, want %q", got, wantRuns)
+		}
+		f.assertNoLeftoverStagingDirs(t)
+	})
+
+	t.Run("empty CUSTOM_GCL_BIN rejected cleanly", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		out, err := f.runMake(t, f.pathWithFakeBin(), nil, "lint", "CUSTOM_GCL_BIN=")
+		if err == nil {
+			t.Fatalf("make lint CUSTOM_GCL_BIN= unexpectedly succeeded\noutput:\n%s", out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 0 {
+			t.Fatalf("golangci-lint invoked %d times, want 0", got)
+		}
+	})
+}
+
 func copyRepoFile(t *testing.T, src, dst string, mode os.FileMode, mtime time.Time) {
 	t.Helper()
 	data, err := os.ReadFile(src)
@@ -912,7 +1135,7 @@ func appendLine(t *testing.T, path, suffix string) {
 func buildMinimalPath(t *testing.T, includeChmod bool, preferredHashTool string) string {
 	t.Helper()
 	dir := t.TempDir()
-	tools := []string{"sh", "bash", "find", "sort", "mkdir", "mktemp", "rm", "mv"}
+	tools := []string{"sh", "bash", "find", "sort", "mkdir", "mktemp", "rm", "mv", "dirname", "basename"}
 	if includeChmod {
 		tools = append(tools, "chmod", "cat")
 	}
