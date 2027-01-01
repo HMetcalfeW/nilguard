@@ -94,8 +94,10 @@ emit_stamp_inputs() {
 
   local -a find_args
   find_args=( . "(" -path ./bin -o -path ./dist -o -path ./.git -o -path "*/testdata" )
-  if [ -n "$bin_dir_clean" ] && [ "$bin_dir_clean" != "." ] && [ "${bin_dir_clean#/}" = "$bin_dir_clean" ]; then
-    find_args+=( -o -path "./${bin_dir_clean}" )
+  if [ "$bin_dir_clean" = "." ]; then
+    find_args+=( -o -path "./.${BIN_NAME}.*" )
+  elif [ -n "$bin_dir_clean" ] && [ "${bin_dir_clean#/}" = "$bin_dir_clean" ]; then
+    find_args+=( -o -path "./${bin_dir_clean}/.${BIN_NAME}.*" )
   fi
   find_args+=( ")" -prune -o "(" -type f -o -type l ")" -name "*.go" "!" -name "*_test.go" -print0 )
 

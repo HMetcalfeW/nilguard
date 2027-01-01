@@ -103,7 +103,8 @@ func (f *makeFixture) runMake(t *testing.T, pathEnv string, extraEnv []string, t
 	t.Helper()
 	cmd := exec.Command(f.makePath, targets...)
 	cmd.Dir = f.dir
-	env := replaceEnv(os.Environ(), "PATH", pathEnv)
+	env := stripEnv(os.Environ(), "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "BIN_DIR", "CUSTOM_GCL_BIN")
+	env = replaceEnv(env, "PATH", pathEnv)
 	env = append(env, extraEnv...)
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
@@ -1090,6 +1091,94 @@ func TestMakefileLintPathOverrides(t *testing.T) {
 			t.Fatalf("golangci-lint invoked %d times, want 0", got)
 		}
 	})
+
+	for _, override := range []string{"BIN_DIR=.", "CUSTOM_GCL_BIN=custom-gcl"} {
+		t.Run(override+" builds without target collision and replaces unstamped executable", func(t *testing.T) {
+			t.Parallel()
+			f := newMakeFixture(t)
+			f.setValidFakeGolangciLint(t)
+
+			// Plant an unstamped executable at ./custom-gcl that fails if invoked.
+			writeFileAt(t, filepath.Join(f.dir, "custom-gcl"), "#!/bin/sh\necho stale-root-stub >&2\nexit 99\n", 0o755, time.Now())
+
+			out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=root1"}, "lint", override)
+			if err != nil {
+				t.Fatalf("make lint %s failed: %v\noutput:\n%s", override, err, out)
+			}
+			if strings.Contains(out, "Circular") || strings.Contains(out, "overriding commands") {
+				t.Fatalf("make emitted target collision warning for %s:\n%s", override, out)
+			}
+			if got := len(readLogLines(t, f.gclLog)); got != 1 {
+				t.Fatalf("golangci-lint calls = %d, want 1", got)
+			}
+			wantRuns := []string{"root1:config verify", "root1:run"}
+			if got := readLogLines(t, f.runLog); !slices.Equal(got, wantRuns) {
+				t.Fatalf("custom-gcl invocations = %q, want %q", got, wantRuns)
+			}
+			entries, err := os.ReadDir(f.dir)
+			if err != nil {
+				t.Fatalf("readdir %s: %v", f.dir, err)
+			}
+			for _, entry := range entries {
+				if entry.IsDir() && strings.HasPrefix(entry.Name(), ".custom-gcl.") {
+					t.Errorf("leftover temp staging dir in %s: %s", f.dir, entry.Name())
+				}
+			}
+		})
+	}
+
+	t.Run("CUSTOM_GCL_BIN inside source directory still hashes Go files in that directory", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		pluginSrc := filepath.Join(f.dir, "golangci", "plugin.go")
+		writeFileAt(t, pluginSrc, "package golangci\n// v1\n", 0o644, f.baseTime)
+
+		out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=src1"}, "lint", "CUSTOM_GCL_BIN=golangci/custom-gcl")
+		if err != nil {
+			t.Fatalf("initial make lint CUSTOM_GCL_BIN=golangci/custom-gcl failed: %v\noutput:\n%s", err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 1 {
+			t.Fatalf("golangci-lint calls = %d, want 1", got)
+		}
+
+		// Edit Go source inside golangci/ and verify stamp invalidation triggers rebuild.
+		appendLine(t, pluginSrc, "// edited\n")
+		out, err = f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=src2"}, "lint", "CUSTOM_GCL_BIN=golangci/custom-gcl")
+		if err != nil {
+			t.Fatalf("post-edit make lint CUSTOM_GCL_BIN=golangci/custom-gcl failed: %v\noutput:\n%s", err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 2 {
+			t.Fatalf("golangci-lint calls after plugin edit = %d, want 2", got)
+		}
+		wantRuns := []string{"src1:config verify", "src1:run", "src2:config verify", "src2:run"}
+		if got := readLogLines(t, f.runLog); !slices.Equal(got, wantRuns) {
+			t.Fatalf("custom-gcl invocations = %q, want %q", got, wantRuns)
+		}
+		assertNoLeftoverStagingDirsIn(t, filepath.Join(f.dir, "golangci"))
+	})
+}
+
+func TestMakefileLintIgnoresInheritedMakeOverrides(t *testing.T) {
+	outsideDir := filepath.Join(t.TempDir(), "outside-bin")
+	t.Setenv("MAKEFLAGS", " -- BIN_DIR="+outsideDir)
+	t.Setenv("BIN_DIR", outsideDir)
+	t.Setenv("CUSTOM_GCL_BIN", filepath.Join(outsideDir, "custom-gcl"))
+
+	f := newMakeFixture(t)
+	f.setValidFakeGolangciLint(t)
+
+	out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=isolated"}, "lint")
+	if err != nil {
+		t.Fatalf("make lint with inherited MAKEFLAGS failed: %v\noutput:\n%s", err, out)
+	}
+	if _, err := os.Lstat(outsideDir); !os.IsNotExist(err) {
+		t.Fatalf("inherited MAKEFLAGS leaked into %s; err=%v", outsideDir, err)
+	}
+	if _, err := os.Lstat(f.customGCLPath()); err != nil {
+		t.Fatalf("expected fixture bin/custom-gcl to be built: %v", err)
+	}
 }
 
 func copyRepoFile(t *testing.T, src, dst string, mode os.FileMode, mtime time.Time) {
@@ -1169,6 +1258,23 @@ func buildMinimalPath(t *testing.T, includeChmod bool, preferredHashTool string)
 		t.Fatalf("none of %v found in PATH", hashCandidates)
 	}
 	return dir
+}
+
+func stripEnv(env []string, keys ...string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		drop := false
+		for _, k := range keys {
+			if strings.HasPrefix(kv, k+"=") {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func replaceEnv(env []string, key, value string) []string {

@@ -6,7 +6,7 @@ VET_BIN := $(BIN_DIR)/nilguard-vet
 CUSTOM_GCL_BIN := $(BIN_DIR)/custom-gcl
 GOLANGCI_LINT_VERSION ?= v2.15.0
 
-.PHONY: all build cli vettool test custom-gcl lint tidy ci clean tools
+.PHONY: all build cli vettool test build-custom-gcl lint tidy ci clean tools
 
 all: build
 
@@ -21,14 +21,16 @@ vettool:
 test:
 	go test -race -timeout 25m ./... -v
 
-custom-gcl:
+build-custom-gcl:
 	@CUSTOM_GCL_BIN="$(CUSTOM_GCL_BIN)" bash ./scripts/build-custom-gcl.sh
 
-$(CUSTOM_GCL_BIN): custom-gcl
+ifneq ($(CUSTOM_GCL_BIN),build-custom-gcl)
+$(CUSTOM_GCL_BIN): build-custom-gcl
 	@:
+endif
 
 # golangci-lint v2 custom binary with nilguard module plugin via .custom-gcl.yml.
-lint: custom-gcl
+lint: build-custom-gcl
 	@set -eu; \
 	bin="$(CUSTOM_GCL_BIN)"; \
 	case "$$bin" in \
