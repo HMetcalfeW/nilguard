@@ -28,6 +28,7 @@ BIN_DIR="$(dirname "$BIN_PATH")"
 BIN_NAME="$(basename "$BIN_PATH")"
 BIN_DIR_PREFIX="${BIN_DIR%/}"
 STAMP_PATH="${BIN_DIR_PREFIX}/.${BIN_NAME}.stamp"
+CACHE_ROOT="${BIN_DIR_PREFIX}/.${BIN_NAME}.cache"
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 
 if [ ! -L "$STAMP_PATH" ] && [ -d "$STAMP_PATH" ]; then
@@ -117,7 +118,11 @@ fi
 if [ ! -L "$BIN_PATH" ] && [ -f "$BIN_PATH" ] && [ -s "$BIN_PATH" ] && [ -x "$BIN_PATH" ] &&
    [ ! -L "$STAMP_PATH" ] && [ -f "$STAMP_PATH" ]; then
   current_stamp="$(< "$STAMP_PATH")"
-  if [ "$current_stamp" = "$stamp" ]; then
+  if ! current_bin_hash="$(hash_file "$BIN_PATH")" || [[ ! "$current_bin_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "error: failed to hash existing ${BIN_PATH}" >&2
+    exit 1
+  fi
+  if [ "$current_stamp" = "${stamp} ${current_bin_hash}" ]; then
     exit 0
   fi
 fi
@@ -141,12 +146,20 @@ if [ -L "$built_bin" ] || [ ! -f "$built_bin" ] || [ ! -s "$built_bin" ] || [ ! 
   exit 1
 fi
 
-printf '%s\n' "$stamp" > "${tmp}/.${BIN_NAME}.stamp"
+if ! built_bin_hash="$(hash_file "$built_bin")" || [[ ! "$built_bin_hash" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "error: failed to hash built custom-gcl binary at ${built_bin}" >&2
+  exit 1
+fi
 
-# Invalidate any prior stamp before replacing the binary so an interrupted
-# install cannot leave the new binary paired with an old stamp.
+printf '%s %s\n' "$stamp" "$built_bin_hash" > "${tmp}/.${BIN_NAME}.stamp"
+
+# Invalidate any prior stamp and stale linter cache before replacing the binary
+# so an interrupted install cannot leave the new binary paired with an old stamp.
 if [ -L "$STAMP_PATH" ] || [ -f "$STAMP_PATH" ]; then
   rm -f "$STAMP_PATH"
+fi
+if [ ! -L "$CACHE_ROOT" ] && [ -d "$CACHE_ROOT" ]; then
+  rm -rf "$CACHE_ROOT"
 fi
 if [ -L "$BIN_PATH" ]; then
   rm -f "$BIN_PATH"

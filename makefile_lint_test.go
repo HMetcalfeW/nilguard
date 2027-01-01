@@ -134,7 +134,7 @@ func assertNoLeftoverStagingDirsIn(t *testing.T, dir string) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") && !strings.HasSuffix(name, ".stamp") {
+		if strings.HasPrefix(name, ".") && !strings.HasSuffix(name, ".stamp") && !strings.HasSuffix(name, ".cache") {
 			t.Errorf("leftover temp staging entry in %s: %s", dir, name)
 		}
 	}
@@ -1181,6 +1181,97 @@ func TestMakefileLintPathOverrides(t *testing.T) {
 			t.Fatalf("custom-gcl invocations = %q, want %q", got, wantRuns)
 		}
 		assertNoLeftoverStagingDirsIn(t, filepath.Join(f.dir, "golangci"))
+	})
+}
+
+func TestMakefileLintCacheAndBinaryDigest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("GOLANGCI_LINT_CACHE changes when nested plugin source changes and stays stable on warm runs", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		cacheLog := filepath.Join(f.dir, ".cache-env.log")
+		body := `#!/bin/sh
+set -eu
+printf 'call\n' >> "` + f.gclLog + `"
+dest=""
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "--destination" ]; then
+		dest="$2"
+		shift 2
+		continue
+	fi
+	shift
+done
+cat <<BIN > "$dest/custom-gcl"
+#!/bin/sh
+set -eu
+if [ "\$1" = "run" ]; then
+	mkdir -p "\${GOLANGCI_LINT_CACHE}"
+	printf '%s\n' "\${GOLANGCI_LINT_CACHE}" >> "` + cacheLog + `"
+fi
+BIN
+chmod 0755 "$dest/custom-gcl"`
+		f.setFakeGolangciLint(t, body)
+
+		pluginSrc := filepath.Join(f.dir, "golangci", "plugin.go")
+		writeFileAt(t, pluginSrc, "package golangci\n// v1\n", 0o644, f.baseTime)
+
+		if out, err := f.runMake(t, f.pathWithFakeBin(), nil, "lint"); err != nil {
+			t.Fatalf("first make lint failed: %v\noutput:\n%s", err, out)
+		}
+		if out, err := f.runMake(t, f.pathWithFakeBin(), nil, "lint"); err != nil {
+			t.Fatalf("second warm make lint failed: %v\noutput:\n%s", err, out)
+		}
+
+		// Edit nested plugin source -> must rebuild and pass a new GOLANGCI_LINT_CACHE dir.
+		appendLine(t, pluginSrc, "// plugin logic changed\n")
+		if out, err := f.runMake(t, f.pathWithFakeBin(), nil, "lint"); err != nil {
+			t.Fatalf("post-edit make lint failed: %v\noutput:\n%s", err, out)
+		}
+
+		caches := readLogLines(t, cacheLog)
+		if len(caches) != 3 {
+			t.Fatalf("recorded GOLANGCI_LINT_CACHE count = %d, want 3 (%q)", len(caches), caches)
+		}
+		if caches[0] == "" || caches[0] != caches[1] {
+			t.Fatalf("warm runs should share cache dir: run1=%q run2=%q", caches[0], caches[1])
+		}
+		if caches[2] == "" || caches[2] == caches[0] {
+			t.Fatalf("nested plugin edit must rotate GOLANGCI_LINT_CACHE: before=%q after=%q", caches[0], caches[2])
+		}
+		if _, err := os.Stat(caches[0]); !os.IsNotExist(err) {
+			t.Fatalf("stale cache dir %s should be removed on rebuild; err=%v", caches[0], err)
+		}
+		f.assertNoLeftoverStagingDirs(t)
+	})
+
+	t.Run("out-of-band replacement of bin/custom-gcl invalidates cache despite matching input stamp", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=orig"}, "lint"); err != nil {
+			t.Fatalf("initial make lint failed: %v\noutput:\n%s", err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 1 {
+			t.Fatalf("initial golangci-lint calls = %d, want 1", got)
+		}
+
+		// Overwrite bin/custom-gcl with an unrelated executable without changing inputs or stamp.
+		writeFileAt(t, f.customGCLPath(), "#!/bin/sh\necho hijacked >&2\nexit 99\n", 0o755, time.Now())
+
+		out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=rebuilt"}, "lint")
+		if err != nil {
+			t.Fatalf("make lint after binary replacement failed: %v\noutput:\n%s", err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 2 {
+			t.Fatalf("golangci-lint calls = %d, want 2 (rebuild triggered by binary digest mismatch)", got)
+		}
+		wantRuns := []string{"orig:config verify", "orig:run", "rebuilt:config verify", "rebuilt:run"}
+		if got := readLogLines(t, f.runLog); !slices.Equal(got, wantRuns) {
+			t.Fatalf("custom-gcl invocations = %q, want %q", got, wantRuns)
+		}
 	})
 }
 

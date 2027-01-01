@@ -39,8 +39,21 @@ lint: build-custom-gcl
 		echo "error: $$bin is missing, a symlink, empty, or not executable" >&2; \
 		exit 1; \
 	fi; \
-	"$$bin" config verify; \
-	"$$bin" run
+	bin_dir=$$(dirname "$$bin"); \
+	bin_name=$$(basename "$$bin"); \
+	stamp_file="$${bin_dir%/}/.$${bin_name}.stamp"; \
+	if [ -L "$$stamp_file" ] || [ ! -f "$$stamp_file" ]; then \
+		echo "error: $$stamp_file is missing or a symlink" >&2; \
+		exit 1; \
+	fi; \
+	IFS=' ' read -r input_stamp bin_hash < "$$stamp_file"; \
+	if [ -z "$$input_stamp" ] || [ -z "$$bin_hash" ]; then \
+		echo "error: $$stamp_file is malformed" >&2; \
+		exit 1; \
+	fi; \
+	cache_dir="$$(cd "$$bin_dir" && pwd)/.$${bin_name}.cache/$$input_stamp"; \
+	GOLANGCI_LINT_CACHE="$$cache_dir" "$$bin" config verify; \
+	GOLANGCI_LINT_CACHE="$$cache_dir" "$$bin" run
 
 tools:
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
