@@ -153,13 +153,21 @@ fi
 
 printf '%s %s\n' "$stamp" "$built_bin_hash" > "${tmp}/.${BIN_NAME}.stamp"
 
-# Invalidate any prior stamp and stale linter cache before replacing the binary
-# so an interrupted install cannot leave the new binary paired with an old stamp.
+# Invalidate any prior stamp and only the previously generated cache entry
+# before replacing the binary so an interrupted install cannot leave the new
+# binary paired with an old stamp and unrelated files are never removed.
+prev_input_stamp=""
+if [ ! -L "$STAMP_PATH" ] && [ -f "$STAMP_PATH" ]; then
+  IFS=' ' read -r prev_input_stamp _ < "$STAMP_PATH" || true
+fi
 if [ -L "$STAMP_PATH" ] || [ -f "$STAMP_PATH" ]; then
   rm -f "$STAMP_PATH"
 fi
-if [ ! -L "$CACHE_ROOT" ] && [ -d "$CACHE_ROOT" ]; then
-  rm -rf "$CACHE_ROOT"
+if [[ "$prev_input_stamp" =~ ^[0-9a-f]{64}$ ]] && [ "$prev_input_stamp" != "$stamp" ]; then
+  prev_cache_entry="${CACHE_ROOT}/${prev_input_stamp}"
+  if [ ! -L "$prev_cache_entry" ] && [ -d "$prev_cache_entry" ]; then
+    rm -rf "$prev_cache_entry"
+  fi
 fi
 if [ -L "$BIN_PATH" ]; then
   rm -f "$BIN_PATH"

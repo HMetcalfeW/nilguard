@@ -1217,6 +1217,10 @@ chmod 0755 "$dest/custom-gcl"`
 		pluginSrc := filepath.Join(f.dir, "golangci", "plugin.go")
 		writeFileAt(t, pluginSrc, "package golangci\n// v1\n", 0o644, f.baseTime)
 
+		// Pre-existing unrelated file inside bin/.custom-gcl.cache must survive builds and rebuilds.
+		unrelatedMarker := filepath.Join(f.dir, "bin", ".custom-gcl.cache", "unrelated")
+		writeFileAt(t, unrelatedMarker, "keep me\n", 0o644, f.baseTime)
+
 		if out, err := f.runMake(t, f.pathWithFakeBin(), nil, "lint"); err != nil {
 			t.Fatalf("first make lint failed: %v\noutput:\n%s", err, out)
 		}
@@ -1243,7 +1247,34 @@ chmod 0755 "$dest/custom-gcl"`
 		if _, err := os.Stat(caches[0]); !os.IsNotExist(err) {
 			t.Fatalf("stale cache dir %s should be removed on rebuild; err=%v", caches[0], err)
 		}
+		gotMarker, err := os.ReadFile(unrelatedMarker)
+		if err != nil || string(gotMarker) != "keep me\n" {
+			t.Fatalf("unrelated cache marker was removed or modified: got=%q err=%v", string(gotMarker), err)
+		}
 		f.assertNoLeftoverStagingDirs(t)
+	})
+
+	t.Run("valid stamp without trailing newline succeeds in lint without failing", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=nl"}, "lint"); err != nil {
+			t.Fatalf("initial make lint failed: %v\noutput:\n%s", err, out)
+		}
+		stampBytes, err := os.ReadFile(f.stampPath())
+		if err != nil {
+			t.Fatalf("read stamp: %v", err)
+		}
+		trimmed := strings.TrimRight(string(stampBytes), "\n")
+		writeFileAt(t, f.stampPath(), trimmed, 0o644, time.Now())
+
+		if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=nl2"}, "lint"); err != nil {
+			t.Fatalf("make lint with newline-free stamp failed: %v\noutput:\n%s", err, out)
+		}
+		if got := len(readLogLines(t, f.gclLog)); got != 1 {
+			t.Fatalf("golangci-lint calls = %d, want 1 (cached)", got)
+		}
 	})
 
 	t.Run("out-of-band replacement of bin/custom-gcl invalidates cache despite matching input stamp", func(t *testing.T) {

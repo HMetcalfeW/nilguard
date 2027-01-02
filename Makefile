@@ -46,7 +46,7 @@ lint: build-custom-gcl
 		echo "error: $$stamp_file is missing or a symlink" >&2; \
 		exit 1; \
 	fi; \
-	IFS=' ' read -r input_stamp bin_hash < "$$stamp_file"; \
+	IFS=' ' read -r input_stamp bin_hash < "$$stamp_file" || [ -n "$$input_stamp" ]; \
 	if [ -z "$$input_stamp" ] || [ -z "$$bin_hash" ]; then \
 		echo "error: $$stamp_file is malformed" >&2; \
 		exit 1; \
