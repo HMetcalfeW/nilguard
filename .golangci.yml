@@ -9,5 +9,20 @@ linters:
     - errcheck
     - govet
     - ineffassign
+    - nilguard
+    - nolintlint
     - staticcheck
     - unused
+  settings:
+    custom:
+      nilguard:
+        type: module
+        description: "Enforces defensive nil-check policy before pointer dereferences"
+        original-url: "https://github.com/HMetcalfeW/nilguard"
+        settings:
+          strict: false
+          exclude-tests: true
+    nolintlint:
+      allow-unused: false
+      require-explanation: true
+      require-specific: true

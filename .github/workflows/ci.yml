@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GOLANGCI_LINT_VERSION: v2.8.0
+  GOLANGCI_LINT_VERSION: v2.15.0
 
 jobs:
   test-build:
@@ -61,9 +61,7 @@ jobs:
       - name: Install golangci-lint
         run: go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
       - name: golangci-lint
-        run: |
-          golangci-lint config verify
-          golangci-lint run --timeout=5m
+        run: make lint
 
   plugin-smoke:
     runs-on: ubuntu-latest
@@ -78,24 +76,15 @@ jobs:
       - name: Smoke test golangci-lint custom plugin with nolintlint
         run: |
           set -euo pipefail
-          REPO_ROOT="$PWD"
           SMOKE_DIR="$RUNNER_TEMP/nilguard-plugin-smoke"
           OUT_JSON="$SMOKE_DIR/out.json"
-          trap 'rm -rf "$REPO_ROOT/.custom-gcl.yml" "$REPO_ROOT/custom-gcl" "$SMOKE_DIR"' EXIT
-
-          cat <<EOF > .custom-gcl.yml
-          version: ${GOLANGCI_LINT_VERSION}
-          plugins:
-            - module: github.com/HMetcalfeW/nilguard
-              import: github.com/HMetcalfeW/nilguard/golangci
-              path: .
-          EOF
-
-          golangci-lint custom
-          CUSTOM_GCL="$REPO_ROOT/custom-gcl"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
 
           rm -rf "$SMOKE_DIR"
           mkdir -p "$SMOKE_DIR"
+
+          golangci-lint custom --destination "$SMOKE_DIR"
+          CUSTOM_GCL="$SMOKE_DIR/custom-gcl"
 
           cat <<'EOF' > "$SMOKE_DIR/go.mod"
           module example.com/smoke
