@@ -1277,6 +1277,51 @@ chmod 0755 "$dest/custom-gcl"`
 		}
 	})
 
+	t.Run("symlinked cache root is never traversed during prior cache entry cleanup", func(t *testing.T) {
+		t.Parallel()
+		f := newMakeFixture(t)
+		f.setValidFakeGolangciLint(t)
+
+		pluginSrc := filepath.Join(f.dir, "golangci", "plugin.go")
+		writeFileAt(t, pluginSrc, "package golangci\n// v1\n", 0o644, f.baseTime)
+
+		if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=s1"}, "lint"); err != nil {
+			t.Fatalf("initial make lint failed: %v\noutput:\n%s", err, out)
+		}
+		stampBytes, err := os.ReadFile(f.stampPath())
+		if err != nil {
+			t.Fatalf("read stamp: %v", err)
+		}
+		fields := strings.Fields(string(stampBytes))
+		if len(fields) != 2 {
+			t.Fatalf("unexpected stamp format: %q", string(stampBytes))
+		}
+		prevStamp := fields[0]
+
+		// Point bin/.custom-gcl.cache to an external directory containing a matching 64-hex subdir.
+		externalRoot := t.TempDir()
+		externalEntry := filepath.Join(externalRoot, prevStamp)
+		externalFile := filepath.Join(externalEntry, "keep.txt")
+		writeFileAt(t, externalFile, "must survive\n", 0o644, f.baseTime)
+		cacheRoot := filepath.Join(f.dir, "bin", ".custom-gcl.cache")
+		if err := os.RemoveAll(cacheRoot); err != nil {
+			t.Fatalf("remove cacheRoot: %v", err)
+		}
+		if err := os.Symlink(externalRoot, cacheRoot); err != nil {
+			t.Fatalf("symlink cacheRoot: %v", err)
+		}
+
+		// Trigger rebuild via plugin edit and verify external target is completely untouched.
+		appendLine(t, pluginSrc, "// v2\n")
+		if out, err := f.runMake(t, f.pathWithFakeBin(), []string{"FAKE_GCL_TAG=s2"}, "lint"); err != nil {
+			t.Fatalf("post-edit make lint failed: %v\noutput:\n%s", err, out)
+		}
+		got, err := os.ReadFile(externalFile)
+		if err != nil || string(got) != "must survive\n" {
+			t.Fatalf("symlinked cache root target was modified or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+
 	t.Run("out-of-band replacement of bin/custom-gcl invalidates cache despite matching input stamp", func(t *testing.T) {
 		t.Parallel()
 		f := newMakeFixture(t)

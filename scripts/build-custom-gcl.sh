@@ -163,7 +163,8 @@ fi
 if [ -L "$STAMP_PATH" ] || [ -f "$STAMP_PATH" ]; then
   rm -f "$STAMP_PATH"
 fi
-if [[ "$prev_input_stamp" =~ ^[0-9a-f]{64}$ ]] && [ "$prev_input_stamp" != "$stamp" ]; then
+if [[ "$prev_input_stamp" =~ ^[0-9a-f]{64}$ ]] && [ "$prev_input_stamp" != "$stamp" ] &&
+   [ ! -L "$CACHE_ROOT" ] && [ -d "$CACHE_ROOT" ]; then
   prev_cache_entry="${CACHE_ROOT}/${prev_input_stamp}"
   if [ ! -L "$prev_cache_entry" ] && [ -d "$prev_cache_entry" ]; then
     rm -rf "$prev_cache_entry"
