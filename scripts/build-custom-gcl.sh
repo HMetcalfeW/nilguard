@@ -68,7 +68,26 @@ hash_file() {
   hash_stdin < "$1" || return 1
 }
 
+STAMP_TMP=""
+BUILD_TMP=""
+
+cleanup() {
+  if [ -n "$STAMP_TMP" ]; then
+    rm -rf "$STAMP_TMP"
+    STAMP_TMP=""
+  fi
+  if [ -n "$BUILD_TMP" ]; then
+    rm -rf "$BUILD_TMP"
+    BUILD_TMP=""
+  fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 emit_stamp_inputs() {
+  local list_file="$1"
   local bin_dir_clean
   bin_dir_clean="${BIN_DIR#./}"
   bin_dir_clean="${bin_dir_clean%/}"
@@ -102,18 +121,29 @@ emit_stamp_inputs() {
   fi
   find_args+=( ")" -prune -o "(" -type f -o -type l ")" -name "*.go" "!" -name "*_test.go" -print0 )
 
-  find "${find_args[@]}" | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+  find "${find_args[@]}" | LC_ALL=C sort -z > "$list_file"
+
+  while IFS= read -r -d '' f; do
     if [ -f "$f" ]; then
-      file_hash="$(hash_file "$f")" || exit 1
-      printf '%s\0%s\0' "$file_hash" "$f" || exit 1
+      file_hash="$(hash_file "$f")" || return 1
+      printf '%s\0%s\0' "$file_hash" "$f" || return 1
     fi
-  done || return 1
+  done < "$list_file"
 }
 
-if ! stamp="$(emit_stamp_inputs | hash_stdin)" || [[ ! "$stamp" =~ ^[0-9a-f]{64}$ ]]; then
+tmp_root="${TMPDIR:-/tmp}"
+tmp_root="${tmp_root%/}"
+STAMP_TMP="$(mktemp -d "${tmp_root}/custom-gcl-stamp.XXXXXX")"
+if ! emit_stamp_inputs "${STAMP_TMP}/files" > "${STAMP_TMP}/inputs"; then
   echo "error: failed to compute custom-gcl stamp" >&2
   exit 1
 fi
+if ! stamp="$(hash_file "${STAMP_TMP}/inputs")" || [[ ! "$stamp" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "error: failed to compute custom-gcl stamp" >&2
+  exit 1
+fi
+rm -rf "$STAMP_TMP"
+STAMP_TMP=""
 
 if [ ! -L "$BIN_PATH" ] && [ -f "$BIN_PATH" ] && [ -s "$BIN_PATH" ] && [ -x "$BIN_PATH" ] &&
    [ ! -L "$STAMP_PATH" ] && [ -f "$STAMP_PATH" ]; then
@@ -133,14 +163,11 @@ if ! command -v golangci-lint >/dev/null 2>&1; then
 fi
 
 mkdir -p "$BIN_DIR"
-tmp="$(mktemp -d "${BIN_DIR_PREFIX}/.${BIN_NAME}.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+BUILD_TMP="$(mktemp -d "${BIN_DIR_PREFIX}/.${BIN_NAME}.XXXXXX")"
 
-golangci-lint custom --destination "$tmp"
+golangci-lint custom --destination "$BUILD_TMP"
 
-built_bin="${tmp}/custom-gcl"
+built_bin="${BUILD_TMP}/custom-gcl"
 if [ -L "$built_bin" ] || [ ! -f "$built_bin" ] || [ ! -s "$built_bin" ] || [ ! -x "$built_bin" ]; then
   echo "error: golangci-lint custom did not produce a valid executable at ${built_bin}" >&2
   exit 1
@@ -151,7 +178,7 @@ if ! built_bin_hash="$(hash_file "$built_bin")" || [[ ! "$built_bin_hash" =~ ^[0
   exit 1
 fi
 
-printf '%s %s\n' "$stamp" "$built_bin_hash" > "${tmp}/.${BIN_NAME}.stamp"
+printf '%s %s\n' "$stamp" "$built_bin_hash" > "${BUILD_TMP}/.${BIN_NAME}.stamp"
 
 # Invalidate any prior stamp and only the previously generated cache entry
 # before replacing the binary so an interrupted install cannot leave the new
@@ -174,4 +201,4 @@ if [ -L "$BIN_PATH" ]; then
   rm -f "$BIN_PATH"
 fi
 mv -f "$built_bin" "$BIN_PATH"
-mv -f "${tmp}/.${BIN_NAME}.stamp" "$STAMP_PATH"
+mv -f "${BUILD_TMP}/.${BIN_NAME}.stamp" "$STAMP_PATH"
