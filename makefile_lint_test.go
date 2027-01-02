@@ -962,6 +962,28 @@ func TestMakefileLintHashFailureNeverMasksOrWritesEmptyStamp(t *testing.T) {
 			}
 		})
 	}
+	for _, failingTool := range []string{"find", "sort"} {
+		t.Run("failing "+failingTool+" aborts stamp computation without writing stamp or reusing cache", func(t *testing.T) {
+			t.Parallel()
+			f := newMakeFixture(t)
+			f.setValidFakeGolangciLint(t)
+
+			stubDir := t.TempDir()
+			writeFileAt(t, filepath.Join(stubDir, failingTool), "#!/bin/sh\necho '"+failingTool+" failed' >&2\nexit 1\n", 0o755, time.Now())
+			badPath := stubDir + string(os.PathListSeparator) + f.pathWithFakeBin()
+
+			out, err := f.runMake(t, badPath, nil, "lint")
+			if err == nil {
+				t.Fatalf("make lint unexpectedly succeeded with failing %s\noutput:\n%s", failingTool, out)
+			}
+			if got := len(readLogLines(t, f.gclLog)); got != 0 {
+				t.Fatalf("golangci-lint invoked %d times when %s failed, want 0", got, failingTool)
+			}
+			if _, statErr := os.Lstat(f.stampPath()); !os.IsNotExist(statErr) {
+				t.Fatalf("stamp should not exist after %s failure; statErr=%v", failingTool, statErr)
+			}
+		})
+	}
 }
 
 func TestMakefileLintPathOverrides(t *testing.T) {

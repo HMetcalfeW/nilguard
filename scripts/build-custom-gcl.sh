@@ -95,21 +95,21 @@ emit_stamp_inputs() {
     bin_dir_clean="${bin_dir_clean#"$PWD"/}"
   fi
 
-  printf 'custom-gcl-stamp-v1\0'
+  printf 'custom-gcl-stamp-v1\0' || return 1
 
   local go_ver
   if command -v go >/dev/null 2>&1; then
     go_ver="$(go version)" || return 1
-    printf 'go-version\0%s\0' "$go_ver"
+    printf 'go-version\0%s\0' "$go_ver" || return 1
   fi
 
   local f file_hash
   file_hash="$(hash_file "$SCRIPT_PATH")" || return 1
-  printf '%s\0%s\0' "$file_hash" "scripts/build-custom-gcl.sh"
+  printf '%s\0%s\0' "$file_hash" "scripts/build-custom-gcl.sh" || return 1
 
   for f in Makefile .custom-gcl.yml go.mod go.sum; do
     file_hash="$(hash_file "$f")" || return 1
-    printf '%s\0%s\0' "$file_hash" "$f"
+    printf '%s\0%s\0' "$file_hash" "$f" || return 1
   done
 
   local -a find_args
@@ -121,7 +121,8 @@ emit_stamp_inputs() {
   fi
   find_args+=( ")" -prune -o "(" -type f -o -type l ")" -name "*.go" "!" -name "*_test.go" -print0 )
 
-  find "${find_args[@]}" | LC_ALL=C sort -z > "$list_file"
+  find "${find_args[@]}" > "${list_file}.raw" || return 1
+  LC_ALL=C sort -z < "${list_file}.raw" > "$list_file" || return 1
 
   while IFS= read -r -d '' f; do
     if [ -f "$f" ]; then
